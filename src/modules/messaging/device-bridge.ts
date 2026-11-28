@@ -117,7 +117,10 @@ export class DeviceBridgeStore {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     const data = value as Record<string, unknown>;
     const reasons = ["ready", "starting", "loop_stalled", "authorization", "wechat_login",
-      "wechat_unavailable", "desktop_unavailable", "reply_paused", "auto_send_failed"];
+      "wechat_unavailable", "desktop_unavailable", "reply_paused", "auto_send_failed",
+      // 模型账号余额不足：客户端与企微都正常，卡在生成这一步。
+      // 单独成一个值，看板才能区分「欠费」和「故障」。
+      "llm_balance"];
     const reason = typeof data.reason === "string" && reasons.includes(data.reason) ? data.reason : "reply_paused";
     const sync = typeof data.sync === "string" && ["unknown", "current", "catching_up", "error"].includes(data.sync) ? data.sync : "unknown";
     const backlog = typeof data.backlog === "number" && Number.isSafeInteger(data.backlog)

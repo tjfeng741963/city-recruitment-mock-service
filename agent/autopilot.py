@@ -262,6 +262,20 @@ REPORT_FIRST_WINDOW = 24 * 3600              # 首次没有游标时只补最近
 
 # 最近一次发送错误，随心跳上报（契约里截断 200 字）
 _last_error = ""
+
+
+def _llm_balance_exhausted() -> bool:
+    """模型账号余额不足（DeepSeek 返回 402 Insufficient Balance）。
+
+    这类失败和「发不出去」不同：客户端、企微、发送链路全都正常，是模型侧断供，
+    消息会一直生成失败并变成 held。心跳里单独报 llm_balance，看板才能一眼看出
+    是欠费而不是故障。`_last_error` 在下一次成功后会清空，充值并恢复对话后
+    状态会自动转回 ready。
+    """
+    text = str(_last_error or "")
+    return "402" in text and ("Insufficient" in text or "insufficient_balance" in text)
+
+
 _recipient_send_blocked = False
 # 上一次"因掉线暂停发送"的日志时间，避免每轮刷屏
 _last_block_log = 0.0
@@ -5613,6 +5627,9 @@ def main() -> int:
                 reason = "authorization"
             elif not _reply_desktop_active():
                 reason = "desktop_unavailable"
+            elif _llm_balance_exhausted():
+                # 模型欠费：发送链路是好的，卡在生成这一步，单独报出来
+                reason = "llm_balance"
             elif allowed and not cfg.get("dry_run"):
                 if not desktop_send_ready("health")[0]:
                     reason = "desktop_unavailable"

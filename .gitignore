@@ -24,3 +24,11 @@ dist-showcase/
 
 # 本地 AI 工作目录不入库
 .workbuddy/
+
+# 客户端运行产物与本地临时调试文件
+agent/logs/
+agent/*.db-wal
+agent/*.db-shm
+npm-dev.err
+probe2.py
+routes-live.json
