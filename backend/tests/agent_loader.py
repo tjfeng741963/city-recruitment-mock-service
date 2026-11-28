@@ -53,6 +53,10 @@ def load_autopilot(*, mock_send_window=True):
         # controls the read-only probe explicitly; never query its real session.
         if mock_send_window:
             module.desktop_send_ready = MagicMock(return_value=(True, ""))
+        # 生产默认不再用 OCR 认名字（见 autopilot 里 _recipient_ocr_enabled 的注释）。
+        # 测试里显式打开，继续验证「读得出就核对」这条能力；要验证关闭后的行为，
+        # 用例自行 monkeypatch 成 False。
+        module._recipient_ocr_enabled = True
         return module
 
 

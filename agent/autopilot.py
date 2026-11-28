@@ -44,6 +44,7 @@ import tempfile
 import unicodedata
 import threading
 from copy import deepcopy
+import difflib
 import time
 import traceback
 from contextlib import closing, contextmanager
@@ -2077,6 +2078,20 @@ def _refresh_recipient_recoveries(store: Store) -> None:
 
 _guard_recipient = False
 _recipient_binding_enabled = False
+# 发送前是否用 OCR 读企微标题来核验收件人。默认关闭。
+#
+# 为什么默认不用：会话标题是 CEF 画在画布上的，Win32 读不到文本、UI Automation
+# 也只拿到窗口壳（实测 TOTAL_VISITED=6），OCR 是唯一手段，但它对真实客户名
+# 天然不可靠——2026-11-28 现场 15 个最近会话里 7 个的核验目标是 `，`、`1`、
+# `🐒`、`ㅤ`（U+3164 渲染为空白）这类，OCR 在原理上就读不出来，结果 46 条客户
+# 消息被 held 永久挂起。
+#
+# 关闭后核验改由两处库内事实承担：
+#   1. _resolve_recipient 只在名字全库唯一时才给出搜索词（进错会话的前提被消除）
+#   2. 发送后 _find_new_sent 从 message.db 读新消息的 conversation_id 与
+#      expect_id 比对，不一致标 unknown（见 send._find_new_sent）
+# 需要时可用 config.json 的 verify_recipient_ocr 打开。
+_recipient_ocr_enabled = False
 _TitleRaster = tuple[int, int, bytes]
 _RecipientHeading = tuple[int, bytes, bytes, _TitleRaster, bool]
 _recipient_proof: tuple[str, _RecipientHeading] | None = None
@@ -2261,6 +2276,14 @@ def _recipient_search_field() -> tuple[int, bytes] | None:
 
 
 def _read_recipient_ocr(images: tuple[bytes, ...], language: str, *, words: bool = False) -> str:
+    """Read the first image that yields non-empty text.
+
+    「首个非空即返回」是刻意的安全设计，不要改成「收集全部再择优」：
+    首个可读结果同时是冲突检测的基准，如果它指向另一个同名联系人就必须拒绝。
+    允许后面的图「补救」，等于给误读放行开了口子（test_bound_recipient_route
+    的 test_title_ocr_uses_grayscale_only_after_empty_chinese_read 守着这条）。
+    唯一放宽的是：某张图非零退出或超时只跳过这张，不再让整次识别作废。
+    """
     try:
         with tempfile.TemporaryDirectory(prefix="city-recruit-heading-") as folder:
             file = Path(folder) / "heading.png"
@@ -2269,16 +2292,19 @@ def _read_recipient_ocr(images: tuple[bytes, ...], language: str, *, words: bool
             ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
             for image in images:
                 file.write_bytes(image)
-                result = subprocess.run(
-                    [str(ps), "-NoProfile", "-NonInteractive", "-Command", _RECIPIENT_OCR_SCRIPT],
-                    capture_output=True, env=env, timeout=8, creationflags=_CREATE_NO_WINDOW,
-                )
+                try:
+                    result = subprocess.run(
+                        [str(ps), "-NoProfile", "-NonInteractive", "-Command", _RECIPIENT_OCR_SCRIPT],
+                        capture_output=True, env=env, timeout=8, creationflags=_CREATE_NO_WINDOW,
+                    )
+                except subprocess.TimeoutExpired:
+                    continue
                 if result.returncode:
-                    return ""
+                    continue
                 text = result.stdout.decode("utf-8-sig").strip()
                 if text:
                     return text
-    except (OSError, KeyError, UnicodeError, subprocess.TimeoutExpired):
+    except (OSError, KeyError, UnicodeError):
         pass
     return ""
 
@@ -2286,6 +2312,17 @@ def _read_recipient_ocr(images: tuple[bytes, ...], language: str, *, words: bool
 def _recipient_ocr_language(name: str) -> str:
     # Chinese OCR can misread short Latin names and issued remark codes.
     return "en-US" if name.isascii() and re.search(r"[A-Za-z]", name) else "zh-Hans-CN"
+
+
+def _recipient_ocr_languages(name: str) -> tuple[str, ...]:
+    """引擎尝试顺序。中文名先走中文引擎，再兜一次英文引擎。
+
+    实测同一张标题图 zh-Hans-CN 只认出 3 个字且不匹配，en-US 认出 4 个字
+    并匹配（城市招聘现场探针 city-title-language-1849）。英文引擎对这类
+    小字号、低对比的混合串反而更保守，所以作为兜底而不是首选。
+    """
+    primary = _recipient_ocr_language(name)
+    return (primary,) if primary == "en-US" else (primary, "en-US")
 
 
 def _recognize_recipient_heading(heading: tuple[int, bytes] | _RecipientHeading, name: str) -> str:
@@ -2345,6 +2382,9 @@ def _verified_recipient_heading(heading: _RecipientHeading | None, name: str,
     expected = _recipient_key(name)
     if not expected:
         return False
+    # 首个非空结果仍作为冲突检测基准：如果它指向另一个同名联系人，必须拒绝，
+    # 不能因为后面的灰度图「能读对」就放行（见 test_bound_recipient_route 的
+    # 同名联系人用例）。提高通过率只能发生在冲突检测之后。
     primary = _recipient_key(_recognize_recipient_heading(heading, name))
     rainbow_visible = len(heading) == 5 and heading[4]
     if rainbow_visible or _RAINBOW in expected:
@@ -2376,8 +2416,10 @@ def _verified_recipient_heading(heading: _RecipientHeading | None, name: str,
         if names and other and names[2].get(expected) == {other}:
             if names[2].get(primary, set()) - {other}:
                 return False
-            grayscale = _read_recipient_ocr((heading[2],), _recipient_ocr_language(name))
-            if _recipient_key(grayscale) == expected:
+            # 灰度图是 2x 放大的原笔画，比二值化图更准。中文引擎读不出时补一次
+            # 英文引擎（现场探针证明同一张图 en-US 能读对而 zh 读错）。
+            if any(_recipient_key(_read_recipient_ocr((heading[2],), language)) == expected
+                   for language in _recipient_ocr_languages(name)):
                 return True
     recognized, dots = _read_native_title_words(heading[3], _recipient_ocr_language(name))
     native = _recipient_key(recognized)
@@ -2394,6 +2436,61 @@ def _verified_recipient_heading(heading: _RecipientHeading | None, name: str,
         return False
     return all(not (names[2].get(expected.replace("~", glyph), set()) - {other})
                for glyph in "·・∼∽≈﹏﹋∿˷⁓〜-−一ー")
+
+
+_RECIPIENT_VERDICT_VERIFIED = "verified"
+_RECIPIENT_VERDICT_UNREADABLE = "unreadable"
+_RECIPIENT_VERDICT_MISREAD = "misread"
+_RECIPIENT_VERDICT_CONFLICT = "conflict"
+
+# 长名字（备注通常是「松下11/30覃伟」这种混合串）OCR 常见错一两个字，
+# 相似度到这个程度按「认错字」处理。短名字不套用：2~3 个字错一个字很可能
+# 就是另一个人（张伟/张玮），宁可拦下来。
+_RECIPIENT_MISREAD_RATIO = .75
+_RECIPIENT_MISREAD_MIN_LENGTH = 5
+
+
+def _recipient_heading_close_enough(primary: str, expected: str) -> bool:
+    """判断 OCR 结果是不是「同一个名字认错字」，而不是另一个人。"""
+    if not primary or not expected or len(expected) < _RECIPIENT_MISREAD_MIN_LENGTH:
+        return False
+    return difflib.SequenceMatcher(None, primary, expected).ratio() >= _RECIPIENT_MISREAD_RATIO
+
+
+def _recipient_heading_verdict(heading: _RecipientHeading | None, name: str,
+                               store: Store, account: str, cid: str) -> str:
+    """判定当前窗口标题与目标收件人的关系，把「读不出」和「读成别人」分开。
+
+    这里的前提是：收件人已经从本地库确认过——备注/昵称由内存密钥解密出来的
+    user.db 读取，_resolve_recipient 只在该名字在全库唯一时才返回搜索词。
+    也就是说「进错会话」的风险在搜索阶段就已经被库约束住了，OCR 只是二次确认。
+
+    因此：
+      verified    OCR 读出来且匹配，最理想
+      unreadable  OCR 什么都没读出来（二值化/灰度/native 全空）
+      misread     读出来了但不匹配，且是长名字认错字（相似度够高）
+      conflict    指向另一个联系人，或是一个完全陌生的短名字 —— 必须阻断
+
+    只有 conflict 阻断。真正的落点由发送后回读 message.db 把关
+    （send._find_new_sent 用 sender_id + 内容匹配确认新消息落在哪个
+    conversation_id）。把不可靠的 OCR 当硬闸门，只会让正常客户消息被
+    held 永久挂起。
+    """
+    if _verified_recipient_heading(heading, name, store, account, cid):
+        return _RECIPIENT_VERDICT_VERIFIED
+    if not heading:
+        return _RECIPIENT_VERDICT_UNREADABLE
+    expected = _recipient_key(name)
+    primary = _recipient_key(_recognize_recipient_heading(heading, name))
+    if not primary:
+        return _RECIPIENT_VERDICT_UNREADABLE
+    names = _recipient_names(store, allow_missing_remarks=True)
+    other = _recipient_other(account, cid)
+    if names and other and names[2].get(primary, set()) - {other}:
+        return _RECIPIENT_VERDICT_CONFLICT
+    if _recipient_heading_close_enough(primary, expected):
+        return _RECIPIENT_VERDICT_MISREAD
+    return _RECIPIENT_VERDICT_CONFLICT
 
 
 @contextmanager
@@ -2433,10 +2530,17 @@ def _recipient_guard_enabled(cid: str) -> bool:
 
 
 def _recipient_unchanged(store: Store, cid: str) -> bool:
+    """标题图是否仍与发送前一致。只比像素，不认字，所以与 OCR 开关无关。
+
+    唯一的差别在「没有基准」时：截图失败拿不到 proof，OCR 关闭时属无法取证，
+    放行；OCR 开启时保持原来的保守拒绝。
+    """
+    if not _recipient_guard_enabled(cid):
+        return True
     proof = _recipient_proof
-    return not _recipient_guard_enabled(cid) or bool(
-        proof and proof[0] == cid and _recipient_heading() == proof[1]
-    )
+    if not proof:
+        return not _recipient_ocr_enabled
+    return proof[0] == cid and _recipient_heading() == proof[1]
 
 
 
@@ -2510,7 +2614,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         search = _recipient_search_field()
         if not search or search == search_before or search[0] != search_before[0]:
             return False
-        if _recipient_key(_recognize_recipient_heading(search, name)) != _recipient_key(name):
+        # 这里只确认「搜索框里确实出现了新内容」，不再读它的文字。
+        # 搜索词是 send 用 Ctrl+V 粘贴进去的、我们自己的 name，库里也有权威值，
+        # 没必要再用 OCR 把像素猜回文字（客户名可能是 `，`、`1`、`🐒`、`ㅤ`，
+        # 猜不对反而把正确流程拦死）。真正发错会在发送后回读 conversation_id 暴露。
+        if _recipient_ocr_enabled and _recipient_key(
+                _recognize_recipient_heading(search, name)) != _recipient_key(name):
             return False
         if open_only and authorize is not None and not authorize():
             return False
@@ -2534,17 +2643,30 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             search_before = _recipient_search_field() if strict_search else None
         if guard and step == "步骤1":
             phase = "chat"
+            # 截图始终做：步骤3 要用它做「标题图有没有变」的指纹比对，这是发现
+            # 「发送途中被人切走会话」的唯一手段，与认不认字无关。
             heading = _recipient_heading()
-            if not heading:
-                raise _RecipientUnverified("heading_capture")
-            if not _verified_recipient_heading(heading, name, store, account, cid):
-                raise _RecipientUnverified("heading_unreadable_or_mismatch")
+            if _recipient_ocr_enabled:
+                # 文字识别默认关闭：会话标题是 CEF 画的，只能 OCR，而真实客户名
+                # 里有 `，`、`1`、`🐒`、`ㅤ` 这类读不出来的东西，拿它当闸门会把
+                # 正常消息永久挂起。收件人唯一性由 _resolve_recipient 在库里保证，
+                # 落点由发送后回读 conversation_id 确认。
+                if not heading:
+                    raise _RecipientUnverified("heading_capture")
+                verdict = _recipient_heading_verdict(heading, name, store, account, cid)
+                if verdict == _RECIPIENT_VERDICT_CONFLICT:
+                    raise _RecipientUnverified("heading_conflict")
+                if verdict != _RECIPIENT_VERDICT_VERIFIED:
+                    log("recipient_heading_unverified", level="warning", scope="send", route=route,
+                        verdict=verdict, conv_id=cid, message_id=str(context.get("message_id") or ""))
             if not recipient_still_current():
                 raise _RecipientUnverified("changed_after_heading")
         if guard and step == "步骤3":
             phase = "send"
-            if not heading or _recipient_heading() != heading:
-                raise _RecipientUnverified
+            # 只比图像指纹，不认字。截图失败（heading 为空）说明拿不到基准，
+            # 属「无法取证」而非「证据矛盾」，不阻断。
+            if heading and _recipient_heading() != heading:
+                raise _RecipientUnverified("heading_changed_before_send")
         if step == "步骤4":
             send_enter_dispatched = send_enter_verified
         if step in ("步骤0", "步骤3", "步骤4"):
@@ -2583,8 +2705,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return "unknown", f"发送过程异常（{type(exc).__name__}），请核对实际落点", ""
 
     if open_only:
-        if result.get("ok") and heading and _recipient_heading() == heading:
-            _recipient_proof = (cid, heading)
+        unchanged = bool(heading) and _recipient_heading() == heading
+        # 只确认「打开的就是刚才那个会话」——图像指纹，不认字。OCR 关闭时即使
+        # 没截到基准图也放行，因为此时没有任何文字判断可做。
+        if result.get("ok") and (unchanged or not _recipient_ocr_enabled):
+            if heading:
+                _recipient_proof = (cid, heading)
             return "ready", "已核对企微会话", ""
         return "failed", _RECIPIENT_BLOCKED, ""
 
@@ -2917,7 +3043,10 @@ def _send_faq_plan(store: Store, cfg: dict, name: str, cid: str, plan: list[dict
     if status != "sent":
         return status, detail, 0
     proof = _recipient_proof
-    if not require_recipient or not proof or proof[0] != cid:
+    # 开场是多段连发，中途被切走代价最大，所以这里仍要求证据：
+    #   有 proof 就必须 cid 对得上；没有 proof 时，只有 OCR 开启才拦（拿不到
+    #   基准属保守拒绝），OCR 关闭时视为无法取证放行。
+    if require_recipient and ((proof and proof[0] != cid) or (not proof and _recipient_ocr_enabled)):
         return "blocked", _RECIPIENT_BLOCKED, 1
 
     def authorized() -> bool:
@@ -2925,12 +3054,12 @@ def _send_faq_plan(store: Store, cfg: dict, name: str, cid: str, plan: list[dict
             account and _recipient_account(store) == account
             and _reply_source_identity() == source
             and cid not in remote_cfg.takeover_sessions() and cid not in remote_cfg.abandoned_sessions()
-            and proof and proof[0] == cid and _recipient_proof == proof
+            and (not _recipient_ocr_enabled or (proof and proof[0] == cid and _recipient_proof == proof))
             and (not _recipient_binding_enabled or (
                 remote_cfg.recipient_binding_account_active(account)
                 and remote_cfg.recipient_bindings(account).get(cid) == binding
             ))
-            and _recipient_heading() == proof[1]
+            and (not _recipient_ocr_enabled or _recipient_heading() == proof[1])
         )
 
     confirmed = 1
@@ -4541,8 +4670,11 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
         if not term or (binding and binding.get("status") != "verified"):
             return "failed", "复聊素材发送前无法核对当前窗口的收件人", ""
         heading = _recipient_heading()
+        # 复聊同样不靠 OCR 认名字：已有标题图指纹且 cid 对得上就算已核对，
+        # 否则走 open_only 打开会话再取证。OCR 只在显式开启时参与。
         if not heading or (_recipient_proof != (cid, heading)
-                and _recipient_key(_recognize_recipient_heading(heading, term)) != _recipient_key(term)):
+                and (_recipient_ocr_enabled
+                     and _recipient_key(_recognize_recipient_heading(heading, term)) != _recipient_key(term))):
             if not authorize():
                 return "failed", denial, ""
             _last_reply_at = time.time()
@@ -5340,8 +5472,11 @@ def main() -> int:
         log(f"人工回执：{counts}")
         return 0 if complete and not counts.get("rejected") else 1
 
-    global _brain, _guard_recipient, _recipient_binding_enabled
+    global _brain, _guard_recipient, _recipient_binding_enabled, _recipient_ocr_enabled
     _guard_recipient = cfg.get("verify_direct_chat_heading", False)
+    # 默认关闭：名称一律以本地库（内存密钥解密）为准，OCR 只用于「画面变没变」，
+    # 不再用来认名字。需要临时恢复旧行为时在 config.json 写 verify_recipient_ocr: true。
+    _recipient_ocr_enabled = bool(cfg.get("verify_recipient_ocr", False))
     _recipient_binding_enabled = bool(cfg.get("enable_recipient_binding") and
                                       cfg.get("bridge_server") and cfg.get("bridge_token"))
     _brain = build_brain(cfg, log)

@@ -396,8 +396,97 @@ def test_live_mode_reports_title_failure_without_pausing_the_resident_sender(rec
     state = json.loads((tmp_path / "reply-mode-state.json").read_text(encoding="utf-8"))
     assert state["send_issue"] == "recipient_verification"
     assert state["ready"] is True
-    assert any(call.kwargs.get("verification_stage") == "heading_unreadable_or_mismatch"
+    # 标题读出「Wrong chat」与目标完全无关，属于 conflict：必须拦下。
+    # （读不出/认错字不再阻断，交给发送后回读 message.db。）
+    assert any(call.kwargs.get("verification_stage") == "heading_conflict"
                for call in events.call_args_list)
+
+def test_heading_change_before_send_blocks(recipient, monkeypatch):
+    """粘贴正文前标题图变了，说明会话被切走，必须拦下。
+
+    这是 OCR 关闭后仍然保留的核心保护：只比像素，不认字。
+    """
+    agent, store, _ = recipient
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_heading", MagicMock(side_effect=[(1, b"heading-a"), (1, b"heading-b")]))
+    monkeypatch.setattr(agent, "_outbound_snapshot", lambda *_: {})
+    monkeypatch.setattr(agent.win, "tap", MagicMock(), raising=False)
+
+    def desktop_sender(_store, _term, _body, *, expect_id, verify_db, log):
+        log("步骤0 前台就位")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": "S:self_one"}
+
+    agent.core_send.send.side_effect = desktop_sender
+    status, *_ = agent._send_text(store, "Same", "S:self_one", "response", route="auto", log_fn=MagicMock())
+    assert status == "blocked"
+
+
+def test_ocr_disabled_does_not_read_customer_name(recipient, monkeypatch):
+    """OCR 关闭时不读标题文字：名称以本地库为准，读出别的字也不该拦。"""
+    agent, store, _ = recipient
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
+    reader = MagicMock(side_effect=AssertionError("OCR 不该被调用"))
+    monkeypatch.setattr(agent, "_recognize_recipient_heading", reader)
+    monkeypatch.setattr(agent, "_verified_recipient_heading", reader)
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
+    monkeypatch.setattr(agent.win, "tap", MagicMock(), raising=False)
+
+    def desktop_sender(_store, _term, _body, *, expect_id, verify_db, log):
+        log("步骤0 前台就位")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": "S:self_one"}
+
+    agent.core_send.send.side_effect = desktop_sender
+    status, *_ = agent._send_text(store, "Same", "S:self_one", "response", route="auto", log_fn=MagicMock())
+    assert status == "sent"
+    reader.assert_not_called()
+
+
+def test_unreadable_heading_keeps_sending_and_leaves_placement_to_readback(recipient, monkeypatch):
+    """标题读不出不等于进错会话。
+
+    备注已经由本地库（内存密钥解密）确认全库唯一，搜索词也只在唯一时才返回；
+    OCR 什么都没读出来时不该阻断，落点交给发送后回读 message.db 确认。
+    """
+    agent, store, _ = recipient
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
+    monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: "")
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
+    monkeypatch.setattr(agent.win, "tap", MagicMock(), raising=False)
+    calls = []
+    def fake_log(msg, **kw):
+        calls.append(kw)
+        print("LOG:", msg, kw)
+    monkeypatch.setattr(agent, "log", fake_log)
+
+    def desktop_sender(_store, _term, _body, *, expect_id, verify_db, log):
+        assert _term == "RCP8K6AXH"
+        log("步骤0 前台就位")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": "S:self_one"}
+
+    agent.core_send.send.side_effect = desktop_sender
+    status, *_ = agent._send_text(store, "Same", "S:self_one", "response", route="auto", log_fn=MagicMock())
+    assert status == "sent"
+    assert any(kw.get("verdict") == "unreadable" for kw in calls)
+
 
 @pytest.mark.parametrize(("name", "primary", "suffix", "competitor", "verified"), [
     ("山河如画🌈", "山河如画", True, "", True),
