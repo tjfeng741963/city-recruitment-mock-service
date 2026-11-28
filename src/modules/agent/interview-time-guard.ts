@@ -58,15 +58,22 @@ export function pointToMinutes(raw: string): number | null {
   return minutes;
 }
 
-/** 事实卡里的面试时间 → 允许的时间点集合。支持「09:00-11:00」「上午9点到11点」。 */
+/** 事实卡里的面试时间 → 允许的时间点集合。
+ *
+ * 配置是自由文本（「周一 下午12点-12点半准时到」），不能按 `-`/`到` 切分——
+ * 「准时到」里的「到」会被当成分隔符，把「周一 下午12点」切坏。
+ * 直接用时间点正则扫全文，拿到几个算几个。
+ */
 export function allowedPoints(configured: string): number[] {
   const text = String(configured || "").trim();
   if (!text) return [];
-  const tokens = text.split(/[-–~至到]/).map((part) => part.trim()).filter(Boolean);
   const points: number[] = [];
-  for (const token of tokens) {
-    const value = pointToMinutes(token);
-    if (value !== null) points.push(value);
+  // 逐个时间点扫，不按分隔符切分：配置是自由文本（「周一 下午12点-12点半准时到」），
+  // 按「到」切会把「准时到」切坏、按「-」切会把「周一 下午12点」带上前缀解析失败。
+  const pattern = /(?:上午|早上|中午|下午|晚上)?\s*\d{1,2}\s*(?:[:：]\s*\d{2}|点(?:半|\d{1,2}分)?)/g;
+  for (const match of text.matchAll(pattern)) {
+    const minutes = pointToMinutes(match[0].replace(/\s+/g, ""));
+    if (minutes !== null) points.push(minutes);
   }
   return points;
 }

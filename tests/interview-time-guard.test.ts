@@ -29,6 +29,11 @@ describe("allowedPoints", () => {
     expect(allowedPoints("上午9点到11点")).toEqual([540, 660]);
   });
 
+  it("自由文本配置：带星期和「准时到」也能取出时间点", () => {
+    // 真实岗位配置就是这种写法，按分隔符切会切坏
+    expect(allowedPoints("周一 下午12点-12点半准时到")).toEqual([720, 750]);
+  });
+
   it("没有具体时间就返回空集合", () => {
     expect(allowedPoints("现场安排")).toEqual([]);
     expect(allowedPoints("")).toEqual([]);

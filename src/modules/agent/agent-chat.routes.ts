@@ -296,7 +296,11 @@ function normalizeReply(parsed: Record<string, unknown>) {
   // skip=true 表示模型判断这条不需要回（纯确认/表情/系统提示），此时 messages 允许为空。
   const skip = Boolean(parsed.skip);
   const rawMessages = parsed.messages;
-  if (!Array.isArray(rawMessages) || (!rawMessages.length && !skip)) {
+  // skip=true 时模型常常只回 {"skip":true}，连 messages 键都不带——这不算错。
+  if (!Array.isArray(rawMessages) && !skip) {
+    throw new Error("模型输出缺少 messages 数组");
+  }
+  if (Array.isArray(rawMessages) && !rawMessages.length && !skip) {
     throw new Error("模型输出缺少 messages 数组");
   }
   const messages = (Array.isArray(rawMessages) ? rawMessages : []).map((item, index) => {
