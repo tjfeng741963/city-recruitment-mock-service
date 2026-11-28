@@ -5633,8 +5633,14 @@ def main() -> int:
             elif allowed and not cfg.get("dry_run"):
                 if not desktop_send_ready("health")[0]:
                     reason = "desktop_unavailable"
+                elif _recipient_send_blocked:
+                    # 收件人核验拦下的：键鼠链路是好的，是「不敢发」而不是「发不出去」。
+                    # 和 auto_send_failed 分开报，服务端才能决定该不该继续下发。
+                    reason = "recipient_blocked"
+                elif _consecutive_send_failures:
+                    reason = "auto_send_failed"
                 else:
-                    reason = "auto_send_failed" if _consecutive_send_failures or _recipient_send_blocked else "ready"
+                    reason = "ready"
             else:
                 reason = "reply_paused"
             runtime_heartbeat.observe(state, str(store.self_id() or ""), reason, reporter)

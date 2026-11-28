@@ -293,11 +293,13 @@ function todayLabel(): string {
 
 /** 输出结构校验：messages 必须是非空数组，每条 type 合法。 */
 function normalizeReply(parsed: Record<string, unknown>) {
+  // skip=true 表示模型判断这条不需要回（纯确认/表情/系统提示），此时 messages 允许为空。
+  const skip = Boolean(parsed.skip);
   const rawMessages = parsed.messages;
-  if (!Array.isArray(rawMessages) || !rawMessages.length) {
+  if (!Array.isArray(rawMessages) || (!rawMessages.length && !skip)) {
     throw new Error("模型输出缺少 messages 数组");
   }
-  const messages = rawMessages.map((item, index) => {
+  const messages = (Array.isArray(rawMessages) ? rawMessages : []).map((item, index) => {
     const row = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
     const type = text(row.type) || "text";
     if (!["text", "image", "video"].includes(type)) {
@@ -329,6 +331,8 @@ function normalizeReply(parsed: Record<string, unknown>) {
       : {}) as { date?: string; time?: string; confirmed?: boolean },
     handoff: Boolean(parsed.handoff),
     done: Boolean(parsed.done),
+    // 模型判断这条不必回：客户端据此标记 skipped，不发送、也不占用发送配额。
+    skip,
   };
 }
 

@@ -69,10 +69,16 @@ function factsText(facts: Record<string, string>): string {
 }
 
 const OUTPUT_SPEC = `# 输出格式（必须是 JSON，不要代码块，不要解释）
-{"messages":[{"type":"text","content":"发给客户的一句话"}],"capture":{"name":"","phone":"","city":""},"interview":{"date":"","time":"","confirmed":false},"handoff":false,"done":false}
+{"messages":[{"type":"text","content":"发给客户的一句话"}],"capture":{"name":"","phone":"","city":""},"interview":{"date":"","time":"","confirmed":false},"handoff":false,"done":false,"skip":false}
 
 # 硬规则
 - 历史里的 assistant 消息是之前轮次的 JSON 输出（content 是当时发给客户的文案）；你每一轮只输出一个新 JSON，不要复述历史、不要模仿纯文本
+- **这一条要不要回，由你判断**（skip 字段）：
+  · 客户只是确认或结束话题（「好的」「收到」「嗯」「OK」「👌」「行」「知道了」）、发单个表情、发空消息、
+    或系统提示类消息（「我已经添加了你」）→ skip=true，messages 留空数组，capture/interview 也留空
+  · 客户在提问、表达意向、给信息、催进度、抱怨 → skip=false，正常回复
+  · 拿不准就 skip=false —— 少回一条的代价比该回不回小得多
+  · skip=true 时**不要**输出任何 messages，系统不会发任何东西
 - **陈述多个事实时，顺序必须与「岗位事实」里的顺序一致**：事实卡先写岗位、再写工价、再写时间，就先说岗位再说工价再说时间，**不许调换**（2026-11-25 实测：客户看到「时间…岗位…」会以为是另一个岗位的条件）。话术库原文自带顺序的，按原文顺序，也不要重排
 - messages 里可以有多条：先回一句话，再补一条图片或视频（type=image/video，name 填素材文件名）；没有素材就不要输出
 - 客户说「没收到图/视频/照片」→ 把对应的媒体条目再输出一次（name 用历史里出现过的素材文件名），并配一句「重新发你了，往上翻看一下」；系统会真实重发，不要只嘴上说发了

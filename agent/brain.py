@@ -534,6 +534,12 @@ class Brain:
                 # 媒体用文件名占位：当前阶段不真实发送，只让调用方记录
                 medias.append((kind, str(item.get("name") or "")))
         if not parts and not medias:
+            # 模型主动判断这条不必回（纯确认/表情/系统提示）：不是错误，
+            # 交给调用方标 skipped，别当成「空回复」去重试或 held。
+            if reply.get("skip"):
+                return {"ok": True, "skip": True, "trace_id": str(data.get("trace_id") or ""),
+                        "reply": "", "parts": [], "medias": [],
+                        "detail": "模型判断这条不必回复"}
             return {"ok": False, "parts": [], "medias": [], "detail": "模型返回了空回复"}
 
         detail_bits = [f"{data.get('model')} {data.get('latency_ms')}ms"]
