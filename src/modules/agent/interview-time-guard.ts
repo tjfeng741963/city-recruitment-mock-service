@@ -1,0 +1,149 @@
+/** 面试时间护栏：模型回传的 interview.time 必须与事实卡 interview_time 一致。
+ *
+ * 背景（2026-11-29 实测）：客户问「面试地点呢」，事实卡配置 09:00-11:00，
+ * 模型却回「周一下午12点-12点半」。模型把知识库里「下午我单独给你安排」
+ * 扩写成了具体时间点，而当时 slots 里还没有 interview_at，
+ * align_reply_with_slots 没有基准可比，护栏等于空转。
+ *
+ * 这里改成不依赖 slots：只要事实卡写了面试时间，就以它为准——
+ * 档案里的 time 改成配置值，文案里越界的时间点也一并改写。
+ * 配置解析不出时间点（比如只写了「以现场安排为准」）就整体跳过，不猜。
+ */
+
+export type InterviewDraft = {
+  date?: string;
+  time?: string;
+  confirmed?: boolean;
+};
+
+const CN_DIGITS: Record<string, number> = {
+  零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
+};
+
+function cnNumber(text: string): number | null {
+  if (/^\d+$/.test(text)) return Number(text);
+  if (text === "十") return 10;
+  if (text.length === 2 && text[0] === "十") return 10 + (CN_DIGITS[text[1]] ?? 0);
+  if (text.length === 2 && text[1] === "十") return (CN_DIGITS[text[0]] ?? 0) * 10;
+  if (text.length === 1 && text in CN_DIGITS) return CN_DIGITS[text];
+  return null;
+}
+
+/** 单个时间点 → 当天分钟数。「下午3点」=900、「9:30」=570、解析不了返回 null。 */
+export function pointToMinutes(raw: string): number | null {
+  const text = raw.trim();
+  const colon = /^(\d{1,2})[:：](\d{2})$/.exec(text);
+  if (colon) {
+    const h = Number(colon[1]);
+    const m = Number(colon[2]);
+    return h <= 23 && m <= 59 ? h * 60 + m : null;
+  }
+  const dot = /^(上午|早上|中午|下午|晚上)?\s*([0-9一二三四五六七八九十两]{1,3})\s*点(半|[0-9一二三四五六七八九十]{1,2}分)?$/.exec(text);
+  if (!dot) return null;
+  const hour = cnNumber(dot[2]);
+  if (hour === null || hour > 23) return null;
+  let minutes = hour * 60;
+  const period = dot[1] || "";
+  if (period === "下午" || period === "晚上") {
+    // 下午 1-11 点换算成 13-23；下午 12 点仍是 12 点。
+    if (hour < 12) minutes += 12 * 60;
+  } else if (period === "中午") {
+    if (hour < 11) minutes += 12 * 60;
+  }
+  if (dot[3] === "半") minutes += 30;
+  else if (dot[3]) {
+    const tail = cnNumber(dot[3].replace("分", ""));
+    if (tail !== null) minutes += tail;
+  }
+  return minutes;
+}
+
+/** 事实卡里的面试时间 → 允许的时间点集合。支持「09:00-11:00」「上午9点到11点」。 */
+export function allowedPoints(configured: string): number[] {
+  const text = String(configured || "").trim();
+  if (!text) return [];
+  const tokens = text.split(/[-–~至到]/).map((part) => part.trim()).filter(Boolean);
+  const points: number[] = [];
+  for (const token of tokens) {
+    const value = pointToMinutes(token);
+    if (value !== null) points.push(value);
+  }
+  return points;
+}
+
+/** 文案里出现的具体时间点（分钟）。只认「X点/X:XX」这类明确说法。 */
+export function textPoints(content: string): Array<{ raw: string; minutes: number }> {
+  const out: Array<{ raw: string; minutes: number }> = [];
+  const pattern = /(?:上午|早上|中午|下午|晚上)?\s*\d{1,2}\s*(?:[:：]\s*\d{2}|点(?:半|\d{1,2}分)?)/g;
+  for (const match of content.matchAll(pattern)) {
+    const minutes = pointToMinutes(match[0].replace(/\s+/g, ""));
+    if (minutes !== null) out.push({ raw: match[0], minutes });
+  }
+  return out;
+}
+
+function label(points: number[]): string {
+  const one = (minutes: number) => {
+    const h = Math.floor(minutes / 60);
+    const m = minutes % 60;
+    return m ? `${h}点${m}分` : `${h}点`;
+  };
+  if (points.length >= 2) return `${one(points[0])}到${one(points[points.length - 1])}`;
+  return one(points[0]);
+}
+
+/** 文案里的时间片段：`下午12点-12点半` 这种区间整体匹配，避免替换两次。 */
+const TIME_SPAN =
+  /(?:上午|早上|中午|下午|晚上)?\s*\d{1,2}\s*(?:[:：]\s*\d{2}|点(?:半|\d{1,2}分)?)(?:\s*[-–~至到]\s*(?:上午|早上|中午|下午|晚上)?\s*\d{1,2}\s*(?:[:：]\s*\d{2}|点(?:半|\d{1,2}分)?))?/g;
+
+/** 允许误差：半小时以内算同一时段（「9点」和「9:30」不打架）。 */
+const TOLERANCE_MINUTES = 30;
+
+export function enforceInterviewTime(
+  reply: { messages: Array<{ type?: string; content?: string }>; interview: InterviewDraft },
+  facts: Record<string, string>,
+): { changed: boolean; reason: string } {
+  const configured = String(facts.interview_time || "").trim();
+  const allowed = allowedPoints(configured);
+  if (!allowed.length) return { changed: false, reason: "" };
+
+  let changed = false;
+
+  // 1) 档案：模型填的时间不在配置范围内就改回配置
+  const declared = reply.interview?.time ? pointToMinutes(String(reply.interview.time)) : null;
+  if (declared !== null && !allowed.some((point) => Math.abs(point - declared) <= TOLERANCE_MINUTES)) {
+    reply.interview.time = label(allowed);
+    changed = true;
+  }
+
+  // 2) 文案：越界的时间片段统一改写成配置时段（整段匹配，只替换一次）
+  const replacement = label(allowed);
+  for (const message of reply.messages) {
+    if (message.type !== "text" || !message.content) continue;
+    let hit = false;
+    const next = message.content.replace(TIME_SPAN, (raw) => {
+      const minutes = pointToMinutes(raw.replace(/\s+/g, ""));
+      if (minutes !== null) {
+        if (allowed.some((point) => Math.abs(point - minutes) <= TOLERANCE_MINUTES)) return raw;
+        hit = true;
+        return replacement;
+      }
+      // 区间（「12点-12点半」）：首尾任一端越界就整段替换
+      const ends = raw.split(/[-–~至到]/).map((part) => part.trim());
+      const parsedEnds = ends.map((part) => pointToMinutes(part)).filter((value): value is number => value !== null);
+      if (!parsedEnds.length) return raw;
+      if (parsedEnds.every((point) => allowed.some((a) => Math.abs(a - point) <= TOLERANCE_MINUTES))) return raw;
+      hit = true;
+      return replacement;
+    });
+    if (hit) {
+      message.content = next;
+      changed = true;
+    }
+  }
+
+  return {
+    changed,
+    reason: changed ? `面试时间与事实卡不一致（${configured}），已按配置改写` : "",
+  };
+}

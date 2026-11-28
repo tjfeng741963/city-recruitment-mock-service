@@ -18,6 +18,7 @@ import { recruitmentPositionAvailable } from "../dify/dify-recruitment.js";
 import { deviceInviteGroupBinding, ensureGroupConversation, resolveDeviceInviteGroup } from "../../shared/invite-group.js";
 import { DeviceBridgeStore } from "../messaging/device-bridge.js";
 import { normalizeInterviewPoints, normalizePositionFacts } from "../../shared/position-facts.js";
+import { enforceInterviewTime } from "./interview-time-guard.js";
 import { previewFavoriteLocation } from "../../shared/favorite-location.js";
 import { positionKnowledge } from './position-knowledge.js';
 import { faqMediaForQuestion, normalizeFaqUtterance } from "./faq-media.js";
@@ -1052,6 +1053,19 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       let replyPayload: ReturnType<typeof normalizeReply>;
       try {
         replyPayload = normalizeReply(parsed);
+        // 面试时间护栏：模型回传的 interview.time 与文案里的时间点都必须落在
+        // 事实卡 interview_time 内，越界就按配置改写（见 interview-time-guard）。
+        const declaredTime = replyPayload.interview?.time || "";
+        const timeGuard = enforceInterviewTime(replyPayload, facts);
+        if (timeGuard.changed) {
+          request.log.warn({
+            event: "interview_time_corrected",
+            session_key: sessionKey,
+            detail: timeGuard.reason,
+            configured: facts.interview_time,
+            declared: declaredTime,
+          }, "面试时间与事实卡不一致，已按配置改写");
+        }
       } catch (error) {
         saveTrace("failed", {
           code: "invalid_reply",
