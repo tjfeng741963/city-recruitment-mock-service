@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -78,12 +79,30 @@ async def load_transcript(
     return surface(build_transcript(events), limit)
 
 
+def _stamp(value: Any) -> str:
+    """ISO 时间裁成「MM-DD HH:MM」。解析不了就留空，不猜。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).strftime("%m-%d %H:%M")
+    except ValueError:
+        return ""
+
+
 def transcript_lines(transcript: list[dict[str, str]]) -> str:
-    """给 Prompt 的投影：「客户：…／你：…」逐轮排列。"""
-    return "\n".join(
-        f"{'客户' if item['role'] == 'user' else '你'}：{item['content']}"
-        for item in transcript
-    )
+    """给 Prompt 的投影：「[MM-DD HH:MM] 客户：…／你：…」逐轮排列。
+
+    必须带时间：没有时间戳时模型分不清「刚才」和「上周」，会把历史里的日期
+    当成今天，回复里就冒出与当前日期矛盾的「明天/后天」。
+    """
+    lines: list[str] = []
+    for item in transcript:
+        who = "客户" if item.get("role") == "user" else "你"
+        stamp = _stamp(item.get("ts") or item.get("at") or item.get("sent_at"))
+        content = item.get("content")
+        lines.append(f"[{stamp}] {who}：{content}" if stamp else f"{who}：{content}")
+    return "\n".join(lines)
 
 
 def merge_client_history(

@@ -578,12 +578,20 @@ def _missing_checklist(slots: dict[str, Any]) -> str:
 
 
 def _history_lines(state: dict[str, Any], limit: int = 8) -> str:
-    """旧投影的最近对话（state.history）；没接 AgentSession 时的兼容读法。"""
+    """旧投影的最近对话（state.history）；没接 AgentSession 时的兼容读法。
+
+    同样带时间戳：客户端历史里有 at/ts 就用，没有就只写角色——不编时间。
+    """
+    from .agent_session import _stamp
+
     recent = (state.get("history") or [])[-limit:]
-    return "\n".join(
-        f"{'客户' if item['role'] == 'customer' else '你'}：{item['text']}"
-        for item in recent
-    )
+    lines: list[str] = []
+    for item in recent:
+        who = "客户" if item.get("role") == "customer" else "你"
+        stamp = _stamp(item.get("at") or item.get("ts") or item.get("sent_at"))
+        text = item.get("text")
+        lines.append(f"[{stamp}] {who}：{text}" if stamp else f"{who}：{text}")
+    return "\n".join(lines)
 
 
 def build_decision_messages(
@@ -604,8 +612,14 @@ def build_decision_messages(
         transcript_lines(transcript) if transcript is not None else _history_lines(state)
     )
     extra = f"\n# 运营素材（口径已核实，优先原样使用）\n{material}\n" if material else ""
+    fact_card = _fact_card_text(slots)
+    # 客户显示名（备注优先）放在事实卡最前面：称呼用得上，且它本身是事实，
+    # 模型不需要也不允许自己猜客户叫什么。
+    customer = str(state.get("customer_name") or "").strip()
+    if customer:
+        fact_card = f"- 客户备注：{customer}\n{fact_card}"
     system = DECISION_PROMPT.format(
-        fact_card=_fact_card_text(slots),
+        fact_card=fact_card,
         candidates=_candidate_jobs_text(slots),
         missing=_missing_checklist(slots),
         transcript=recent or "（还没有）",

@@ -940,6 +940,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
               return {
                 role: text(item.role),
                 text: text(item.text),
+                // 带上企微侧时间，模型据此区分「刚才」和「上周」
+                at: text(item.at) || null,
                 reply: reply ?? null,
               };
             })
@@ -961,7 +963,13 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     const knowledge = positionKnowledge(db, positionId, facts);
     const faqMatch = (body.faq_media === true && body.ordered_reply === true) || body.preview === true || body.dry === true
       ? faqMediaForQuestion(db, positionId, input, knowledge) : undefined;
-    const { messages, scripts } = buildOrchestration({ persona, facts, opening, now: nowLabel, history, input, sentSummary, knowledge, mediaFaqAnswer: faqMatch?.answer });
+    // 会话备注（企微里改过就取最新值）：智能体称呼客户用，不自己编名字。
+    const customerName = (db.prepare(
+      `SELECT nickname FROM agent_conversations
+       WHERE external_conversation_id=? AND device_code=?
+       ORDER BY updated_at DESC, id DESC LIMIT 1`
+    ).get(sessionKey, deviceCode) as { nickname?: string } | undefined)?.nickname || "";
+    const { messages, scripts } = buildOrchestration({ persona, facts, opening, now: nowLabel, history, input, sentSummary, knowledge, mediaFaqAnswer: faqMatch?.answer, customerName: String(customerName).trim() });
     const traceId = newExecutionTraceId();
     const traceBase = {
       traceId, sessionKey, deviceCode, positionId, engine: "agent" as const,
@@ -1137,9 +1145,13 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       // capture/interview 字段丢掉。失败不写：客户端重试不会造成上下文重复。
       if (sessionKey) {
         const nextEntries: DialogueItem[] = sessionReset ? [] : [...sessionEntries];
-        nextEntries.push({ role: "customer", text: input });
+        // 每条都带时间：模型看历史时能分辨「刚才」和「上周」，
+        // 不会把几天前的对话当成今天，也不会把历史里的日期当明天。
+        const stamp = new Date().toISOString();
+        nextEntries.push({ role: "customer", text: input, at: stamp });
         nextEntries.push({
           role: "agent",
+          at: stamp,
           reply: {
             messages: replyPayload.messages,
             capture: replyPayload.capture,

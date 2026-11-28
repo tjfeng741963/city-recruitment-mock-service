@@ -96,6 +96,9 @@ export type OpeningItem = { kind: string; content?: string | null; media_name?: 
 export type DialogueItem = {
   role: string;
   text?: string | null;
+  /** 这条消息在企微里的时间（ISO 或可被 Date 解析的字符串）。
+   *  带进上下文，模型才分得清「刚才」和「上周」，不会把历史日期当成今天。 */
+  at?: string | null;
   reply?: {
     messages?: Array<{ type?: string; content?: string; name?: string }> | null;
     capture?: Record<string, unknown> | null;
@@ -104,6 +107,16 @@ export type DialogueItem = {
     done?: boolean | null;
   } | null;
 };
+
+/** ISO/可解析时间 → 「MM-DD HH:MM」。解析不了返回空串——不编时间。 */
+function dialogueStamp(value?: string | null): string {
+  const text = String(value || "").trim();
+  if (!text) return "";
+  const parsed = new Date(text);
+  if (Number.isNaN(parsed.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
+}
 
 /** assistant 历史装回完整 JSON 信封（DeepSeek 多轮指南：append 上一轮原始输出）。
  *
@@ -152,8 +165,11 @@ export function buildOrchestration(options: {
   sentSummary?: string[];
   knowledge?: PositionKnowledge[];
   mediaFaqAnswer?: string;
+  /** 会话显示名（备注优先，无备注是昵称）。备注改了下一轮就带新值。 */
+  customerName?: string;
 }): { messages: ChatMessage[]; scripts: ScriptEntry[] } {
   const scripts = parseScripts(options.persona);
+  const customerName = String(options.customerName || "").trim();
   const scriptSection = scripts.length
     ? [
         "# 话术库（命中就发原文，数字不许改）",
@@ -172,6 +188,9 @@ export function buildOrchestration(options: {
     "# 今天日期（换算「明天/后天」、写 interview.date 都以它为准）",
     options.now || "（未知）",
     "",
+    ...(customerName
+      ? ["# 客户", `- 会话备注：${customerName}（称呼用这个，不要自己编客户名字）`, ""]
+      : []),
     "# 岗位事实（这一轮唯一允许使用的数字来源）",
     factsText(options.facts),
     "",
@@ -229,7 +248,8 @@ export function buildOrchestration(options: {
     }
     const content = String(item.text || "").trim();
     if (!content) continue;
-    messages.push({ role: "user", content });
+    const stamp = dialogueStamp(item.at);
+    messages.push({ role: "user", content: stamp ? `[${stamp}] ${content}` : content });
   }
   messages.push({ role: "user", content: options.input });
   return { messages, scripts };

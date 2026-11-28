@@ -142,6 +142,9 @@ class FlowAnswerIn(BaseModel):
     # 客户端本地聊天记录（最近几轮双方对话，agent/autopilot.build_dialogue 的输出）。
     # 老客户端不传：为空时服务端仍用事件投影构建上下文（向后兼容）。
     history: list[dict[str, str]] = Field(default_factory=list, max_length=40)
+    # 当前会话在企微里的显示名（备注优先，无备注是昵称）。
+    # 备注改了下一轮就带新值，智能体据此称呼客户，不再用「你好」这类泛指。
+    conv_name: str = Field(default="", max_length=64)
 
 
 class FlowAnswerOut(BaseModel):
@@ -206,6 +209,10 @@ async def flow_answer(
     begin_llm_trace()
     events = await store.load_events(session, payload.session_key)
     state = store.project(events)
+    # 会话显示名（备注优先）每轮刷新：客户改备注后，下一句回复就要用新名字，
+    # 不能沿用建档时的旧值。
+    if payload.conv_name.strip():
+        state["customer_name"] = payload.conv_name.strip()
     before = dict(state.get("slots") or {})
     before_profile = dict(state.get("profile") or {})
     stage_before = str(state.get("stage") or "")
