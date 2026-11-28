@@ -534,6 +534,14 @@ _FACT_LABELS = {
     "age_text": "年龄要求",
     "welfare_text": "吃住",
     "place": "地点",
+    # 面试要素：客户问得最多的恰恰是「几点、在哪面试」。snapshot 是全字段渲染，
+    # 补上中文标签，模型看到的是「面试时间：周一 下午12点-12点半准时到」，
+    # 而不是英文键名——与 Node 主链路 factsText 的口径保持一致。
+    "interview_time": "面试时间",
+    "interview_time_text": "面试时间与休息日说明",
+    "interview_address": "面试地址",
+    "interview_points": "可选面试点",
+    "interview_material": "面试材料",
 }
 
 _DAY_LABELS = {0: "今天", 1: "明天", 2: "后天", 3: "大后天"}
