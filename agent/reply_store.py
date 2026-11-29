@@ -477,6 +477,78 @@ def pending(include_failed: bool = True, limit: int = 200) -> list[dict]:
         con.close()
 
 
+def newer_pending(conv_id: str, message_id: str, msg_time: float) -> dict | None:
+    """同会话里比这条更新的待回复消息；没有返回 None。
+
+    发送前复核用（2026-11-29）。drain 只在「取快照那一刻」合并同会话的多条
+    pending，客户连发的两句话隔着 20 秒扫描节拍会各占一轮：先回旧的那条，
+    新消息只能排下一轮，于是出现「客户已经发了姓名电话，AI 还在追问上一句」。
+    这里按 (msg_time, id) 严格取更新的一条，让调用方放弃过期的那条。
+    """
+    con = _conn()
+    try:
+        row = con.execute(
+            """SELECT message_id,msg_time,substr(in_text,1,60) AS in_text FROM reply_log
+               WHERE conv_id=? AND status IN ('pending','failed')
+                 AND last_step<>'recipient-blocked'
+                 AND (msg_time>? OR (msg_time=? AND id>(
+                       SELECT id FROM reply_log WHERE conv_id=? AND message_id=?)))
+               ORDER BY msg_time DESC,id DESC LIMIT 1""",
+            (str(conv_id), float(msg_time or 0), float(msg_time or 0),
+             str(conv_id), str(message_id)),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        con.close()
+
+
+def pick_newer_inbound(messages, before_ts: float, self_id: str) -> dict | None:
+    """从企微最近消息里挑出「比这条更新、还没入队」的客户文本消息。
+
+    2026-11-29：队列只能看到扫描那一刻的快照。客户在 20 秒扫描间隔里又发
+    一句时，旧的那条已经在队列里、也已经开始生成回复，于是出现「客户发了
+    姓名电话，AI 还在追问上一句」。发送前用这个函数复核企微库：
+    有更新的客户文本，就放弃本条，下一轮用最新一条回。
+
+    只认客户发的**带正文**消息：自己的发送记录、加好友系统消息（无正文）、
+    图片/表情都没有文本，不参与判断。放这里而不是 autopilot，是为了能在
+    不装 pywin32 的机器上直接单测。
+    """
+    for m in reversed(list(messages or [])):
+        stamp = float(m.get("time") or 0)
+        if not stamp or stamp <= before_ts:
+            continue
+        if self_id and str(m.get("sender_id") or "") == str(self_id):
+            continue
+        text = str(m.get("text") or "").strip()
+        if not text:
+            continue
+        return {"message_id": str(m.get("id") or ""), "msg_time": stamp, "in_text": text}
+    return None
+
+
+def has_history(conv_id: str, exclude_message_id: str = "") -> bool:
+    """该会话除本条之外是否已有真实处理过的记录 —— 用来识别「补发开场」。
+
+    开场只该发一次。真正首次接触「播完就停」没问题（2026-11-25 确认）；
+    但如果是给老会话补发（人工此前聊过、或开场一直失败到今天才成功），
+    客户这句正在等回答，必须继续走 Agent，不能当成首次接触吞掉。
+
+    「同会话合并到最新一条」的 skipped 记录不算历史：那是本轮扫描刚合并
+    掉的同批消息，拿它判断会把首次接触误判成补发。
+    """
+    con = _conn()
+    try:
+        return con.execute(
+            "SELECT 1 FROM reply_log WHERE conv_id=? AND message_id<>?"
+            " AND NOT (status='skipped' AND COALESCE(error,'') LIKE '同会话合并%')"
+            " LIMIT 1",
+            (str(conv_id), str(exclude_message_id)),
+        ).fetchone() is not None
+    finally:
+        con.close()
+
+
 def begin_reply_attempt(message_id: str, conv_id: str, scene: str, reply_text: str = "") -> bool:
     """Commit an uncertain outcome before desktop input so a restart cannot replay it."""
     con = _conn()

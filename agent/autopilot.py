@@ -257,6 +257,9 @@ GREET_STATE_LIMIT = 2000                     # 只留最近 N 个会话，文件
 REPORT_INTERVAL = 30.0                       # 心跳/上报间隔（按时间戳判断，不 sleep）
 RECOVERY_REPLY_MAX_AGE = 3600
 REVIEWED_TITLE_RETRY_WINDOW = 15 * 60
+# 合并等待上限（2026-11-29）：客户一直在打字时不能无限等，超过这个秒数就
+# 按当前最新一条先回。只在 merge_delay>0 或「被更新消息覆盖」时生效。
+MERGE_MAX_DEFER = 90.0
 REPORT_MAX_MESSAGES = 50                     # 单次上报最多条数
 REPORT_FIRST_WINDOW = 24 * 3600              # 首次没有游标时只补最近 24 小时
 
@@ -1532,6 +1535,10 @@ def scan(store: Store, cfg: dict) -> int:
             continue
         if rlog.record_incoming(m):
             added += 1
+            log("inbound_enqueued", scope="scan", conv_id=cid, message_id=str(m.get("id") or ""),
+                conv_name=str(m.get("conv_name") or "")[:20],
+                msg_time=int(m.get("time") or 0),
+                text=str(m.get("text") or "").replace("\n", " ")[:40])
     return added + scan_unread(store, cfg)
 
 
@@ -1630,6 +1637,10 @@ def scan_unread(store: Store, cfg: dict) -> int:
             has_flow = _flow_state is not None and _flow_state.get(cid) is not None
             if rlog.record_unread(item, allow_requeue=not has_flow):
                 added += 1
+                log("inbound_enqueued_unread", scope="scan", conv_id=cid,
+                    message_id=str(item.get("id") or ""), msg_time=int(item.get("time") or 0),
+                    text=str(item.get("text") or "").replace("\n", " ")[:40],
+                    requeue=bool(has_flow))
     finally:
         session_db.close()
         message_db.close()
@@ -3578,6 +3589,35 @@ def _is_first_contact(cid: str, seen: set[str]) -> bool:
     return True
 
 
+def _pick_newer_inbound(messages, before_ts: float, self_id: str) -> dict | None:
+    """兼容旧调用点：真正的实现放在 reply_store，便于离线单测。"""
+    return rlog.pick_newer_inbound(messages, before_ts, self_id)
+
+
+def _conversation_had_reply(store: Store, cid: str, before_ts: float) -> bool:
+    """企微会话里在「这条消息」之前是否已经有人回过话。
+
+    补发开场的判定用（2026-11-29）：本机账本可能根本没记录（人工在企微里
+    直接聊的、换过安装的），但企微库是权威的——只要这条之前已经出现过
+    本账号发出的**带正文**消息，就说明这不是首次接触，开场属于补发，
+    客户这句必须继续回答。加好友系统消息（type=1011）没有正文，不算。
+    """
+    try:
+        me = str(store.self_id() or "")
+        if not me:
+            return False
+        for m in store.messages(cid, limit=25):
+            stamp = float(m.get("time") or 0)
+            if not stamp or stamp >= before_ts - 60:
+                continue
+            if str(m.get("sender_id") or "") == me and str(m.get("text") or "").strip():
+                return True
+    except Exception as exc:  # noqa: BLE001 查库失败按首次接触处理
+        log("opening_history_scan_failed", level="warning", scope="flow",
+            exception_type=type(exc).__name__)
+    return False
+
+
 def _prefetch_media(parts: list[str], cfg: dict) -> None:
     """发送前把 parts 里引用的素材补到本地（缺什么下什么）。
 
@@ -3617,7 +3657,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
     窗口被隐藏/退回登录页还继续点，就是 11-02 被强退的原因。
     """
     global _last_reply_at, _last_error, _last_block_log, _consecutive_send_failures
-    stats = {"sent": 0, "failed": 0, "skipped": 0, "merged": 0, "blocked": 0, "unknown": 0}
+    stats = {"sent": 0, "failed": 0, "skipped": 0, "merged": 0, "blocked": 0,
+             "unknown": 0, "deferred": 0, "superseded": 0}
+    started_at = time.time()
     # 每轮读一次首句记录；drain 是单线程的，一轮内新增的会话就地写回
     greeted = _load_greeted()
 
@@ -3675,6 +3717,23 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         if newest[it["conv_id"]]["message_id"] != it["message_id"]:
             earlier_by_session.setdefault(it["conv_id"], []).append(it)
 
+    # 会话维度的时间跨度：哪个会话最后一条消息是几秒前、最老的一条排了多久。
+    # 合并等待和「被更新消息覆盖」都靠它判断，避免为了等消息把队列饿死。
+    now_ts = time.time()
+    merge_delay = max(0.0, float(cfg.get("merge_delay") or 0))
+    merge_max_defer = max(MERGE_MAX_DEFER, merge_delay * 4)
+    pending_span: dict[str, dict[str, float]] = {}
+    for it in items:
+        cid = it["conv_id"]
+        stamp = float(it["msg_time"] or 0)
+        agg = pending_span.setdefault(cid, {"newest": stamp, "oldest": stamp, "count": 0.0})
+        agg["newest"] = max(agg["newest"], stamp)
+        agg["oldest"] = min(agg["oldest"], stamp)
+        agg["count"] += 1
+    if items:
+        log(f"[队列] 待回复 {len(items)} 条 / {len(newest)} 个会话，"
+            f"merge_delay={merge_delay:.0f}s，上限={merge_max_defer:.0f}s", scope="queue")
+
     for it in sorted(newest.values(), key=lambda x: int(x["msg_time"] or 0)):
         if not dry and cfg.get("_reply_mode_enabled") and not _check_reply_mode(wecom_state):
             break
@@ -3696,6 +3755,67 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             title_recovery and it.get("scene") != "开场"
         )
         preview = (it["in_text"] or "").strip()[:20].replace("\n", " ") or f"[type={it['in_type']}]"
+        # ── 发送前复核：本条是不是已经被同会话的新消息取代 ──────────────
+        # 每轮只合并「取快照那一刻」的待回复。客户连发的两条隔着 20 秒扫描
+        # 节拍会各占一轮：先回旧的那条，新消息只能排下一轮，于是出现
+        # 「客户已经发了姓名电话，AI 还在追问上一句」。
+        # 这里在生成回复之前再看一眼，有更新的就放弃这条，留给下一轮。
+        # 恢复类任务（recovery-queued 等）不参与，避免把人工核对流程越过去。
+        if not dry and not recovering:
+            newer = None
+            try:
+                newer = rlog.newer_pending(cid, mid, float(it.get("msg_time") or 0))
+            except Exception as exc:  # noqa: BLE001 查库失败不拦发送
+                log("merge_check_failed", level="warning", scope="queue",
+                    message_id=mid, exception_type=type(exc).__name__)
+            if newer is None:
+                # 队列快照里没有更新的，不代表客户没再发。直接读企微库复核：
+                # 消息可能在扫描之后才落库，下一次扫描要再等 20 秒。
+                try:
+                    newer = _pick_newer_inbound(
+                        store.messages(cid, limit=8),
+                        float(it.get("msg_time") or 0),
+                        str(store.self_id() or ""),
+                    )
+                    if newer:
+                        log("merge_superseded_wecom", scope="queue", conv_id=cid,
+                            message_id=mid, text=preview,
+                            newer_message_id=str(newer.get("message_id") or ""),
+                            newer_text=str(newer.get("in_text") or "")[:40])
+                except Exception as exc:  # noqa: BLE001 读不到就按原样回复
+                    log("merge_wecom_check_failed", level="warning", scope="queue",
+                        message_id=mid, exception_type=type(exc).__name__)
+            if newer:
+                span = pending_span.get(cid) or {}
+                oldest_age = now_ts - float(span.get("oldest") or 0)
+                if oldest_age < merge_max_defer:
+                    stats["superseded"] += 1
+                    if not dry:
+                        # 用统一的合并原因：企微未读补扫命中这些词会重新入队，
+                        # 万一新消息后续没处理到，旧消息不会被永久丢掉。
+                        rlog.mark_skipped(mid, cid, "同会话合并到最新一条")
+                    log("merge_superseded", scope="queue", conv_id=cid, message_id=mid,
+                        text=preview, newer_message_id=str(newer.get("message_id") or ""),
+                        newer_text=str(newer.get("in_text") or "")[:40],
+                        gap_s=round(float(newer.get("msg_time") or 0) - float(it.get("msg_time") or 0), 1),
+                        oldest_age_s=round(oldest_age, 1))
+                    continue
+
+        # ── 合并等待窗口（merge_delay，服务端下发）─────────────────────
+        # 客户刚发完最后一句时先别回，等他再补两句一起处理；旧版本这个参数
+        # 只映射进 cfg 从来没人读（死参数），等于永远 0 秒。
+        if not dry and not recovering and merge_delay > 0:
+            span = pending_span.get(cid) or {}
+            newest_ts = float(span.get("newest") or 0)
+            oldest_age = now_ts - float(span.get("oldest") or 0)
+            silent = now_ts - newest_ts
+            if newest_ts > 0 and silent < merge_delay and oldest_age < merge_max_defer:
+                stats["deferred"] += 1
+                log("merge_defer", scope="queue", conv_id=cid, message_id=mid,
+                    text=preview, silent_s=round(silent, 1),
+                    oldest_age_s=round(oldest_age, 1), merge_delay=merge_delay)
+                continue
+
         agent_medias: list[tuple[str, str]] = []
         dify_plan: list[dict] = []
         faq_media_plan = False
@@ -4141,11 +4261,42 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         # 开场播完就停：不再补一条针对首句的回复，等客户下一条消息
                         # （2026-11-25 确认）。开场里已经包含岗位清单和位置卡，再补一条
                         # 会连着刷屏；客户下一句再走正常问答。
-                        if not dry:
-                            rlog.mark_skipped(mid, cid, "开场已播完，等客户下一条")
-                        stats["skipped"] += 1
-                        log(f"[开场] {name} 开场已播完，等客户下一条", scope="send", message_id=mid)
-                        continue
+                        #
+                        # 2026-11-29 例外：补发的开场不能吞掉客户这句话。
+                        # 会话在本机账本里已有更早记录（人工/别处接过、或开场一直
+                        # 失败到今天才成功），说明客户早就在对话中，此时的开场是
+                        # 补发而不是欢迎语，必须继续走 Agent 回答，否则客户问的
+                        # 「明天带行李过去吗」会被直接标成 skipped。
+                        try:
+                            reissued = bool(rlog.has_history(cid, mid))
+                        except Exception as exc:  # noqa: BLE001 查库失败按首次接触处理
+                            reissued = False
+                            log("opening_history_check_failed", level="warning", scope="flow",
+                                message_id=mid, exception_type=type(exc).__name__)
+                        if not reissued:
+                            # 本机账本没记录时再看企微会话本身：人工直接聊过的
+                            # 会话账本里是空的，只看账本会把补发当首次接触。
+                            reissued = _conversation_had_reply(
+                                store, cid, float(it.get("msg_time") or 0))
+                            if reissued:
+                                log("opening_history_from_wecom", scope="flow", message_id=mid)
+                        if reissued:
+                            log(f"[开场] {name} 判定为补发开场（会话此前已有记录），继续回答客户这句",
+                                scope="flow", message_id=mid)
+                            if not dry and not rlog.reopen_for_reply(mid, cid):
+                                log("[开场] 补发后复位待回复失败，本条转人工核对",
+                                    level="warning", scope="flow", message_id=mid)
+                                stats["blocked"] += 1
+                                continue
+                            # 开场已落库并记过 greeted，这里复位成普通回复；
+                            # 后续异常按 Agent 回复记，不再按开场记。
+                            opening_claimed = False
+                        else:
+                            if not dry:
+                                rlog.mark_skipped(mid, cid, "开场已播完，等客户下一条")
+                            stats["skipped"] += 1
+                            log(f"[开场] {name} 开场已播完，等客户下一条", scope="send", message_id=mid)
+                            continue
                     else:
                         log(f"    [开场] 没取到清单（{ores.get('detail')}），直接进对话")
                 # 默认值：非 Agent 模式（pick_reply）不会填这几个变量，但后面的
@@ -4159,6 +4310,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 elif hint:
                     # 会话记忆在服务端：只报 session_key（会话 id）+ 这句话。
                     # 服务端自己持有全量上下文（含开场序列），客户端不传历史。
+                    span = pending_span.get(cid) or {}
+                    log("reply_round", scope="queue", conv_id=cid, message_id=mid,
+                        text=preview, pending=int(span.get("count") or 0),
+                        silent_s=round(now_ts - float(span.get("newest") or 0), 1))
                     chat_kwargs = {"turn_id": str(mid)}
                     chat_source = _reply_source_identity()
                     res = _brain.chat(hint, cid, sent_summary=_flow_summary(cid) if flow is not None else None, **chat_kwargs)
@@ -4465,6 +4620,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 message_id=mid, trace_id=trace)
             break
 
+    if items:
+        log(f"[队列] 本轮结束：{stats} 耗时 {int((time.time() - started_at) * 1000)}ms",
+            scope="queue")
     return stats
 
 
