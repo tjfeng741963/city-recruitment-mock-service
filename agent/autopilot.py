@@ -489,10 +489,21 @@ def is_system_conv(conv_id: str, name: str = "") -> bool:
     return any(n in (name or "") for n in SYSTEM_NAMES)
 
 
-# 媒体消息在会话页上的占位标签。企微的消息类型码（collector 的 content_type
-# 是 "type<code>"）里，图片常见 3/13、视频 43、文件 49、位置 48；
-# 这里不追求精确，只保证「这条消息确实发过」在网页上看得见。
+# 媒体消息在会话页上的占位标签。企微 5.0.x 实测：6 位置、29/41/104 图片、
+# 101 视频/文件、31 链接、503 视频号、14/16 引用、1011 系统；旧版本是
+# 3/13 图片、43 视频、48 位置、49 文件，一并保留。
+# 与 collector._MEDIA_LABELS 必须一致（tests 里有断言），改一处要改两处。
 _MEDIA_LABELS = {
+    6: "[位置]",
+    29: "[图片]",
+    41: "[图片]",
+    104: "[图片]",
+    101: "[视频]",
+    31: "[链接]",
+    503: "[视频号]",
+    14: "[引用]",
+    16: "[引用]",
+    1011: "[系统]",
     3: "[图片]",
     13: "[图片]",
     43: "[视频]",
@@ -3645,8 +3656,13 @@ def _conversation_had_reply(store: Store, cid: str, before_ts: float) -> bool:
             stamp = float(m.get("time") or 0)
             if not stamp or stamp >= before_ts - 60:
                 continue
-            if str(m.get("sender_id") or "") == me and str(m.get("text") or "").strip():
-                return True
+            if str(m.get("sender_id") or "") != me:
+                continue
+            # 系统消息（“你已添加了…” type=1011）不算回过话；其余类型都算。
+            # type=0 是新版文本格式，store 解不出正文，但确实是我们发出去的。
+            if int(m.get("type") or 0) == 1011:
+                continue
+            return True
     except Exception as exc:  # noqa: BLE001 查库失败按首次接触处理
         log("opening_history_scan_failed", level="warning", scope="flow",
             exception_type=type(exc).__name__)

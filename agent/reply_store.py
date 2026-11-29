@@ -522,7 +522,11 @@ def pick_newer_inbound(messages, before_ts: float, self_id: str) -> dict | None:
             continue
         text = str(m.get("text") or "").strip()
         if not text:
-            continue
+            # type=0 是新版企微文本格式，store 只解 2/573，正文为空但确实是
+            # 客户发的话；不认它就会漏掉「客户刚补了一句」的复核。
+            if int(m.get("type") or 0) not in (0, 2, 573):
+                continue
+            text = "[文本]"
         return {"message_id": str(m.get("id") or ""), "msg_time": stamp, "in_text": text}
     return None
 

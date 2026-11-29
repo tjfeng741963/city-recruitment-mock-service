@@ -131,3 +131,17 @@ def test_pick_newer_inbound_sees_identical_repeat():
     newer = reply_store.pick_newer_inbound(messages, 100, "me")
 
     assert newer is not None and newer["message_id"] == "2"
+
+
+def test_pick_newer_inbound_accepts_type0_text():
+    """type=0 是新版文本，store 解不出正文，但仍然是客户的话。"""
+    messages = [
+        {"id": "1", "time": 100, "sender_id": "me", "text": "上一句回复"},
+        {"id": "2", "time": 110, "sender_id": "cust", "type": 0, "text": ""},
+    ]
+
+    newer = reply_store.pick_newer_inbound(messages, 100, "me")
+
+    assert newer is not None
+    assert newer["message_id"] == "2"
+    assert newer["in_text"] == "[文本]"

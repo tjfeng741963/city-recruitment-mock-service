@@ -64,3 +64,25 @@ def test_local_greeted_still_short_circuits_without_http(agent):
 
     assert agent._opening_needed("S:customer", {"S:customer"}) is False
     agent._brain.opening_state.assert_not_called()
+
+
+def test_had_reply_counts_type0_self_text(agent):
+    """type=0 是我们发出去的文本（store 解不出正文），也算回过话。"""
+    store = MagicMock()
+    store.self_id.return_value = "1688858099955512"
+    store.messages.return_value = [
+        {"id": "1", "time": 100, "sender_id": "1688858099955512", "type": 1011, "text": ""},
+        {"id": "2", "time": 200, "sender_id": "1688858099955512", "type": 0, "text": ""},
+    ]
+
+    assert agent._conversation_had_reply(store, "S:x", 1000) is True
+
+
+def test_had_reply_ignores_system_message_only(agent):
+    store = MagicMock()
+    store.self_id.return_value = "1688858099955512"
+    store.messages.return_value = [
+        {"id": "1", "time": 100, "sender_id": "1688858099955512", "type": 1011, "text": ""},
+    ]
+
+    assert agent._conversation_had_reply(store, "S:x", 1000) is False

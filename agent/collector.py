@@ -212,9 +212,54 @@ def _to_dt(value: object) -> datetime | None:
         return None
 
 
+# 企微 5.0.x 的 content_type 实测分布（2026-11-29，43 机器全库统计）：
+#   0/2/573 文本；6 位置；29/41/104 图片；101 视频或文件；31 链接/图文；
+#   14/16 引用回复；503 视频号；1011 系统消息（“你已添加了…”）。
+# 旧版本客户端用的是 3/13/43/48/49，一并保留，避免老库升级后变回 [媒体]。
+TEXT_TYPES = frozenset({0, 1, 2, 573})
+
+_MEDIA_LABELS = {
+    # 5.0.x 实测
+    6: "[位置]",
+    29: "[图片]",
+    41: "[图片]",
+    104: "[图片]",
+    101: "[视频]",
+    31: "[链接]",
+    503: "[视频号]",
+    14: "[引用]",
+    16: "[引用]",
+    1011: "[系统]",
+    # 旧版本类型码
+    3: "[图片]",
+    13: "[图片]",
+    43: "[视频]",
+    48: "[位置]",
+    49: "[文件]",
+}
+
+
+def media_label(content_type: object) -> str:
+    """非文本消息的占位标签；认不出的类型统一记 [媒体]，绝不返回空串。"""
+    raw = str(content_type or "")
+    match = re.fullmatch(r"type(\d+)", raw)
+    if match:
+        return _MEDIA_LABELS.get(int(match.group(1)), "[媒体]")
+    return "[媒体]"
+
+
 def _decode_content(raw: object, raw_type: int) -> tuple[str, str]:
-    """企微正文是 protobuf，这里做"尽力提取可读文本"。"""
+    """企微正文是 protobuf，这里做"尽力提取可读文本"。
+
+    2026-11-29 修正：
+    - type=0 是新版企微的文本格式（旧代码只认 1/2），之前被当成媒体，
+      AI 自己发的每句话在看板上都显示 [媒体]，运营以为没发文字；
+    - 媒体/位置/系统消息一律**不返回正文**，交给 media_label 出占位标签。
+      否则图片 protobuf 里的 wework.qpic.cn 地址会被当成正文上报。
+    """
     if raw is None:
+        return "", f"type{raw_type}"
+    if raw_type not in TEXT_TYPES:
         return "", f"type{raw_type}"
     if isinstance(raw, str):
         text = raw
@@ -226,10 +271,11 @@ def _decode_content(raw: object, raw_type: int) -> tuple[str, str]:
     # 过滤掉 protobuf 里常见的单字符噪声字段名
     cleaned = " ".join(ch for ch in chunks if len(ch) > 1)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-
-    if raw_type in (1, 2):
-        return cleaned, "text"
-    return cleaned, f"type{raw_type}"
+    # protobuf 的长度前缀有时正好是可打印字符（如 0x5c 就是反斜杠），会被
+    # 正则当成正文一起捞出来。只清掉几乎不可能出现在句首的几个符号，
+    # 「[烟花]…」这类真实文案的方括号要保留。
+    cleaned = re.sub(r"^[\\\]\}~`]+", "", cleaned).strip()
+    return cleaned, "text"
 
 
 def build_payload(
