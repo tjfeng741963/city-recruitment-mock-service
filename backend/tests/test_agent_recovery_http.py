@@ -15,6 +15,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 import pytest
 
+from tests.agent_recovery_worker import CONVERSATION, NICKNAME, OWNER
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -111,8 +112,8 @@ def test_receipt_fault_and_process_restart_never_repeat_sender(backend, tmp_path
     request("/api/v1/agent/devices", {"device_code": code, "device_name": "Recovery fixture", "observe_only": True})
     token = request(path + "/pair", {})["device_token"]
     device = {"Authorization": "Bearer " + token}
-    request(path + "/heartbeat", {"state": "online", "account_id": "fixture-owner"}, device)
-    customer = request(path + "/inbound", {"event_id": "S:recovery:101", "contact_id": "S:recovery", "nickname": "Recovery fixture", "content": "synthetic question"}, device)["customer_id"]
+    request(path + "/heartbeat", {"state": "online", "account_id": OWNER}, device)
+    customer = request(path + "/inbound", {"event_id": f"{CONVERSATION}:101", "contact_id": CONVERSATION, "nickname": NICKNAME, "content": "synthetic question"}, device)["customer_id"]
     queued = request(f"/api/v1/agent/conversations/{customer}/send", {"device_code": code, "content": "synthetic recovery reply"}, {**admin, "Idempotency-Key": "recovery-once"}, 202)
     messages = f"/api/v1/agent/messages?device_code={code}&customer_id={customer}"
 
@@ -124,7 +125,7 @@ def test_receipt_fault_and_process_restart_never_repeat_sender(backend, tmp_path
         assert first["receipt_counts"].get("pending") == 1
         with closing(sqlite3.connect(tmp_path / "reply_log.db")) as db:
             persisted = db.execute("SELECT status,message_id,receipt_state FROM manual_commands").fetchone()
-        assert persisted == ("succeeded", "S:recovery:102", "pending")
+        assert persisted == ("succeeded", f"{CONVERSATION}:102", "pending")
         assert fault["receipt_calls"] == 1
         assert fault["forwarded_receipts"] == (0 if mode == "unavailable" else 1)
         items = request(messages)["items"]
@@ -136,7 +137,7 @@ def test_receipt_fault_and_process_restart_never_repeat_sender(backend, tmp_path
         assert replay["stats"] == {"claimed": 0, "sent": 0, "failed": 0}
         assert not replay["receipt_counts"].get("pending")
         assert fault["receipt_calls"] == 2
-        request(path + "/outbound", {"event_id": "S:recovery:102", "contact_id": "S:recovery", "nickname": "Recovery fixture", "content": "synthetic recovery reply"}, device)
+        request(path + "/outbound", {"event_id": f"{CONVERSATION}:102", "contact_id": CONVERSATION, "nickname": NICKNAME, "content": "synthetic recovery reply"}, device)
         items = request(messages)["items"]
         outbound = [m for m in items if m["direction"] == "outbound"]
         assert len(outbound) == 1 and outbound[0]["status"] == "sent"
@@ -144,7 +145,7 @@ def test_receipt_fault_and_process_restart_never_repeat_sender(backend, tmp_path
         with closing(sqlite3.connect(services.run_dir / "node.sqlite")) as db:
             assert db.execute("SELECT status FROM bridge_commands WHERE id=?", (queued["command_id"],)).fetchone() == ("succeeded",)
         with closing(sqlite3.connect(tmp_path / "reply_log.db")) as db:
-            assert db.execute("SELECT status,message_id,receipt_state FROM manual_commands").fetchone() == ("succeeded", "S:recovery:102", "acked")
+            assert db.execute("SELECT status,message_id,receipt_state FROM manual_commands").fetchone() == ("succeeded", f"{CONVERSATION}:102", "acked")
 
 
 def test_held_survives_process_restart_and_retry_cli_only_requeues(backend, tmp_path):

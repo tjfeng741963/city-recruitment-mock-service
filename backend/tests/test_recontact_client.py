@@ -120,6 +120,26 @@ def test_media_requires_a_verified_current_chat_and_a_unique_media_id(setup, tmp
         assert agent._send_text.call_args.kwargs["open_only"] is True
 
 
+def test_special_nickname_recontact_media_cannot_inherit_an_unverified_chat(setup, tmp_path, monkeypatch):
+    agent, store, bridge, command = setup
+    item = tmp_path / "picture.png"
+    item.write_bytes(b"demo")
+    command.update(nickname=":  )", recontact_kind="image",
+                   content="dify-asset-1-" + sha256(item.read_bytes()).hexdigest() + ".png")
+    store.contacts.return_value = {"candidate": command["nickname"]}
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_resolve_recipient", MagicMock(return_value=("UniqueRemark42", "")))
+    monkeypatch.setattr(agent, "_recipient_heading", MagicMock(return_value=(1, b"unverified-chat")))
+    monkeypatch.setattr(agent.media_fetch, "ensure_media", MagicMock(return_value=(True, "")))
+    monkeypatch.setattr(agent.media_fetch, "local_file", MagicMock(return_value=item))
+    monkeypatch.setattr(agent, "_media_outbound_snapshot", MagicMock(side_effect=[set(), {"12"}]))
+
+    assert agent.pump_commands(store, {"cooldown": 0}, bridge=bridge)["failed"] == 1
+    assert_receipt(bridge, "failed", reason="收件人")
+    assert agent._send_text.call_args.kwargs["open_only"] is True
+    agent.core_send.paste_media.assert_not_called()
+
+
 @pytest.mark.parametrize("search_matches", [True, False])
 def test_media_can_open_the_verified_chat_without_sending_navigation_text(setup, tmp_path, monkeypatch, search_matches):
     agent, store, bridge, command = setup
@@ -136,7 +156,8 @@ def test_media_can_open_the_verified_chat_without_sending_navigation_text(setup,
     old_chat = (1, b"old-chat", b"")
     expected_chat = (1, b"expected-chat", b"")
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), search, search]))
-    monkeypatch.setattr(agent, "_recipient_heading", MagicMock(side_effect=[old_chat, *[expected_chat] * 5]))
+    heading = iter((old_chat,))
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: next(heading, expected_chat))
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda frame, _: (
         "嘉宝" if frame == expected_chat or (search_matches and frame == search) else "别人"
     ))
