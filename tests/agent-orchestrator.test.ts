@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { parseAgentFollowup } from "../src/modules/agent/agent-llm.js";
 import {
   buildOrchestration,
   guessCustomerName,
@@ -29,6 +30,22 @@ describe("agent orchestrator", () => {
 
 [S3 连班时间长]
 月休4-6天，两个班实际在岗时间也才10到12个小时。`;
+
+  it.each([undefined, null, [], {}, { needed: "true" },
+    { needed: true, stage: "work_location_answered", reason: "已回答" },
+    { needed: true, stage: "work_location", reason: " " },
+    { needed: true, stage: "work_location", reason: "字".repeat(121) },
+  ].map(value => ({ value })))("ignores invalid follow-up metadata %#", ({ value }) => {
+    expect(parseAgentFollowup(value)).toBeUndefined();
+  });
+
+  it("accepts explicit decisions using the existing rule stages", () => {
+    expect(parseAgentFollowup({ needed: false })).toEqual({ needed: false });
+    for (const stage of ["work_location", "interview_invite"] as const) {
+      expect(parseAgentFollowup({ needed: true, stage, reason: " 已回答 " }))
+        .toEqual({ needed: true, stage, reason: "已回答" });
+    }
+  });
 
   it("parseScripts 把人设里的 [Sx] 段落解析成话术库", () => {
     const scripts = parseScripts(PERSONA);

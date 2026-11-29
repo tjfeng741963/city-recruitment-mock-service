@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { migrateDatabase } from "../src/db/migrate.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
 import { parseRecontactParts, queueRecontactBatch, recontactTarget, authorizeRecontactCommand,
-  finishRecontactAnchor, markRecontactAnchor, recontactFlowStage, setRecontactDevice } from "../src/modules/recontact/recontact.js";
+  finishRecontactAnchor, markDifyRecontactAnchor, markRecontactAnchor, recontactFlowStage, setRecontactDevice } from "../src/modules/recontact/recontact.js";
 
 describe("recontact device delivery", () => {
   let db: DatabaseSync;
@@ -93,8 +93,18 @@ describe("recontact device delivery", () => {
     db.prepare("INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json) VALUES (9,'work_location',1,30,540,1260,?)")
       .run(JSON.stringify([{kind:"text",value:"你方便来面试吗？",delay_ms:0}]));
     const eventId=bridge.inboundEvent(code,`${cid}:456`,cid,"在哪里上班");
-    const mark=(traceId:string,turnId:string) => markRecontactAnchor(db,{traceId,deviceCode:code,sessionKey:cid,
-      positionId:9,provider,turnId,question:"在哪里上班",messages:[{type:"text",content:"工作地点在广州某站。"}]});
+    const mark = (traceId: string, turnId: string) => {
+      const context = { traceId, deviceCode: code, sessionKey: cid, positionId: 9, turnId };
+      if (provider === "agent") return markRecontactAnchor(db, { ...context, provider, stage: "work_location",
+        binding: { accountId: "account", modeGeneration: "" } });
+      return markDifyRecontactAnchor(db, { ...context, question: "在哪里上班", messages: [{ type: "text", content: "工作地点在广州某站。" }] });
+    };
+    if (provider === "agent") {
+      const input = { traceId: "wrong-binding", deviceCode: code, sessionKey: cid, positionId: 9, turnId: "456",
+        provider, stage: "work_location" as const };
+      expect(markRecontactAnchor(db, { ...input, binding: { accountId: "other-account", modeGeneration: "" } })).toBe(false);
+      expect(markRecontactAnchor(db, { ...input, binding: { accountId: "account", modeGeneration: "old" } })).toBe(false);
+    }
     expect(mark("draft","456")).toBe(true);
     expect(bridge.claim(code,"",true)).toBeNull();
     finishRecontactAnchor(db,"draft",code,cid,now);
@@ -118,6 +128,59 @@ describe("recontact device delivery", () => {
     bridge.receipt(code,first.id,first.lease_token,"succeeded",`${cid}:2`);
     bridge.observeOutbound(code,`${cid}:2`,cid,"[媒体]","测试联系人",new Date(now).toISOString());
     expect(db.prepare("SELECT COUNT(*) AS n FROM agent_messages WHERE direction='outbound'").get()?.n).toBe(1);
+  });
+
+  it("sends the configured automatic sequence in the next window with receipt-based intervals", () => {
+    now = Date.parse("2026-11-27T20:45:00+08:00");
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      bridge.heartbeat(code, "online", "account");
+      db.prepare("UPDATE service_positions SET data_json=? WHERE id=9")
+        .run(JSON.stringify({ work_address: "测试园区一号门", work_coordinates: "23.17,113.32" }));
+      const insertAsset = db.prepare("INSERT INTO media_assets(name,kind,storage_path,sha256) VALUES (?,?,?,?)");
+      for (const [kind, name, hash] of [["image", "岗位图.jpg", "a".repeat(64)], ["video", "岗位视频.mp4", "b".repeat(64)]]) {
+        insertAsset.run(name, kind, `media/${name}`, hash);
+      }
+      const parts = [
+        { kind: "text", value: "有空过来看看吗？", delay_ms: 0 },
+        { kind: "image", value: "岗位图.jpg", delay_ms: 3500 },
+        { kind: "video", value: "岗位视频.mp4", delay_ms: 4500 },
+        { kind: "location", value: "@work_address", delay_ms: 6000 },
+      ];
+      db.prepare(`INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json)
+        VALUES (9,'work_location',1,30,540,1260,?)`).run(JSON.stringify(parts));
+      const eventId = bridge.inboundEvent(code, `${cid}:73`, cid, "公司在哪？");
+      db.prepare(`INSERT INTO agent_messages(device_code,customer_id,direction,content,status,created_at,source_event_id)
+        VALUES (?,?,'inbound','公司在哪？','received',?,?)`).run(code, customerId, new Date(now).toISOString(), eventId);
+      expect(markRecontactAnchor(db, { traceId: "sequence", deviceCode: code, sessionKey: cid, positionId: 9,
+        provider: "agent", turnId: "73", stage: "work_location", binding: { accountId: "account", modeGeneration: "" },
+      })).toBe(true);
+      finishRecontactAnchor(db, "sequence", code, cid, now);
+      const dueAt = Date.parse("2026-11-28T09:00:00+08:00");
+      expect(db.prepare("SELECT stage,due_at FROM recontact_jobs").get()).toMatchObject({ stage: "work_location", due_at: dueAt });
+      now = dueAt - 1;
+      bridge.heartbeat(code, "online", "account");
+      expect(bridge.claim(code, "", true)).toBeNull();
+      now += 1;
+      for (const [i, part] of parts.entries()) {
+        if (part.delay_ms) {
+          now += part.delay_ms - 1;
+          expect(bridge.claim(code, "", true)).toBeNull();
+          now += 1;
+        }
+        const step = bridge.claim(code, "", true)!;
+        expect(step).toMatchObject({ recontact_kind: part.kind });
+        if (part.kind === "text") expect(step.content).toBe(part.value);
+        if (part.kind === "location") expect(step.content).toMatch(/测试园区一号门[\s\S]*https:\/\//u);
+        expect(authorizeRecontactCommand(db, code, step.id, step.lease_token, now)).toEqual({ ok: true });
+        now += 500;
+        bridge.receipt(code, step.id, step.lease_token, "succeeded", `${cid}:${100 + i}`);
+      }
+      expect(db.prepare("SELECT status FROM recontact_jobs").get()).toEqual({ status: "sent" });
+      expect(bridge.claim(code, "", true)).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("leaves a prior canvas timeout with the existing flow and recognizes only relevant new nodes", () => {

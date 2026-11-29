@@ -193,7 +193,7 @@ curl -X POST http://127.0.0.1:8080/api/v1/agent-opening \
 | POST | `/api/v1/agent/archive/:key/followup-summary` | admin | 读取当前登记精确关联的近期对话，按需生成跟进摘要 `{intent,discussed,experience,next_question,quote}`。字段无依据时返回 null。无会话或候选人文字时返回 409。结果仅用于网页，生成操作不清未读、不改登记、不发消息。 |
 | GET | `/api/v1/agent/candidates?status=&recruiter_id=&event_date=&interview_date=&page=&page_size=` | admin | 候选人员管理：由面试登记聚合出候选行 + 分页统计 |
 | GET | `/api/v1/agent/candidates/:key/messages?before_id=` | admin | 只读查看登记对应的真实对话，按精确 session_key 关联设备及客户；每页最多 200 条，不清未读、不发送 |
-| POST | `/api/v1/agent/chat` | admin/设备令牌 | 一轮对话，body `{device_code,position_id,session_key,text,dry,sent_summary?}`。设备令牌须匹配设备码，Agent 只能读取该设备绑定的岗位。管理员可按岗位独立试答。生成期间来源或岗位发生变化时，暂停旧回复并返回 `agent_binding_changed`。 |
+| POST | `/api/v1/agent/chat` | admin/设备令牌 | 一轮对话，body `{device_code,position_id,session_key,text,dry,sent_summary?,turn_id?}`。设备令牌须匹配设备码，Agent 只能读取该设备绑定的岗位。管理员可按岗位独立试答。生成期间来源或岗位发生变化时，暂停旧回复并返回 `agent_binding_changed`。 |
 | POST | `/api/v1/agent/faq-media/validate` | 对应设备令牌 | 发送前复核问答素材。提交 `{device_code,trace_id,session_key,name}`，计划仍适用于该设备、会话和岗位时返回 `{ok:true}`，配置变更时返回 409。 |
 | GET | `/api/v1/agent/execution-traces?trace_id=&session_key=&device_code=&position_id=&limit=` | admin | 查询试答或正式会话的岗位、资料来源、流程版本和结果证据 |
 | POST | `/api/v1/agent/execution-traces` | admin/设备令牌 | 为客户端直接执行的流程节点创建执行记录，返回 `trace_id` |
@@ -208,6 +208,12 @@ curl -X POST http://127.0.0.1:8080/api/v1/agent-opening \
 | POST | `/api/v1/agent/config-sync` | 对应设备令牌 | 上报客户端实际检查/同步的流程与旧开场版本，不含正文 |
 
 <!-- api-check:end -->
+
+**系统 Agent 自动复聊**
+
+系统 Agent 在当轮回复的模型 JSON 中提供 `followup`。`{"needed":false}` 表示无需复聊。`needed: true` 时使用已有岗位规则 `work_location`（回答工作地点）或 `interview_invite`（明确邀请面试），并附简短 `reason`。缺失或无效的决定不影响原回复。管理员可在正式回复的执行记录 `reply.followup` 核对决定。设备响应的 `reply` 不含该字段，设备侧 `raw` 会移除该字段。模型 JSON 无法解析时，原始内容仅供管理员诊断。
+
+正式接待由设备用 `turn_id` 关联该轮来信。纯文字和逐条回读的有序问答素材可以作为原回复。建立 Agent 复聊触发记录后，回执的设备令牌、设备码和会话必须匹配，否则返回 403。只有 `sent` 回执才启动计时。预览、试跑、发送失败和结果待核对都不会生成复聊任务。岗位规则及企微账号仍须启用，发送前继续检查会话是否已有新来信或停止跟进。
 
 **Dify 第二回复路线（按设备）**
 
