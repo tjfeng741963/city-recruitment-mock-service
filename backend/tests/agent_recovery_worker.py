@@ -3,10 +3,16 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
+import sqlite3
 import sys
 from unittest.mock import MagicMock
 
 from tests.agent_loader import load_autopilot, load_reply_store
+
+OWNER = "100001"
+CONTACT = "200002"
+CONVERSATION = f"S:{OWNER}_{CONTACT}"
+NICKNAME = "Recovery fixture"
 
 
 def run(folder: Path, phase: str):
@@ -16,15 +22,33 @@ def run(folder: Path, phase: str):
     agent.rlog = load_reply_store(folder / "reply_log.db")
     events = {"sender_calls": 0, "brain_calls": 0}
     store = MagicMock()
-    store.sessions.return_value = [{"name": "Recovery fixture", "id": "S:recovery"}]
-    store.self_id.return_value = "fixture-owner"
-    store._conn.return_value.execute.return_value.fetchall.side_effect = [
+    store.sessions.return_value = [{"name": NICKNAME, "id": CONVERSATION}]
+    store.self_id.return_value = OWNER
+    store.contacts.return_value = {CONTACT: NICKNAME}
+    message_db = MagicMock()
+    message_db.execute.return_value.fetchall.side_effect = [
         [], [(102, "synthetic recovery reply")],
     ]
+    user_db = folder / "user.db"
+    with sqlite3.connect(user_db) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS external_user_relation_v3 (user_id, real_remarks, remarks)")
+    store._conn.side_effect = lambda name: sqlite3.connect(user_db) if name == "user.db" else message_db
 
-    def sender(*args, **kwargs):
+    agent._recipient_search_field = MagicMock(side_effect=[(1, b"empty"), (1, b"term"), (1, b"term")])
+    agent._recipient_heading = MagicMock(return_value=(1, b"heading"))
+    agent._recognize_recipient_heading = MagicMock(return_value=NICKNAME)
+
+    def sender(_store, name, _body, *, expect_id, verify_db, log):
         if phase != "pump":
             raise AssertionError("Recovery must not invoke the sender")
+        assert (name, expect_id, verify_db) == (NICKNAME, CONVERSATION, True)
+        log("步骤0 前台就位")
+        agent.win.tap("enter")
+        log("步骤1 已进入会话")
+        agent.win.hotkey("ctrl", "v")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        log("步骤4 已回车发送")
         events["sender_calls"] += 1
         return {"ok": True, "conversation_id": "", "detail": "isolated sender fixture"}
 
@@ -42,7 +66,7 @@ def run(folder: Path, phase: str):
         assert not agent.Store.called
     elif phase in {"hold", "held-restart"}:
         if phase == "hold":
-            agent.rlog.record_incoming({"id": 10, "conv_id": "S:recovery", "conv_name": "Recovery fixture", "text": "synthetic question", "type": 2, "time": 100})
+            agent.rlog.record_incoming({"id": 10, "conv_id": CONVERSATION, "conv_name": NICKNAME, "text": "synthetic question", "type": 2, "time": 100})
         agent._brain = MagicMock()
 
         def answer(*args, **kwargs):

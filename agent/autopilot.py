@@ -2092,7 +2092,7 @@ def _refresh_recipient_recoveries(store: Store) -> None:
 
 _guard_recipient = False
 _recipient_binding_enabled = False
-# 发送前是否用 OCR 读企微标题来核验收件人。默认关闭。
+# 普通单聊的标题 OCR 默认关闭。特殊昵称和选人窗口恢复单独核验。
 #
 # 为什么默认不用：会话标题是 CEF 画在画布上的，Win32 读不到文本、UI Automation
 # 也只拿到窗口壳（实测 TOTAL_VISITED=6），OCR 是唯一手段，但它对真实客户名
@@ -2123,8 +2123,11 @@ def _recipient_key(name: str) -> str:
     # OCR can omit underscore glyphs or insert spaces. Apply the same matching
     # rules to all saved names so lossy matches cannot hide a duplicate.
     # OCR renders fullwidth ASCII punctuation and digits as halfwidth.
-    width_normalized = name.translate(_RECIPIENT_WIDTH)
-    return "".join(re.split(r"[\s_]+", width_normalized.casefold()))
+    width_normalized = unicodedata.normalize("NFC", name.translate(_RECIPIENT_WIDTH)).casefold()
+    return "".join(character for character in width_normalized
+                   if not character.isspace() and character != "_"
+                   and unicodedata.category(character) != "Cf"
+                   and not ("\ufe00" <= character <= "\ufe0f" or "\U000e0100" <= character <= "\U000e01ef"))
 
 
 # This full-color patch includes the gap, the rainbow and the external badge.
@@ -2544,18 +2547,31 @@ def _recipient_guard_enabled(cid: str) -> bool:
 
 
 def _recipient_unchanged(store: Store, cid: str) -> bool:
-    """标题图是否仍与发送前一致。只比像素，不认字，所以与 OCR 开关无关。
-
-    唯一的差别在「没有基准」时：截图失败拿不到 proof，OCR 关闭时属无法取证，
-    放行；OCR 开启时保持原来的保守拒绝。
-    """
-    if not _recipient_guard_enabled(cid):
-        return True
+    """Check a captured recipient even when the general title guard is disabled."""
     proof = _recipient_proof
     if not proof:
-        return not _recipient_ocr_enabled
+        return not _recipient_guard_enabled(cid) or not _recipient_ocr_enabled
     return proof[0] == cid and _recipient_heading() == proof[1]
 
+
+def _special_recipient_name(name: str) -> bool:
+    name = name.strip()
+    return bool(name) and any(
+        not character.isalnum() or character in "\u115f\u1160\u3164\uffa0"
+        for character in name
+    )
+
+
+def _needs_exact_recipient_heading(store: Store, peer: str, name: str) -> bool:
+    if _special_recipient_name(name):
+        return True
+    if peer:
+        try:
+            nickname = store.contacts().get(peer)
+            return isinstance(nickname, str) and _special_recipient_name(nickname)
+        except (OSError, sqlite3.Error, AttributeError, TypeError):
+            pass
+    return False
 
 
 def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
@@ -2566,13 +2582,15 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     global _recipient_proof, _recipient_send_blocked
     _recipient_proof = None
     require_recipient = require_recipient or open_only
-    strict_search = _recipient_binding_enabled or open_only
     account = _recipient_account(store)
+    peer = _recipient_other(account, cid)
+    special_name = cid.startswith("S:") and _needs_exact_recipient_heading(store, peer, name if name != cid else "")
+    if (special_name or require_recipient) and not peer:
+        return "blocked", _RECIPIENT_BLOCKED, ""
+    strict_search = _recipient_binding_enabled or open_only or special_name
     managed = _recipient_binding_enabled and remote_cfg.recipient_binding_account_active(account)
     binding = remote_cfg.recipient_bindings(account).get(cid) if managed else None
-    if require_recipient and not _recipient_other(account, cid):
-        return "blocked", _RECIPIENT_BLOCKED, ""
-    guard = _recipient_guard_enabled(cid) or require_recipient
+    guard = _recipient_guard_enabled(cid) or require_recipient or special_name
     if _recipient_binding_enabled and guard and not managed:
         return "blocked", _RECIPIENT_BLOCKED, ""
     if guard and _recipient_binding_enabled:
@@ -2593,6 +2611,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             return "blocked", _RECIPIENT_BLOCKED, ""
     heading = None
     search_before = None
+    search_pid = None
     phase = "start"
     send_enter_verified = False
     send_enter_dispatched = False
@@ -2632,7 +2651,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         # 搜索词是 send 用 Ctrl+V 粘贴进去的、我们自己的 name，库里也有权威值，
         # 没必要再用 OCR 把像素猜回文字（客户名可能是 `，`、`1`、`🐒`、`ㅤ`，
         # 猜不对反而把正确流程拦死）。真正发错会在发送后回读 conversation_id 暴露。
-        if _recipient_ocr_enabled and _recipient_key(
+        if _recipient_ocr_enabled and not special_name and _recipient_key(
                 _recognize_recipient_heading(search, name)) != _recipient_key(name):
             return False
         if open_only and authorize is not None and not authorize():
@@ -2645,7 +2664,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         )
 
     def on_step(message: str) -> None:
-        nonlocal heading, search_before, phase, send_enter_dispatched
+        nonlocal heading, search_before, search_pid, phase, send_enter_dispatched
         # The core's start message contains the entire body. Keep only the
         # structured start event and avoid the clipboard hint in step 3.
         if message.startswith("开始发送 ->"):
@@ -2654,19 +2673,37 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if guard and step == "步骤0":
             heading = None
             phase = "search"
+            search_pid = _foreground_sample().get("foreground_pid")
             search_before = _recipient_search_field() if strict_search else None
         if guard and step == "步骤1":
             phase = "chat"
-            # 截图始终做：步骤3 要用它做「标题图有没有变」的指纹比对，这是发现
-            # 「发送途中被人切走会话」的唯一手段，与认不认字无关。
+            foreground = _foreground_sample()
+            picker_open = foreground.get("window_class", "").casefold() == "weworkselectuser"
+            if picker_open:
+                # A transient picker may close by itself. Never select a row
+                # or send another key while the picker owns focus.
+                if not search_pid or foreground.get("foreground_pid") != search_pid:
+                    raise _RecipientUnverified("recipient_picker_open")
+                for _ in range(5):
+                    time.sleep(.10)
+                    foreground = _foreground_sample()
+                    if foreground.get("foreground_pid") != search_pid:
+                        raise _RecipientUnverified("foreground_changed_after_search")
+                    window_class = foreground.get("window_class", "").casefold()
+                    if window_class == "weworkwindow":
+                        break
+                    if window_class != "weworkselectuser":
+                        raise _RecipientUnverified("foreground_changed_after_search")
+                else:
+                    raise _RecipientUnverified("recipient_picker_open")
             heading = _recipient_heading()
-            if _recipient_ocr_enabled:
-                # 文字识别默认关闭：会话标题是 CEF 画的，只能 OCR，而真实客户名
-                # 里有 `，`、`1`、`🐒`、`ㅤ` 这类读不出来的东西，拿它当闸门会把
-                # 正常消息永久挂起。收件人唯一性由 _resolve_recipient 在库里保证，
-                # 落点由发送后回读 conversation_id 确认。
-                if not heading:
-                    raise _RecipientUnverified("heading_capture")
+            if not heading:
+                raise _RecipientUnverified("heading_capture")
+            # A stable frame alone does not identify the search result.
+            if picker_open or special_name:
+                if not _verified_recipient_heading(heading, name, store, account, cid):
+                    raise _RecipientUnverified("heading_identity_unverified")
+            elif _recipient_ocr_enabled:
                 verdict = _recipient_heading_verdict(heading, name, store, account, cid)
                 if verdict == _RECIPIENT_VERDICT_CONFLICT:
                     raise _RecipientUnverified("heading_conflict")
@@ -2677,9 +2714,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 raise _RecipientUnverified("changed_after_heading")
         if guard and step == "步骤3":
             phase = "send"
-            # 只比图像指纹，不认字。截图失败（heading 为空）说明拿不到基准，
-            # 属「无法取证」而非「证据矛盾」，不阻断。
-            if heading and _recipient_heading() != heading:
+            if not heading or _recipient_heading() != heading:
                 raise _RecipientUnverified("heading_changed_before_send")
         if step == "步骤4":
             send_enter_dispatched = send_enter_verified
@@ -2719,12 +2754,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return "unknown", f"发送过程异常（{type(exc).__name__}），请核对实际落点", ""
 
     if open_only:
-        unchanged = bool(heading) and _recipient_heading() == heading
-        # 只确认「打开的就是刚才那个会话」——图像指纹，不认字。OCR 关闭时即使
-        # 没截到基准图也放行，因为此时没有任何文字判断可做。
-        if result.get("ok") and (unchanged or not _recipient_ocr_enabled):
-            if heading:
-                _recipient_proof = (cid, heading)
+        if result.get("ok") and recipient_still_current():
+            _recipient_proof = (cid, heading)
             return "ready", "已核对企微会话", ""
         return "failed", _RECIPIENT_BLOCKED, ""
 
@@ -2799,10 +2830,10 @@ def _send_media(store: Store, cid: str, name: str, log_fn, *, route: str, author
 
     if authorize is not None and not permitted():
         return "blocked", _RECIPIENT_BLOCKED
-    with _check_recipient_at_enter(_recipient_guard_enabled(cid) or authorize is not None,
-                                   permitted, before_paste=permitted if authorize is not None else None):
+    guarded = _recipient_guard_enabled(cid) or _recipient_proof is not None or authorize is not None
+    with _check_recipient_at_enter(guarded, permitted, before_paste=permitted if guarded else None):
         ok, detail = core_send.paste_media(name, log=log_fn)
-    if authorize is not None and vetoed:
+    if vetoed:
         return "blocked", _RECIPIENT_BLOCKED
     return ("sent" if ok else "unknown"), str(detail)
 
@@ -2810,8 +2841,12 @@ def _send_media(store: Store, cid: str, name: str, log_fn, *, route: str, author
 def _send_location_to_recipient(store: Store, cid: str, *args, **kwargs):
     if not _recipient_unchanged(store, cid):
         return False, _RECIPIENT_BLOCKED
-    with _check_recipient_at_enter(_recipient_guard_enabled(cid),
-                                   lambda: _recipient_unchanged(store, cid)):
+    guarded = _recipient_guard_enabled(cid) or _recipient_proof is not None
+
+    def permitted() -> bool:
+        return _recipient_unchanged(store, cid)
+
+    with _check_recipient_at_enter(guarded, permitted, before_paste=permitted):
         return location_card.send_card(*args, **kwargs)
 
 
@@ -4594,7 +4629,8 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
     deadline = command["lease_until"]
     if not account or _recipient_account(store) != account:
         return "failed", "本机企微登录账号与复聊指令不匹配", ""
-    if (not isinstance(content, str) or not content.strip() or not name or not _recipient_other(account, cid)
+    peer = _recipient_other(account, cid)
+    if (not isinstance(content, str) or not content.strip() or not name or not peer
             or is_system_conv(cid, name) or type(inbound_before) is not int or inbound_before < 0
             or kind not in ("text", "location", "image", "video")):
         return "failed", "复聊指令缺少有效的内容或会话资料", ""
@@ -4684,11 +4720,14 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
         if not term or (binding and binding.get("status") != "verified"):
             return "failed", "复聊素材发送前无法核对当前窗口的收件人", ""
         heading = _recipient_heading()
-        # 复聊同样不靠 OCR 认名字：已有标题图指纹且 cid 对得上就算已核对，
-        # 否则走 open_only 打开会话再取证。OCR 只在显式开启时参与。
-        if not heading or (_recipient_proof != (cid, heading)
-                and (_recipient_ocr_enabled
-                     and _recipient_key(_recognize_recipient_heading(heading, term)) != _recipient_key(term))):
+        # 特殊昵称必须沿用同一会话的已核验证据，否则走 open_only 重新取证。
+        special_name = _needs_exact_recipient_heading(store, peer, name)
+        if not heading or (_recipient_proof != (cid, heading) and (
+            special_name or (
+                _recipient_ocr_enabled
+                and _recipient_key(_recognize_recipient_heading(heading, term)) != _recipient_key(term)
+            )
+        )):
             if not authorize():
                 return "failed", denial, ""
             _last_reply_at = time.time()
@@ -5264,7 +5303,7 @@ def load_config(args: argparse.Namespace, config_path: Path | None = None) -> di
         for key in (*DEFAULTS, "dry_run"):
             if key in file_cfg:
                 cfg[key] = file_cfg[key]
-        for flag in ("verify_direct_chat_heading", "enable_recipient_binding"):
+        for flag in ("verify_direct_chat_heading", "verify_recipient_ocr", "enable_recipient_binding"):
             if flag in file_cfg:
                 if type(file_cfg[flag]) is not bool:
                     raise ValueError(f"{flag} must be true or false")
@@ -5488,8 +5527,7 @@ def main() -> int:
 
     global _brain, _guard_recipient, _recipient_binding_enabled, _recipient_ocr_enabled
     _guard_recipient = cfg.get("verify_direct_chat_heading", False)
-    # 默认关闭：名称一律以本地库（内存密钥解密）为准，OCR 只用于「画面变没变」，
-    # 不再用来认名字。需要临时恢复旧行为时在 config.json 写 verify_recipient_ocr: true。
+    # 普通单聊默认只比对标题画面。特殊昵称及选人窗口恢复另有严格核验。
     _recipient_ocr_enabled = bool(cfg.get("verify_recipient_ocr", False))
     _recipient_binding_enabled = bool(cfg.get("enable_recipient_binding") and
                                       cfg.get("bridge_server") and cfg.get("bridge_token"))
