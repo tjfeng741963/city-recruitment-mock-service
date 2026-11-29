@@ -185,6 +185,7 @@ curl -X POST http://127.0.0.1:8080/api/v1/agent-opening \
 | GET | `/api/v1/agent/context?position_id=:id` | admin | 调试台用：事实 / 人设 / 开场 / 话术库 / 适用问答 knowledge / 资料来源 / 模型是否配置 |
 | GET | `/api/v1/agent/opening?device_code=:code` | 设备令牌或服务令牌 | 按岗位读取开场，包括原生 `location` 卡的坐标和地址；显式加 `mode=flow` 只展开首个等待节点为止的消息；岗位停用时返回空清单和“岗位已停用” |
 | POST | `/api/v1/agent/opening/log` | 设备令牌或服务令牌 | 客户端逐条回执：`{session_key,device_code,position_id,seq,kind,status,error}`，返回 `trace_id` 供运营回查发送证据 |
+| GET | `/api/v1/agent/opening/state?device_code=:code&session_key=:key` | 设备令牌或服务令牌 | 该会话是否已经发过开场，返回 `{ok,sent,sent_at,source,position_id}`。`source=conversation` 表示 `agent_conversations.opening_sent_at`，`opening_log` 表示只有历史回执。客户端发开场前必须问一次：开场每个用户只发一次，本地账本会随重装丢失 |
 | GET | `/api/v1/agent/archive?session_key=:key` | admin | 查面试档案：姓名 / 电话 / 城市 / 面试日期与时段（模型 JSON 判断结果累积） |
 | GET | `/api/v1/agent/archive/list` | admin | 面试登记清单。`has_conversation` 表示精确关联到一条会话。`group_chat` 显示通知对应的目标。状态包括 `incomplete`（信息未齐）、`no-group`（未绑群）、`group-unavailable`（无法确认目标群）、`pending`、`queued`、`claimed`、`sent`、`failed`、`unknown`。真实设备成功回执后显示 `sent`。 |
 | POST | `/api/v1/agent/archive/manual` | admin | 手动新建约面试（没走 Agent 对话的客户），绑了群聊自动推送；可选 `position_id`（决定群消息里的工厂与岗位）、`remark`（备注，即群里认人的微信名称） |
@@ -429,5 +430,6 @@ Windows 使用设备令牌。已有 `POST /api/v1/bridge/devices/:code/claim` �
 | 2026-11-17 | chat 拆除代码级护栏（guardScript 替换 / guardMoney 金额拦截 / script_used 声明），话术约束走 prompt 信任模型；assistant 历史装回 JSON 信封防格式漂移 |
 | 2026-11-17 | chat 接口：assistant 历史由编排层装回 JSON 信封（防多轮格式漂移，实测修掉 5/16 轮解析失败）；金额护栏放行话术原文里的数字；解析失败返回 code=bad_json 且带 latency_ms/usage |
 | 2026-11-17 | 删除旧「岗位话术 5 时点」接口（GET/POST/DELETE /api/v1/position-scripts）；8090 摘除 kb / kb_publish / lead / lead_board / flow / webhook 六组废弃路由；客户端 brain 切到 4222 的 agent/opening + agent/chat |
+| 2026-11-29 | 新增 `GET /agent/opening/state`：开场「每个用户一次」的权威标记改由服务端持有（`agent_conversations.opening_sent_at`，`opening/log` 收到 `status=sent` 时写入）；客户端 `_opening_needed` 先问服务端再发，响应不可达时退回本地判据 |
 | 2026-11-17 | Agent 会话重构为受控编排（agent-orchestrator.ts）：话术库注入 + script_used 声明 + 原文比对护栏；agent/opening 与 opening/log 改为设备令牌或服务令牌鉴权 |
 | 2026-11-16 | 新建：人设 / 开场 CRUD、Agent 会话四个接口、素材接口 |

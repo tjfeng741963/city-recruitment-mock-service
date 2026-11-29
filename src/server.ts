@@ -73,6 +73,8 @@ const DEVICE_TOKEN_ROUTES = new Set(["heartbeat", "claim", "receipts", "inbound"
     "POST /api/v1/agent/config-sync",
     // 开场清单与回执也是设备调的：设备令牌在路由内校验（与媒体下载同一套）。
     "GET /api/v1/agent/opening",
+    // 开场「每个用户一次」的权威状态，客户端每次首次接触前问一次。
+    "GET /api/v1/agent/opening/state",
     "POST /api/v1/agent/opening/log",
     // Agent 对话：客户端（设备令牌）与调试台（管理员 JWT）都要能调。
     // 路由内校验「管理员或设备令牌二选一」。

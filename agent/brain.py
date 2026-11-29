@@ -105,6 +105,31 @@ class Brain:
         self._refresh_config("opening", force)
         return self._config_snapshot("opening")
 
+    def opening_state(self, session_key: str) -> dict[str, Any]:
+        """该会话是否已经发过开场 —— 服务端权威标记，每个用户只发一次。
+
+        客户端本地账本（.greeted.json + reply_log）会随重装/换机丢失，
+        只有服务端这份能保证「换机器也不给老客户重发开场广告」。
+        读不到就返回 ok=False，调用方退回本地判据，不拦发送。
+        """
+        key = (session_key or "").strip()
+        if not key:
+            return {"ok": False, "sent": False, "detail": "缺少 session_key"}
+        try:
+            data = self._get("/api/v1/agent/opening/state",
+                             {"device_code": self.device_code, "session_key": key}, timeout=8)
+        except Exception as exc:  # noqa: BLE001 网络/解析失败都退回本地判据
+            return {"ok": False, "sent": False, "detail": f"{type(exc).__name__}: {exc}"}
+        if not isinstance(data, dict) or not data.get("ok"):
+            return {"ok": False, "sent": False,
+                    "detail": str((data or {}).get("detail") or "状态不可用")}
+        return {
+            "ok": True,
+            "sent": bool(data.get("sent")),
+            "sent_at": str(data.get("sent_at") or ""),
+            "source": str(data.get("source") or ""),
+        }
+
     @staticmethod
     def _utc_now() -> str:
         return datetime.now(timezone.utc).isoformat()

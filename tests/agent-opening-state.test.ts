@@ -1,0 +1,114 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import type { FastifyInstance } from "fastify";
+import { buildServer } from "../src/server.js";
+
+// 开场「每个用户一次」的权威标记（2026-11-29）
+// GET /api/v1/agent/opening/state + POST /api/v1/agent/opening/log
+describe("agent opening state", () => {
+  let app: FastifyInstance;
+  let headers: Record<string, string>;
+  const saved = { ...process.env };
+  const conv = "S:1688858099955512_7881301178043258";
+
+  beforeEach(async () => {
+    process.env.REA_DATABASE_PATH = ":memory:";
+    process.env.REA_MESSAGE_CHANNEL_PROVIDER = "bridge";
+    process.env.REA_DIFY_PROVIDER = "mock";
+    app = buildServer();
+    await app.ready();
+
+    const token = "test-device-token";
+    const hash = createHash("sha256").update(token).digest("hex");
+    app.db
+      .prepare("INSERT INTO bridge_devices(device_code,token_hash,tenant_id) VALUES (?,?,?)")
+      .run("AG-TEST", hash, 1);
+    app.db
+      .prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES (?,?,?)")
+      .run("测试设备", "enabled", JSON.stringify({ device_code: "AG-TEST" }));
+    app.db
+      .prepare(
+        `INSERT INTO agent_conversations(device_code,customer_id,nickname,external_conversation_id,tenant_id)
+         VALUES (?,?,?,?,?)`,
+      )
+      .run("AG-TEST", 7, "客户", conv, 1);
+    headers = { authorization: `Bearer ${token}` };
+  });
+
+  afterEach(async () => {
+    await app?.close();
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+  });
+
+  const state = async () =>
+    (await app.inject({
+      method: "GET",
+      url: `/api/v1/agent/opening/state?device_code=AG-TEST&session_key=${encodeURIComponent(conv)}`,
+      headers,
+    })).json() as { ok: boolean; sent: boolean; sent_at: string; source: string };
+
+  it("没发过开场时返回 sent=false", async () => {
+    const body = await state();
+    expect(body.ok).toBe(true);
+    expect(body.sent).toBe(false);
+    expect(body.source).toBe("");
+  });
+
+  it("回执 status=sent 后标记已发，且不会覆盖首次时间", async () => {
+    const send = async () =>
+      app.inject({
+        method: "POST",
+        url: "/api/v1/agent/opening/log",
+        headers,
+        payload: { session_key: conv, device_code: "AG-TEST", position_id: 0, seq: 1, kind: "text", status: "sent" },
+      });
+    expect((await send()).statusCode).toBe(200);
+    const first = await state();
+    expect(first.sent).toBe(true);
+    expect(first.source).toBe("conversation");
+    expect(first.sent_at).not.toBe("");
+
+    // 再回执一次（客户端重试）不能把时间改掉
+    await new Promise((r) => setTimeout(r, 20));
+    await send();
+    expect((await state()).sent_at).toBe(first.sent_at);
+  });
+
+  it("失败回执不算发过", async () => {
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/agent/opening/log",
+      headers,
+      payload: { session_key: conv, device_code: "AG-TEST", position_id: 0, seq: 1, kind: "text", status: "failed" },
+    });
+    expect((await state()).sent).toBe(false);
+  });
+
+  it("列被清空但有 succeed 回执时仍算发过（双保险）", async () => {
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/agent/opening/log",
+      headers,
+      payload: { session_key: conv, device_code: "AG-TEST", position_id: 0, seq: 1, kind: "text", status: "sent" },
+    });
+    app.db.prepare("UPDATE agent_conversations SET opening_sent_at='' WHERE external_conversation_id=?").run(conv);
+    const body = await state();
+    expect(body.sent).toBe(true);
+    expect(body.source).toBe("opening_log");
+  });
+
+  it("缺少 session_key 或未授权时拒绝", async () => {
+    const missing = await app.inject({
+      method: "GET",
+      url: "/api/v1/agent/opening/state?device_code=AG-TEST",
+      headers,
+    });
+    expect(missing.statusCode).toBe(422);
+    const denied = await app.inject({
+      method: "GET",
+      url: `/api/v1/agent/opening/state?device_code=AG-TEST&session_key=${encodeURIComponent(conv)}`,
+    });
+    expect(denied.statusCode).toBe(403);
+  });
+});

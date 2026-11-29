@@ -3589,6 +3589,41 @@ def _is_first_contact(cid: str, seen: set[str]) -> bool:
     return True
 
 
+def _opening_needed(cid: str, greeted: set[str]) -> bool:
+    """这一轮要不要发开场。
+
+    开场白是「每个用户一次」的参数：本地 `.greeted.json` + reply_log 只是缓存，
+    真正权威的是服务端的 `opening_sent_at`。客户端重装/换机器/账本被清时，
+    只有服务端这份标记能拦住给老客户重发开场广告（11-29 实测重发 3 个老会话）。
+
+    服务端不可达时退回本地判据：宁可少发一次，也不能因为一次网络抖动
+    把老客户当成新客户再发一遍广告。
+    """
+    if not _is_first_contact(cid, greeted):
+        return False
+    state: object = {}
+    if _brain is not None:
+        try:
+            state = _brain.opening_state(cid)
+        except Exception as exc:  # noqa: BLE001 查询失败按本地判据走
+            state = {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+    if not isinstance(state, dict):
+        # MagicMock/异常形状：不当作「已发」，走本地判据
+        log("opening_state_invalid", level="warning", scope="flow", conv_id=cid,
+            state_type=type(state).__name__)
+        return True
+    if state.get("ok") and state.get("sent"):
+        greeted.add(cid)
+        _save_greeted(greeted)
+        log("opening_already_sent", scope="flow", conv_id=cid,
+            sent_at=str(state.get("sent_at") or ""), source=str(state.get("source") or ""))
+        return False
+    if not state.get("ok"):
+        log("opening_state_unavailable", level="warning", scope="flow", conv_id=cid,
+            detail=str(state.get("detail") or "")[:120])
+    return True
+
+
 def _pick_newer_inbound(messages, before_ts: float, self_id: str) -> dict | None:
     """兼容旧调用点：真正的实现放在 reply_store，便于离线单测。"""
     return rlog.pick_newer_inbound(messages, before_ts, self_id)
@@ -3952,7 +3987,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             stats["skipped"] += 1
             continue
         # Old contacts stay in free conversation after the upgrade.
-        first_contact = _is_first_contact(cid, greeted) if flow_row is None and not dry and not recovering else False
+        first_contact = _opening_needed(cid, greeted) if flow_row is None and not dry and not recovering else False
         if flow is not None and not dry and flow_state is not None and (
             (flow_row is None and first_contact) or
             (flow_row is not None and flow_row.get("phase") in ("idle", "running", "awaiting", "followup_due", "held"))
@@ -4037,7 +4072,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 # 加好友会插入 type=1011 的空文本记录，首句常常没有文本；
                 # 所以"是否首次"用会话维度判断（与旧 greet 同一思路）。
                 # 每条都上报回执。文本未确认时停止开场和本轮发送。
-                if not dry and not recovering and _is_first_contact(cid, greeted):
+                if not dry and not recovering and _opening_needed(cid, greeted):
                     ores = deepcopy(_brain.opening())
                     if ores.get("blocked"):
                         raise RuntimeError("设备开场鉴权失效，暂停自动发送")

@@ -543,6 +543,39 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     },
   );
 
+  // ── 客户端：这个会话是不是已经发过开场（每个用户只发一次）──────
+  // 权威标记在服务端（agent_conversations.opening_sent_at / opening_log），
+  // 客户端本地账本会随重装丢，只有这里能保证「换机也不重发」。
+  app.get<{ Querystring: { device_code?: string; session_key?: string } }>(
+    "/api/v1/agent/opening/state",
+    async (request, reply) => {
+      if (!authorizeProfileRequest(request) && !isValidDeviceToken(db, request)) {
+        return reply.code(403).send({ detail: "Not authenticated" });
+      }
+      const deviceCode = text(request.query.device_code).trim();
+      const sessionKey = text(request.query.session_key).trim().slice(0, 64);
+      if (!deviceCode || !sessionKey) {
+        return reply.code(422).send({ detail: "device_code and session_key are required" });
+      }
+      const row = db.prepare(
+        `SELECT opening_sent_at FROM agent_conversations
+         WHERE device_code=? AND external_conversation_id=? LIMIT 1`,
+      ).get(deviceCode, sessionKey) as { opening_sent_at?: string } | undefined;
+      const marked = String(row?.opening_sent_at ?? "").trim();
+      // 双保险：列被清空/老数据还没回填时，opening_log 里有成功记录也算发过。
+      const logged = db.prepare(
+        "SELECT 1 FROM opening_log WHERE session_key=? AND status='sent' LIMIT 1",
+      ).get(sessionKey) as { 1?: number } | undefined;
+      return {
+        ok: true,
+        sent: Boolean(marked) || Boolean(logged),
+        sent_at: marked,
+        source: marked ? "conversation" : logged ? "opening_log" : "",
+        position_id: positionOfDevice(db, deviceCode),
+      };
+    },
+  );
+
   // ── 客户端：开场逐条回执（失败也记，不驱动流程）──────────────────
   app.post<{ Body: Record<string, unknown> }>(
     "/api/v1/agent/opening/log",
@@ -553,6 +586,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const body = request.body ?? {};
       const sessionKey = text(body.session_key).trim();
       if (!sessionKey) return reply.code(422).send({ detail: "session_key is required" });
+      // 与 opening/state 用同一个截断长度，否则两处查不到同一行
+      const sessionId = sessionKey.slice(0, 64);
       const status = text(body.status).trim() || "pending";
       if (!["pending", "sent", "failed", "skipped"].includes(status)) {
         return reply.code(422).send({ detail: "status 不合法" });
@@ -561,7 +596,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         `INSERT INTO opening_log(session_key, device_code, position_id, seq, kind, status, error, created_at)
          VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP)`,
       ).run(
-        sessionKey.slice(0, 64),
+        sessionId,
         text(body.device_code).slice(0, 64),
         int(body.position_id),
         int(body.seq),
@@ -569,6 +604,15 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         status,
         text(body.error).slice(0, 500),
       );
+      // 开场「每个用户一次」的权威落点（2026-11-29）：只要有任意一条真的发出去，
+      // 就给会话盖上时间戳。客户端下一轮先读 /opening/state，读到就不再发。
+      // 只写第一次，不覆盖原时间。
+      if (status === "sent") {
+        db.prepare(
+          `UPDATE agent_conversations SET opening_sent_at=CURRENT_TIMESTAMP
+           WHERE device_code=? AND external_conversation_id=? AND COALESCE(opening_sent_at,'')=''`,
+        ).run(text(body.device_code).trim().slice(0, 64), sessionId);
+      }
       const traceId = writeExecutionTrace(db, {
         sessionKey,
         deviceCode: text(body.device_code).trim(),
