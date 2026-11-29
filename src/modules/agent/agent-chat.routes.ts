@@ -1,4 +1,4 @@
-import { replyModePending } from "../dify/reply-mode-transition.js";
+import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js";
 import { archiveCandidates } from './archive-candidates.js';
 import { buildArchiveNoticeLine } from './archive-notify.js';
 import { followupChatLines, followupModels, generateFollowupSummary } from "./archive-followup-summary.js";
@@ -9,7 +9,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { authorizeProfileRequest } from "./profile.routes.js";
 import { isValidDeviceToken } from "./position-scripts.routes.js";
 import { firstFlowSegment, readFlow } from "./agent-flow.routes.js";
-import { complete, environmentModel, parseJsonObject } from "./agent-llm.js";
+import { complete, environmentModel, parseAgentFollowup, parseJsonObject } from "./agent-llm.js";
 import { activeAgentModel, agentModelStatus } from "./agent-model-settings.js";
 import { deviceReplyProvider, generateDifyReply, hasDifyDeviceToken, ownsReplyDevice } from "../dify/dify-reply.js";
 import { difyGroupNotificationState } from "../dify/dify-group-notification.js";
@@ -340,6 +340,19 @@ function normalizeReply(parsed: Record<string, unknown>) {
   };
 }
 
+function agentRawForCaller(content: string, admin: boolean, parsed?: Record<string, unknown>): string | undefined {
+  if (admin) return content;
+  if (!parsed) return undefined;
+  if (!Object.hasOwn(parsed, "followup")) return content;
+  const clientFields = { ...parsed };
+  delete clientFields.followup;
+  return JSON.stringify(clientFields);
+}
+
+// Keep in sync with MEDIA_MARK_RE in agent/wecom_io_core/send.py. Legacy inline
+// media does not always affect the client's aggregate delivery status.
+const legacyInlineMedia = /【(?:图片|视频):[^】]{1,80}】/u;
+
 export async function registerAgentChatRoutes(app: FastifyInstance, db: DatabaseSync) {
   const isAdmin = (request: FastifyRequest) => request.auth?.role === "admin";
   const bridge = new DeviceBridgeStore(db);
@@ -438,18 +451,24 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       if (!traceId || !["sent", "failed", "unknown", "skipped"].includes(status)) {
         return reply.code(422).send({ detail: "trace_id and status(sent/failed/unknown/skipped) are required" });
       }
+      const deviceCode = text(request.body?.device_code);
+      const sessionKey = text(request.body?.session_key);
+      const ownsReceiptDevice = Boolean(deviceCode && hasDifyDeviceToken(db, request, deviceCode));
+      const agentAnchor = db.prepare("SELECT device_code,contact_id FROM recontact_anchors WHERE trace_id=? AND provider='agent'")
+        .get(traceId) as { device_code: string; contact_id: string } | undefined;
+      if (agentAnchor && (!ownsReceiptDevice || agentAnchor.device_code !== deviceCode || agentAnchor.contact_id !== sessionKey)) {
+        return reply.code(403).send({ detail: "回执与复聊触发记录的设备或会话不匹配" });
+      }
       const updated = updateExecutionTraceDelivery(db, traceId, {
         status: status as "sent" | "failed" | "unknown" | "skipped",
         messageId: text(request.body?.message_id),
         detail: text(request.body?.detail || request.body?.error),
-        deviceCode: text(request.body?.device_code),
-        sessionKey: text(request.body?.session_key),
+        deviceCode,
+        sessionKey,
         nodeKey: text(request.body?.node_key),
       });
       if (!updated) return reply.code(404).send({ detail: "Execution trace not found" });
-      const deviceCode = text(request.body?.device_code);
-      const sessionKey = text(request.body?.session_key);
-      if (status === "sent" && deviceCode && hasDifyDeviceToken(db,request,deviceCode)) {
+      if (status === "sent" && ownsReceiptDevice) {
         finishRecontactAnchor(db,traceId,deviceCode,sessionKey);
       }
       return { ok: true, trace_id: traceId, delivery_status: status };
@@ -1026,6 +1045,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     }
 
     try {
+      const device = deviceCode && sessionKey && hasDifyDeviceToken(db, request, deviceCode)
+        ? db.prepare("SELECT account_id FROM bridge_devices WHERE device_code=?").get(deviceCode) as { account_id: string } | undefined
+        : undefined;
+      const binding = device?.account_id
+        ? { accountId: device.account_id, modeGeneration: replyModeRow(db, deviceCode)?.generation ?? "" }
+        : undefined;
       const result = await complete(messages, {}, activeAgentModel(db));
       if (deviceCode && (replyModePending(db, deviceCode) || deviceReplyProvider(db, deviceCode) !== "agent"
         || positionOfDevice(db, deviceCode) !== positionId || positionRow(db, positionId)?.status !== "enabled")) {
@@ -1039,9 +1064,10 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       try {
         parsed = parseJsonObject(result.content);
       } catch (error) {
+        const diagnostic = (error as Error).message;
         saveTrace("failed", {
           code: "bad_json",
-          error: (error as Error).message,
+          error: diagnostic,
           model: result.model,
           usage: result.usage,
           latency_ms: result.latency_ms,
@@ -1050,22 +1076,26 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           ok: false,
           trace_id: traceId,
           evidence,
-          error: (error as Error).message,
+          error: isAdmin(request) ? diagnostic : "模型回复格式异常",
           code: "bad_json",
-          raw: result.content,
+          raw: agentRawForCaller(result.content, isAdmin(request)),
           model: result.model,
           usage: result.usage,
           latency_ms: result.latency_ms,
         };
       }
+      const followup = parseAgentFollowup(parsed.followup);
+      const raw = agentRawForCaller(result.content, isAdmin(request), parsed);
       let replyPayload: ReturnType<typeof normalizeReply>;
+      let interviewTimeChanged = false;
       try {
         replyPayload = normalizeReply(parsed);
         // 面试时间护栏：模型回传的 interview.time 与文案里的时间点都必须落在
         // 事实卡 interview_time 内，越界就按配置改写（见 interview-time-guard）。
         const declaredTime = replyPayload.interview?.time || "";
         const timeGuard = enforceInterviewTime(replyPayload, facts);
-        if (timeGuard.changed) {
+        interviewTimeChanged = timeGuard.changed;
+        if (interviewTimeChanged) {
           request.log.warn({
             event: "interview_time_corrected",
             session_key: sessionKey,
@@ -1086,7 +1116,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           trace_id: traceId,
           evidence,
           error: (error as Error).message,
-          raw: result.content,
+          raw,
           model: result.model,
           latency_ms: result.latency_ms,
         };
@@ -1242,26 +1272,33 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         }
       }
 
+      const finalReply = orderedReply || replyPayload;
       saveTrace("succeeded", {
         model: result.model,
         usage: result.usage,
         latency_ms: result.latency_ms,
-        reply: orderedReply || replyPayload,
+        reply: followup ? { ...finalReply, followup } : finalReply,
       });
-      if (!body.dry && !body.preview && !locationCard && !replyPayload.handoff && !replyPayload.done
-        && deviceCode && hasDifyDeviceToken(db,request,deviceCode)
-        && (orderedReply || replyPayload.messages.every(item => item.type === "text"))) {
-        markRecontactAnchor(db,{traceId,deviceCode,sessionKey,positionId,provider:"agent",question:input,
-          messages:(orderedReply || replyPayload).messages,turnId:text(body.turn_id)});
+      if (followup?.needed && binding && !locationCard && !interviewTimeChanged
+        && !replyPayload.skip && !replyPayload.handoff && !replyPayload.done
+        && !replyPayload.interview.confirmed && !archive?.interview_confirmed
+        && finalReply.messages.some(item => item.type === "text" && Boolean(item.content))
+        && (orderedReply || finalReply.messages.every(item => item.type === "text" && !legacyInlineMedia.test(item.content || "")))) {
+        try {
+          markRecontactAnchor(db, { traceId, deviceCode, sessionKey, positionId,
+            provider: "agent", turnId: text(body.turn_id), stage: followup.stage, binding });
+        } catch (error) {
+          request.log.warn({ event: "agent_recontact_anchor_failed", traceId, err: error }, "自动复聊触发记录写入失败");
+        }
       }
       return {
         ok: true,
         trace_id: traceId,
         evidence,
         session_key: sessionKey || null,
-        reply: orderedReply || replyPayload,
+        reply: finalReply,
         archive: archive,
-        raw: result.content,
+        raw,
         model: result.model,
         usage: result.usage,
         latency_ms: result.latency_ms,

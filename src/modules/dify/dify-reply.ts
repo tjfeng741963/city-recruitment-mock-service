@@ -13,7 +13,7 @@ import { recruitmentPositionAvailable, recruitmentTurn, selectedRecruitmentPosit
 import { difySendDelays, invitationStage, invitationTurn, noteInvitationQuestion } from "./dify-invitation.js";
 import { faqMediaForQuestion, normalizeFaqUtterance } from "../agent/faq-media.js";
 import { newExecutionTraceId, writeExecutionTrace } from "../agent/execution-trace.js";
-import { markRecontactAnchor } from "../recontact/recontact.js";
+import { markDifyRecontactAnchor } from "../recontact/recontact.js";
 
 function monetaryAmounts(value: string): string[] {
   const units: Record<string, string> = { 小时:"hour", 时:"hour", 天:"day", 班次:"shift", 班:"shift", 月:"month", 晚:"night" };
@@ -275,8 +275,8 @@ export async function generateDifyReply(db: DatabaseSync, input:{deviceCode:stri
       let traceId: string | undefined;
       if (!input.preview && !input.dry && input.canWriteRegistration && ordered) {
         const trace = newExecutionTraceId();
-        const followup = markRecontactAnchor(db,{traceId:trace,deviceCode:input.deviceCode,sessionKey:input.sessionKey,
-          positionId,provider:"dify",question:input.text,messages,turnId});
+        const followup = markDifyRecontactAnchor(db,{traceId:trace,deviceCode:input.deviceCode,sessionKey:input.sessionKey,
+          positionId,question:input.text,messages,turnId});
         if (faq || followup) traceId = writeExecutionTrace(db, {
           traceId:trace,engine:"dify",stage:faq?"岗位问答随答案发送":"复聊计时前置回复",
           deviceCode:input.deviceCode,sessionKey:input.sessionKey,positionId,requestText:input.text,

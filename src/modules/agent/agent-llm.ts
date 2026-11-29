@@ -9,6 +9,7 @@
  */
 
 import { ModelProviderError, providerRequest } from "./agent-model-transport.js";
+import type { RecontactStage } from "../recontact/recontact.js";
 
 export type ChatMessage = { role: "system" | "user" | "assistant"; content: string };
 
@@ -125,4 +126,18 @@ export function parseJsonObject(raw: string): Record<string, unknown> {
     throw new Error("模型返回的不是 JSON 对象");
   }
   return parsed as Record<string, unknown>;
+}
+
+export type AgentFollowupDecision =
+  | { needed: false }
+  | { needed: true; stage: RecontactStage; reason: string };
+
+export function parseAgentFollowup(value: unknown): AgentFollowupDecision | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const { needed, stage, reason } = value as Record<string, unknown>;
+  if (needed === false) return { needed: false };
+  if (needed !== true || (stage !== "work_location" && stage !== "interview_invite") || typeof reason !== "string") return;
+  const explanation = reason.trim();
+  if (!explanation || explanation.length > 120) return;
+  return { needed: true, stage, reason: explanation };
 }

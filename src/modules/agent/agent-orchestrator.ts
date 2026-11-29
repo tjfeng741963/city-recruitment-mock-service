@@ -69,7 +69,7 @@ function factsText(facts: Record<string, string>): string {
 }
 
 const OUTPUT_SPEC = `# 输出格式（必须是 JSON，不要代码块，不要解释）
-{"messages":[{"type":"text","content":"发给客户的一句话"}],"capture":{"name":"","phone":"","city":""},"interview":{"date":"","time":"","confirmed":false},"handoff":false,"done":false,"skip":false}
+{"messages":[{"type":"text","content":"发给客户的一句话"}],"capture":{"name":"","phone":"","city":""},"interview":{"date":"","time":"","confirmed":false},"handoff":false,"done":false,"skip":false,"followup":{"needed":false}}
 
 # 硬规则
 - 历史里的 assistant 消息是之前轮次的 JSON 输出（content 是当时发给客户的文案）；你每一轮只输出一个新 JSON，不要复述历史、不要模仿纯文本
@@ -93,7 +93,21 @@ const OUTPUT_SPEC = `# 输出格式（必须是 JSON，不要代码块，不要�
 - 双方定下面试时间才填：date 用 YYYY-MM-DD（客户说「明天/后天」时，按上面的今天日期换算成具体几月几号）；time 用 24 小时制 HH:MM，客户没指定时段就默认上午 10:00；confirmed=true 表示双方都答应了
 - 只是在问、还没定 → interview 填 {"date":"","time":"","confirmed":false}
 - 客户改了时间 → 填新的 date/time，系统会覆盖旧档
-- 回复文案里提到面试时间，必须说「X月X日上午10点」这样的完整日期+时段，不要只说「明天」——方便客户看清、也方便记录档案`;
+- 回复文案里提到面试时间，必须说「X月X日上午10点」这样的完整日期+时段，不要只说「明天」——方便客户看清、也方便记录档案
+
+# 本轮回复范围
+- 先写本轮该发的 messages，再填 followup。只问一个岗位问题时只回答该问题。只问工作地点就给工作地点，只问工资就给工资。不顺带介绍面试地点或时间，不问「你哪天方便来面试」。适用的岗位话术明确包含邀约，或对话中候选人已表明想来现场或面试时，可以按该轮情境继续邀约。
+
+# followup 字段（是否在客户没有继续回复时跟进）
+- 每轮只返回一个决定，使用 JSON 布尔值。历史对象可以没有 followup，按本轮情形重新判断。
+- 本轮已经根据岗位事实回答实际工作地点，且候选人仍有意向或意向尚未明确，可以返回 {"needed":true,"stage":"work_location","reason":"已回答工作地点，等待候选人回复"}。按语义理解自然问法和地点简称。只提供面试地址或导航不算回答工作地点。
+- 本轮明确邀请候选人面试且仍等对方答复时，stage 用 "interview_invite"。只回答面试时间、地点或介绍面试安排不算邀约。同一轮同时满足工作地点和邀约，选 "interview_invite"。
+- 已拒绝、表示会自行再联系、已确认面试、已转人工、会话已结束、skip 为 true，或本轮只是无需跟进的普通答疑，返回 {"needed":false}。拿不准是否需要跟进时也返回 false。
+- true 时 reason 写一句不超过 120 字的业务原因，不带姓名、电话或其他个人信息。在 messages 中只写发给候选人的内容。
+- 示例只说明「回复内容 → 复聊决定」的关系。示例地名、工价不能用于实际回复。
+  · 客户单问「这活是在哪做的？」→ 回复「在东区基地上班。」→ {"needed":true,"stage":"work_location","reason":"已回答工作地点，等待候选人回复"}。
+  · 客户单问「工价多少？」→ 回复「每小时22元。」→ {"needed":false}。
+  · 已了解岗位，客户说「我想去现场看看，怎么约？」→ 发出邀约「你想约哪天来面试？」→ {"needed":true,"stage":"interview_invite","reason":"已发出面试邀约，等候选人答复"}。`;
 
 /** 开场条目的最小形状（文本带 content，媒体带 media_name）。 */
 export type OpeningItem = { kind: string; content?: string | null; media_name?: string | null };

@@ -308,10 +308,24 @@ function classifyStage(db:DatabaseSync,positionId:number,bodies:string[],questio
     && ruleOf(db,positionId,"interview_invite")?.enabled) return "interview_invite";
 }
 
-export function markRecontactAnchor(db:DatabaseSync,input:{
-  traceId:string;deviceCode:string;sessionKey:string;positionId:number;provider:Provider;question:string;messages:unknown[];turnId?:string;
+type RecontactAnchorContext = {
+  traceId: string;
+  deviceCode: string;
+  sessionKey: string;
+  positionId: number;
+  turnId?: string;
+};
+
+export type RecontactReplyBinding = { accountId: string; modeGeneration: string };
+
+type RecontactAnchorInput = RecontactAnchorContext & (
+  | { provider: "agent"; stage: RecontactStage; binding: RecontactReplyBinding }
+  | { provider: "dify"; stage: RecontactStage }
+);
+
+export function markDifyRecontactAnchor(db: DatabaseSync, input: RecontactAnchorContext & {
+  question: string; messages: unknown[];
 }): boolean {
-  if (!input.traceId || !input.deviceCode || !input.sessionKey || !input.turnId || !/^\d{1,24}$/.test(input.turnId)) return false;
   const messages = input.messages.flatMap(item => {
     if (typeof item === "string") return [item];
     if (item && typeof item === "object" && "type" in item && item.type === "text" &&
@@ -319,13 +333,20 @@ export function markRecontactAnchor(db:DatabaseSync,input:{
     return [];
   });
   const stage = classifyStage(db,input.positionId,messages,input.question);
-  if (!stage || !ruleOf(db,input.positionId,stage)?.enabled) return false;
+  return stage ? markRecontactAnchor(db, { ...input, provider: "dify", stage }) : false;
+}
+
+export function markRecontactAnchor(db: DatabaseSync, input: RecontactAnchorInput): boolean {
+  if (!input.traceId || !input.deviceCode || !input.sessionKey || !input.turnId || !/^\d{1,24}$/.test(input.turnId)) return false;
+  if (!ruleOf(db,input.positionId,input.stage)?.enabled) return false;
   const device=db.prepare("SELECT account_id FROM bridge_devices WHERE device_code=?").get(input.deviceCode) as {account_id:string} | undefined;
   if (!device || !isDirectRecipient(device.account_id,input.sessionKey) || !recontactDeviceStatus(db,input.deviceCode).enabled) return false;
   const generation=replyModeRow(db,input.deviceCode)?.generation ?? "";
+  if (input.provider === "agent" && (input.binding.accountId !== device.account_id
+    || input.binding.modeGeneration !== generation)) return false;
   const inboundSource=inboundEventSource(input.deviceCode,input.sessionKey,input.turnId);
   db.prepare(`INSERT OR IGNORE INTO recontact_anchors(trace_id,device_code,contact_id,account_id,position_id,mode_generation,provider,inbound_source,stage,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(input.traceId,input.deviceCode,input.sessionKey,device.account_id,input.positionId,generation,input.provider,inboundSource,stage,Date.now());
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(input.traceId,input.deviceCode,input.sessionKey,device.account_id,input.positionId,generation,input.provider,inboundSource,input.stage,Date.now());
   return true;
 }
 

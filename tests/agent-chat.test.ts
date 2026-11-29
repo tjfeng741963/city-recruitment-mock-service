@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildServer } from "../src/server.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
+import { setRecontactDevice } from "../src/modules/recontact/recontact.js";
 
 // Agent 会话接口（src/modules/agent/agent-chat.routes.ts）
 //
@@ -45,6 +46,7 @@ describe("agent chat routes", () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllGlobals();
     await app?.close();
     for (const key of [
       "REA_DATABASE_PATH",
@@ -55,6 +57,176 @@ describe("agent chat routes", () => {
       if (saved[key] === undefined) delete process.env[key];
       else process.env[key] = saved[key];
     }
+  });
+
+  const workFollowup = { needed: true, stage: "work_location", reason: "已回答工作地点，等待候选人回复" };
+
+  function recontactFixture(question: string) {
+    const code = "agent-followup-fixture";
+    const contact = "S:account_candidate";
+    const bridge = new DeviceBridgeStore(app.db);
+    app.db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES ('复聊测试','enabled',?)")
+      .run(JSON.stringify({ device_code: code, agent_position_id: positionId }));
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.work_address','陈村基地') WHERE id=?").run(positionId);
+    const headers = { authorization: `Bearer ${bridge.pair(code)}` };
+    bridge.heartbeat(code, "online", "account");
+    const customerId = bridge.contact(code, contact, "测试候选人");
+    expect(bridge.claim(code, "", true)).toBeNull();
+    expect(setRecontactDevice(app.db, code, true)).toBe(true);
+    for (const stage of ["work_location", "interview_invite"]) {
+      app.db.prepare(`INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json)
+        VALUES (?,?,1,30,540,1260,?)`).run(positionId, stage, JSON.stringify([{ kind: "text", value: "方便聊一下面试吗？", delay_ms: 0 }]));
+    }
+    const recordInbound = (turnId: string, content: string) => {
+      const event = bridge.inboundEvent(code, `${contact}:${turnId}`, contact, content);
+      app.db.prepare(`INSERT INTO agent_messages(device_code,customer_id,direction,content,status,source_event_id)
+        VALUES (?,?,'inbound',?,'received',?)`).run(code, customerId, content, event);
+    };
+    recordInbound("456", question);
+    return {
+      code, contact, recordInbound,
+      chat: (extra: Record<string, unknown> = {}) => app.inject({ method: "POST", url: "/api/v1/agent/chat", headers,
+        payload: { device_code: code, session_key: contact, text: question, turn_id: "456", ...extra } }),
+      delivery: (trace: string, status: string, sessionKey = contact) => app.inject({ method: "POST",
+        url: `/api/v1/agent/execution-traces/${trace}/delivery`, headers,
+        payload: { status, device_code: code, session_key: sessionKey } }),
+    };
+  }
+
+  function mockAgentReply(output: Record<string, unknown>) {
+    process.env.AGENT_LLM_API_KEY = "fixture-only";
+    const mock = vi.fn(async (_url: unknown, _options: RequestInit) => new Response(JSON.stringify({ model: "deepseek-chat",
+      choices: [{ message: { content: JSON.stringify(output) } }] })));
+    vi.stubGlobal("fetch", mock);
+    return mock;
+  }
+
+  const anchors = () => app.db.prepare("SELECT trace_id,stage,delivered_at FROM recontact_anchors").all();
+  const jobs = () => app.db.prepare("SELECT stage,due_at FROM recontact_jobs").all();
+
+  it.each([
+    ["公司在哪？", "在陈村基地上班。", "work_location"],
+    ["这活在哪做？", "陈村那边。", "work_location"],
+    ["这个岗位怎么报名？", "你想安排哪天来一趟？", "interview_invite"],
+  ])("uses the Agent follow-up decision for %s after a matching delivery", async (question, answer, stage) => {
+    const fixture = recontactFixture(question);
+    const decision = { ...workFollowup, stage };
+    const messages = [{ type: "text", content: answer }];
+    const model = mockAgentReply({ messages, followup: decision });
+    const response = await fixture.chat();
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+    expect(body).toMatchObject({ ok: true, reply: { messages } });
+    expect(model).toHaveBeenCalledTimes(1);
+    const request = JSON.parse(String(model.mock.calls[0][1].body));
+    expect(request.messages[0].content).toContain('"followup":{"needed":false}');
+    expect(body.reply).not.toHaveProperty("followup");
+    expect(JSON.parse(body.raw)).not.toHaveProperty("followup");
+    const trace = app.db.prepare("SELECT reply_json FROM agent_execution_trace WHERE trace_id=?")
+      .get(body.trace_id) as { reply_json: string };
+    expect(JSON.parse(trace.reply_json)).toMatchObject({ messages, followup: decision });
+    expect(anchors()).toEqual([{ trace_id: body.trace_id, stage, delivered_at: null }]);
+    expect(jobs()).toEqual([]);
+    for (const status of ["failed", "unknown", "skipped"]) {
+      expect((await fixture.delivery(body.trace_id, status)).statusCode).toBe(200);
+      expect(anchors()[0].delivered_at).toBeNull();
+      expect(jobs()).toEqual([]);
+    }
+    expect((await fixture.delivery(body.trace_id, "sent", "S:account_other")).statusCode).toBe(403);
+    const otherCode = "other-followup-device";
+    app.db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES ('另一台设备','enabled',?)")
+      .run(JSON.stringify({ device_code: otherCode, agent_position_id: positionId }));
+    const otherToken = new DeviceBridgeStore(app.db).pair(otherCode);
+    const otherDevice = await app.inject({ method: "POST", url: `/api/v1/agent/execution-traces/${body.trace_id}/delivery`,
+      headers: { authorization: `Bearer ${otherToken}` },
+      payload: { status: "sent", device_code: fixture.code, session_key: fixture.contact } });
+    expect(otherDevice.statusCode).toBe(403);
+    expect(app.db.prepare("SELECT session_key,delivery_status FROM agent_execution_trace WHERE trace_id=?").get(body.trace_id))
+      .toMatchObject({ session_key: fixture.contact, delivery_status: "skipped" });
+    expect(anchors()[0].delivered_at).toBeNull();
+    expect(jobs()).toEqual([]);
+    expect((await fixture.delivery(body.trace_id, "sent")).statusCode).toBe(200);
+    const deliveredAt = anchors()[0].delivered_at;
+    expect(deliveredAt).toBeTypeOf("number");
+    expect((await fixture.delivery(body.trace_id, "sent")).statusCode).toBe(200);
+    expect(anchors()[0].delivered_at).toBe(deliveredAt);
+    expect(jobs()).toEqual([{ stage, due_at: expect.any(Number) }]);
+  });
+
+  it.each([
+    ["absent", {}],
+    ["false", { followup: { needed: false } }],
+    ["invalid", { followup: { ...workFollowup, needed: "true" } }],
+    ["unknown stage", { followup: { ...workFollowup, stage: "work_location_answered" } }],
+    ["handoff", { followup: workFollowup, handoff: true }],
+    ["done", { followup: workFollowup, done: true }],
+    ["confirmed", { followup: workFollowup, interview: { confirmed: true } }],
+  ])("keeps the original answer without a follow-up when the decision is %s", async (_case, output) => {
+    const fixture = recontactFixture("在哪里上班？");
+    const messages = [{ type: "text", content: "在陈村基地上班。" }];
+    mockAgentReply({ messages, ...output });
+    const response = await fixture.chat();
+    expect(response.json()).toMatchObject({ ok: true, reply: { messages } });
+    expect(anchors()).toEqual([]);
+    expect(jobs()).toEqual([]);
+  });
+
+  it("leaves skip, preview and dry runs free of follow-up anchors", async () => {
+    const fixture = recontactFixture("公司在哪？");
+    const model = mockAgentReply({ skip: true, followup: workFollowup });
+    expect((await fixture.chat()).json()).toMatchObject({ ok: true, reply: { skip: true, messages: [] } });
+    const preview = await app.inject({ method: "POST", url: "/api/v1/agent/chat", headers: admin,
+      payload: { position_id: positionId, text: "公司在哪？", preview: true } });
+    expect(preview.json()).toMatchObject({ ok: true, preview: true });
+    expect((await fixture.chat({ dry: true })).json()).toMatchObject({ ok: true, dry: true });
+    expect(model).toHaveBeenCalledTimes(2);
+    expect(anchors()).toEqual([]);
+    expect(jobs()).toEqual([]);
+  });
+
+  it("blocks scheduling when another inbound overtakes the reply receipt", async () => {
+    const fixture = recontactFixture("公司在哪？");
+    mockAgentReply({ messages: [{ type: "text", content: "在陈村上班。" }], followup: workFollowup });
+    const body = (await fixture.chat()).json();
+    expect(anchors()).toHaveLength(1);
+    fixture.recordInbound("457", "我晚点再联系你。");
+    expect((await fixture.delivery(body.trace_id, "sent")).statusCode).toBe(200);
+    expect(jobs()).toEqual([]);
+  });
+
+  it("does not replace a disabled stage with another enabled rule", async () => {
+    const fixture = recontactFixture("在哪里上班？");
+    app.db.prepare("UPDATE recontact_rules SET enabled=0 WHERE position_id=? AND stage='interview_invite'").run(positionId);
+    const messages = [{ type: "text", content: "在陈村基地上班。方便过来面试吗？" }];
+    mockAgentReply({ messages, followup: { ...workFollowup, stage: "interview_invite" } });
+    expect((await fixture.chat()).json()).toMatchObject({ ok: true, reply: { messages } });
+    expect(anchors()).toEqual([]);
+  });
+
+  it.each(["【图片:现场图.jpg】", "【视频:现场视频.mp4】"])("does not treat a legacy inline media reply as fully verifiable: %s", async (media) => {
+    const fixture = recontactFixture("公司在哪？");
+    const messages = [{ type: "text", content: `在陈村基地上班。${media}` }];
+    mockAgentReply({ messages, followup: workFollowup });
+    const body = (await fixture.chat()).json();
+    expect(body).toMatchObject({ ok: true, reply: { messages } });
+    expect((await fixture.delivery(body.trace_id, "sent")).statusCode).toBe(200);
+    expect(anchors()).toEqual([]);
+    expect(jobs()).toEqual([]);
+  });
+
+  it("keeps unreadable model metadata in the admin diagnostics", async () => {
+    const fixture = recontactFixture("公司在哪？");
+    process.env.AGENT_LLM_API_KEY = "fixture-only";
+    const raw = '{"followup":内部判定}';
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ choices: [{ message: { content: raw } }] })));
+    const device = (await fixture.chat()).json();
+    expect(device).toMatchObject({ ok: false, code: "bad_json" });
+    expect(device).not.toHaveProperty("raw");
+    expect(device.error).not.toContain("内部判定");
+    const diagnostic = await app.inject({ method: "POST", url: "/api/v1/agent/chat", headers: admin,
+      payload: { position_id: positionId, text: "公司在哪？" } });
+    expect(diagnostic.json()).toMatchObject({ ok: false, code: "bad_json", raw });
+    expect(anchors()).toEqual([]);
   });
 
   it("上下文把岗位事实整理成 facts，空字段不出现", async () => {
