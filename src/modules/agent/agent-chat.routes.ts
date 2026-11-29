@@ -277,6 +277,12 @@ function openingOf(db: DatabaseSync, positionId: number) {
     .all(positionId) as OpeningRow[];
 }
 
+/** 会话键 `S:<account_id>_<contact>` 里解析企微账号；群聊/异常键返回空串。 */
+function accountIdOfSession(sessionKey: string): string {
+  const match = /^S:(\d+)_/.exec(sessionKey || "");
+  return match ? match[1] : "";
+}
+
 function personaOf(db: DatabaseSync, positionId: number): string {
   const row = db
     .prepare("SELECT content FROM agent_persona WHERE position_id=? AND status='enabled'")
@@ -557,10 +563,15 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       if (!deviceCode || !sessionKey) {
         return reply.code(422).send({ detail: "device_code and session_key are required" });
       }
+      // 判定维度是企微账号（账号换了机器也共享），会话键里带 account 前缀。
+      const accountId = accountIdOfSession(sessionKey);
       const row = db.prepare(
         `SELECT opening_sent_at FROM agent_conversations
-         WHERE device_code=? AND external_conversation_id=? LIMIT 1`,
-      ).get(deviceCode, sessionKey) as { opening_sent_at?: string } | undefined;
+         WHERE external_conversation_id=?
+           AND (?='' OR COALESCE(account_id,'')='' OR account_id=?)
+         ORDER BY CASE WHEN COALESCE(opening_sent_at,'')<>'' THEN 0 ELSE 1 END, id DESC
+         LIMIT 1`,
+      ).get(sessionKey, accountId, accountId) as { opening_sent_at?: string } | undefined;
       const marked = String(row?.opening_sent_at ?? "").trim();
       // 双保险：列被清空/老数据还没回填时，opening_log 里有成功记录也算发过。
       const logged = db.prepare(
@@ -605,13 +616,19 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         text(body.error).slice(0, 500),
       );
       // 开场「每个用户一次」的权威落点（2026-11-29）：只要有任意一条真的发出去，
-      // 就给会话盖上时间戳。客户端下一轮先读 /opening/state，读到就不再发。
+      // 就给会话盖上时间戳。判定按企微账号，不按设备——同一账号换机器不重发。
       // 只写第一次，不覆盖原时间。
       if (status === "sent") {
+        const device = text(body.device_code).trim().slice(0, 64);
+        const accountId = accountIdOfSession(sessionId) || (db.prepare(
+          "SELECT account_id FROM bridge_devices WHERE device_code=?",
+        ).get(device) as { account_id?: string } | undefined)?.account_id || "";
         db.prepare(
           `UPDATE agent_conversations SET opening_sent_at=CURRENT_TIMESTAMP
-           WHERE device_code=? AND external_conversation_id=? AND COALESCE(opening_sent_at,'')=''`,
-        ).run(text(body.device_code).trim().slice(0, 64), sessionId);
+           WHERE external_conversation_id=?
+             AND (?='' OR COALESCE(account_id,'')='' OR account_id=?)
+             AND COALESCE(opening_sent_at,'')=''`,
+        ).run(sessionId, accountId, accountId);
       }
       const traceId = writeExecutionTrace(db, {
         sessionKey,

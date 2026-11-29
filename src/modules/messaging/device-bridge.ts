@@ -272,9 +272,16 @@ export class DeviceBridgeStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const customerId = this.allocateCustomerId();
-      const tenant = this.db.prepare("SELECT tenant_id FROM bridge_devices WHERE device_code=?").get(code)?.tenant_id ?? 1;
+      const deviceRow = this.db.prepare(
+        "SELECT tenant_id, account_id FROM bridge_devices WHERE device_code=?",
+      ).get(code) as { tenant_id?: number; account_id?: string } | undefined;
+      const tenant = deviceRow?.tenant_id ?? 1;
+      // 开场「已发」按企微账号归档（迁移 071）：新会话一建就把账号写进去。
+      // 设备还没上报账号时，从会话键 S:<account>_<contact> 解析兜底。
+      const accountId = String(deviceRow?.account_id || "")
+        || (/^S:(\d+)_/.exec(String(contactId)) || [])[1] || "";
       this.db.prepare("INSERT INTO bridge_contacts(device_code,contact_id,customer_id,nickname,tenant_id) VALUES (?,?,?,?,?)").run(code, contactId, customerId, nickname, tenant);
-      this.db.prepare("INSERT INTO agent_conversations(device_code,customer_id,nickname,external_conversation_id,tenant_id) VALUES (?,?,?,?,?)").run(code, customerId, nickname, contactId, tenant);
+      this.db.prepare("INSERT INTO agent_conversations(device_code,customer_id,nickname,external_conversation_id,tenant_id,account_id) VALUES (?,?,?,?,?,?)").run(code, customerId, nickname, contactId, tenant, accountId);
       this.db.exec("COMMIT");
       return customerId;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }

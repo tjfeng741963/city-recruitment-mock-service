@@ -75,6 +75,52 @@ describe("agent opening state", () => {
     expect((await state()).sent_at).toBe(first.sent_at);
   });
 
+  it("按企微账号判定：同一账号换设备仍然算发过", async () => {
+    // 第二台设备，绑定同一个企微账号（模拟换机器）
+    const token2 = "test-device-token-2";
+    app.db
+      .prepare("INSERT INTO bridge_devices(device_code,token_hash,tenant_id,account_id) VALUES (?,?,?,?)")
+      .run("AG-TEST2", createHash("sha256").update(token2).digest("hex"), 1, "1688858099955512");
+    app.db
+      .prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES (?,?,?)")
+      .run("测试设备2", "enabled", JSON.stringify({ device_code: "AG-TEST2" }));
+
+    // 设备 1 发完开场并回执
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/agent/opening/log",
+      headers,
+      payload: { session_key: conv, device_code: "AG-TEST", position_id: 0, seq: 1, kind: "text", status: "sent" },
+    });
+    app.db.prepare("UPDATE agent_conversations SET account_id=? WHERE external_conversation_id=?")
+      .run("1688858099955512", conv);
+
+    // 换到设备 2 来问，仍然要回 sent=true
+    const body = (await app.inject({
+      method: "GET",
+      url: `/api/v1/agent/opening/state?device_code=AG-TEST2&session_key=${encodeURIComponent(conv)}`,
+      headers: { authorization: `Bearer ${token2}` },
+    })).json() as { sent: boolean; source: string };
+    expect(body.sent).toBe(true);
+  });
+
+  it("历史会话没有账号列也认（account_id 为空时按会话键匹配）", async () => {
+    app.db.prepare("UPDATE agent_conversations SET opening_sent_at='2026-11-29 10:12:27', account_id='' WHERE external_conversation_id=?")
+      .run(conv);
+    app.db
+      .prepare("INSERT INTO bridge_devices(device_code,token_hash,tenant_id,account_id) VALUES (?,?,?,?)")
+      .run("AG-TEST3", createHash("sha256").update("t3").digest("hex"), 1, "1688858099955512");
+    app.db
+      .prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES (?,?,?)")
+      .run("测试设备3", "enabled", JSON.stringify({ device_code: "AG-TEST3" }));
+    const body = (await app.inject({
+      method: "GET",
+      url: `/api/v1/agent/opening/state?device_code=AG-TEST3&session_key=${encodeURIComponent(conv)}`,
+      headers: { authorization: "Bearer t3" },
+    })).json() as { sent: boolean };
+    expect(body.sent).toBe(true);
+  });
+
   it("失败回执不算发过", async () => {
     await app.inject({
       method: "POST",
