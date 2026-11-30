@@ -31,6 +31,15 @@ export function environmentModel(): ModelConfig {
   };
 }
 
+/**
+ * 第三方中转（非 DeepSeek 官方域名）默认走思考模式，响应会带 reasoning_content，
+ * 被下面的 reasoning 校验直接拦成 provider_reasoning。官方接口不认识该参数，
+ * 所以只在非官方地址时显式关闭思考。
+ */
+export function needsThinkingDisabled(baseUrl: string): boolean {
+  return !/^https?:\/\/api\.deepseek\.com(?:\/|$)/i.test(String(baseUrl || "").trim());
+}
+
 export async function complete(
   messages: ChatMessage[],
   opts: { temperature?: number; maxTokens?: number } = {},
@@ -43,12 +52,13 @@ export async function complete(
   }
 
   const started = Date.now();
-  const payload = {
+  const payload: Record<string, unknown> = {
     model: config.model,
     messages,
     temperature: opts.temperature ?? 0.7,
     max_tokens: opts.maxTokens ?? 700,
   };
+  if (needsThinkingDisabled(config.baseUrl)) payload.thinking = { type: "disabled" };
   if (config.managed) {
     const data = await providerRequest(config.baseUrl, config.apiKey, "chat/completions", config.timeoutMs, payload);
     return completionResult(data, config, started);
