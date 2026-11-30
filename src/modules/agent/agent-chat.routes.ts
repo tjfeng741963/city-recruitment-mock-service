@@ -1,7 +1,7 @@
 import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js";
 import { archiveCandidates } from './archive-candidates.js';
 import { buildArchiveNoticeLine } from './archive-notify.js';
-import { followupChatLines, followupModels, generateFollowupSummary } from "./archive-followup-summary.js";
+import { followupChatLines, generateFollowupSummary } from "./archive-followup-summary.js";
 import { recruitmentCandidates, candidateConversation } from './recruitment-candidates.js';
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
@@ -9,8 +9,9 @@ import type { DatabaseSync } from "node:sqlite";
 import { authorizeProfileRequest } from "./profile.routes.js";
 import { isValidDeviceToken } from "./position-scripts.routes.js";
 import { firstFlowSegment, readFlow } from "./agent-flow.routes.js";
-import { complete, environmentModel, parseAgentFollowup, parseJsonObject } from "./agent-llm.js";
-import { activeAgentModel, agentModelStatus } from "./agent-model-settings.js";
+import { complete, parseAgentFollowup, parseJsonObject } from "./agent-llm.js";
+import { agentModelStatus } from "./agent-model-settings.js";
+import { resolveModelConfig, supportsFollowup } from "./model-config.js";
 import { deviceReplyProvider, generateDifyReply, hasDifyDeviceToken, ownsReplyDevice } from "../dify/dify-reply.js";
 import { difyGroupNotificationState } from "../dify/dify-group-notification.js";
 import { difyContext } from "../dify/dify-context.js";
@@ -840,12 +841,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     if (!lines.some(line => line.direction === "inbound")) {
       return reply.code(409).send({ code: "no_candidate_messages", detail: "还没有可分析的候选人文字消息" });
     }
-    const config = environmentModel();
-    if (!config.apiKey || !followupModels.has(config.model)) {
+    const config = resolveModelConfig(db);
+    if (!config.apiKey || !supportsFollowup(config.model)) {
       return reply.code(503).send({ detail: "AI 摘要需要配置受支持的非思考模型，请联系管理员" });
     }
     try {
-      return await generateFollowupSummary(lines, privateValues);
+      return await generateFollowupSummary(db, lines, privateValues);
     } catch {
       return reply.code(502).send({ detail: "AI 摘要生成失败，请重试" });
     }
@@ -1112,7 +1113,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const binding = device?.account_id
         ? { accountId: device.account_id, modeGeneration: replyModeRow(db, deviceCode)?.generation ?? "" }
         : undefined;
-      const result = await complete(messages, {}, activeAgentModel(db));
+      const result = await complete(messages, { db });
       if (deviceCode && (replyModePending(db, deviceCode) || deviceReplyProvider(db, deviceCode) !== "agent"
         || positionOfDevice(db, deviceCode) !== positionId || positionRow(db, positionId)?.status !== "enabled")) {
         const error = "接待岗位或回复来源已变化，请重新生成回复";

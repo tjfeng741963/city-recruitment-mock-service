@@ -44,13 +44,11 @@ function summaryText(value: unknown, privateValues: string[]): string | null {
   return redact(value.trim(), privateValues).slice(0, 160) || null;
 }
 
-export const followupModels = new Set(["deepseek-chat", "deepseek-flash", "qwen-plus", "glm-4-flash"]);
-
-export async function generateFollowupSummary(lines: ChatLine[], privateValues: string[]) {
+export async function generateFollowupSummary(db: DatabaseSync, lines: ChatLine[], privateValues: string[]) {
   const result = await complete([
     { role: "system", content: systemPrompt },
     { role: "user", content: JSON.stringify(lines) },
-  ], { temperature: 0.1, maxTokens: 600 });
+  ], { temperature: 0.1, maxTokens: 600, db });
   const data = parseJsonObject(result.content);
   if (!["intent", "discussed", "experience", "next_question", "evidence"].every(key => key in data)) {
     throw new Error("Invalid follow-up summary");

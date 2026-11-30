@@ -1,15 +1,23 @@
 /**
- * Agent 会话用的模型调用（OpenAI 兼容，DeepSeek 直连）。
+ * Agent 会话用的模型调用（OpenAI 兼容）。
  *
- * 只用非思考模型：默认 deepseek-chat，payload 里只有 model + messages +
- * temperature + max_tokens，**不传任何 reasoning 开关**（项目铁律，见 AGENTS.md）。
+ * 配置统一由 model-config.ts 提供：传 db 时优先用设置页保存的配置，
+ * 否则回落环境变量。这里只负责发请求和校验响应，**不读 process.env**。
+ *
+ * 只用非思考模型：payload 里只有 model + messages + temperature + max_tokens；
+ * 第三方中转会被显式关掉思考（见 model-config.needsThinkingDisabled）。
  *
  * 没有配 key 时不抛到调用方上层崩掉：抛出一个带 code 的 Error，
  * 路由把它转成 {ok:false,error}，调试页能直接看见「没配模型」而不是 500。
  */
 
+import type { DatabaseSync } from "node:sqlite";
 import { ModelProviderError, providerRequest } from "./agent-model-transport.js";
 import type { RecontactStage } from "../recontact/recontact.js";
+import { needsThinkingDisabled, resolveModelConfig, type ModelConfig } from "./model-config.js";
+
+export type { ModelConfig } from "./model-config.js";
+export { needsThinkingDisabled };
 
 export type ChatMessage = { role: "system" | "user" | "assistant"; content: string };
 
@@ -20,31 +28,20 @@ export type LlmResult = {
   latency_ms: number;
 };
 
-export type ModelConfig = { baseUrl: string; apiKey: string; model: string; timeoutMs: number; managed?: boolean };
-
-export function environmentModel(): ModelConfig {
-  return {
-    baseUrl: (process.env.AGENT_LLM_BASE_URL || "https://api.deepseek.com/v1").replace(/\/+$/, ""),
-    apiKey: (process.env.AGENT_LLM_API_KEY || "").trim(),
-    model: (process.env.AGENT_LLM_MODEL || "deepseek-chat").trim(),
-    timeoutMs: Number(process.env.AGENT_LLM_TIMEOUT_MS || 45000),
-  };
-}
-
-/**
- * 第三方中转（非 DeepSeek 官方域名）默认走思考模式，响应会带 reasoning_content，
- * 被下面的 reasoning 校验直接拦成 provider_reasoning。官方接口不认识该参数，
- * 所以只在非官方地址时显式关闭思考。
- */
-export function needsThinkingDisabled(baseUrl: string): boolean {
-  return !/^https?:\/\/api\.deepseek\.com(?:\/|$)/i.test(String(baseUrl || "").trim());
-}
+export type CompleteOptions = {
+  temperature?: number;
+  maxTokens?: number;
+  /** 显式配置，优先于 db 和环境变量（设置页测试连接用） */
+  config?: ModelConfig;
+  /** 传入 db 时优先使用设置页保存的配置 */
+  db?: DatabaseSync;
+};
 
 export async function complete(
   messages: ChatMessage[],
-  opts: { temperature?: number; maxTokens?: number } = {},
-  config = environmentModel(),
+  opts: CompleteOptions = {},
 ): Promise<LlmResult> {
+  const config = opts.config ?? resolveModelConfig(opts.db);
   if (!config.apiKey) {
     const error = new Error("未配置 AGENT_LLM_API_KEY，无法调用模型");
     (error as Error & { code?: string }).code = "no_api_key";

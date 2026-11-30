@@ -1,57 +1,16 @@
-import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { rolePreHandler } from "../../auth/rbac.js";
-import { complete, environmentModel, parseJsonObject, type ModelConfig } from "./agent-llm.js";
+import { complete, parseJsonObject } from "./agent-llm.js";
 import { ModelProviderError, modelBaseUrl, providerRequest } from "./agent-model-transport.js";
+import { configSecret, encryptKey, environmentModel, resolveModelConfig, storedModelRow, type ModelConfig } from "./model-config.js";
 
-type StoredModel = { base_url: string; encrypted_key: string; model: string; revision: number; updated_at: string };
 const route = "/api/v1/settings/agent/model";
 const proofLifetime = 5 * 60_000;
 
-function row(db: DatabaseSync): StoredModel | undefined {
-  return db.prepare("SELECT base_url,encrypted_key,model,revision,updated_at FROM agent_model_settings WHERE id=1")
-    .get() as StoredModel | undefined;
-}
-
-function secret(purpose: string): Buffer {
-  const value = process.env.AGENT_LLM_CONFIG_SECRET?.trim() || process.env.REA_LOCAL_JWT_SECRET?.trim();
-  if (!value || value.length < 24) {
-    throw new ModelProviderError("settings_secret", "服务端尚未配置模型密钥保护，请联系部署管理员");
-  }
-  return Buffer.from(hkdfSync("sha256", value, "city-recruitment-agent", purpose, 32));
-}
-
-function encryptKey(apiKey: string): string {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", secret("encryption"), iv);
-  const ciphertext = Buffer.concat([cipher.update(apiKey, "utf8"), cipher.final()]);
-  return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString("base64");
-}
-
-function decryptKey(value: string): string {
-  const key = secret("encryption");
-  try {
-    const data = Buffer.from(value, "base64");
-    const cipher = createDecipheriv("aes-256-gcm", key, data.subarray(0, 12));
-    cipher.setAuthTag(data.subarray(12, 28));
-    return Buffer.concat([cipher.update(data.subarray(28)), cipher.final()]).toString("utf8");
-  } catch {
-    throw new ModelProviderError("settings_secret", "无法解密已保存的模型 Key，请联系部署管理员");
-  }
-}
-
-export function activeAgentModel(db: DatabaseSync): ModelConfig {
-  const current = row(db);
-  const defaults = environmentModel();
-  return current
-    ? { baseUrl: current.base_url, apiKey: decryptKey(current.encrypted_key), model: current.model,
-        timeoutMs: defaults.timeoutMs, managed: true }
-    : defaults;
-}
-
 export function agentModelStatus(db: DatabaseSync) {
-  const current = row(db);
+  const current = storedModelRow(db);
   const defaults = environmentModel();
   const httpsOrigin = settingsHttpsOrigin();
   return {
@@ -107,7 +66,7 @@ function draftCredentials(db: DatabaseSync, body: Record<string, unknown>) {
   const baseUrl = modelBaseUrl(suppliedUrl);
   let apiKey = field(body.api_key);
   if (!apiKey) {
-    const current = activeAgentModel(db);
+    const current = resolveModelConfig(db);
     let activeUrl: string | undefined;
     try { activeUrl = modelBaseUrl(current.baseUrl); } catch { /* a legacy URL is not reusable */ }
     if (activeUrl === baseUrl) apiKey = current.apiKey;
@@ -119,7 +78,7 @@ function draftCredentials(db: DatabaseSync, body: Record<string, unknown>) {
 }
 
 function signedDraft(user: number, revision: unknown, draft: ModelConfig, expires: number): Buffer {
-  return createHmac("sha256", secret("test-proof"))
+  return createHmac("sha256", configSecret("test-proof"))
     .update(JSON.stringify([user, revision, draft.baseUrl, draft.apiKey, draft.model, expires])).digest();
 }
 
@@ -148,7 +107,7 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
               .filter(id => id && id.length <= 200 && !id.includes(credentials.apiKey));
             return { models: Array.from(new Set(ids)).sort().slice(0, 1000) };
           }
-          const revision = row(db)?.revision ?? 0;
+          const revision = storedModelRow(db)?.revision ?? 0;
           if (body.revision !== revision) return reply.code(409).send({ detail: "生效配置已更新，请重新加载后测试" });
           const model = field(body.model);
           if (!model || model.length > 200 || /[\u0000-\u001f\u007f]/.test(model) ||
@@ -163,7 +122,7 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
             const result = await complete([
               { role: "system", content: "Connectivity check. Respond only with a JSON object with a messages array containing one item with type text and nonempty content." },
               { role: "user", content: "Reply briefly with the requested JSON." },
-            ], { temperature: 0.1, maxTokens: 160 }, draft);
+            ], { temperature: 0.1, maxTokens: 160, config: draft });
             let output: unknown;
             try { output = parseJsonObject(result.content).messages; } catch { /* give a fixed error below */ }
             if (!Array.isArray(output) || !output.length || !output.every(item => item?.type === "text" && field(item?.content))) {
