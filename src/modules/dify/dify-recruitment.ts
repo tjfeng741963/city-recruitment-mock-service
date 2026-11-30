@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { parseDeviceData, parseFactoryIds } from "../../shared/device-factories.js";
 import { difyContext, difyContextConflict } from "./dify-context.js";
 import { queueDifyGroupNotification } from "./dify-group-notification.js";
+import { noteAppointmentConfirmation } from "../agent/appointment-dispatch.js";
 import { bookableInterviewPoints, describeInterviewPoint, interviewDate, interviewSchedule, scheduleForPoint, validateInterview } from "./dify-interview.js";
 import { invitationStage, setInvitationStage } from "./dify-invitation.js";
 import { invitationMedia, type DifyMessage } from "./dify-material-reply.js";
@@ -330,13 +331,14 @@ export function recruitmentTurn(db:DatabaseSync, input:{
   }
   db.exec("BEGIN IMMEDIATE");
   try {
-    db.prepare(`INSERT INTO agent_archive(session_key,position_id,name,phone,city,interview_date,
+    const inserted = db.prepare(`INSERT INTO agent_archive(session_key,position_id,name,phone,city,interview_date,
       interview_time,interview_confirmed,updated_at,dify_device_code,dify_conversation_row_id,
       dify_external_session,dify_account_id,interview_point,interview_address)
       VALUES (?,?,?,?,?,?,?,1,CURRENT_TIMESTAMP,?,?,?,?,?,?) ON CONFLICT(session_key) DO NOTHING`)
       .run(archiveKey,current.id,draft.name,draft.phone,current.city,valid.date,valid.time,
         input.device,conversation[0].id,input.session,input.account,valid.point.name,valid.point.address);
     save(current.id,{});
+    if (inserted.changes) noteAppointmentConfirmation(db, input.device, archiveKey);
     queueDifyGroupNotification(db, input.device, archiveKey, current);
     if (offered) queueInterviewReminder(db,{archiveKey,deviceCode:input.device,date:valid.date,time:valid.time,address:valid.point.address});
     db.exec("COMMIT");

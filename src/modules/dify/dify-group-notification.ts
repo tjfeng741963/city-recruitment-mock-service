@@ -4,6 +4,7 @@ import {
   readInviteGroupConfig, resolveDeviceInviteGroup,
 } from "../../shared/invite-group.js";
 import { DeviceBridgeStore } from "../messaging/device-bridge.js";
+import { appointmentSettings, queueAppointmentDispatch } from "../agent/appointment-dispatch.js";
 
 const notificationKey = (archiveKey: string) => DIFY_GROUP_NOTIFICATION_PREFIX + archiveKey;
 
@@ -29,6 +30,7 @@ export function difyGroupNotificationState(db: DatabaseSync, deviceCode: string,
 export function queueDifyGroupNotification(db: DatabaseSync, deviceCode: string, archiveKey: string, job: {
   title: string; factory: string;
 }) {
+  if (queueAppointmentDispatch(db, deviceCode, archiveKey)) return;
   const idempotencyKey = notificationKey(archiveKey);
   if (db.prepare("SELECT 1 FROM bridge_commands WHERE device_code=? AND idempotency_key=?").get(deviceCode, idempotencyKey)) return;
 
@@ -67,6 +69,7 @@ function enqueueDifyNotice(db: DatabaseSync, deviceCode: string, archiveKey: str
 }
 
 export function queuePendingDifyGroupNotifications(db: DatabaseSync, deviceCode: string, accountId: string) {
+  if (appointmentSettings(db, deviceCode).enabled) return;
   if (!accountId) return;
   const binding = deviceInviteGroupBinding(db, deviceCode);
   if (!binding) return;

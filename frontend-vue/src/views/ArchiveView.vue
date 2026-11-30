@@ -93,6 +93,7 @@
                   {{ statusText(selected.notify_status) }}
                 </span>
                 <p v-if="selected.notify_detail" class="arch-hint">{{ selected.notify_detail }}</p>
+                <p v-if="selected.appointment_dispatch" class="arch-hint">{{ selected.appointment_dispatch.verified ? '已核验备注' : '计划备注' }}：{{ selected.appointment_dispatch.remark }}</p>
               </div>
               <div class="k">更新时间</div>
               <div class="v">{{ selected.updated_at || '-' }}</div>
@@ -230,6 +231,7 @@ interface ArchiveItem {
   arrival_status?: string
   notify_status?: string
   notify_detail?: string
+  appointment_dispatch?: { remark: string; verified: boolean }
   updated_at?: string
   has_conversation?: boolean
 }
@@ -273,6 +275,9 @@ const STATUS_TEXT: Record<string, string> = {
   not_queued: '未发送，待人工处理',
   incomplete: '信息未齐',
   pending: '待推送',
+  remark_pending: '等待修改并核验备注',
+  remark_verified: '备注已核验',
+  notice_pending: '备注已核验，等待发群',
 }
 
 function statusKey(status?: string): string {

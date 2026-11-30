@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS manual_commands (
     message_id      TEXT NOT NULL DEFAULT '',
     receipt_state   TEXT NOT NULL DEFAULT 'pending' CHECK(receipt_state IN ('pending','acked','rejected')),
     error           TEXT NOT NULL DEFAULT '',
+    purpose         TEXT NOT NULL DEFAULT '',
     created_at      REAL NOT NULL,
     updated_at      REAL NOT NULL,
     PRIMARY KEY(server,device_code,command_id,lease_token)
@@ -247,6 +248,9 @@ def init() -> None:
     con = _conn()
     try:
         con.executescript(SCHEMA)
+        manual_columns = {row["name"] for row in con.execute("PRAGMA table_info(manual_commands)")}
+        if "purpose" not in manual_columns:
+            con.execute("ALTER TABLE manual_commands ADD COLUMN purpose TEXT NOT NULL DEFAULT ''")
         # 老库平滑升级：SQLite 没有 ADD COLUMN IF NOT EXISTS，先看表结构。
         columns = {row["name"] for row in con.execute("PRAGMA table_info(reply_log)")}
         for name, ddl in _REPLY_MIGRATIONS.items():
@@ -982,7 +986,7 @@ def cancel_welcomes() -> None:
                     "WHERE state NOT IN ('sent','cancelled')", (time.time(),))
 
 
-def begin_manual_command(server: str, device_code: str, command_id: str, lease_token: str) -> bool:
+def begin_manual_command(server: str, device_code: str, command_id: str, lease_token: str, *, purpose: str = "") -> bool:
     """Commit an unknown outcome before input; a known attempt never sends twice."""
     con = _conn()
     try:
@@ -995,8 +999,8 @@ def begin_manual_command(server: str, device_code: str, command_id: str, lease_t
             return False
         now = time.time()
         con.execute(
-            "INSERT INTO manual_commands(server,device_code,command_id,lease_token,created_at,updated_at) VALUES (?,?,?,?,?,?)",
-            (server, device_code, command_id, lease_token, now, now),
+            "INSERT INTO manual_commands(server,device_code,command_id,lease_token,created_at,updated_at,purpose) VALUES (?,?,?,?,?,?,?)",
+            (server, device_code, command_id, lease_token, now, now, purpose),
         )
         con.commit()
         return True

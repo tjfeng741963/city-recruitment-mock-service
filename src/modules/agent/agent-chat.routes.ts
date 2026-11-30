@@ -1,6 +1,7 @@
 import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js";
 import { archiveCandidates } from './archive-candidates.js';
 import { buildArchiveNoticeLine } from './archive-notify.js';
+import { appointmentSettings, appointmentDispatchState, noteAppointmentConfirmation, queueAppointmentDispatch } from './appointment-dispatch.js';
 import { followupChatLines, generateFollowupSummary } from "./archive-followup-summary.js";
 import { recruitmentCandidates, candidateConversation } from './recruitment-candidates.js';
 import { randomUUID } from "node:crypto";
@@ -365,6 +366,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
   const bridge = new DeviceBridgeStore(db);
 
   function queueArchiveNotice(deviceCode: string, sessionKey: string, content: () => string): void {
+    if (queueAppointmentDispatch(db, deviceCode, sessionKey)) return;
     const binding = deviceInviteGroupBinding(db, deviceCode);
     const group = binding.startsWith("R:") && resolveDeviceInviteGroup(db, deviceCode, binding);
     if (!group) return;
@@ -745,6 +747,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           notifyDetail = "这条登记没有进入发送队列，请人工核对后补发。";
         }
       }
+      const appointment = appointmentDispatchState(db, deviceCode, sessionKey);
+      if (appointmentSettings(db, deviceCode).enabled || appointment) {
+        notifyStatus = appointment?.status ?? "incomplete";
+        notifyDetail = appointment?.detail || (!appointment ? "待确认预约、姓名手机号及企微客户身份；手动登记须先关联真实会话。" : "");
+        if (appointment) groupChat = resolveDeviceInviteGroup(db, deviceCode, appointment.group_id)?.name || appointment.group_id;
+      }
       items.push({
         session_key: sessionKey,
         customer_nickname: shared?.nickname || String(row.customer_nickname ?? ""),
@@ -761,6 +769,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         interview_address: shared?.interview_address || "",
         arrival_status: String(row.arrival_status ?? ""),
         notify_status: notifyStatus,
+        ...(appointment && { appointment_dispatch: appointment }),
         ...(notifyDetail && { notify_detail: notifyDetail }),
         updated_at: String(row.updated_at ?? ""),
         has_conversation: shared?.has_conversation === true,
@@ -1291,6 +1300,11 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const archive = sessionKey
         ? mergeArchive(archiveRow ?? null, replyPayload.capture, replyPayload.interview)
         : null;
+      // This opt-in workflow needs an explicit confirmation, rather than the
+      // legacy inference that having both a date and time means confirmed.
+      if (archive && appointmentSettings(db, deviceCode).enabled) {
+        archive.interview_confirmed = replyPayload.interview.confirmed === true || Boolean(archiveRow?.interview_confirmed);
+      }
       // 模型漏填姓名时按客户原话兜底一次：姓名是推群的硬条件之一，
       // 一直空着就永远卡在「信息未齐」（2026-11-20 线上 3 条登记全卡在这里）。
       if (archive && !archive.name) {
@@ -1315,7 +1329,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           archive.interview_time,
           archive.interview_confirmed ? 1 : 0,
         );
-        // 仅在手机号和面试日期或时间齐全时排队，姓名缺失允许待补。
+        if (deviceCode && archive.interview_confirmed && !archiveRow?.interview_confirmed) noteAppointmentConfirmation(db, deviceCode, sessionKey);
+        // Legacy accounts retain their previous eligibility; the new path requires confirmation and complete identity.
         const notified = db.prepare("SELECT group_notified FROM agent_archive WHERE session_key=?")
           .get(sessionKey) as { group_notified: number };
         if (archive.phone && (archive.interview_date || archive.interview_time) && !notified.group_notified && deviceCode) {

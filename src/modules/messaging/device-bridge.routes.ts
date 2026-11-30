@@ -14,6 +14,7 @@ import { recordInboundMessage } from "./inbound-store.js";
 import { loadFactories, receptionFactoryIds, resolveDevicePosition } from "../../shared/device-factories.js";
 import { latestPositionScriptStamp, loadPositionScripts } from "../../shared/media-assets.js";
 import { loadPositionLocationCards } from "../../shared/location-card.js";
+import { authorizeAppointment } from "../agent/appointment-dispatch.js";
 import { authorizeRecontactCommand, cancelInvalidRecontacts } from "../recontact/recontact.js";
 
 type DeviceRequest = { Params: { code: string }; Body: Record<string, unknown> };
@@ -288,6 +289,13 @@ export function registerDeviceBridgeRoutes(
     const body = req.body ?? {};
     return authorizeRecontactCommand(db,code,field(body,"command_id"),field(body,"lease_token"));
   });
+  app.post<DeviceRequest>("/api/v1/bridge/devices/:code/appointment-check", async (req, reply) => {
+    const code = req.params.code;
+    const token = (req.headers.authorization ?? "").replace(/^Bearer /, "");
+    if (!store.authenticate(code, token)) return reply.code(401).send({ detail: "Invalid device token" });
+    if (!store.enabled(code)) return { ok: false };
+    return authorizeAppointment(db, code, field(req.body ?? {}, "command_id"), field(req.body ?? {}, "lease_token"));
+  });
   for (const action of ["heartbeat", "claim", "receipts", "inbound", "outbound"] as const) {
     app.post<DeviceRequest>(`/api/v1/bridge/devices/:code/${action}`, async (req, reply) => {
       const code = req.params.code;
@@ -319,7 +327,7 @@ export function registerDeviceBridgeRoutes(
         const query = (req.query ?? {}) as Record<string, unknown>;
         const only = typeof query.only === "string" ? query.only : "";
         if (only === "recontact") return {command:null};
-        const command = store.claim(code, only, query.recontact === "1");
+        const command = store.claim(code, only, query.recontact === "1", query.appointment === "1");
         if (command) notifier.commandUpdated(code, command);
         return { command };
       }
