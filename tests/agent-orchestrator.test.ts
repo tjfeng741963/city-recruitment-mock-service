@@ -191,6 +191,16 @@ describe("guessCustomerName", () => {
 });
 
 describe("fact order rule", () => {
+  it("scopes conversational consent to opted-in accounts without inventing a time",()=>{
+    const options={persona:"招聘顾问",facts:{},history:[],input:"好的"};
+    const legacy=buildOrchestration(options).messages[0].content;
+    const enabled=buildOrchestration({...options,appointmentConsent:{date:"2026-12-01",time:"14:00",pending:true,confirmed:false}}).messages[0].content;
+    expect(legacy).toContain("默认上午 10:00");
+    expect(legacy).not.toContain("预约口语确认");
+    expect(enabled).not.toContain("默认上午 10:00");
+    expect(enabled).toContain("不要求固定确认口令");
+    expect(enabled).toContain('"pending":true');
+  });
   it("tells the model to keep the fact-card order in a single reply", () => {
     const { messages } = buildOrchestration({
       persona: "招聘顾问",

@@ -325,9 +325,10 @@ export async function generateDifyReply(db: DatabaseSync, input:{deviceCode:stri
     }
     if(!input.dry){
       try{
-        const action=recruitmentTurn(db,{identity:scope,device:input.deviceCode,account:account?.account_id||"",session:input.sessionKey,
+        const action=await recruitmentTurn(db,{identity:scope,device:input.deviceCode,account:account?.account_id||"",session:input.sessionKey,
           initial:input.positionId,query:input.text,preview:input.preview===true,canWrite:input.canWriteRegistration===true,ordered});
         positionId=action.positionId;
+        if(blocked()) return failure("human_takeover","设备停用、已切换账号或会话已接管");
         if (ordered && (!action.message || action.selected)) {
           const invitation = invitationTurn(db,{identity:scope,positionId,query:input.text,selected:action.selected});
           if (invitation) {

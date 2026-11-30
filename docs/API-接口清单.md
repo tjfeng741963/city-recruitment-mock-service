@@ -96,6 +96,8 @@ Key 由服务端加密保存，接口响应只显示是否配置。同一地址�
 
 预约备注：账号创建/更新接口接受 `appointment_dispatch_enabled`（默认 false）、`appointment_remark_template`（默认 `{姓名}{手机号}`）。模板必须包含姓名和手机号，支持城市、面试日期、面试时间，实际备注超过32字则不执行。沿用 `group_chat` 配置目标群。开启后新确认的预约使用串行“改备注→读回核验→群通知”，不再生成同一预约的旧群通知。旧客户端不领取新指令。
 
+开启预约备注的账号支持结合具体面试安排的口语确认（如“好的”“没问题”“👌”），无需固定口令。短答须对应当前客户最近24小时已实际发送的核对消息；工资认可、疑问、否定、条件句、资料变化及未送达的核对不能自动确认。Agent 未约定时段不再默认补10点，Dify 核对后可自然应答；关闭功能的账号保留原判定路径。Dify 仅对有已送达核对上下文的未识别表达调用现有非思考模型判断语义，结果须带原话依据且未改变安排；模型异常、不确定或账号/资料发生变化时保留待确认，不执行改备注和发群。
+
 设备 `POST /api/v1/bridge/devices/:code/claim?appointment=1` 声明支持 `appointment_remark`、`appointment_notice`。执行前用 `POST /api/v1/bridge/devices/:code/appointment-check`（设备令牌，body `{command_id,lease_token}`）复核，返回 `{ok}`。备注成功回执沿用 `/receipts`，`message_id` 为 JSON 读回证据字符串 `{account_id,conversation_id,remark}`，其余消息仍要求真实消息ID。模拟成功不能授权群通知。面试登记清单增加 `appointment_dispatch` 和 `remark_pending`、`remark_verified`、`notice_pending` 状态；失败/未知不自动重放。
 
 客户端通过 `POST /api/v1/bridge/devices/:code/groups` 上报 `{account_id, complete:true, groups:[{conv_id,name}]}`，成功读取空清单也可替换，读库失败时应跳过上报。仅接受当前已登录设备的账号，换账号后隐藏上一账号的清单。旧客户端格式兼容至首次接收账号级快照。网页群列表的 `sync_state` 为 `waiting`、`legacy`、`synced` 或 `stale`，并返回 `synced_at`。升级时已有且可唯一对应群 ID 的 Agent 配置会迁移，无法确认的旧名称保留待核对。

@@ -2,6 +2,7 @@ import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js
 import { archiveCandidates } from './archive-candidates.js';
 import { buildArchiveNoticeLine } from './archive-notify.js';
 import { appointmentSettings, appointmentDispatchState, noteAppointmentConfirmation, queueAppointmentDispatch } from './appointment-dispatch.js';
+import { appointmentConsentSignal, deliveredAppointmentPrompt, isAppointmentConfirmationPrompt, resolveAppointmentConsent } from './appointment-consent.js';
 import { followupChatLines, generateFollowupSummary } from "./archive-followup-summary.js";
 import { recruitmentCandidates, candidateConversation } from './recruitment-candidates.js';
 import { randomUUID } from "node:crypto";
@@ -1068,7 +1069,16 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
        WHERE external_conversation_id=? AND device_code=?
        ORDER BY updated_at DESC, id DESC LIMIT 1`
     ).get(sessionKey, deviceCode) as { nickname?: string } | undefined)?.nickname || "";
-    const { messages, scripts } = buildOrchestration({ persona, facts, opening, now: nowLabel, history, input, sentSummary, knowledge, mediaFaqAnswer: faqMatch?.answer, customerName: String(customerName).trim() });
+    const consentEnabled = Boolean(deviceCode && appointmentSettings(db, deviceCode).enabled);
+    const consentDraft = consentEnabled && sessionKey ? db.prepare("SELECT interview_date,interview_time,interview_confirmed FROM agent_archive WHERE session_key=?").get(sessionKey) : undefined;
+    const lastReply = history.at(-1)?.role === "agent" ? history.at(-1)?.reply : undefined;
+    const pendingPrompts = (lastReply?.messages ?? []).flatMap(message => message.type === "text" && message.content
+      && isAppointmentConfirmationPrompt(message.content) ? [message.content] : []);
+    const pendingConsent = () => Boolean(consentDraft && !consentDraft.interview_confirmed && consentDraft.interview_date && consentDraft.interview_time
+      && lastReply?.interview?.date === consentDraft.interview_date && lastReply?.interview?.time === consentDraft.interview_time
+      && deliveredAppointmentPrompt(db, deviceCode, sessionKey, pendingPrompts));
+    const { messages, scripts } = buildOrchestration({ persona, facts, opening, now: nowLabel, history, input, sentSummary, knowledge, mediaFaqAnswer: faqMatch?.answer, customerName: String(customerName).trim(),
+      ...(consentEnabled && { appointmentConsent: { date: String(consentDraft?.interview_date ?? ""), time: String(consentDraft?.interview_time ?? ""), pending: pendingConsent(), confirmed:Boolean(consentDraft?.interview_confirmed) } }) });
     const traceId = newExecutionTraceId();
     const traceBase = {
       traceId, sessionKey, deviceCode, positionId, engine: "agent" as const,
@@ -1262,34 +1272,6 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         ...(favoriteLocation && { favorite_location_preview: favoriteLocation }),
       };
 
-      // 信任模式：不做代码级护栏，模型按 prompt 约束引用话术原文（2026-11-17）。
-      // 会话成功才有记忆：客户这句 + 模型完整 JSON 输出（messages/capture/
-      // interview）落进 agent_session——历史信封要装完整结构，模型才不会把
-      // capture/interview 字段丢掉。失败不写：客户端重试不会造成上下文重复。
-      if (sessionKey) {
-        const nextEntries: DialogueItem[] = sessionReset ? [] : [...sessionEntries];
-        // 每条都带时间：模型看历史时能分辨「刚才」和「上周」，
-        // 不会把几天前的对话当成今天，也不会把历史里的日期当明天。
-        const stamp = new Date().toISOString();
-        nextEntries.push({ role: "customer", text: input, at: stamp });
-        nextEntries.push({
-          role: "agent",
-          at: stamp,
-          reply: {
-            messages: replyPayload.messages,
-            capture: replyPayload.capture,
-            interview: replyPayload.interview,
-            handoff: replyPayload.handoff,
-            done: replyPayload.done,
-          },
-        });
-        db.prepare(
-          `INSERT INTO agent_session(session_key, position_id, context_json, updated_at)
-           VALUES (?,?,?,CURRENT_TIMESTAMP)
-           ON CONFLICT(session_key) DO UPDATE SET
-             context_json=excluded.context_json, updated_at=CURRENT_TIMESTAMP`,
-        ).run(sessionKey, positionId, JSON.stringify(nextEntries));
-      }
       // 档案：模型 JSON（capture + interview）判断结果合并写入，
       // 系统不做任何硬提取；改时间/改资料时新值覆盖旧值。
       const archiveRow = sessionKey
@@ -1303,7 +1285,23 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       // This opt-in workflow needs an explicit confirmation, rather than the
       // legacy inference that having both a date and time means confirmed.
       if (archive && appointmentSettings(db, deviceCode).enabled) {
-        archive.interview_confirmed = replyPayload.interview.confirmed === true || Boolean(archiveRow?.interview_confirmed);
+        const changed = Boolean(archiveRow && (archive.interview_date !== archiveRow.interview_date || archive.interview_time !== archiveRow.interview_time));
+        const pending = pendingConsent() && !changed && consentDraft?.interview_date === archiveRow?.interview_date && consentDraft?.interview_time === archiveRow?.interview_time;
+        const modelConfirmed = replyPayload.interview.confirmed === true;
+        archive.interview_confirmed = resolveAppointmentConsent({query:input,pending,scheduleComplete:Boolean(archive.interview_date && archive.interview_time),
+          modelConfirmed,previousConfirmed:Boolean(archiveRow?.interview_confirmed),scheduleChanged:changed});
+        if (interviewTimeChanged || replyPayload.handoff || replyPayload.done) archive.interview_confirmed = false;
+        replyPayload.interview = {date:archive.interview_date,time:archive.interview_time,confirmed:archive.interview_confirmed};
+        if (!archive.interview_confirmed && modelConfirmed && !replyPayload.handoff && !replyPayload.done) {
+          const signal = appointmentConsentSignal(input);
+          if (signal === "ack" && !pending && !changed && !interviewTimeChanged) { replyPayload.skip = true; replyPayload.messages = []; }
+          else {
+            replyPayload.skip = false;
+            replyPayload.messages = [{type:"text",content:signal === "decline" ? "收到，这次面试先不安排。" : signal === "tentative"
+              ? "好的，你确定能来时告诉我，我再帮你确认面试安排。" : archive.interview_date && archive.interview_time
+                ? `面试安排是${archive.interview_date} ${archive.interview_time}，你确定能来吗？` : "你想约哪天几点来面试？"}];
+          }
+        }
       }
       // 模型漏填姓名时按客户原话兜底一次：姓名是推群的硬条件之一，
       // 一直空着就永远卡在「信息未齐」（2026-11-20 线上 3 条登记全卡在这里）。
@@ -1349,6 +1347,34 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         }
       }
 
+      // 保存经过预约确认校验后的输出，下一轮与实际回复保持一致。
+      // 会话成功才有记忆：客户这句 + 模型完整 JSON 输出（messages/capture/
+      // interview）落进 agent_session——历史信封要装完整结构，模型才不会把
+      // capture/interview 字段丢掉。失败不写：客户端重试不会造成上下文重复。
+      if (sessionKey) {
+        const nextEntries: DialogueItem[] = sessionReset ? [] : [...sessionEntries];
+        // 每条都带时间：模型看历史时能分辨「刚才」和「上周」，
+        // 不会把几天前的对话当成今天，也不会把历史里的日期当明天。
+        const stamp = new Date().toISOString();
+        nextEntries.push({ role: "customer", text: input, at: stamp });
+        nextEntries.push({
+          role: "agent",
+          at: stamp,
+          reply: {
+            messages: replyPayload.messages,
+            capture: replyPayload.capture,
+            interview: replyPayload.interview,
+            handoff: replyPayload.handoff,
+            done: replyPayload.done,
+          },
+        });
+        db.prepare(
+          `INSERT INTO agent_session(session_key, position_id, context_json, updated_at)
+           VALUES (?,?,?,CURRENT_TIMESTAMP)
+           ON CONFLICT(session_key) DO UPDATE SET
+             context_json=excluded.context_json, updated_at=CURRENT_TIMESTAMP`,
+        ).run(sessionKey, positionId, JSON.stringify(nextEntries));
+      }
       const finalReply = orderedReply || replyPayload;
       saveTrace("succeeded", {
         model: result.model,

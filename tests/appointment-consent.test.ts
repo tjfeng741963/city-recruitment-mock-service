@@ -1,0 +1,42 @@
+import { describe,expect,it } from "vitest";
+import { appointmentConsentSignal, isAppointmentConfirmationPrompt, resolveAppointmentConsent } from "../src/modules/agent/appointment-consent.js";
+
+const resolve = (query:string,over:Partial<Parameters<typeof resolveAppointmentConsent>[0]>={}) => resolveAppointmentConsent({
+  query,pending:true,scheduleComplete:true,modelConfirmed:false,previousConfirmed:false,scheduleChanged:false,...over,
+});
+describe("contextual appointment consent",()=>{
+  it.each(["好的","好滴","好的好的","可以啊","行的","没问题，谢谢","嗯嗯","OK","👌","收到"])("accepts %s only with a concrete pending arrangement",query=>{
+    expect(appointmentConsentSignal(query)).toBe("ack");
+    expect(resolve(query)).toBe(true);
+    expect(resolve(query,{pending:false,modelConfirmed:true})).toBe(false);
+  });
+  it.each(["好的，但我不一定能去","可以，有空我去","我尽量明天下午两点来面试","如果没事我明天14点过去","再看看","我考虑一下","应该可以"])("does not turn a tentative answer into consent: %s",query=>{
+    expect(appointmentConsentSignal(query)).toBe("tentative");
+    expect(resolve(query,{modelConfirmed:true})).toBe(false);
+  });
+  it.each(["不去了","好的，但是我去不了","没时间","取消报名","我不能来"])("revokes pending consent after %s",query=>{
+    expect(resolve(query,{previousConfirmed:true,modelConfirmed:true})).toBe(false);
+  });
+  it.each(["可以明天去吗？","明天14点能不能去面试","工资多少","面试在哪里","我明天会来吗？"])("does not treat a question as consent: %s",query=>{
+    expect(resolve(query,{modelConfirmed:true})).toBe(false);
+  });
+  it("understands an explicit commitment followed by a separate address question",()=>{
+    expect(resolve("这个时间挺合适的，就这样定吧")).toBe(true);
+    expect(resolve("我明天下午两点过去，地址在哪？",{modelConfirmed:true,pending:false})).toBe(true);
+    expect(resolve("我会准时到的")).toBe(true);
+    expect(resolve("我想去面试",{pending:false,modelConfirmed:true})).toBe(false);
+    expect(resolve("明天14点",{pending:false,modelConfirmed:true})).toBe(true);
+    expect(resolve("明天去",{pending:false,modelConfirmed:true})).toBe(false);
+  });
+  it("does not confirm incomplete or changed arrangements through a short acknowledgement",()=>{
+    expect(resolve("好的",{scheduleComplete:false})).toBe(false);
+    expect(resolve("好的",{pending:false,previousConfirmed:true,scheduleChanged:true})).toBe(false);
+  });
+  it("distinguishes an appointment review from acknowledgement of salary",()=>{
+    expect(isAppointmentConfirmationPrompt("面试安排是12月1日下午两点，这样可以吗？")).toBe(true);
+    expect(isAppointmentConfirmationPrompt("面试安排是2026-12-01 14:00，你确定能来吗？")).toBe(true);
+    expect(isAppointmentConfirmationPrompt("面试在明天14点，工资能接受吗？")).toBe(false);
+    expect(isAppointmentConfirmationPrompt("这个工资安排可以接受吗？")).toBe(false);
+    expect(isAppointmentConfirmationPrompt("明天14点可以面试，你想哪天几点？")).toBe(false);
+  });
+});
