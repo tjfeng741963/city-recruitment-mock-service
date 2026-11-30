@@ -230,6 +230,9 @@ jobs:
           # 所以备份容器必须用 root 才能读到 app.sqlite。
           # 但产物会变成 root 属主，导致下次部署清理/轮转失败，
           # 因此备份完把它 chown 回 app.sqlite 的属主（不硬编码 uid，随实际而定）。
+          # 先短暂停止持有 SQLite 写锁的 app/api 容器；读库备份不能和迁移/写入并发，
+          # 否则 VACUUM INTO 会稳定报 database is locked。后面的 compose up 会一起恢复。
+          docker compose -f docker-compose.production.yml stop app api >/dev/null 2>&1 || true
           docker run --rm -v "$PWD/data:/data" -v "$PWD/scripts:/scripts:ro" \
             node:22.21.1-bookworm-slim \
             node /scripts/backup-sqlite.mjs /data/app.sqlite "/data/app.sqlite.pre-$revision-$stamp.bak"
