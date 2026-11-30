@@ -60,6 +60,36 @@ describe("confirmed appointment remark then group notice", () => {
     expect(app.db.prepare("SELECT COUNT(*) n FROM appointment_dispatch").get()).toMatchObject({n:1});
   });
 
+  it("keeps the appointment automation off when the setting is absent or false, without blocking normal replies", async () => {
+    app.db.prepare("UPDATE agent_devices SET data_json=json_remove(data_json,'$.appointment_dispatch_enabled') WHERE id=?").run(deviceId);
+    archive();
+    expect((await app.inject({url:"/api/v1/agent/devices",headers:admin})).json().items.find((x:{id:number})=>x.id===deviceId))
+      .toMatchObject({appointment_dispatch_enabled:false});
+    expect(queueAppointmentDispatch(app.db,code,cid)).toBe(false);
+    expect(app.db.prepare("SELECT COUNT(*) n FROM appointment_dispatch").get()).toMatchObject({n:0});
+    const customer = bridge.contact(code,`S:${account}_default-off-peer`,"普通回复客户");
+    bridge.enqueue({deviceCode:code,customerId:customer,content:"正常自动回复",idempotencyKey:"default-off-normal"});
+    expect((await call("claim")).json().command).toMatchObject({kind:"message",content:"正常自动回复"});
+    await configure({appointment_dispatch_enabled:false});
+    expect(queueAppointmentDispatch(app.db,code,"manual:default-off")).toBe(false);
+  });
+
+  it("generates ordinary Agent replies with the automation disabled and leaves the appointment workflow unused",async()=>{
+    vi.stubEnv("AGENT_LLM_API_KEY","local-test-placeholder");
+    await configure({position_id:position,appointment_dispatch_enabled:false});
+    const model=vi.fn(async(_url:unknown,options:any)=>{
+      const prompt=JSON.parse(options.body).messages[0].content;
+      expect(prompt).not.toContain("预约口语确认");
+      return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({messages:[{type:"text",content:"你好，想了解哪个方面？"}],capture:{},interview:{},skip:false})}}]}));
+    });
+    vi.stubGlobal("fetch",model);
+    const response=await app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,payload:{device_code:code,session_key:cid,text:"你好，介绍一下工作"}});
+    expect(response.json(),response.body).toMatchObject({ok:true,reply:{skip:false,messages:[{type:"text",content:"你好，想了解哪个方面？"}]}});
+    expect(model).toHaveBeenCalledOnce();
+    expect(app.db.prepare("SELECT COUNT(*) n FROM appointment_dispatch").get()).toMatchObject({n:0});
+    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE kind IN ('appointment_remark','appointment_notice')").get()).toMatchObject({n:0});
+  });
+
   it("validates and round-trips settings, rejects unknown fields and missing group", async () => {
     const listed = await app.inject({url:"/api/v1/agent/devices",headers:admin});
     expect(listed.json().items.find((x:{id:number})=>x.id===deviceId)).toMatchObject({appointment_dispatch_enabled:true,appointment_remark_template:"{姓名}{手机号}"});
