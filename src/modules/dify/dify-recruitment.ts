@@ -2,14 +2,16 @@ import type { DatabaseSync } from "node:sqlite";
 import { parseDeviceData, parseFactoryIds } from "../../shared/device-factories.js";
 import { difyContext, difyContextConflict } from "./dify-context.js";
 import { queueDifyGroupNotification } from "./dify-group-notification.js";
-import { noteAppointmentConfirmation } from "../agent/appointment-dispatch.js";
+import { appointmentSettings, noteAppointmentConfirmation } from "../agent/appointment-dispatch.js";
+import { appointmentConsentSignal, deliveredAppointmentPrompt, interpretAppointmentConsent } from "../agent/appointment-consent.js";
 import { bookableInterviewPoints, describeInterviewPoint, interviewDate, interviewSchedule, scheduleForPoint, validateInterview } from "./dify-interview.js";
 import { invitationStage, setInvitationStage } from "./dify-invitation.js";
 import { invitationMedia, type DifyMessage } from "./dify-material-reply.js";
 import { queueInterviewReminder, stopInterviewReminder } from "./dify-interview-reminder.js";
+import { replyModePending } from "./reply-mode-transition.js";
 
 type Job = { id:number; title:string; city:string; district:string; factory:string; districts:string[] };
-type Draft = { name?:string; phone?:string; date?:string; time?:string; point?:string; reviewed?:string };
+type Draft = { name?:string; phone?:string; date?:string; time?:string; point?:string; reviewed?:string; review_text?:string };
 type State = { position_id:number|null; draft_json:string; updated_at:string };
 type Booking = { position_id:number; position_name:string|null; interview_date:string; interview_time:string; interview_point:string; interview_address:string };
 const cityLabel = (name: string) => name.trim().replace(/市$/, "");
@@ -125,10 +127,10 @@ export function selectedRecruitmentPosition(db:DatabaseSync,identity:string,init
   return row?.position_id || initial;
 }
 
-export function recruitmentTurn(db:DatabaseSync, input:{
+export async function recruitmentTurn(db:DatabaseSync, input:{
   identity:string; device:string; account:string; session:string; initial:number; query:string;
   preview:boolean; canWrite:boolean; ordered?:boolean;
-}):{positionId:number;message?:string;selected?:boolean;followups?:DifyMessage[]} {
+}):Promise<{positionId:number;message?:string;selected?:boolean;followups?:DifyMessage[]}> {
   const archiveKey = `dify:${input.identity}`;
   const state = db.prepare("SELECT position_id,draft_json,updated_at FROM dify_recruitment_state WHERE identity=?").get(input.identity) as State | undefined;
   const booking = () => db.prepare(`SELECT a.position_id,p.position_name,a.interview_date,a.interview_time,a.interview_point,a.interview_address
@@ -231,6 +233,30 @@ export function recruitmentTurn(db:DatabaseSync, input:{
   const offered = stage === "offered";
   const fresh = state?.position_id===current.id && Date.now()-Date.parse(state.updated_at.replace(" ","T")+"Z") < 86400000;
   const draft = fresh ? parseDeviceData(state.draft_json) as Draft : {};
+  const flexibleConsent = appointmentSettings(db,input.device).enabled;
+  let consent = appointmentConsentSignal(query);
+  let uncertainConsent = false;
+  if (flexibleConsent && consent === "other" && draft.reviewed && draft.review_text && input.canWrite && !input.preview
+      && deliveredAppointmentPrompt(db,input.device,input.session,[draft.review_text])) {
+    const before = JSON.stringify(difyContext(db,current.id));
+    const interpretation = await interpretAppointmentConsent(db,query,{date:draft.date,time:draft.time,point:draft.point});
+    consent = interpretation.signal;
+    uncertainConsent = interpretation.uncertain;
+    const latest = db.prepare("SELECT position_id,draft_json FROM dify_recruitment_state WHERE identity=?").get(input.identity);
+    const device = db.prepare("SELECT status,data_json FROM agent_devices WHERE json_extract(data_json,'$.device_code')=?").get(input.device);
+    const deviceData = parseDeviceData(String(device?.data_json ?? "{}"));
+    if (latest?.position_id !== state?.position_id || latest?.draft_json !== state?.draft_json || !appointmentSettings(db,input.device).enabled
+      || device?.status !== "enabled" || deviceData.reply_provider !== "dify" || Number(deviceData.position_id) !== input.initial || replyModePending(db,input.device)
+      || db.prepare("SELECT account_id FROM bridge_devices WHERE device_code=?").get(input.device)?.account_id !== input.account
+      || JSON.stringify(difyContext(db,current.id)) !== before) return respond("面试资料或接待账号已变化，请重新核对安排。");
+  }
+  const consentTurn = flexibleConsent && Boolean(draft.date && draft.time)
+    && (["ack","accept","decline","tentative"].includes(consent) || uncertainConsent);
+  const naturalConfirm = consentTurn && ["ack","accept"].includes(consent)
+    && Boolean(draft.review_text && deliveredAppointmentPrompt(db,input.device,input.session,[draft.review_text]));
+  if (flexibleConsent && draft.reviewed && !["ack","accept"].includes(consent)) {
+    delete draft.reviewed; delete draft.review_text; save(current.id,draft);
+  }
   const lines = query.split(/\n+/).map(line=>line.trim()).filter(Boolean);
   const beginsAppointment = /^(?:可以(?:啊|的)?|行|好(?:的)?)$/;
   const firstAppointmentLine = lines.length > 1 && beginsAppointment.test(lines[0]) ? 1 : 0;
@@ -243,7 +269,13 @@ export function recruitmentTurn(db:DatabaseSync, input:{
   const point = offered && !sendsFields && !saved ? difyContext(db,current.id)?.interview_points
     .find(point=>point.name === query && point.address)?.name : undefined;
   const timeQuestion = input.ordered && (offered || saved) && /(?:提前|晚一点|迟到|还(?:能|可以)).{0,12}(?:过来|过去|到|面试)|(?:迟到|晚一点|提前).{0,7}(?:可以|行|吗|[？?])/.test(query);
-  if (!scheduleRequest && !confirm && !cancel && !starts && !sendsFields && !phoneOnly && !bookingStatus && !natural && !contact && !point && !timeQuestion) return {positionId:current.id};
+  if (!scheduleRequest && !confirm && !cancel && !starts && !sendsFields && !phoneOnly && !bookingStatus && !natural && !contact && !point && !timeQuestion && !consentTurn) {
+    return {positionId:current.id};
+  }
+  if (consentTurn && (consent === "tentative" || consent === "decline")) {
+    save(current.id,consent === "decline" ? {} : {...draft,reviewed:undefined,review_text:undefined});
+    return respond(consent === "decline" ? "收到，这次面试先不安排。" : "好的，你确定能来时告诉我，我再帮你确认面试安排。");
+  }
   if (bookingStatus) return respond("当前会话还没有已确认的面试登记。回复「报名」可以开始。");
 
   const context = difyContext(db,current.id);
@@ -313,10 +345,11 @@ export function recruitmentTurn(db:DatabaseSync, input:{
     return respond(`${valid.error}\n${availability}`);
   }
   const appointment = `${current.title} · ${valid.date} ${valid.time} · ${valid.point.name}${valid.point.address===valid.point.name ? "" : `（${valid.point.address}）`}`;
-  const review = JSON.stringify([current.id,valid.date,valid.time,valid.point.name,valid.point.address]);
-  if (!confirm || draft.reviewed!==review) {
-    save(current.id,{...draft,reviewed:review});
-    return respond(`请核对报名资料\n${appointment}\n姓名 ${draft.name}，手机尾号 ${draft.phone.slice(-4)}。\n确认后回复「确认报名」。`);
+  const review = JSON.stringify([current.id,valid.date,valid.time,valid.point.name,valid.point.address,...(flexibleConsent ? [draft.name,draft.phone] : [])]);
+  if (!(flexibleConsent ? naturalConfirm : confirm) || draft.reviewed!==review) {
+    const reviewText = `请核对报名资料\n${appointment}\n姓名 ${draft.name}，手机尾号 ${draft.phone.slice(-4)}。\n${flexibleConsent ? "这样安排可以吗？" : "确认后回复「确认报名」。"}`;
+    save(current.id,{...draft,reviewed:review,review_text:reviewText});
+    return respond(reviewText);
   }
   if (input.preview) {
     save(current.id,{});

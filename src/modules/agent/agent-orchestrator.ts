@@ -187,6 +187,7 @@ export function buildOrchestration(options: {
   mediaFaqAnswer?: string;
   /** 会话显示名（备注优先，无备注是昵称）。备注改了下一轮就带新值。 */
   customerName?: string;
+  appointmentConsent?: { date: string; time: string; pending: boolean; confirmed: boolean };
 }): { messages: ChatMessage[]; scripts: ScriptEntry[] } {
   const scripts = parseScripts(options.persona);
   const customerName = String(options.customerName || "").trim();
@@ -224,7 +225,20 @@ export function buildOrchestration(options: {
       JSON.stringify({ answer: options.mediaFaqAnswer }),
     ] : []),
     "",
-    OUTPUT_SPEC,
+    options.appointmentConsent ? OUTPUT_SPEC
+      .replace("客户只是确认或结束话题", "客户只是在结束普通话题（不包括回答具体面试安排）")
+      .replace("双方定下面试时间才填", "已提出具体面试安排也填 date/time 作为待确认资料，confirmed=false；双方定下后才 confirmed=true")
+      .replace("客户没指定时段就默认上午 10:00", "客户没指定且历史没有约定时段时，time 留空并自然询问，不得默认补时间")
+      .replace('只是在问、还没定 → interview 填 {"date":"","time":"","confirmed":false}', '只是在询问不能设 confirmed=true；已有待确认日期和时间可以保留，改约先更新资料再核对') : OUTPUT_SPEC,
+    ...(options.appointmentConsent ? [
+      "# 预约口语确认（优先于普通结束话题规则）",
+      JSON.stringify(options.appointmentConsent),
+      "pending=true 表示上一条具体面试核对已经实际发给客户。结合上下文理解口语、重复字和表情，不要求固定确认口令。",
+      "pending=true 时客户回答好的、行、可以、没问题、嗯嗯、👌，可确认已有日期和时间；回答工资、住宿等其他问题时的认可不等于接受面试。",
+      "明确承诺到场可以确认；如果、不一定、可能、考虑一下、看情况、尽量、再说、否定或单纯询问不能确认。先肯定后犹豫，以犹豫为准。",
+      "没约定具体时间就补问缺少的日期或时间；仅在是否答应有歧义时简短追问一次，不要求重复填写姓名手机号，不要求回复确认报名。",
+      "核对安排时，把具体日期、时间和确认问题放在同一条 text 消息里，方便客户直接回答。",
+    ] : []),
   ].join("\n");
 
   const messages: ChatMessage[] = [{ role: "system", content: system }];

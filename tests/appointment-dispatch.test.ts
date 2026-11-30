@@ -70,6 +70,118 @@ describe("confirmed appointment remark then group notice", () => {
     expect((await configure({group_chat:""})).statusCode).toBe(422);
   });
 
+  it.each([
+    {query:"好的",evidence:"sent",confirmed:true},
+    {query:"👌",evidence:"sent",confirmed:true},
+    {query:"我会准时到的",evidence:"sent",confirmed:true},
+    {query:"好的，但是我不一定能去",evidence:"sent",confirmed:false},
+    {query:"不去了",evidence:"sent",confirmed:false},
+    {query:"可以明天去吗？",evidence:"sent",confirmed:false},
+    {query:"好的",evidence:"salary",confirmed:false},
+    {query:"好的",evidence:"missing",confirmed:false},
+    {query:"好的",evidence:"stale",confirmed:false},
+    {query:"好的",evidence:"simulated",confirmed:false},
+    {query:"好的",evidence:"changed",confirmed:false},
+  ])("Agent handles $query with $evidence context without relying on a model confirmation flag",async({query,evidence,confirmed})=>{
+    vi.stubEnv("AGENT_LLM_API_KEY","local-test-placeholder");
+    await configure({position_id:position});
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({interview_time_text:"每天14:00-16:00"}),position);
+    app.db.prepare(`INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time)
+      VALUES (?,?,'张三','13800138000','2026-12-01','14:00')`).run(cid,position);
+    const prompt="面试安排是2026-12-01 14:00，你确定能来吗？";
+    app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)").run(cid,position,JSON.stringify([
+      {role:"agent",reply:{messages:[{type:"text",content:prompt}],interview:{date:"2026-12-01",time:"14:00",confirmed:false}}},
+    ]));
+    if(evidence!=="missing") bridge.observeOutbound(code,`${cid}:prompt`,cid,prompt,"小张",evidence==="stale" ? new Date(Date.now()-2*86400000).toISOString() : undefined);
+    if(evidence==="salary") bridge.observeOutbound(code,`${cid}:salary`,cid,"这个工资安排能接受吗？","小张");
+    if(evidence==="simulated") app.db.prepare("UPDATE agent_messages SET status='simulated'").run();
+    vi.stubGlobal("fetch",async()=>new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({
+      skip:true,messages:[],interview:evidence==="changed" ? {date:"2026-12-01",time:"15:00",confirmed:true}
+        : /不一定|不去|吗/.test(query) ? {confirmed:true} : {},
+    })}}]})));
+    const chat=()=>app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,payload:{device_code:code,session_key:cid,text:query}});
+    const result=await chat(); expect(result.json(),result.body).toMatchObject({ok:true,archive:{interview_confirmed:confirmed}});
+    expect(Boolean(await claim())).toBe(confirmed);
+    const memory=JSON.parse(String(app.db.prepare("SELECT context_json FROM agent_session WHERE session_key=?").get(cid)?.context_json));
+    expect(memory.at(-1).reply.interview.confirmed).toBe(confirmed);
+    if(confirmed){await chat();expect(app.db.prepare("SELECT COUNT(*) n FROM appointment_dispatch").get()).toMatchObject({n:1});}
+  });
+
+  it.each(["好的","没问题，谢谢","👌","我会准时到的","好的，但我不一定能去","未送达","工资认可"])("Dify accepts contextual confirmation: %s",async query=>{
+    const inserted=app.db.prepare("INSERT INTO service_positions(position_name,status,data_json) VALUES ('测试面试岗','enabled',?) RETURNING id").get(JSON.stringify({
+      wage_text:"22元/小时",hours_text:"长白班",interview_days:["周一","周二","周三","周四","周五","周六","周日"],interview_time:"每天14:00-16:00",
+      interview_points:[{name:"东门",address:"广州测试路1号"}],
+    }))!;
+    await configure({position_id:Number(inserted.id)});
+    bridge.heartbeat(code,"offline");
+    const mode=await app.inject({method:"PUT",url:`/api/v1/agent/devices/${code}/reply-provider`,headers:admin,payload:{provider:"dify",fresh_client_state_confirmed:true}});
+    expect(mode.statusCode,mode.body).toBe(200); bridge.heartbeat(code,"online",account);
+    const chat=(text:string)=>app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,payload:{device_code:code,session_key:cid,text}});
+    const review=await chat("姓名：张三 电话：13800138000 日期：2026-12-01 时间：14:00 面试点：东门");
+    expect(review.json(),review.body).toMatchObject({ok:true});
+    const prompt=review.json().reply.messages[0].content;
+    expect(prompt).toContain("这样安排可以吗");
+    expect(prompt).not.toContain("确认报名");
+    if(query!=="未送达") bridge.observeOutbound(code,`${cid}:review`,cid,prompt,"小张");
+    if(query==="工资认可") {
+      vi.stubGlobal("fetch",async()=>new Response(JSON.stringify({answer:"22元/小时",conversation_id:"fixture"})));
+      await chat("工资多少"); bridge.observeOutbound(code,`${cid}:salary`,cid,"22元/小时","小张");
+    }
+    const result=await chat(["未送达","工资认可"].includes(query) ? "好的" : query);
+    const expected=!["好的，但我不一定能去","未送达","工资认可"].includes(query);
+    expect(result.json(),result.body).toMatchObject({ok:true});
+    expect(Boolean(app.db.prepare("SELECT 1 FROM agent_archive WHERE interview_confirmed=1").get())).toBe(expected);
+    expect((await claim())?.kind ?? null).toBe(expected ? "appointment_remark" : null);
+  });
+
+  it.each(["accept","invalid-proof","changed-arrangement","provider-error","account-change","facts-change","takeover","other-question"])("Dify interprets free-form consent with %s",async outcome=>{
+    const inserted=app.db.prepare("INSERT INTO service_positions(position_name,status,data_json) VALUES ('测试面试岗','enabled',?) RETURNING id").get(JSON.stringify({
+      wage_text:"22元/小时",hours_text:"长白班",interview_days:["周一","周二","周三","周四","周五","周六","周日"],interview_time:"每天14:00-16:00",
+      interview_points:[{name:"东门",address:"广州测试路1号"}],
+    }))!;
+    await configure({position_id:Number(inserted.id)});
+    bridge.heartbeat(code,"offline");
+    await app.inject({method:"PUT",url:`/api/v1/agent/devices/${code}/reply-provider`,headers:admin,payload:{provider:"dify",fresh_client_state_confirmed:true}});
+    bridge.heartbeat(code,"online",account);
+    const chat=(text:string)=>app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,payload:{device_code:code,session_key:cid,text}});
+    const review=await chat("姓名：张三 电话：13800138000 日期：2026-12-01 时间：14:00 面试点：东门");
+    bridge.observeOutbound(code,`${cid}:review`,cid,review.json().reply.messages[0].content,"小张");
+    vi.stubEnv("AGENT_LLM_API_KEY","local-test-placeholder");
+    if(outcome==="other-question") {vi.stubEnv("REA_DIFY_BASE_URL","http://127.0.0.1:5999/v1");vi.stubEnv("REA_DIFY_API_KEY","local-test-placeholder");}
+    const query=outcome==="other-question" ? "我身上有纹身" : "这个时间对我来说挺合适的";
+    const model=vi.fn(async(_url:unknown,options:any)=>{
+      if(String(_url).endsWith("/chat-messages")) return new Response(JSON.stringify({answer:"可以先了解岗位要求。",conversation_id:"fixture"}));
+      const input=JSON.parse(JSON.parse(options.body).messages[1].content);
+      expect(input.arrangement).toEqual({date:"2026-12-01",time:"14:00",point:"东门"});
+      if(outcome==="provider-error") throw new Error("offline");
+      if(outcome==="account-change") bridge.heartbeat(code,"online","other-account");
+      if(outcome==="facts-change") app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_points[0].address','另一地址') WHERE id=?").run(inserted.id!);
+      if(outcome==="takeover") app.db.prepare("UPDATE agent_conversations SET takeover=1 WHERE external_conversation_id=?").run(cid);
+      return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({intent:outcome==="other-question"?"other":"accept",quote:outcome==="invalid-proof"?"不在原话的依据":"这个时间对我来说挺合适的",changes_arrangement:outcome==="changed-arrangement"})}}]}));
+    });
+    vi.stubGlobal("fetch",model);
+    const result=await chat(query);
+    expect(result.statusCode,result.body).toBe(200);
+    expect(model).toHaveBeenCalledTimes(outcome==="other-question"?2:1);
+    if(outcome==="other-question") expect(result.json(),result.body).toMatchObject({ok:true,reply:{messages:[{type:"text",content:"可以先了解岗位要求。"}]}});
+    expect(Boolean(app.db.prepare("SELECT 1 FROM agent_archive WHERE interview_confirmed=1").get())).toBe(outcome==="accept");
+    expect(app.db.prepare("SELECT COUNT(*) n FROM appointment_dispatch").get()).toMatchObject({n:outcome==="accept"?1:0});
+  });
+
+  it("rechecks a time corrected by the schedule guard rather than confirming a different time",async()=>{
+    vi.stubEnv("AGENT_LLM_API_KEY","local-test-placeholder");
+    await configure({position_id:position});
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({interview_time:"14:00",interview_time_text:"每天14:00面试"}),position);
+    vi.stubGlobal("fetch",async()=>new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({
+      messages:[{type:"text",content:"好的，明天16点来面试。"}],capture:{name:"张三",phone:"13800138000"},
+      interview:{date:"2026-12-01",time:"16:00",confirmed:true},
+    })}}]})));
+    const result=await app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,payload:{device_code:code,session_key:cid,text:"明天16点过去"}});
+    expect(result.json(),result.body).toMatchObject({ok:true,archive:{interview_confirmed:false,interview_time:"14点"}});
+    expect(result.json().reply.messages[0].content).toContain("你确定能来吗");
+    expect(await claim()).toBeNull();
+  });
+
   it("queues once, isolates old clients, and creates exactly one notice after verified readback", async () => {
     archive();
     app.db.prepare("INSERT INTO recipient_bindings VALUES (?,?,?,'verified','CR-old')").run(code,account,cid);
