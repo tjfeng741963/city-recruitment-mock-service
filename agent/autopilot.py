@@ -4770,13 +4770,16 @@ def _outbound_snapshot(store: Store, contact_id: str, *,
 def flush_manual_receipts(bridge, *, force: bool = False) -> bool:
     """Only retry HTTP receipts, including while WeCom is offline."""
     global _last_receipt_retry_at, _last_error
+    pending = None
+    def blocks(rows):
+        return rows is None or any(item.get("purpose") not in {"appointment_remark", "appointment_notice"} for item in rows)
     try:
         server, device = bridge.base_url, bridge.device_code
         pending = rlog.pending_manual_receipts(server, device)
         if not pending:
             return True
         if not force and time.time() - _last_receipt_retry_at < RECEIPT_RETRY_INTERVAL:
-            return False
+            return not blocks(pending)
         _last_receipt_retry_at = time.time()
         for item in pending:
             try:
@@ -4795,12 +4798,18 @@ def flush_manual_receipts(bridge, *, force: bool = False) -> bool:
                     log(f"[回执] {_last_error}", level="warning",
                         scope="manual", command_id=item["command_id"])
                     continue
-                raise
-        return not bool(rlog.pending_manual_receipts(server, device, limit=1))
+                if item.get("purpose") not in {"appointment_remark", "appointment_notice"}:
+                    raise
+                log("[预约] 回执暂未确认，仅暂停该预约任务", level="warning", scope="manual", command_id=item["command_id"])
+            except Exception:
+                if item.get("purpose") not in {"appointment_remark", "appointment_notice"}:
+                    raise
+                log("[预约] 回执暂未确认，仅暂停该预约任务", level="warning", scope="manual", command_id=item["command_id"])
+        return not blocks(rlog.pending_manual_receipts(server, device))
     except Exception as exc:  # noqa: BLE001
         _last_error = f"回执未确认：{agent_client.describe_error(exc)}"[:200]
         log(f"[回执] {_last_error}；保留记录，稍后只补传回执", level="warning", scope="manual")
-        return False
+        return not blocks(pending)
 
 
 def _recontact_latest_inbound(store: Store, account: str, cid: str) -> tuple[float, str] | None:
@@ -4970,6 +4979,66 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
     return "failed", denial or detail, ""
 
 
+def _execute_appointment_remark(store, cfg, bridge, command, log_fn):
+    """Non-action orchestration around the existing remark action. Never retry UI."""
+    global _last_reply_at
+    payload = json.loads(command.get("content") or "{}")
+    account, cid, desired = (str(payload.get(key) or "") for key in ("account_id", "conversation_id", "remark"))
+    peer = _recipient_other(account, cid)
+    if not peer or str(store.self_id() or "") != account or not desired or len(desired) > 32:
+        return "failed", "预约账号或客户身份无法核对", ""
+    wait = cfg["cooldown"] - (time.time() - _last_reply_at)
+    if wait > 0:
+        time.sleep(wait)
+    refresh_store(store)
+    binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
+    if _recipient_binding_enabled and not remote_cfg.recipient_binding_account_active(account):
+        return "failed", "收件人绑定尚未同步", ""
+    names = _recipient_names(store)
+    term, _ = _resolve_recipient(store, cid, binding, names)
+    if not names or not term:
+        return "failed", "原客户无法唯一定位，备注未修改", ""
+    # Native contact search may return partial matches: do not select the first
+    # result when another contact contains the same search phrase.
+    contacts, remarks, owners = names
+    key = _recipient_key(term)
+    for contact in set(contacts) | set(remarks):
+        values = (str(contacts.get(contact) or ""), *remarks.get(contact, ()))
+        if contact != peer and any(key in _recipient_key(value) for value in values if value):
+            return "failed", "搜索结果可能同名，请先人工核对", ""
+    if owners.get(_recipient_key(desired), set()) - {peer}:
+        return "failed", "新备注已被其他客户使用", ""
+    deadline = command.get("lease_until", 0)
+    code = quote(bridge.device_code, safe="")
+    def authorized():
+        return (str(store.self_id() or "") == account and deadline > time.time() * 1000
+                and bridge._request("POST", f"/api/v1/bridge/devices/{code}/appointment-check",
+                                    {"command_id": command["id"], "lease_token": command["lease_token"]}).get("ok") is True)
+    if not authorized():
+        return "failed", "预约任务已失效，未执行修改", ""
+    def current_remark():
+        refresh_store(store)
+        if str(store.self_id() or "") != account:
+            return None
+        current = _recipient_names(store)
+        if current is None:
+            return None
+        values = current[1].get(peer, ())
+        return next((value for value in values if value), "")
+    if current_remark() != desired:
+        if not authorized():
+            return "failed", "预约任务已失效，未执行修改", ""
+        _last_reply_at = time.time()
+        # The action file and its input sequence are unchanged.
+        ok, _ = remark_ui.set_remark(term, desired, log=lambda _text: None, user_id=peer)
+        if not ok:
+            return "unknown", "备注操作结果待核对，未生成群通知", ""
+    if current_remark() != desired:
+        return "unknown", "目标客户备注未通过读回核验，未生成群通知", ""
+    proof = json.dumps({"account_id": account, "conversation_id": cid, "remark": desired}, ensure_ascii=False)
+    return "succeeded", "", proof
+
+
 def pump_commands(
     store: Store,
     cfg: dict,
@@ -5022,7 +5091,7 @@ def pump_commands(
     try:
         if not only_kind and isinstance(bridge, agent_client.BridgeClient):
             code = quote(bridge.device_code, safe="")
-            response = bridge._request("POST", f"/api/v1/bridge/devices/{code}/claim?recontact=1", {})
+            response = bridge._request("POST", f"/api/v1/bridge/devices/{code}/claim?recontact=1&appointment=1", {})
             command = response.get("command")
         else:
             command = bridge.claim(only=only_kind)
@@ -5131,7 +5200,9 @@ def pump_commands(
         return stats
 
     try:
-        if not rlog.begin_manual_command(bridge.base_url, bridge.device_code, cmd_id, lease):
+        purpose = str(command.get("kind") or "")
+        extra = {"purpose": purpose} if purpose in {"appointment_remark", "appointment_notice"} else {}
+        if not rlog.begin_manual_command(bridge.base_url, bridge.device_code, cmd_id, lease, **extra):
             mlog(f"[指令] #{cmd_id[:8]} 已有执行记录，本轮不再发送")
             return stats
     except Exception as exc:  # noqa: BLE001
@@ -5170,6 +5241,15 @@ def pump_commands(
 
     # Socket timeouts do not bound a streaming response's total duration.
     if stop_if_lease_invalid():
+        return stats
+
+    if command.get("kind") == "appointment_remark":
+        try:
+            outcome, detail, proof = _execute_appointment_remark(store, cfg, bridge, command, mlog)
+        except Exception as exc:
+            outcome, detail, proof = "unknown", f"备注执行异常（{type(exc).__name__}），请核对", ""
+        receipt(outcome, proof, error=detail)
+        stats["sent" if outcome == "succeeded" else "failed"] += 1
         return stats
 
     if recontact:
@@ -5255,7 +5335,9 @@ def pump_commands(
     # 媒体标记剥离（G2）：人工指令同样支持【图片:x】/【视频:x】，
     # 剥离后的文本才是真正要发的内容（回读比对也用它）。
     try:
-        content, cmd_medias = core_send.split_media_marks(content)
+        # A registration notice is the exact verified remark, including any
+        # punctuation. Template text must never become a media instruction.
+        content, cmd_medias = (content, []) if command.get("kind") == "appointment_notice" else core_send.split_media_marks(content)
     except Exception:  # noqa: BLE001  测试 stub/异常环境回退：按纯文本发
         content, cmd_medias = content, []
     if not content and cmd_medias:
@@ -5297,6 +5379,24 @@ def pump_commands(
     before = _outbound_snapshot(store, contact_id)
     if stop_if_lease_invalid():
         return stats
+    if command.get("kind") == "appointment_notice":
+        try:
+            account = str(store.self_id() or "")
+            expected = str(command.get("appointment_account_id") or "")
+            refresh_store(store)
+            peer = _recipient_other(expected, str(command.get("appointment_conversation_id") or ""))
+            current = _recipient_names(store)
+            actual_remark = next((value for value in current[1].get(peer, ()) if value), "") if current else ""
+            code = quote(bridge.device_code, safe="")
+            valid = expected and account == expected and str(store.self_id() or "") == expected and actual_remark == content and bridge._request(
+                "POST", f"/api/v1/bridge/devices/{code}/appointment-check",
+                {"command_id": cmd_id, "lease_token": lease}).get("ok") is True
+        except Exception:
+            valid = False
+        if not valid:
+            receipt("failed", error="预约通知授权或当前账号已变化，未发送")
+            stats["failed"] += 1
+            return stats
     if contact_id.startswith("R:") and not verify_group():
         return stats
     if contact_id.startswith("R:") and stop_if_lease_invalid():

@@ -263,6 +263,15 @@
         <el-form-item label="报名通知群">
           <NotificationGroupSelect :device-code="editingId ? form.device_code : undefined" v-model="form.group_chat" />
         </el-form-item>
+        <el-form-item label="预约后改备注并通知群">
+          <el-switch v-model="form.appointment_dispatch_enabled" />
+          <div class="form-hint">开启后，确认面试且姓名手机号齐全时，先修改并核验企微备注，再向上方报名群发送该备注。替代原报名通知，不补发历史登记。</div>
+        </el-form-item>
+        <el-form-item v-if="form.appointment_dispatch_enabled" label="企微备注格式">
+          <el-input v-model="form.appointment_remark_template" :maxlength="120" placeholder="{姓名}{手机号}" />
+          <div class="form-hint">必须包含{姓名}和{手机号}；可加入{城市}、{面试日期}、{面试时间}。实际备注最多32字。</div>
+          <div class="form-hint">群消息与修改后的备注一致，例如：{{ form.appointment_remark_template.replaceAll('{姓名}', '张三').replaceAll('{手机号}', '13800138000').replaceAll('{城市}', '广州').replaceAll('{面试日期}', '2026-12-01').replaceAll('{面试时间}', '14:00') }}</div>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button :disabled="saving" @click="formVisible = false">{{ receptionPosition ? '返回上一步' : '取消' }}</el-button>
@@ -600,6 +609,8 @@ interface DeviceForm {
   factory_ids: number[]
   position_id: number | null
   group_chat: string
+  appointment_dispatch_enabled: boolean
+  appointment_remark_template: string
 }
 
 const formVisible = ref(false)
@@ -632,6 +643,8 @@ function emptyForm(): DeviceForm {
     factory_ids: [],
     position_id: null,
     group_chat: '',
+    appointment_dispatch_enabled: false,
+    appointment_remark_template: '{姓名}{手机号}',
   }
 }
 
@@ -667,6 +680,8 @@ function openEdit(row: AgentDeviceItem): void {
     factory_ids: [...(row.factory_ids || [])],
     position_id: row.position_id ? Number(row.position_id) : null,
     group_chat: row.group_chat || '',
+    appointment_dispatch_enabled: row.appointment_dispatch_enabled === true,
+    appointment_remark_template: row.appointment_remark_template || '{姓名}{手机号}',
   })
   formVisible.value = true
 }
@@ -744,6 +759,8 @@ async function saveDevice(): Promise<void> {
     ...(editingId.value ? { expected_reply_provider: form.provider } : {}),
     position_id: form.position_id,
     group_chat: form.group_chat.trim(),
+    appointment_dispatch_enabled: form.appointment_dispatch_enabled,
+    appointment_remark_template: form.appointment_remark_template,
   }
   try {
     if (editingId.value) {

@@ -40,6 +40,8 @@ export interface AgentDeviceItem extends AgentDevice {
   factories?: AgentDeviceFactory[]
   position_id?: number | null
   group_chat?: string
+  appointment_dispatch_enabled?: boolean
+  appointment_remark_template?: string
   queue_depth?: number
   queue_stale?: string
   last_online?: string

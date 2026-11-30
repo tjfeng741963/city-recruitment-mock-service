@@ -31,7 +31,7 @@ def setup(tmp_path, monkeypatch):
 
     def request(method, path, body):
         assert method == "POST"
-        if path.endswith("/claim?recontact=1"):
+        if path.endswith("/claim?recontact=1&appointment=1"):
             return {"command": command}
         if path.endswith("/recontact-check"):
             assert body == {"command_id": command["id"], "lease_token": command["lease_token"]}

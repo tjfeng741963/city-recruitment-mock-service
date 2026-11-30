@@ -5,6 +5,7 @@ import { DIFY_GROUP_NOTIFICATION_PREFIX, deviceInviteGroupBinding, ensureGroupCo
 import type { MessageChannelProvider, OutboundMessageInput, OutboundMessageResult } from "./message-channel-provider.js";
 import { NOOP_NOTIFIER, type StreamNotifier } from "./stream-events.js";
 import { noteRecontactCapability, queueDueRecontact, reconcileRecontact, recontactCommandInfo, revokeRecontactDevice } from "../recontact/recontact.js";
+import { appointmentCommandValid, completeAppointmentRemark } from "../agent/appointment-dispatch.js";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 export class BridgeError extends Error {
@@ -491,7 +492,7 @@ export class DeviceBridgeStore {
    * 也发不出去；客户端只要 `refresh_login_qr`，不能去碰消息队列（碰了会把
    * 真实待发消息白占 60 秒租约）。
    */
-  claim(code: string, onlyKind = "", supportsRecontact = false):
+  claim(code: string, onlyKind = "", supportsRecontact = false, supportsAppointment = false):
     (BridgeCommand & { nickname: string } & Partial<NonNullable<ReturnType<typeof recontactCommandInfo>>>) | null {
     this.expireClaims(code);
     const device = this.status(code);
@@ -514,16 +515,24 @@ export class DeviceBridgeStore {
     }
     const pending = onlyKind
       ? this.db.prepare(`SELECT c.*, NULL AS reminder_expires_at FROM bridge_commands c
-          WHERE c.device_code=? AND c.status='queued' AND c.kind=? ORDER BY c.created_at,c.rowid LIMIT 1`)
+          WHERE c.device_code=? AND c.status='queued' AND c.kind=? AND c.kind NOT IN ('appointment_remark','appointment_notice') ORDER BY c.created_at,c.rowid LIMIT 1`)
       : this.db.prepare(`SELECT c.*,r.expires_at AS reminder_expires_at FROM bridge_commands c
           LEFT JOIN dify_interview_reminders r ON r.command_id=c.id
           WHERE c.device_code=? AND c.status='queued' AND (r.command_id IS NULL OR r.due_at<=?)
-          AND (c.kind<>'recontact' OR ?=1) ORDER BY c.created_at,c.rowid LIMIT 1`);
+          AND (c.kind<>'recontact' OR ?=1)
+          AND (c.kind NOT IN ('appointment_remark','appointment_notice') OR ?=1) ORDER BY c.created_at,c.rowid LIMIT 1`);
     type PendingCommand = BridgeCommand & {reminder_expires_at: number | null};
     const nextQueued = () =>
-      (onlyKind ? pending.get(code, onlyKind) : pending.get(code, now,Number(supportsRecontact))) as unknown as PendingCommand | undefined;
+      (onlyKind ? pending.get(code, onlyKind) : pending.get(code, now,Number(supportsRecontact),Number(supportsAppointment))) as unknown as PendingCommand | undefined;
     let next = nextQueued();
     while (next) {
+      if (next.kind === "appointment_remark" || next.kind === "appointment_notice") {
+        if (appointmentCommandValid(this.db, code, next.id)) break;
+        this.db.prepare("UPDATE bridge_commands SET status='failed',error=? WHERE id=? AND status='queued'")
+          .run("预约资料、账号、备注模板或报名群已变化，任务已停止，请人工核对。", next.id);
+        next = nextQueued();
+        continue;
+      }
       // 刷新二维码：超 5 分钟没人领就作废（客户端可能关机了，再刷也没意义）。
       // 它不参与 dify 提醒/群通知的过滤，直接交给下面领走。
       if (next.kind === "refresh_login_qr") {
@@ -595,18 +604,41 @@ export class DeviceBridgeStore {
     const conversation = this.db.prepare("SELECT nickname FROM agent_conversations WHERE device_code=? AND customer_id=?")
       .get(code, command.customer_id) as { nickname?: string } | undefined;
     return { ...command, nickname: conversation?.nickname ?? "",
+      ...(command.kind === "appointment_notice" ? {
+        appointment_account_id: String(this.db.prepare("SELECT account_id FROM appointment_dispatch WHERE notice_command_id=?").get(command.id)?.account_id ?? ""),
+        appointment_conversation_id: String(this.db.prepare("SELECT conversation_id FROM appointment_dispatch WHERE notice_command_id=?").get(command.id)?.conversation_id ?? ""),
+      } : {}),
       ...(command.kind === "recontact" ? recontactCommandInfo(this.db,command.id) : {}) };
   }
   receipt(code: string, id: string, lease: string, status: "succeeded" | "failed" | "unknown", messageId = "", simulated = false, error = ""): void {
     const command = this.command(id);
     if (!command || command.device_code !== code || !lease || command.lease_token !== lease) throw new BridgeError("Invalid command receipt", 403);
+    if (command.kind === "appointment_remark") {
+      if (["succeeded", "failed"].includes(command.status)) {
+        if (command.status !== status || command.message_id !== messageId) throw new BridgeError("Conflicting receipt");
+        return;
+      }
+      if (!["claimed", "unknown"].includes(command.status)) throw new BridgeError("Remark was not claimed");
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        if (status === "succeeded" && (simulated || !completeAppointmentRemark(this.db, code, id, messageId))) {
+          throw new BridgeError("备注读回证据与预约任务不一致，未生成群通知", 422);
+        }
+        this.db.prepare("UPDATE bridge_commands SET status=?,message_id=?,error=?,receipt_at=? WHERE id=?")
+          .run(status, messageId, error.slice(0, 500), this.now(), id);
+        this.db.exec("COMMIT");
+      } catch (failure) { this.db.exec("ROLLBACK"); throw failure; }
+      return;
+    }
     // 刷新二维码和设置备注都不产生客户消息，回执没有 message_id 可回。
     // 2026-11-27 现场：只豁免了刷新二维码，set_remark 成功回执被
     // 「Successful receipt requires message_id」422 拒掉，指令留在 claimed，
     // 60 秒租约过期后被标成 failed——看起来备注全失败，其实界面操作成功了。
     const noMessageKind = command.kind === "refresh_login_qr" || command.kind === "set_remark";
+    if (command.kind === "appointment_notice" && status === "succeeded" && simulated) throw new BridgeError("预约通知需要真实群消息回执", 422);
     if (status === "succeeded" && !noMessageKind && !messageId.trim()) throw new BridgeError("Successful receipt requires message_id", 422);
     const groupNotice = command.idempotency_key.startsWith(DIFY_GROUP_NOTIFICATION_PREFIX)
+      || command.kind === "appointment_notice"
       || (command.idempotency_key.startsWith("group-notify:") && command.contact_id.startsWith("R:"));
     if (status === "succeeded" && !simulated && !noMessageKind && (groupNotice || isDifyReminder(command) || command.kind === "recontact")) {
       const prefix = command.contact_id + ":";
@@ -652,6 +684,7 @@ export class DeviceBridgeStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.applyReceipt(command, status, messageId, simulated, observed?.source_event_id);
+      if (command.kind === "appointment_notice") this.db.prepare("UPDATE bridge_commands SET error=? WHERE id=?").run(error.slice(0,500), id);
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }

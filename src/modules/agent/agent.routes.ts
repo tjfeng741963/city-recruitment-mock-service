@@ -16,6 +16,7 @@ import { listReminderTasks } from "./followup.js";
 import { cancelInvalidRecontacts } from "../recontact/recontact.js";
 import { loadFactories, parseDeviceData, readDeviceFactoryIds, receptionFactoryIds, resolveDevicePosition } from "../../shared/device-factories.js";
 import { resolveDeviceInviteGroup, selectableDeviceInviteGroups } from "../../shared/invite-group.js";
+import { validateAppointmentSettings } from "./appointment-dispatch.js";
 
 const ADMIN_REQUIRED = { detail: "Admin access required" } as const;
 
@@ -203,6 +204,8 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
     }
     if ("factory_ids" in (request.body ?? {})) data.factory_ids = factoryIds;
     delete data.reply_provider; // 来源只能经专用管理员接口设置
+    const appointmentError = validateAppointmentSettings(db, data);
+    if (appointmentError) return reply.code(422).send({ detail: appointmentError });
     return db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES (?,?,?) RETURNING *")
       .get(deviceName, String(request.body?.status ?? "enabled"), JSON.stringify(data));
   });
@@ -289,6 +292,8 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
       const exists = db.prepare("SELECT 1 AS ok FROM vertical WHERE id=? AND status<>'deleted'").get(verticalId);
       if (!exists) return reply.code(422).send({ detail: "Unknown vertical_id" });
     }
+    const appointmentError = validateAppointmentSettings(db, merged, data);
+    if (appointmentError) return reply.code(422).send({ detail: appointmentError });
     const result = db.prepare("UPDATE agent_devices SET device_name=COALESCE(?,device_name),status=COALESCE(?,status),data_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
       .run(typeof request.body?.device_name === "string" ? request.body.device_name : null, typeof request.body?.status === "string" ? request.body.status : null, JSON.stringify(merged), id);
     // Re-selecting the same saved Dify group upgrades the reference, not the recipient.

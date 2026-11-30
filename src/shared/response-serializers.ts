@@ -57,7 +57,7 @@ const DEVICE_KEYS = [
   "config", "last_online", "created_at", "last_offline", "queue_depth", "queue_stale",
   // 群聊绑定（2026-11-18 面试登记页）：登记完成自动推送的目标群聊，
   // 不透出则前端刷新后回显丢失，运营会以为没保存。
-  "group_chat", "position_id", "reply_provider",
+  "group_chat", "position_id", "reply_provider", "appointment_dispatch_enabled", "appointment_remark_template",
 ] as const;
 
 const DISTRIBUTION_STATES = [
@@ -237,6 +237,8 @@ export function serializeAgentDevice(row: Row): Row {
     position_id: Number(source.position_id ?? 0) || 0,
     // 群聊通知绑定（面试登记面板回显下拉）：data_json.group_chat，空串 = 未绑定
     group_chat: String(source.group_chat ?? ""),
+    appointment_dispatch_enabled: source.appointment_dispatch_enabled === true,
+    appointment_remark_template: String(source.appointment_remark_template ?? "{姓名}{手机号}"),
     status: Boolean(source.online ?? source.status === true),
     online: Boolean(source.online),
     mode: String(source.mode ?? ""),
