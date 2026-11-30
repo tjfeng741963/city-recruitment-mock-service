@@ -188,6 +188,14 @@ git push origin main
 | 禁止参数 | `reasoning_effort`、`thinking`、`enable_thinking` 等任何推理开关 |
 | 配置位置 | `backend/.env` 的 `APP_LLM_MODEL` |
 
+### 例外：第三方中转必须显式关闭思考（2026-11-30）
+
+线上主链路（Fastify `agent-llm.ts`）接入过 `https://ai.wcapis.com/v1` 这类中转站。这类渠道**默认走思考模式**，响应带 `reasoning_content`，会被 `completionResult()` 直接拦成 `provider_reasoning`，一条回复都出不来。
+
+所以 `agent-llm.ts` 按 `baseUrl` 判断：非 `api.deepseek.com` 时在 payload 里显式传 `thinking: {type:"disabled"}`。**这不是"开思考"，而是把第三方渠道强行拉回非思考**，与上面的禁令目的一致，不要当成违规改回去。
+
+模型名必须用 `deepseek-flash`：`followupModels` 白名单只认 `deepseek-chat` / `deepseek-flash` / `qwen-plus` / `glm-4-flash`，换成 `deepseek-v4.1-flash-1017` 之类会让 AI 摘要接口 503。
+
 ## 为什么
 
 1. **延迟**：客户在企微里等回复，思考模型的思维链动辄十几秒，键鼠发送还要串行排队，累积起来一条回复要半分钟以上
