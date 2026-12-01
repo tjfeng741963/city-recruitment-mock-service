@@ -301,7 +301,8 @@ export function serializeAccountSummary(value: unknown): Row {
 export function serializeStatusDashboard(value: unknown): Row {
   const source = value && typeof value === "object" ? value as Row : {};
   const states = source.state_distribution && typeof source.state_distribution === "object" ? source.state_distribution as Row : {};
-  const state_distribution = Object.fromEntries(DISTRIBUTION_STATES.map((key) => [key, Number(states[key] ?? 0)]));
+  const stateKeys = new Set<string>([...DISTRIBUTION_STATES, ...Object.keys(states)]);
+  const state_distribution = Object.fromEntries([...stateKeys].map((key) => [key, Number(states[key] ?? 0)]));
   return {
     devices: source.devices && typeof source.devices === "object" ? source.devices : { total: 0, active_today: 0 },
     messages: source.messages && typeof source.messages === "object" ? source.messages : { total: 0, hourly: [] },

@@ -10,7 +10,7 @@
       </div>
     </div>
 
-    <section class="admin-overview">
+    <section v-if="auth.user?.role === 'admin'" class="admin-overview">
       <h3 class="overview-title">后台运营总览</h3>
       <div class="admin-overview-grid">
         <div v-for="item in overviewItems" :key="item.label" class="admin-overview-card">
@@ -62,16 +62,18 @@
           </div>
           <div class="daily-total-num">{{ point.total }}</div>
           <div class="daily-label">{{ shortDay(point.date) }}日</div>
-          <div class="daily-rate">{{ point.rate }}%</div>
+          <div class="daily-rate" :title="`${point.date}  已邀约 ${point.invited} / 新增咨询 ${point.total}`">
+            {{ point.rate == null ? '—' : `${point.rate}%` }}
+          </div>
         </div>
       </div>
       <div v-else class="chart-empty">
-        <el-empty description="暂无数据" :image-size="40" />
+        <el-empty :description="status ? '本月暂无新增咨询' : chartEmptyText" :image-size="40" />
       </div>
       <div class="daily-legend">
-        <span><span class="legend-dot" style="background: #409eff" />总人数</span>
-        <span><span class="legend-dot" style="background: #67c23a" />邀约数</span>
-        <span class="legend-rate">数字 = 邀约率</span>
+        <span><span class="legend-dot" style="background: #409eff" />新增咨询</span>
+        <span><span class="legend-dot" style="background: #67c23a" />已邀约</span>
+        <span class="legend-rate">邀约率＝已邀约 ÷ 新增咨询</span>
       </div>
     </ChartCard>
 
@@ -88,7 +90,7 @@
           </div>
         </div>
         <div v-else class="chart-empty">
-          <el-empty description="暂无数据" :image-size="40" />
+          <el-empty :description="chartEmptyText" :image-size="40" />
         </div>
       </ChartCard>
 
@@ -103,7 +105,7 @@
           </div>
         </div>
         <div v-else class="chart-empty">
-          <el-empty description="暂无数据" :image-size="40" />
+          <el-empty :description="chartEmptyText" :image-size="40" />
         </div>
       </ChartCard>
     </div>
@@ -132,7 +134,7 @@
           </el-table-column>
           <el-table-column prop="last_fail" label="最后失败" min-width="140" />
           <template #empty>
-            <el-empty description="今日无失败" :image-size="40" />
+            <el-empty :description="status ? '今日无失败' : chartEmptyText" :image-size="40" />
           </template>
         </el-table>
       </ChartCard>
@@ -142,7 +144,7 @@
           <el-table-column prop="device_code" label="设备" min-width="160" />
           <el-table-column prop="count" label="消息数" min-width="80" align="center" />
           <template #empty>
-            <el-empty description="暂无数据" :image-size="40" />
+            <el-empty :description="chartEmptyText" :image-size="40" />
           </template>
         </el-table>
       </ChartCard>
@@ -162,6 +164,7 @@ import {
   type StatusDashboard,
 } from '../api/metrics'
 import ChartCard from '../components/metrics/ChartCard.vue'
+import { useAuthStore } from '../stores/auth'
 
 const STATE_LABELS: Record<string, string> = {
   new: '新对话',
@@ -169,16 +172,23 @@ const STATE_LABELS: Record<string, string> = {
   waiting: '等待回复',
   silent: '沉默',
   disqualified: '不符合',
+  invited: '已邀约',
+  checked_in: '已到场',
   silent_invite: '已邀约',
   followup_invite: '已邀约',
   pending_invite: '待邀约',
+  timeout_1: '首次超时',
+  timeout_2: '二次超时',
+  timeout_3: '三次超时',
   ai_abnormal: 'AI异常',
 }
 
 const route = useRoute()
+const auth = useAuthStore()
 const loading = ref(false)
 const overview = ref<AdminOverview | null>(null)
 const status = ref<StatusDashboard | null>(null)
+const statusLoadFailed = ref(false)
 const lastRefresh = ref<Date | null>(null)
 let refreshTimer: number | undefined
 
@@ -212,14 +222,16 @@ const overviewItems = computed(() => [
 
 const deviceTotal = computed(() => display(status.value?.devices?.total))
 const deviceActiveToday = computed(() => display(status.value?.devices?.active_today))
-const messageTotal = computed(() => Number(status.value?.messages?.total ?? 0))
-const queuePending = computed(() => Number(status.value?.queue?.pending ?? 0))
-const difyFailed = computed(() => Number(status.value?.errors?.failed_today ?? 0))
-const aiAbnormal = computed(() => Number(status.value?.errors?.ai_abnormal ?? 0))
+const messageTotal = computed(() => display(status.value?.messages?.total))
+const queuePending = computed(() => status.value?.queue?.pending ?? 0)
+const difyFailed = computed(() => status.value?.errors?.failed_today ?? 0)
+const aiAbnormal = computed(() => status.value?.errors?.ai_abnormal ?? 0)
+const chartEmptyText = computed(() => statusLoadFailed.value && !status.value ? '数据加载失败' : '暂无数据')
 
 const dailyTrend = computed<DailyTrendPoint[]>(() => status.value?.daily_trend ?? [])
 const hourlyMessages = computed(() => status.value?.messages?.hourly ?? [])
-const stateEntries = computed(() => Object.entries(status.value?.state_distribution ?? {}))
+const stateEntries = computed(() => Object.entries(status.value?.state_distribution ?? {})
+  .filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1]))
 const difyHealth = computed(() => status.value?.dify_health ?? [])
 const deviceRanking = computed(() => status.value?.device_ranking ?? [])
 const degradedDevices = computed(() => status.value?.degraded ?? [])
@@ -239,11 +251,11 @@ const stateTotal = computed(() =>
 )
 
 function dailyBarHeight(value: number): number {
-  return Math.max(4, ((Number(value) || 0) / dailyMax.value) * 100)
+  return value > 0 ? Math.max(4, (value / dailyMax.value) * 100) : 0
 }
 
 function hourlyBarHeight(value: number): number {
-  return Math.max(4, ((Number(value) || 0) / hourlyMax.value) * 120)
+  return value > 0 ? Math.max(4, (value / hourlyMax.value) * 120) : 0
 }
 
 function statePercent(value: number): number {
@@ -267,33 +279,35 @@ async function refresh(silent = false): Promise<void> {
   refreshInFlight = true
   if (!silent) loading.value = true
   try {
-    await doRefresh(silent)
+    await doRefresh()
   } finally {
     refreshInFlight = false
     if (!silent) loading.value = false
   }
 }
 
-async function doRefresh(silent = false): Promise<void> {
+async function doRefresh(): Promise<void> {
   const [overviewResult, statusResult] = await Promise.allSettled([
-    adminApi.overview(),
+    !auth.user || auth.user.role === 'admin' ? adminApi.overview() : Promise.resolve(null),
     metricsApi.statusDashboard(),
   ])
 
   let failed = 0
   if (overviewResult.status === 'fulfilled') {
-    overview.value = overviewResult.value.data
-  } else {
+    overview.value = overviewResult.value?.data ?? null
+  } else if (auth.user?.role === 'admin') {
     failed += 1
   }
 
   if (statusResult.status === 'fulfilled') {
     status.value = statusResult.value.data
+    statusLoadFailed.value = false
+    lastRefresh.value = new Date()
   } else {
+    statusLoadFailed.value = true
     failed += 1
   }
 
-  lastRefresh.value = new Date()
   if (failed > 0) {
     ElMessage.error(failed === 2 ? '看板数据加载失败' : '部分看板数据加载失败')
   }
@@ -436,7 +450,7 @@ onUnmounted(() => {
   display: flex;
   align-items: flex-end;
   gap: 4px;
-  height: 120px;
+  height: 155px;
   max-width: 100%;
   overflow-x: auto;
   overflow-y: hidden;
@@ -459,7 +473,6 @@ onUnmounted(() => {
 
 .daily-bar {
   width: 18px;
-  min-height: 4px;
   border-radius: 2px 2px 0 0;
   transition: height 0.3s;
 }
@@ -493,6 +506,7 @@ onUnmounted(() => {
 
 .daily-legend {
   display: flex;
+  flex-wrap: wrap;
   gap: 16px;
   margin-top: 8px;
   color: #909399;
@@ -535,7 +549,6 @@ onUnmounted(() => {
 .bar {
   width: 100%;
   max-width: 16px;
-  min-height: 4px;
   border-radius: 2px 2px 0 0;
   background: linear-gradient(#409eff, #337ecc);
   transition: height 0.3s;

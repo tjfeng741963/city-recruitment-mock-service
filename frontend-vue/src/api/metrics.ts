@@ -26,7 +26,7 @@ export interface DailyTrendPoint {
   date: string
   total: number
   invited: number
-  rate: number
+  rate: number | null
   [key: string]: unknown
 }
 

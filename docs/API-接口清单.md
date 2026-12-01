@@ -239,6 +239,10 @@ Dify 的 `city_materials` 保留原接口名称，内容含当前生效的岗位
 
 首页 `/api/v1/agent/status/dashboard` 的 `errors.failed_today/ai_abnormal/dify_health/degraded` 读取北京时间当天真实 Dify 调用记录，按设备权限过滤；`queue.pending` 读取实际待发/已领取桥接命令。普通发送失败不计为 Dify 调用失败。
 
+- `messages.total`、`messages.hourly` 和 `device_ranking` 共享北京时间当天的实收、已发消息口径。`devices.active_today` 统计当天有该类消息或桥接心跳的已配置设备。
+- `state_distribution` 统计当前可见的私聊会话状态。关联面试档案的已登记、已到场状态会纳入。历史邀约事件不会覆盖当前会话状态。
+- `daily_trend` 以同一设备下私聊会话首次收到候选人消息的北京时间日期归组。每天的 `total` 为新增咨询数，`invited` 为这批会话中已有邀约依据的数量。依据包括系统标记已确认或到场的 Agent/Dify 面试档案、会话的已邀约或到场状态、历史邀约或到场事件。未确认的资料草稿、待邀约状态和群聊不计为已邀约。`rate` 为百分数，保留至多一位小数。跨日邀约计入首次咨询日。同一会话只计一次，零分母时 `rate=null`，整月无新增咨询时返回空数组。以上均按访问账号的设备权限统计。
+
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
 | GET | /api/v1/agent/devices/:code/reply-mode | admin | 读取设备已确认来源、目标、阶段、客户端最近确认时间、等待秒数和阻塞原因 |
