@@ -157,6 +157,8 @@ export async function runFollowupOnce(db: DatabaseSync, deps: FollowupDeps): Pro
   for (const candidate of candidates) {
     const customerId = Number(candidate.customer_id);
     if (!Number.isSafeInteger(customerId)) continue;
+    if (db.prepare("SELECT 1 FROM agent_conversations WHERE device_code=? AND customer_id=? AND takeover=1")
+      .get(candidate.device_code, customerId)) continue;
     const remindCount = Number(candidate.remind_count ?? 0);
     const content = pickScript(config.scripts, remindCount);
     const idempotencyKey = `followup:${candidate.device_code}:${candidate.customer_id}:${normalizeDate(candidate.interview_date)}:${remindCount + 1}`;

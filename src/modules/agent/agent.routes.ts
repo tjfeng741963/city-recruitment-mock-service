@@ -623,10 +623,26 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
     const deviceCode = request.body?.device_code ?? "";
     if (!canAccessDevice(getUserScope(db, request.auth!), deviceCode)) return reply.code(403).send({ detail: "Device scope required" });
     const customerId = request.body?.customer_id ?? 0;
-    const takeOver = Boolean(request.body?.takeover);
-    const result = db.prepare("UPDATE agent_conversations SET takeover=? WHERE device_code=? AND customer_id=?").run(Number(takeOver), deviceCode, customerId);
-    if (result.changes && takeOver) cancelInvalidRecontacts(db,{device:deviceCode,customerId});
-    return result.changes ? { success: true } : reply.code(404).send({ detail: "Conversation not found" });
+    const takeOver = request.body?.takeover;
+    if (typeof takeOver !== "boolean" || !Number.isSafeInteger(customerId) || customerId <= 0) {
+      return reply.code(422).send({ detail: "请选择会话和接管状态" });
+    }
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = db.prepare("UPDATE agent_conversations SET takeover=? WHERE device_code=? AND customer_id=?")
+        .run(Number(takeOver), deviceCode, customerId);
+      if (result.changes && takeOver) {
+        cancelInvalidRecontacts(db, { device: deviceCode, customerId });
+        db.prepare(`UPDATE bridge_commands SET status='failed',error='会话已切到人工，自动提醒未发送'
+          WHERE device_code=? AND customer_id=? AND status='queued' AND kind='message' AND idempotency_key LIKE 'followup:%'`)
+          .run(deviceCode, String(customerId));
+      }
+      db.exec("COMMIT");
+      return result.changes ? { success: true, takeover: takeOver } : reply.code(404).send({ detail: "Conversation not found" });
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
   });
   app.post<{ Body: { device_code?: string; customer_id?: number; content?: string } }>("/api/v1/agent/manual-reply", async (request, reply) => {
     const deviceCode = request.body?.device_code ?? "";

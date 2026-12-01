@@ -1014,6 +1014,11 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     // 「这个会话来了这句话」，不传历史；不传 session_key 走旧的无状态
     // history 参数（/dev 调试台兼容）。开场序列是岗位配置，每轮现读注入。
     const sessionKey = text(body.session_key).trim().slice(0, 120);
+    const isTakenOver = () => Boolean(deviceCode && sessionKey && body.dry !== true && db.prepare(
+      "SELECT 1 FROM agent_conversations WHERE device_code=? AND external_conversation_id=? AND takeover=1",
+    ).get(deviceCode, sessionKey));
+    const takeoverFailure = { ok: false, code: "human_takeover", error: "当前会话由人工接管" } as const;
+    if (isTakenOver()) return takeoverFailure;
     let sessionEntries: DialogueItem[] = [];
     let sessionReset = false;
     if (sessionKey) {
@@ -1155,6 +1160,10 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         ? { accountId: device.account_id, modeGeneration: replyModeRow(db, deviceCode)?.generation ?? "" }
         : undefined;
       const result = await complete(messages, { db });
+      if (isTakenOver()) {
+        saveTrace("failed", takeoverFailure);
+        return { ...takeoverFailure, trace_id: traceId, evidence };
+      }
       if (deviceCode && (replyModePending(db, deviceCode) || deviceReplyProvider(db, deviceCode) !== "agent"
         || positionOfDevice(db, deviceCode) !== positionId || positionRow(db, positionId)?.status !== "enabled"
         || (binding && db.prepare("SELECT account_id FROM bridge_devices WHERE device_code=?").get(deviceCode)?.account_id !== binding.accountId))) {

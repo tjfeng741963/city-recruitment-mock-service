@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { authorizeProfileRequest } from "../agent/profile.routes.js";
 import type { FastifyInstance } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
@@ -123,14 +123,12 @@ export function registerDeviceBridgeRoutes(
     // 人工接管名单：客户端回复前查这里，命中就跳过（网页上点「接管」= 让 AI 别回）。
     // 用 external_conversation_id 而不是 customer_id —— 客户端的会话标识是企微
     // 会话 ID，落到库里就是这一列（见 DeviceBridgeStore.contact）。
-    const takeoverRows = db.prepare(
-      "SELECT external_conversation_id,updated_at FROM agent_conversations WHERE device_code=? AND takeover=1 AND external_conversation_id IS NOT NULL AND external_conversation_id<>''",
-    ).all(code) as Array<{ external_conversation_id: string; updated_at: string | null }>;
+    const takeoverRows = db.prepare(`
+      SELECT DISTINCT external_conversation_id FROM agent_conversations
+      WHERE device_code=? AND takeover=1 AND external_conversation_id IS NOT NULL AND external_conversation_id<>''
+      ORDER BY external_conversation_id
+    `).all(code) as Array<{ external_conversation_id: string }>;
     const takeoverSessions = takeoverRows.map((row) => row.external_conversation_id);
-    const takeoverUpdated = takeoverRows.reduce<string | null>(
-      (latest, row) => (stampOf(row.updated_at) > stampOf(latest) ? row.updated_at : latest),
-      null,
-    );
     // 已流失名单：客户说「我不去了」后由 8090 标记（stage=gave_up →
     // recruit_status=disqualified）。客户端命中就整轮不碰——不再发任何消息。
     // 与接管名单分开下发：语义不同（接管可交还，流失要人工恢复）。
@@ -145,8 +143,13 @@ export function registerDeviceBridgeRoutes(
     const scriptUpdated = (db.prepare("SELECT MAX(updated_at) AS at FROM device_scripts WHERE device_code=?").get(code) as { at: string | null }).at;
     // 岗位话术也参与版本号：运营改了岗位话术，客户端必须重新拉配置才会换词。
     const positionScriptUpdated = latestPositionScriptStamp(db);
-    const newer = [scriptUpdated, positionScriptUpdated, device.updated_at, takeoverUpdated, abandonedUpdated]
+    const newer = [scriptUpdated, positionScriptUpdated, device.updated_at, abandonedUpdated]
       .reduce<string | null>((latest, value) => (stampOf(value) > stampOf(latest) ? (value ?? null) : latest), null) ?? "";
+    // Windows uses equality to detect changes. Adding, removing or replacing entries must change
+    // the version even if another setting has a newer timestamp or two switches share a second.
+    const version = takeoverSessions.length
+      ? `${newer}/takeover-${createHash("sha256").update(JSON.stringify(takeoverSessions)).digest("hex")}`
+      : newer;
     /**
      * 招工方 id 兜底解析：设备只绑了厂名、没绑 employer_id 时，按厂名/别名反查。
      *
@@ -207,7 +210,7 @@ export function registerDeviceBridgeRoutes(
     for (const row of commandCounts) commandQueue[row.status] = row.count;
     const account = profileRequest ? "" : store.status(code)?.account_id ?? "";
     return {
-      version: newer,
+      version,
       ...(account ? { recipient_bindings_account_id: account, recipient_bindings: recipientBindings(db, code, account) } : {}),
       command_queue: commandQueue,
       interval_seconds: positive(params.interval_seconds, 20),

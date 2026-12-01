@@ -157,8 +157,14 @@
               <el-tag :type="statusTagType(activeConversation)" size="small" effect="dark">
                 {{ statusLabel(activeConversation) }}
               </el-tag>
-              <el-tag v-if="takeover" type="warning" size="small" effect="light">人工接管中</el-tag>
-              <span v-if="activeConversation.takeover" class="muted takeover-hint">历史接管标记</span>
+              <el-tag
+                :type="takeover ? 'warning' : 'info'"
+                size="small"
+                effect="light"
+                title="这是后台保存的会话模式，企微客户端是否已同步尚未确认"
+              >
+                {{ takeover ? '人工模式已保存' : '允许 AI 自动回复' }}
+              </el-tag>
               <el-tag v-if="recipientBinding?.status === 'verified'" type="success" size="small" effect="light">
                 备注已核验
               </el-tag>
@@ -166,11 +172,12 @@
             <div class="chat-actions">
               <el-button
                 size="small"
-                :type="takeover ? 'warning' : 'default'"
+                :type="takeover ? 'primary' : 'default'"
                 plain
+                :loading="takeoverSaving"
                 @click="toggleTakeover"
               >
-                {{ takeover ? '取消接管' : '接管' }}
+                {{ takeover ? '恢复 AI 自动回复' : '切到人工' }}
               </el-button>
               <el-button
                 v-if="normalizeStatus(activeConversation) === 'disqualified'"
@@ -311,11 +318,13 @@ const issuingRecipient = ref(false)
 const applyingRemark = ref(false)
 const recipientBinding = computed(() => activeConversation.value?.recipient_binding)
 const recipientBlocked = computed(() => recipientBinding.value != null && recipientBinding.value.status !== 'verified')
-const takeover = ref(false)
+const takeover = computed(() => Boolean(activeConversation.value?.takeover))
+const takeoverSaving = ref(false)
 const leftCollapsed = ref(false)
 
 let convTimer: ReturnType<typeof setInterval> | null = null
 let msgTimer: ReturnType<typeof setInterval> | null = null
+let conversationRequest = 0
 
 const visibleMessages = computed(() => {
   if (messages.value.length <= visibleCount.value) return messages.value
@@ -488,6 +497,7 @@ async function selectDevice(device: AgentDeviceItem): Promise<void> {
 async function loadConversations(silent = false): Promise<void> {
   const device = activeDevice.value
   if (!device) return
+  const request = ++conversationRequest
   if (!silent) convLoading.value = true
   convError.value = ''
   try {
@@ -499,6 +509,7 @@ async function loadConversations(silent = false): Promise<void> {
       page: 1,
       page_size: 1000,
     })
+    if (request !== conversationRequest || activeDevice.value?.device_code !== device.device_code) return
     conversations.value = data.items || []
     deviceUnread.value = {
       ...deviceUnread.value,
@@ -510,16 +521,17 @@ async function loadConversations(silent = false): Promise<void> {
       )
       if (current) {
         activeConversation.value = current
-        takeover.value = Boolean(current.takeover)
       } else {
         activeConversation.value = null
         messages.value = []
       }
     }
   } catch (err: any) {
-    if (!silent) convError.value = err?.response?.data?.detail || '会话列表加载失败'
+    if (request === conversationRequest && !silent) {
+      convError.value = err?.response?.data?.detail || '会话列表加载失败'
+    }
   } finally {
-    convLoading.value = false
+    if (request === conversationRequest) convLoading.value = false
   }
 }
 
@@ -535,7 +547,6 @@ function onStatusChange(): void {
 async function selectConversation(conversation: AgentConversation): Promise<void> {
   const previousUnread = Number(conversation.unread || 0)
   activeConversation.value = conversation
-  takeover.value = Boolean(conversation.takeover)
   conversation.unread = 0
   if (activeDevice.value) {
     deviceUnread.value = {
@@ -591,26 +602,28 @@ async function loadMessages(reset = false): Promise<void> {
 async function toggleTakeover(): Promise<void> {
   const device = activeDevice.value
   const conversation = activeConversation.value
-  if (!device || !conversation) return
+  if (!device || !conversation || takeoverSaving.value) return
   const next = !takeover.value
+  takeoverSaving.value = true
   try {
-    await ElMessageBox.confirm(
-      next
-        ? `确认接管「${conversation.nickname || conversation.customer_id}」？接管后 AI 将暂停自动回复。`
-        : '确认取消接管？取消后 AI 将恢复自动回复。',
-      next ? '接管会话' : '取消接管',
-      { type: 'warning', confirmButtonText: '确认', cancelButtonText: '取消' },
-    )
-  } catch {
-    return
-  }
-  try {
-    await conversationsApi.takeover(device.device_code, conversation.customer_id, next)
-    takeover.value = next
-    conversation.takeover = next ? 1 : 0
-    ElMessage.success(next ? '已接管，AI 已暂停' : '已取消接管')
+    const { data } = await conversationsApi.takeover(device.device_code, conversation.customer_id, next)
+    if (activeDevice.value?.device_code === device.device_code) {
+      const current = conversations.value.find(item => item.customer_id === conversation.customer_id)
+      if (current) current.takeover = data.takeover
+      if (activeConversation.value?.customer_id === conversation.customer_id) {
+        activeConversation.value.takeover = data.takeover
+      }
+      void loadConversations(true)
+    }
+    if (data.takeover) {
+      ElMessage.warning('已切到人工。企微客户端同步前，已取到的回复仍可能发出。')
+    } else {
+      ElMessage.success('已保存恢复设置，企微客户端将同步')
+    }
   } catch (err: any) {
     ElMessage.error(err?.response?.data?.detail || '操作失败')
+  } finally {
+    takeoverSaving.value = false
   }
 }
 
@@ -1188,10 +1201,6 @@ onBeforeUnmount(() => {
   color: #c0c4cc;
   font-size: 12px;
   font-weight: 400;
-}
-
-.takeover-hint {
-  font-size: 11px;
 }
 
 .chat-actions {

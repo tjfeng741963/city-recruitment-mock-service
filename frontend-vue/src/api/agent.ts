@@ -226,7 +226,7 @@ export const conversationsApi = {
     }
   },
   takeover: (deviceCode: string, customerId: number | string, takeover: boolean) =>
-    http.post<Record<string, unknown>>('/api/v1/agent/takeover', {
+    http.post<{ success: boolean; takeover: boolean }>('/api/v1/agent/takeover', {
       device_code: deviceCode,
       customer_id: Number(customerId),
       takeover,

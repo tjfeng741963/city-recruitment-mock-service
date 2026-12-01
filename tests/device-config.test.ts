@@ -157,7 +157,7 @@ describe("device config distribution", () => {
     const after = (await configOf("local-device-001")).json();
     expect(after.takeover_sessions).toEqual(["S:dave"]);
     expect(after.version).not.toBe(before.version);
-    expect(after.version).toBe("2026-11-12 09:30:00");
+    expect(after.version).toMatch(/\/takeover-[a-f0-9]{64}$/);
   });
 
   it("authenticates with the bridge device token like other /bridge routes", async () => {
