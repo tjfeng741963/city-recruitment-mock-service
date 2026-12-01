@@ -91,8 +91,8 @@ function serializeTemplate({ parts_json, ...template }: TemplateRow) {
 }
 
 function publicTarget(target: RecontactTarget) {
-  const { id, customer_id, device_code, nickname, position_id, last_contact_at, reason } = target;
-  return { id, customer_id, device_code, nickname, position_id, last_contact_at, reason };
+  const { id, customer_id, device_code, nickname, position_id, last_contact_at, reason, intent, intent_evidence } = target;
+  return { id, customer_id, device_code, nickname, position_id, last_contact_at, reason, intent, intent_evidence };
 }
 
 function availableLocations(db: DatabaseSync, positions: { id: number }[]) {
@@ -121,7 +121,7 @@ export function registerRecontactRoutes(app: FastifyInstance, db: DatabaseSync) 
   const templateById = (templateId: number) => db.prepare("SELECT id,position_id,name,parts_json FROM recontact_templates WHERE id=?")
     .get(templateId) as TemplateRow | undefined;
   const accessibleTarget = (scope: UserScope, allowedPositions: Set<number>, conversationId: number, days: number) => {
-    const target = recontactTarget(db, conversationId, days);
+    const target = recontactTarget(db, conversationId, days, Date.now(), "batch");
     return target && canAccessDevice(scope, target.device_code) && allowedPositions.has(target.position_id) ? target : undefined;
   };
 
@@ -236,7 +236,11 @@ export function registerRecontactRoutes(app: FastifyInstance, db: DatabaseSync) 
     const scope = scopeFor(db, request);
     const { positionId, deviceCode, query } = readFilters(db, scope, request);
     const days = integer(query.days ?? DEFAULT_MIN_DAYS, 0, 3650, "未联系天数");
-    return { items: recontactTargets(db, scope, { positionId, deviceCode, days }).map(publicTarget) };
+    const intent = query.intent;
+    if (intent !== undefined && intent !== "low" && intent !== "do_not_contact" && intent !== "unclassified") {
+      throw new RecontactRequestError(422, "意愿筛选无效");
+    }
+    return { items: recontactTargets(db, scope, { positionId, deviceCode, days, intent }).map(publicTarget) };
   });
 
   app.post(`${PREFIX}/batches/preview`, async request => {

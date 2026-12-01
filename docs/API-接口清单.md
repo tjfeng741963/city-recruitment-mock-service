@@ -420,10 +420,10 @@ HTTP 仍是 200——调用方按 `ok` 判断，不要按状态码。模型输�
 | PUT | `/devices/:code` | 提交 `{enabled}`，为有权限的当前企微账号开启或暂停复聊。开启需要设备在线、心跳在 60 秒内且已同步该账号的私聊。离线时也可暂停。切换登录账号会撤销授权，须重新开启。 |
 | GET | `/rules?position_id=` | 返回该岗位已保存的自动复聊规则。 |
 | PUT | `/rules/:position_id/:stage` | 管理员保存阶段规则，返回 `{item}`。阶段为 `work_location` 或 `interview_invite`。提交 `enabled`、`wait_minutes`、`start_minute`、`end_minute` 和 `parts`。 |
-| GET | `/templates?position_id=` | 返回老客户复聊模板。省略岗位时，返回所有有权限的岗位模板。 |
+| GET | `/templates?position_id=` | 返回人工选择复聊的模板。省略岗位时，返回所有有权限的岗位模板。 |
 | POST | `/templates` | 提交 `position_id`、`name`、`parts` 创建模板，返回 `{item}`。 |
 | PUT | `/templates/:id` | 按原岗位更新模板，返回 `{item}`。 |
-| GET | `/candidates?position_id=&device_code=&days=` | 筛选老客户会话。`days` 默认 3，`reason` 为不可选原因。 |
+| GET | `/candidates?position_id=&device_code=&days=&intent=` | 筛选人工复聊会话。`days` 默认 3。意愿筛选值为 `low`、`do_not_contact`、`unclassified`，可省略。返回 `intent`、`intent_evidence` 和不可选原因 `reason`。 |
 | POST | `/batches/preview` | 提交 `conversation_ids`、`days` 和 `template_ids`（按岗位编号映射模板编号）或单个 `template_id`。返回逐人消息组、不可选原因及确认令牌。 |
 | POST | `/batches` | 提交预览返回的 `token`。创建前重新核对岗位、会话、最近消息与素材。返回 `{created,skipped:[{id,reason}]}`。同一用户重复确认取回已保存的结果。 |
 | GET | `/jobs?position_id=&device_code=&status=&q=` | 返回复聊任务及逐条发送状态。`q` 匹配候选人昵称或完整客户编号。 |
@@ -432,6 +432,18 @@ HTTP 仍是 200——调用方按 `ok` 判断，不要按状态码。模型输�
 `parts` 是有序数组，每项含 `kind`、`value`、`delay_ms`。类型为 `text`、`image`、`video`、`location`，值分别为文案、素材名称或保存地点的键。`delay_ms` 是与上一条发送确认之间的间隔。发送时段用北京时间的当日分钟数，允许设置在 09:00–21:00 内。确认令牌供创建者在 15 分钟内使用，一次最多预览 100 个会话。
 
 Windows 使用设备令牌。已有 `POST /api/v1/bridge/devices/:code/claim` 带 `?recontact=1` 时表示客户端可领取复聊指令。复聊指令使用 `kind=recontact`，包含 `recontact_kind`、`recontact_account_id` 及本条的正文、地点链接或素材引用。`POST /api/v1/bridge/devices/:code/recontact-check` 接受 `command_id`、`lease_token`，返回 `{ok,reason?}`，供客户端在每条执行前确认任务仍有效。客户端沿用 `/receipts` 上报实际结果。
+
+自动复聊沿用岗位的工作地点、面试邀约两类触发规则，以发送回执为计时依据。低意愿、暂拒及老客户可人工选择复聊。明确要求不再联系、已登记、已转人工或已结束的会话仍受相应阻拦，预览、建任务和发送前分别复核。同一会话已有画布跟进任务时沿用原有防重检查。
+
+## 企微老客户名单
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| GET | `/api/v1/agent/devices/:code/old-customers` | 有该设备权限的管理员或招聘者 | 接受 `page` 和昵称 `q`。返回等待首次名单 `state:waiting` 或服务端已保存 `state:saved`。后者包含当前 `account_id`、首次保存时间 `synced_at`、总数和分页名单。 |
+| PUT | `/api/v1/agent/devices/:code/old-customers` | 同上 | 提交 `{account_id,ids,allowed}`，一次至多 50 个本账号列表 ID。账号变化或任一条目不属于当前账号时整批拒绝。 |
+| POST | `/api/v1/bridge/devices/:code/old-customers` | 对应设备令牌及在线企微账号 | 接受 `{account_id,complete:true,contacts:[{conversation_id,nickname}]}`。只收当前账号的完整外部私聊名单，可明确上传空名单。首次写入后，后续上报不覆盖名单和人工选择。 |
+
+名单按租户与企微账号保存，默认暂停名单内客户的 Agent、Dify 服务端自动回复。未上报名单的账号及首次名单之外的联系人沿用现行回复逻辑。老客户的来信正常保存，网页可人工回复。当前只实现网页与服务端，Windows 上报、开场拦截及实际执行回执留待客户端接入后验证。
 
 ---
 

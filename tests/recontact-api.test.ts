@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildServer } from "../src/server.js";
-import { noteRecontactCapability } from "../src/modules/recontact/recontact.js";
+import { noteRecontactCapability, recontactTarget } from "../src/modules/recontact/recontact.js";
 
 const base = "/api/v1/recontact";
 const device = "recontact-test-device";
@@ -125,6 +125,33 @@ describe("recontact management API", () => {
     const result = await app.inject({ method: "POST", url: `${base}/batches`, headers: admin, payload });
     expect(result.statusCode).toBe(200);
     expect(result.json()).toEqual({ created: 0, skipped: [{ id: 101, reason: "模板引用的素材或地点已变化" }] });
+  });
+
+  it("lets operators select tentative refusals but excludes an earlier do-not-contact request", async () => {
+    expect((await setDevice(admin, true)).statusCode).toBe(200);
+    const insert = app.db.prepare("INSERT INTO agent_messages(device_code,customer_id,direction,content,created_at) VALUES (?,?,'inbound',?,datetime('now','-4 days'))");
+    insert.run(device, 101, "暂时不考虑");
+    app.db.prepare(`INSERT INTO agent_conversations(device_code,customer_id,nickname,external_conversation_id,account_id)
+      VALUES ('previous-device',202,'候选人 102','S:102_100','100')`).run();
+    insert.run("previous-device", 202, "谢谢，请不要再联系我。");
+    insert.run(device, 102, "了解了");
+    expect(recontactTarget(app.db, 101)?.reason).toBe("候选人意愿较低，仅可人工选择复聊");
+    const list = await app.inject({ url: `${base}/candidates?days=3`, headers: admin });
+    expect(list.json().items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 101, intent: "low", intent_evidence: "暂时不考虑", reason: "" }),
+      expect.objectContaining({ id: 102, intent: "do_not_contact", reason: "候选人要求不再联系" }),
+    ]));
+    const lowOnly = await app.inject({ url: `${base}/candidates?days=3&intent=low`, headers: admin });
+    expect(lowOnly.json().items.map((item: {id: number}) => item.id)).toEqual([101]);
+    const template = await app.inject({ method: "POST", url: `${base}/templates`, headers: admin,
+      payload: { name: "人工问候", position_id: 101, parts: [part] } });
+    const preview = await app.inject({ method: "POST", url: `${base}/batches/preview`, headers: admin,
+      payload: { conversation_ids: [101, 102], template_id: template.json().item.id } });
+    expect(preview.json().items).toMatchObject([{ id: 101, reason: "" }, { id: 102, reason: "候选人要求不再联系" }]);
+    const sent = await app.inject({ method: "POST", url: `${base}/batches`, headers: admin, payload: { token: preview.json().token } });
+    expect(sent.json()).toEqual({ created: 1, skipped: [{ id: 102, reason: "候选人要求不再联系" }] });
+    insert.run(device, 101, "请别再联系我。");
+    expect(recontactTarget(app.db, 101, 0, Date.now(), "batch")?.reason).toBe("候选人要求不再联系");
   });
 
   it("opens only the current available WeCom account and allows its recruiter to pause it", async () => {

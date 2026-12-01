@@ -14,6 +14,7 @@ import { difySendDelays, invitationStage, invitationTurn, noteInvitationQuestion
 import { faqMediaForQuestion, normalizeFaqUtterance } from "../agent/faq-media.js";
 import { newExecutionTraceId, writeExecutionTrace } from "../agent/execution-trace.js";
 import { markDifyRecontactAnchor } from "../recontact/recontact.js";
+import { oldCustomerPaused, oldCustomerPolicy } from "../agent/old-customers.js";
 
 function monetaryAmounts(value: string): string[] {
   const units: Record<string, string> = { 小时:"hour", 时:"hour", 天:"day", 班次:"shift", 班:"shift", 月:"month", 晚:"night" };
@@ -306,6 +307,8 @@ export async function generateDifyReply(db: DatabaseSync, input:{deviceCode:stri
       const nowAccount=db.prepare("SELECT account_id FROM bridge_devices WHERE device_code=?").get(input.deviceCode) as {account_id:string}|undefined;
       return Boolean(conv?.takeover || nowAccount?.account_id!==account?.account_id);
     };
+    const oldReplyPaused = () => !input.preview && !input.dry && oldCustomerPolicy(db, input.deviceCode, input.sessionKey) === "paused";
+    if (oldReplyPaused()) return failure(oldCustomerPaused.code, oldCustomerPaused.error);
     if(blocked()) return failure("human_takeover","设备停用、已切换账号或会话已接管");
     if(!input.dry&&!input.sessionKey)return failure("dify_session_required","Dify 模式需要 session_key");
     if (turnId) {
@@ -328,6 +331,7 @@ export async function generateDifyReply(db: DatabaseSync, input:{deviceCode:stri
         const action=await recruitmentTurn(db,{identity:scope,device:input.deviceCode,account:account?.account_id||"",session:input.sessionKey,
           initial:input.positionId,query:input.text,preview:input.preview===true,canWrite:input.canWriteRegistration===true,ordered});
         positionId=action.positionId;
+        if (oldReplyPaused()) return failure(oldCustomerPaused.code, oldCustomerPaused.error);
         if(blocked()) return failure("human_takeover","设备停用、已切换账号或会话已接管");
         if (ordered && (!action.message || action.selected)) {
           const invitation = invitationTurn(db,{identity:scope,positionId,query:input.text,selected:action.selected});
@@ -389,6 +393,7 @@ export async function generateDifyReply(db: DatabaseSync, input:{deviceCode:stri
       if(!answer||answer.length>12000||/##[^#\n]+##|https?:\/\/|图片[（(]|文件[（(]|【\s*(?:图片|视频|文件)\s*[:：]/i.test(answer))throw new Error("dify_invalid_reply");
       const knownAmounts = new Set(monetaryAmounts(JSON.stringify(selected)));
       if (monetaryAmounts(answer).some(amount => !knownAmounts.has(amount))) throw new Error("dify_fact_mismatch");
+      if (oldReplyPaused()) throw new Error(oldCustomerPaused.code);
       if(blocked())throw new Error("human_takeover");
       if(!recruitmentPositionAvailable(db,input.deviceCode,input.positionId,positionId,input.preview===true))throw new Error("dify_position_changed");
       if (JSON.stringify(difyContext(db,positionId)) !== JSON.stringify(facts)) throw new Error("dify_position_changed");
@@ -409,6 +414,10 @@ export async function generateDifyReply(db: DatabaseSync, input:{deviceCode:stri
       return result(messages,"Dify Chatflow",Date.now()-started);
     } catch(e) {
       const code=e instanceof Error?e.message:"";
+      if (code === oldCustomerPaused.code) {
+        errorCode = code;
+        return failure(code, oldCustomerPaused.error);
+      }
       errorCode=["dify_http_error","dify_invalid_response","dify_invalid_reply","dify_fact_mismatch","dify_position_changed","human_takeover"].includes(code)?code:"dify_unavailable";
       return failure(errorCode,"Dify 回复暂停，请在调试台或会话日志中检查");
     } finally {

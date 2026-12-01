@@ -6,10 +6,12 @@ import { flowLocationOptions } from "../../shared/flow-location.js";
 import { difyMediaName, type MediaKind } from "../../shared/media-assets.js";
 import { openingLocationReply } from "../agent/shared-opening.js";
 import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js";
-import { isDirectRecipient, readRecipientBinding } from "../messaging/recipient-binding.js";
+import { directRecipientPeer, isDirectRecipient, readRecipientBinding } from "../messaging/recipient-binding.js";
+import { oldCustomerPolicy } from "../agent/old-customers.js";
 
 export type RecontactStage = "work_location" | "interview_invite";
 export type RecontactKind = "text" | "image" | "video" | "location";
+export type RecontactIntent = "low" | "do_not_contact" | "unclassified";
 export type RecontactPart = { kind: RecontactKind; value: string; delay_ms: number };
 type ResolvedPart = RecontactPart & { content: string; payload: string };
 type Provider = "agent" | "dify";
@@ -18,6 +20,7 @@ export type RecontactTarget = {
   id: number; customer_id: number; nickname: string; position_id: number; device_code: string;
   tenant_id: number; account_id: string; contact_id: string; provider: Provider; mode_generation: string;
   baseline_inbound_id: number; inbound_at: number; last_contact_at: string; reason: string;
+  intent: RecontactIntent; intent_evidence: string;
 };
 type Job = {
   id: number; tenant_id: number; position_id: number; conversation_id: number; customer_id: number;
@@ -35,7 +38,8 @@ const ZONE_OFFSET = 8 * 3600_000;
 const SEND_START = 9 * 60;
 const SEND_END = 21 * 60;
 const ANCHOR_RECOVERY_MS = DAY;
-const rejected = /^(?:我)?(?:不考虑了|暂时不考虑|暂时不去|不去(?:了)?|不接受|接受不了|不参加面试|先不面试|不感兴趣|不用联系了|不要再联系我)[。！!\s]*$/u;
+const lowIntent = /^(?:我)?(?:不考虑了|暂时不考虑|暂时不去|不去(?:了)?|不接受|接受不了|不参加面试|先不面试|不感兴趣|再考虑一下|我再想想|暂时没兴趣|等我有需要再联系)[。！!\s]*$/u;
+const noContactPhrases = ["不要再联系", "别再联系", "不用联系了", "不必再联系", "不要联系我", "别联系我", "不要再发", "别再发", "不想再收到", "请勿联系"];
 
 function deviceAccount(db:DatabaseSync,code:string) {
   return db.prepare(`SELECT b.account_id,b.state,b.heartbeat_at,p.account_id AS enabled_account,p.enabled_at
@@ -157,7 +161,7 @@ function stamp(value: string): number {
   return Date.parse(value.includes("T") ? value : value.replace(" ","T") + "Z");
 }
 
-export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Date.now()): RecontactTarget | undefined {
+export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Date.now(), source: Job["source"] = "auto"): RecontactTarget | undefined {
   const row = db.prepare(`SELECT c.*, d.data_json, d.status AS device_status, b.account_id,
       m.contact_id, b.tenant_id AS device_tenant
     FROM agent_conversations c JOIN agent_devices d ON json_extract(d.data_json,'$.device_code')=c.device_code AND d.tenant_id=c.tenant_id
@@ -183,6 +187,16 @@ export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Da
   const last_contact_at = activity?.created_at ?? "";
   const binding = contact_id && readRecipientBinding(db,device_code,account_id,contact_id);
   const invitation = provider==="dify" ? db.prepare("SELECT stage FROM dify_invitation_state WHERE identity=? AND position_id=?").get(identity,position_id) : undefined;
+  const peer = directRecipientPeer(account_id, row.external_conversation_id ?? "");
+  const optOut = peer && db.prepare(`SELECT m.content,m.device_code FROM agent_conversations c
+    JOIN agent_messages m ON m.device_code=c.device_code AND m.customer_id=c.customer_id AND m.tenant_id=c.tenant_id
+    WHERE c.tenant_id=? AND c.external_conversation_id IN (?,?) AND c.account_id IN ('',?)
+      AND m.direction='inbound'
+      AND (${noContactPhrases.map(() => "instr(m.content,?)>0").join(" OR ")}) ORDER BY m.id DESC LIMIT 1`)
+    .get(tenant_id, `S:${account_id}_${peer}`, `S:${peer}_${account_id}`, account_id, ...noContactPhrases);
+  const latestText = latest?.content.trim() ?? "";
+  const low = lowIntent.test(latestText);
+  const intent = optOut ? "do_not_contact" : low || invitation?.stage === "declined" ? "low" : "unclassified";
   let reason = "";
   if (row.device_status !== "enabled") reason = "账号已停用";
   else if (!contact_id || contact_id !== row.external_conversation_id || !isDirectRecipient(account_id,contact_id) || !nickname.trim()
@@ -191,7 +205,10 @@ export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Da
   else if (replyModePending(db,device_code)) reason = "回复模式正在切换";
   else if (!allowed.includes(position_id) || !selectedPosition(db,position_id,tenant_id)) reason = "岗位已变更或停用";
   else if (row.takeover) reason = "人工已接管";
-  else if (row.recruit_status === "disqualified" || row.state === "abandoned" || invitation?.stage==="declined" || (latest && rejected.test(latest.content.trim()))) reason = "候选人已拒绝或结束";
+  else if (optOut) reason = "候选人要求不再联系";
+  else if (row.recruit_status === "disqualified" || row.state === "abandoned") reason = "候选人已拒绝或结束";
+  else if (source === "auto" && intent === "low") reason = "候选人意愿较低，仅可人工选择复聊";
+  else if (source === "auto" && oldCustomerPolicy(db, device_code, contact_id)) reason = "老客户仅可人工选择复聊";
   else if (["invited","checked_in","registered"].includes(row.recruit_status) || db.prepare(`SELECT 1 FROM agent_archive WHERE interview_confirmed=1 AND
     ((dify_device_code=? AND dify_conversation_row_id=? AND dify_account_id=?) OR (dify_device_code='' AND session_key=?)) LIMIT 1`)
     .get(device_code,id,account_id,contact_id)) reason = "候选人已报名";
@@ -199,7 +216,8 @@ export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Da
   else if (!recontactDeviceStatus(db,device_code,now).enabled) reason = "此账号的复聊未启用";
   else if (days > 0 && !(now - stamp(last_contact_at) >= days * DAY)) reason = "最近联系时间未达到筛选条件";
   return {id:conversationId,customer_id,nickname,position_id,device_code,tenant_id,account_id,contact_id:contact_id ?? "",
-    provider,mode_generation,baseline_inbound_id:latest?.id ?? 0,inbound_at:latest ? stamp(latest.created_at) : 0,last_contact_at,reason};
+    provider,mode_generation,baseline_inbound_id:latest?.id ?? 0,inbound_at:latest ? stamp(latest.created_at) : 0,last_contact_at,reason,
+    intent, intent_evidence: String(optOut ? (optOut.device_code === device_code ? optOut.content : "") : (low ? latestText : "")).slice(0, 160)};
 }
 
 function activeJob(db: DatabaseSync, target: RecontactTarget, own = 0): boolean {
@@ -225,7 +243,7 @@ export function recontactFlowStage(db:DatabaseSync,positionId:number,parts:unkno
   return classifyStage(db,positionId,bodies,"",true);
 }
 
-export function recontactTargets(db: DatabaseSync, scope: UserScope, filters: {positionId?:number;deviceCode?:string;days?:number}) {
+export function recontactTargets(db: DatabaseSync, scope: UserScope, filters: {positionId?:number;deviceCode?:string;days?:number;intent?:RecontactIntent}) {
   const tenant = recontactTenant(db,scope);
   const now = Date.now();
   const positions = new Set(recontactPositions(db,scope).map(p => p.id));
@@ -234,8 +252,8 @@ export function recontactTargets(db: DatabaseSync, scope: UserScope, filters: {p
   const items: RecontactTarget[] = [];
   for (const row of rows) {
     if (!canAccessDevice(scope,row.device_code)) continue;
-    const target = recontactTarget(db,row.id,filters.days ?? 3,now);
-    if (!target || !positions.has(target.position_id) || (filters.positionId && filters.positionId !== target.position_id) ||
+    const target = recontactTarget(db,row.id,filters.days ?? 3,now,"batch");
+    if (!target || (filters.intent && filters.intent !== target.intent) || !positions.has(target.position_id) || (filters.positionId && filters.positionId !== target.position_id) ||
         !target.last_contact_at || (filters.days && now - stamp(target.last_contact_at) < filters.days * DAY)) continue;
     if (!target.reason) target.reason = recontactPendingReason(db,target);
     items.push(target);
@@ -276,7 +294,7 @@ function enqueueJob(db: DatabaseSync, target: RecontactTarget, parts: RecontactP
 
 export function queueRecontactBatch(db: DatabaseSync, target: RecontactTarget, parts: RecontactPart[], requestKey: string,
   expectedInboundId: number, now = Date.now()): number | undefined {
-  const fresh = recontactTarget(db,target.id,0,now);
+  const fresh = recontactTarget(db,target.id,0,now,"batch");
   if (!fresh || fresh.reason || fresh.baseline_inbound_id !== expectedInboundId || fresh.last_contact_at !== target.last_contact_at
     || fresh.account_id !== target.account_id || fresh.contact_id !== target.contact_id || fresh.tenant_id !== target.tenant_id
     || fresh.position_id !== target.position_id || fresh.provider !== target.provider || fresh.mode_generation !== target.mode_generation
@@ -442,7 +460,7 @@ function nextWindow(now:number,start:number,end:number):number {
 
 function currentReason(db:DatabaseSync,job:Job,now:number): string {
   if (job.stop_reason) return job.stop_reason;
-  const target = recontactTarget(db,job.conversation_id,0,now);
+  const target = recontactTarget(db,job.conversation_id,0,now,job.source);
   if (!timing(db,job).enabled) return "复聊规则已停用";
   if (!target || target.account_id !== job.account_id || target.contact_id !== job.contact_id || target.tenant_id !== job.tenant_id
     || target.provider !== job.provider || target.mode_generation !== job.mode_generation || target.position_id !== job.position_id)
@@ -629,7 +647,7 @@ function applyReview(db:DatabaseSync,id:number,scope:UserScope,resolution:"sent"
   if (!["unknown","failed"].includes(job.status) || resolution==="cancel") return false;
   const step=jobSteps(db,id).find(s=>s.status==="unknown"||s.status==="failed");
   if (!step || (resolution==="sent" && step.status!=="unknown")) return false;
-  const target=recontactTarget(db,job.conversation_id,0,now);
+  const target=recontactTarget(db,job.conversation_id,0,now,job.source);
   if (target && activeJob(db,target,job.id)) return false;
   const reason=currentReason(db,job,now);
   if (resolution==="sent") {

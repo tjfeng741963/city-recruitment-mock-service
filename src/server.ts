@@ -20,6 +20,7 @@ import { registerResourceRoutes } from "./modules/resources/resource.routes.js";
 import { registerFileRoutes } from "./modules/files/file.routes.js";
 import { registerAgentRoutes } from "./modules/agent/agent.routes.js";
 import { registerRecontactRoutes } from "./modules/recontact/recontact.routes.js";
+import { registerOldCustomerRoutes } from "./modules/agent/old-customers.js";
 import { registerCloudAgentAssignment } from "./modules/agent/cloud-agent-assignment.js";
 import { registerRelationRoutes } from "./modules/relations/relations.routes.js";
 import { registerPermissionRoutes } from "./modules/permissions/permission.routes.js";
@@ -62,6 +63,7 @@ const DEVICE_TOKEN_ROUTES = new Set(["heartbeat", "claim", "receipts", "inbound"
     "POST /api/v1/bridge/devices/:code/login-qr",
     "DELETE /api/v1/bridge/devices/:code/login-qr",
     "POST /api/v1/bridge/devices/:code/groups",
+    "POST /api/v1/bridge/devices/:code/old-customers",
     // 媒体下载由设备 token 或 X-Profile-Token 鉴权（路由内校验），
     // 因此这里的 Bearer 不能当用户 JWT 解析，否则设备 token 会被判 401。
     "GET /api/v1/agent/media/:name",
@@ -207,6 +209,7 @@ export function buildServer() {
   const { clearLoginVerification } = registerAgentRoutes(app, db, notifier);
   registerRecontactRoutes(app, db);
   const bridgeStore = registerDeviceBridgeRoutes(app, db, notifier, clearLoginVerification);
+  registerOldCustomerRoutes(app, db, bridgeStore);
   registerCloudAgentAssignment(app, db, bridgeStore);
   // 掉线清扫（契约：掉线提醒）：每 30s 把 60s 无心跳的“在线”设备翻成 offline，
   // 扫到几台推几台（reason='heartbeat_timeout'）。推送节流在 notifier 里做，

@@ -3,6 +3,7 @@ import { parseDeviceData, parseFactoryIds } from "../../shared/device-factories.
 import { difyContext, difyContextConflict } from "./dify-context.js";
 import { queueDifyGroupNotification } from "./dify-group-notification.js";
 import { appointmentSettings, noteAppointmentConfirmation } from "../agent/appointment-dispatch.js";
+import { oldCustomerPolicy } from "../agent/old-customers.js";
 import { appointmentConsentSignal, deliveredAppointmentPrompt, interpretAppointmentConsent } from "../agent/appointment-consent.js";
 import { bookableInterviewPoints, describeInterviewPoint, interviewDate, interviewSchedule, scheduleForPoint, validateInterview } from "./dify-interview.js";
 import { invitationStage, setInvitationStage } from "./dify-invitation.js";
@@ -359,7 +360,8 @@ export async function recruitmentTurn(db:DatabaseSync, input:{
     WHERE device_code=? AND external_conversation_id=? AND COALESCE(takeover,0)=0 ORDER BY id LIMIT 2`)
     .all(input.device,input.session) as {id:number}[];
   const members = /^S:([^_]+)_([^_]+)$/.exec(input.session);
-  if (!input.account || !members || !members.slice(1).includes(input.account) || members[1]===members[2] || conversation.length !== 1) {
+  if (!input.account || !members || !members.slice(1).includes(input.account) || members[1]===members[2] || conversation.length !== 1
+      || oldCustomerPolicy(db, input.device, input.session) === "paused") {
     return respond("这次报名还没提交成功，稍等一下再回复「确认报名」。");
   }
   db.exec("BEGIN IMMEDIATE");

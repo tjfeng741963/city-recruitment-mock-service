@@ -4,6 +4,7 @@ export type RecontactKind = 'text' | 'image' | 'video' | 'location'
 export type RecontactStage = 'work_location' | 'interview_invite'
 export type RecontactTime = number | string | null
 export type RecontactResolution = 'sent' | 'not_sent' | 'cancel'
+export type RecontactIntent = 'low' | 'do_not_contact' | 'unclassified'
 
 export interface RecontactPart {
   kind: RecontactKind
@@ -52,6 +53,8 @@ export interface RecontactCandidate {
   nickname: string
   last_contact_at: RecontactTime
   reason: string
+  intent: RecontactIntent
+  intent_evidence: string
 }
 
 export interface RecontactPreview {
@@ -100,7 +103,7 @@ export const recontactApi = {
     id
       ? http.put<{ item: RecontactTemplate }>(`${base}/templates/${id}`, template)
       : http.post<{ item: RecontactTemplate }>(`${base}/templates`, template),
-  candidates: (params: RecontactFilters & { days: number }) =>
+  candidates: (params: RecontactFilters & { days: number; intent?: RecontactIntent }) =>
     http.get<{ items: RecontactCandidate[] }>(`${base}/candidates`, { params }),
   preview: (conversation_ids: number[], template_ids: Record<number, number>, days: number) =>
     http.post<RecontactPreview>(`${base}/batches/preview`, { conversation_ids, template_ids, days }),
