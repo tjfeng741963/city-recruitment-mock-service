@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { complete, parseJsonObject } from "./agent-llm.js";
+import { pointToMinutes, textPoints } from "./interview-time-guard.js";
 
 export type ConsentSignal = "accept" | "ack" | "decline" | "tentative" | "question" | "other";
 const normalize = (text: string) => text.normalize("NFKC").trim().replace(/\s+/g, " ");
@@ -24,11 +26,63 @@ function statesSchedule(text: string): boolean {
     && /\d{1,2}[:：]\d\d|[\d一二两三四五六七八九十]{1,3}点/.test(text);
 }
 
+function attendanceClause(text: string): string {
+  const parts = normalize(text).split(/(?<=[?？。！!；;])|\n/);
+  for (const [index, sentence] of parts.entries()) {
+    const clause = sentence.split(/[，,]/).filter(part => part.trim()).at(-1) ?? "";
+    if (!/[?？]|吗|么|怎么样|能不能|可不可以|能否/.test(clause)
+      || /哪天|几点|什么时候|哪个|哪里|地址|定位|工资|薪资|待遇|住宿|宿舍|班次|工时|工作内容/.test(clause)) continue;
+    const context = parts.slice(Math.max(0, index - 1), index + 1).join("");
+    const attendance = /(?:能|可以|确定|方便|会|准时).{0,5}(?:到|来|去|参加)|(?:这个时间|这个安排|这样).{0,5}(?:可以|行|合适)|(?:确认|接受).{0,5}(?:面试|报名|安排)/;
+    if (attendance.test(clause) && statesSchedule(context) && /面试|报名|登记|到厂|最近一场/.test(context)) {
+      if (statesSchedule(clause)) return clause;
+      const datedClauses = context.split(/[，,。]/).filter(part => statesSchedule(part)
+        && /今天|明天|后天|\d{1,2}月\d{1,2}[日号]|\d{4}-\d\d-\d\d/.test(part));
+      return datedClauses.length === 1 ? datedClauses[0] : context;
+    }
+  }
+  return "";
+}
+
 export function isAppointmentConfirmationPrompt(text: string): boolean {
-  const lastClause = text.split(/[，,。！!？?；;\n]/).filter(part => part.trim()).at(-1) ?? "";
-  return statesSchedule(text) && /面试|报名|登记/.test(text) && /[?？]|吗|么|怎么样|确认|核对|(?:给你|帮你)(?:约|安排)/.test(text)
-    && !/哪天|几点|什么时候|哪个|哪里/.test(lastClause)
-    && !/工资|薪资|待遇|住宿|宿舍|班次|工时|工作内容/.test(lastClause);
+  return Boolean(attendanceClause(text));
+}
+
+type AppointmentSlot = { date: string; time: string };
+
+const clockText = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+const localDate = (stamp: number) => new Date(stamp).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+
+export function appointmentTime(date: string, time: string): number {
+  const minutes = pointToMinutes(time);
+  const day = Date.parse(date + "T00:00:00Z");
+  if (minutes === null || minutes >= 1440 || !/^\d{4}-\d\d-\d\d$/.test(date) || !Number.isFinite(day)
+      || new Date(day).toISOString().slice(0, 10) !== date) return NaN;
+  return Date.parse(`${date}T${clockText(minutes)}:00+08:00`);
+}
+
+/** Read a single slot from the actual invitation text. Relative dates use the day it was sent. */
+export function appointmentSlotFromPrompt(prompt: string, day: string): AppointmentSlot | undefined {
+  const clause = attendanceClause(prompt);
+  if (!clause) return;
+  const dates = new Set<string>();
+  for (const match of clause.matchAll(/(?:(\d{4})[-年])?(\d{1,2})[-月](\d{1,2})(?:[日号]|(?=[^\d]|$))/g)) {
+    dates.add(`${match[1] || day.slice(0, 4)}-${match[2].padStart(2, "0")}-${match[3].padStart(2, "0")}`);
+  }
+  for (const match of clause.matchAll(/今天|明天|后天/g)) {
+    const offset = ["今天", "明天", "后天"].indexOf(match[0]);
+    dates.add(new Date(Date.parse(day + "T00:00:00Z") + offset * 86_400_000).toISOString().slice(0, 10));
+  }
+  const times = new Set(textPoints(clause).map(point => point.minutes));
+  if (dates.size !== 1 || times.size !== 1) return;
+  const date = [...dates][0];
+  const time = clockText([...times][0]);
+  if (Number.isFinite(appointmentTime(date, time))) return { date, time };
+}
+
+export function isUnrelatedAppointmentQuestion(query: string): boolean {
+  return /工资|薪资|待遇|住宿|宿舍|工时|班次|社保|保险/.test(query)
+    && !/面试|到场|到厂|报名|改约|取消|不去|不来|去不了|来不了|不能去|不能来|不参加/.test(query);
 }
 
 export function resolveAppointmentConsent(input: {
@@ -36,6 +90,7 @@ export function resolveAppointmentConsent(input: {
   previousConfirmed: boolean; scheduleChanged: boolean;
 }): boolean {
   const signal = appointmentConsentSignal(input.query);
+  if (input.previousConfirmed && isUnrelatedAppointmentQuestion(input.query)) return true;
   if (signal === "decline" || signal === "tentative") return false;
   if (input.previousConfirmed && !input.scheduleChanged) return true;
   if (!input.scheduleComplete || signal === "question") return false;
@@ -59,16 +114,56 @@ export async function interpretAppointmentConsent(db: DatabaseSync, query: strin
   } catch { return {signal:"other",uncertain:true}; }
 }
 
-/** Only the latest real outbound of this unique customer can anchor a short answer. */
-export function deliveredAppointmentPrompt(db: DatabaseSync, code: string, session: string, prompts: string[]): boolean {
-  if (!code || !session || !prompts.length) return false;
+const eventNumber = (session: string, eventId: string) => {
+  const id = eventId.startsWith(session + ":") ? eventId.slice(session.length + 1) : "";
+  return /^\d+$/.test(id) ? BigInt(id) : undefined;
+};
+
+function appointmentOutbounds(db: DatabaseSync, code: string, session: string, turnId = "") {
+  if (!code || !session) return [];
   const conversations = db.prepare("SELECT customer_id FROM agent_conversations WHERE device_code=? AND external_conversation_id=?").all(code, session);
-  if (conversations.length !== 1) return false;
-  const row = db.prepare(`SELECT content,created_at FROM agent_messages WHERE device_code=? AND customer_id=?
-    AND direction='outbound' AND status='sent' ORDER BY julianday(created_at) DESC,id DESC LIMIT 1`).get(code, conversations[0].customer_id!);
-  if (!row) return false;
-  const stamp = String(row.created_at ?? "");
-  const age = Date.now() - Date.parse(stamp.includes("T") ? stamp : stamp.replace(" ", "T") + "Z");
-  return Number.isFinite(age) && age >= -60_000 && age < 86_400_000
-    && prompts.some(prompt => normalize(prompt) === normalize(String(row.content ?? "")));
+  if (conversations.length !== 1) return [];
+  const customer = conversations[0].customer_id!;
+  const source = "bridge-inbound:" + createHash("sha256").update(JSON.stringify([code, `${session}:${turnId}`])).digest("hex");
+  const inbound = turnId && db.prepare(`SELECT julianday(created_at) AS stamp FROM agent_messages
+    WHERE device_code=? AND customer_id=? AND direction='inbound' AND source_event_id=?`).get(code, customer, source);
+  return db.prepare(`SELECT m.content,julianday(m.created_at) AS stamp,b.event_id FROM agent_messages m
+    LEFT JOIN bridge_outbound b ON b.source_event_id=m.source_event_id AND b.device_code=m.device_code AND b.contact_id=?
+    WHERE m.device_code=? AND m.customer_id=? AND m.direction='outbound' AND m.status='sent'
+    ORDER BY julianday(m.created_at) DESC,m.id DESC LIMIT 30`).all(session, code, customer).flatMap(row => {
+    const stamp = Number(row.stamp);
+    const millis = Math.round((stamp - 2440587.5) * 86_400_000);
+    const age = Date.now() - millis;
+    if (!Number.isFinite(age) || age < -60_000 || age >= 86_400_000) return [];
+    const outboundId = eventNumber(session, String(row.event_id || ""));
+    const inboundId = eventNumber(session, `${session}:${turnId}`);
+    if (inbound && row.event_id) {
+      if (outboundId !== undefined && inboundId !== undefined && outboundId >= inboundId) return [];
+      if (stamp > Number(inbound.stamp)) return [];
+      if (stamp === Number(inbound.stamp) && (outboundId === undefined || inboundId === undefined)) return [];
+    }
+    return [{ content: normalize(String(row.content ?? "")), millis, observed: Boolean(row.event_id) }];
+  });
+}
+
+/** Dify also accepts legacy sent records without a bridge observation. */
+export function deliveredAppointmentPrompt(db: DatabaseSync, code: string, session: string, prompts: string[]): boolean {
+  const latest = prompts.length && appointmentOutbounds(db, code, session)[0];
+  return Boolean(latest && prompts.some(prompt => normalize(prompt) === latest.content));
+}
+
+export function recentAgentAppointment(db: DatabaseSync, code: string, session: string, turnId: string, prompts: string[]) {
+  if (!prompts.length) return;
+  const candidates = new Set(prompts.map(normalize));
+  const outbounds = appointmentOutbounds(db, code, session, turnId);
+  const invitations = outbounds.flatMap(row => {
+    if (!row.observed || !candidates.has(row.content)) return [];
+    const slot = appointmentSlotFromPrompt(row.content, localDate(row.millis));
+    return slot && appointmentTime(slot.date, slot.time) > Date.now() ? [{ row, slot }] : [];
+  });
+  const latest = invitations[0];
+  if (!latest) return;
+  const immediate = latest.row === outbounds[0];
+  if (!immediate && invitations.some(item => JSON.stringify(item.slot) !== JSON.stringify(latest.slot))) return;
+  return { ...latest.slot, immediate };
 }

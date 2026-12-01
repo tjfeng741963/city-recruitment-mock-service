@@ -2,7 +2,7 @@ import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js
 import { archiveCandidates } from './archive-candidates.js';
 import { buildArchiveNoticeLine } from './archive-notify.js';
 import { appointmentSettings, appointmentDispatchState, noteAppointmentConfirmation, queueAppointmentDispatch } from './appointment-dispatch.js';
-import { appointmentConsentSignal, deliveredAppointmentPrompt, isAppointmentConfirmationPrompt, resolveAppointmentConsent } from './appointment-consent.js';
+import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, isUnrelatedAppointmentQuestion, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
 import { followupChatLines, generateFollowupSummary } from "./archive-followup-summary.js";
 import { recruitmentCandidates, candidateConversation } from './recruitment-candidates.js';
 import { randomUUID } from "node:crypto";
@@ -20,7 +20,9 @@ import { difyContext } from "../dify/dify-context.js";
 import { recruitmentPositionAvailable } from "../dify/dify-recruitment.js";
 import { deviceInviteGroupBinding, ensureGroupConversation, resolveDeviceInviteGroup } from "../../shared/invite-group.js";
 import { DeviceBridgeStore } from "../messaging/device-bridge.js";
+import { isDirectRecipient } from "../messaging/recipient-binding.js";
 import { normalizeInterviewPoints, normalizePositionFacts } from "../../shared/position-facts.js";
+import { flowLocationOptions, WORK_LOCATION_KEY } from "../../shared/flow-location.js";
 import { enforceInterviewTime } from "./interview-time-guard.js";
 import { previewFavoriteLocation } from "../../shared/favorite-location.js";
 import { positionKnowledge } from './position-knowledge.js';
@@ -118,49 +120,54 @@ export function asksForLocation(question: string): boolean {
   const q = question.normalize("NFC").trim();
   // 客户只要问到「怎么去 / 在哪 / 地址 / 面试地点」就补一张能点开导航的原生卡。
   // 2026-11-26：「面试地点」这类最常问的说法原先没命中，只有「定位/地址」才发卡。
-  if (!/定位|导航|地图|怎么走|怎么去|怎么到|怎么过去|在哪|哪里|地址|面试地点|面试点|路线|坐地铁|坐车/.test(q)) return false;
+  if (!/定位|导航|地图|怎么走|怎么去|怎么到|怎么过去|在哪|哪里|哪边|地址|工作地点|上班地点|面试地点|面试点|集合点|集合地点|路线|坐地铁|坐车/.test(q)) return false;
   // 问宿舍/工资时顺带提了「在哪」不算问路，别把面试卡糊上去。
   return !/宿舍|住宿|食堂|餐厅|工资|薪资|待遇/.test(q);
 }
 
-function pickInterviewPoint(question: string, facts: Record<string, unknown>): Record<string, unknown> | null {
+const workLocationRequest = /工作地点|上班地点|工作地址|上班地址|(?:工作|上班|上工|公司|工厂|厂区|这活).{0,5}(?:在哪|哪里|哪边)/;
+const interviewLocationRequest = /面试|集合|报到/;
+
+type AgentLocation = { location?: ReturnType<typeof flowLocationOptions>[number]; address?: string; clarify?: boolean };
+
+function chooseAgentLocation(question: string, facts: Record<string, unknown>, previousQuestion: string): AgentLocation {
   const q = question.normalize("NFC").trim();
-  if (!asksForLocation(q)) return null;
-  const points = Array.isArray(facts.interview_points)
-    ? (facts.interview_points as Array<Record<string, unknown>>)
-    : [];
-  const withCoord = points.filter(p => Number(p.lng) && Number(p.lat));
-  if (!withCoord.length) return null;
-  const mentioned = withCoord.filter(p => q.includes(String(p.name ?? "")));
-  return withCoord.length === 1 ? withCoord[0] : mentioned[0] ?? null;
-}
-
-/**
- * 原生位置卡（2026-11-25）：坐标 + 地址 + 名称，客户端据此生成企微位置消息。
- *
- * 以前只能拼高德链接；现在客户端能直接发原生卡（见 agent/location_card.py），
- * 所以有卡就不再加链接——两条一起发既啰嗦又容易让客户以为发重了。
- */
-function buildLocationCard(question: string, facts: Record<string, unknown>):
-  { lng: number; lat: number; address: string; name: string } | null {
-  const point = pickInterviewPoint(question, facts);
-  if (!point) return null;
-  return {
-    lng: Number(point.lng),
-    lat: Number(point.lat),
-    address: String(point.address ?? ""),
-    name: String(point.name ?? "面试地点"),
+  if (/宿舍|住宿|食堂|餐厅|工资|薪资|待遇/.test(q)) return {};
+  const locations = flowLocationOptions(facts);
+  const work = locations.find(location => location.key === WORK_LOCATION_KEY);
+  const workAddress = text(facts.work_address).trim();
+  const points = normalizeInterviewPoints(facts.interview_points);
+  const alias = /(?:是|在|到)([\p{Script=Han}\p{L}\d]{2,16}?)(?:那边|这边|那里|这里)(?:吗|么)?[？?。！!\s]*$/u.exec(q)?.[1];
+  const mentioned = points.filter(point => q.includes(point.name)
+    || (alias && (point.name.includes(alias) || point.address.includes(alias))));
+  if (!asksForLocation(q) && !alias && !(mentioned.length && /[吗么？?]/.test(q))) return {};
+  const asksWork = workLocationRequest.test(q);
+  const asksInterview = interviewLocationRequest.test(q);
+  if (asksWork && asksInterview) return { clarify: true };
+  const atWork = () => work ? { location: work } : workAddress ? { address: workAddress } : {};
+  const atInterview = (candidates: typeof points) => {
+    if (candidates.length !== 1) return {};
+    const location = locations.find(item => item.key === candidates[0].name.normalize("NFC"));
+    return location ? { location } : candidates[0].address ? { address: candidates[0].address } : {};
   };
-}
-
-/**
- * 兜底链接：只有拿不到位置卡（没坐标）时才用。
- * 不带 name 参数——中文名 percent-encode 后是一串 %E5%86%A0… 乱码。
- */
-function buildMapLink(question: string, facts: Record<string, unknown>): string {
-  const point = pickInterviewPoint(question, facts);
-  if (!point) return "";
-  return `导航：https://uri.amap.com/marker?position=${point.lng},${point.lat}`;
+  if (asksWork) return atWork();
+  if (asksInterview) return points.length > 1 && !alias && !mentioned.length
+    ? { clarify: true } : atInterview(alias || mentioned.length ? mentioned : points);
+  if (alias || mentioned.length) {
+    const isWorkAlias = Boolean(alias && workAddress.includes(alias));
+    if (isWorkAlias && mentioned.length) {
+      const interview = atInterview(mentioned).location;
+      return interview && work && interview.lat === work.lat && interview.lng === work.lng
+        ? { location: interview } : { clarify: true };
+    }
+    return isWorkAlias ? atWork() : atInterview(mentioned);
+  }
+  if (workAddress && points.length) {
+    if (workLocationRequest.test(previousQuestion) && !interviewLocationRequest.test(previousQuestion)) return atWork();
+    if (asksForLocation(previousQuestion) && interviewLocationRequest.test(previousQuestion) && !workLocationRequest.test(previousQuestion)) return atInterview(points);
+    return { clarify: true };
+  }
+  return workAddress ? atWork() : atInterview(points);
 }
 
 function positionRow(db: DatabaseSync, positionId: number): PositionRow | undefined {
@@ -1069,16 +1076,34 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
        WHERE external_conversation_id=? AND device_code=?
        ORDER BY updated_at DESC, id DESC LIMIT 1`
     ).get(sessionKey, deviceCode) as { nickname?: string } | undefined)?.nickname || "";
-    const consentEnabled = Boolean(deviceCode && appointmentSettings(db, deviceCode).enabled);
-    const consentDraft = consentEnabled && sessionKey ? db.prepare("SELECT interview_date,interview_time,interview_confirmed FROM agent_archive WHERE session_key=?").get(sessionKey) : undefined;
-    const lastReply = history.at(-1)?.role === "agent" ? history.at(-1)?.reply : undefined;
-    const pendingPrompts = (lastReply?.messages ?? []).flatMap(message => message.type === "text" && message.content
-      && isAppointmentConfirmationPrompt(message.content) ? [message.content] : []);
-    const pendingConsent = () => Boolean(consentDraft && !consentDraft.interview_confirmed && consentDraft.interview_date && consentDraft.interview_time
-      && lastReply?.interview?.date === consentDraft.interview_date && lastReply?.interview?.time === consentDraft.interview_time
-      && deliveredAppointmentPrompt(db, deviceCode, sessionKey, pendingPrompts));
+    const device = deviceCode && sessionKey && hasDifyDeviceToken(db, request, deviceCode)
+      ? db.prepare("SELECT account_id FROM bridge_devices WHERE device_code=?").get(deviceCode) as { account_id: string } | undefined
+      : undefined;
+    const directAppointment = Boolean(device && isDirectRecipient(device.account_id, sessionKey));
+    const dispatchEnabled = Boolean(deviceCode && appointmentSettings(db, deviceCode).enabled);
+    const consentEnabled = directAppointment || dispatchEnabled;
+    const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const consentDraft = consentEnabled && sessionKey && !sessionReset
+      ? db.prepare("SELECT interview_date,interview_time,interview_confirmed FROM agent_archive WHERE session_key=? AND position_id=?").get(sessionKey, positionId) : undefined;
+    const turnId = text(body.turn_id);
+    const recentPrompts: string[] = [];
+    for (const item of history.slice(-12)) {
+      if (item.role === "customer" && !isUnrelatedAppointmentQuestion(item.text || "")
+        && ["decline", "tentative"].includes(appointmentConsentSignal(item.text || ""))) recentPrompts.length = 0;
+      if (item.role === "agent") {
+        for (const message of item.reply?.messages ?? []) {
+          if (message.type === "text" && message.content) recentPrompts.push(message.content);
+        }
+      }
+    }
+    const recentInvitation = () => consentEnabled ? recentAgentAppointment(db, deviceCode, sessionKey, turnId, recentPrompts) : undefined;
+    const activeInvitation = recentInvitation();
+    const draftSlot = consentDraft && !consentDraft.interview_confirmed
+      && appointmentTime(String(consentDraft.interview_date || ""), String(consentDraft.interview_time || "")) > Date.now()
+      ? { date: String(consentDraft.interview_date), time: String(consentDraft.interview_time) } : undefined;
+    const offeredSlot = activeInvitation || draftSlot;
     const { messages, scripts } = buildOrchestration({ persona, facts, opening, now: nowLabel, history, input, sentSummary, knowledge, mediaFaqAnswer: faqMatch?.answer, customerName: String(customerName).trim(),
-      ...(consentEnabled && { appointmentConsent: { date: String(consentDraft?.interview_date ?? ""), time: String(consentDraft?.interview_time ?? ""), pending: pendingConsent(), confirmed:Boolean(consentDraft?.interview_confirmed) } }) });
+      ...(consentEnabled && { appointmentConsent: { date: offeredSlot?.date || "", time: offeredSlot?.time || "", pending: Boolean(activeInvitation?.immediate), confirmed:Boolean(consentDraft?.interview_confirmed) } }) });
     const traceId = newExecutionTraceId();
     const traceBase = {
       traceId, sessionKey, deviceCode, positionId, engine: "agent" as const,
@@ -1126,15 +1151,13 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     }
 
     try {
-      const device = deviceCode && sessionKey && hasDifyDeviceToken(db, request, deviceCode)
-        ? db.prepare("SELECT account_id FROM bridge_devices WHERE device_code=?").get(deviceCode) as { account_id: string } | undefined
-        : undefined;
       const binding = device?.account_id
         ? { accountId: device.account_id, modeGeneration: replyModeRow(db, deviceCode)?.generation ?? "" }
         : undefined;
       const result = await complete(messages, { db });
       if (deviceCode && (replyModePending(db, deviceCode) || deviceReplyProvider(db, deviceCode) !== "agent"
-        || positionOfDevice(db, deviceCode) !== positionId || positionRow(db, positionId)?.status !== "enabled")) {
+        || positionOfDevice(db, deviceCode) !== positionId || positionRow(db, positionId)?.status !== "enabled"
+        || (binding && db.prepare("SELECT account_id FROM bridge_devices WHERE device_code=?").get(deviceCode)?.account_id !== binding.accountId))) {
         const error = "接待岗位或回复来源已变化，请重新生成回复";
         saveTrace("failed", { code: "agent_binding_changed", error });
         return { ok: false, code: "agent_binding_changed", error, trace_id: traceId, evidence };
@@ -1235,25 +1258,21 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         replyPayload.messages = resolved;
       }
 
-      // 客户问定位/导航且有面试点坐标 → 交给客户端发原生位置卡（能点开导航）。
-      // 只有拿不到卡（面试点没坐标）才退回高德链接。
-      const locationCard = buildLocationCard(input, safeJson(row.data_json));
-      if (!locationCard) {
-        const mapLink = buildMapLink(input, safeJson(row.data_json));
-        if (mapLink) {
-          const firstText = replyPayload.messages.find(
-            (m): m is { type: string; content: string } =>
-              !!m && typeof m === "object" && (m as Record<string, unknown>).type === "text"
-              && typeof (m as Record<string, unknown>).content === "string",
-          );
-          if (firstText) firstText.content = `${firstText.content}\n${mapLink}`;
-        }
+      const previousQuestion = [...history].reverse().find(item => item.role === "customer")?.text || "";
+      const locationChoice = !replyPayload.handoff && !replyPayload.done
+        ? chooseAgentLocation(input, safeJson(row.data_json), previousQuestion) : {};
+      const { location, clarify, address } = locationChoice;
+      const locationCard = location && { name: location.name, address: location.address, lng: location.lng, lat: location.lat };
+      if (clarify || ((locationCard || address) && (replyPayload.skip || !replyPayload.messages.some(message => message.type === "text")))) {
+        replyPayload.skip = false;
+        const content = clarify ? "你要的是上班地点还是面试集合点？" : locationCard ? locationCard.name + "：" + locationCard.address : address!;
+        replyPayload.messages = [{ type: "text", content }];
       }
 
       const currentFaq = faqMatch && faqMediaForQuestion(db, positionId, input,
         positionKnowledge(db, positionId, buildFacts(db, positionRow(db, positionId))));
       const faqEvidence = faqMatch && currentFaq && JSON.stringify(currentFaq) === JSON.stringify(faqMatch)
-        && !locationCard && !replyPayload.handoff && !replyPayload.done
+        && !locationCard && !clarify && !replyPayload.handoff && !replyPayload.done
         && !Object.values(replyPayload.capture).some(Boolean) && !Object.values(replyPayload.interview).some(Boolean)
         && replyPayload.messages.filter(item => item.type === "text").length === 1
         && replyPayload.messages[0]?.type === "text"
@@ -1279,34 +1298,74 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
             .prepare("SELECT * FROM agent_archive WHERE session_key=?")
             .get(sessionKey) as (ArchiveRecord & { position_id: number; remark?: string; interview_point?: string; interview_address?: string }) | undefined)
         : undefined;
+      const samePositionArchive = !sessionReset && archiveRow?.position_id === positionId ? archiveRow : undefined;
       const archive = sessionKey
-        ? mergeArchive(archiveRow ?? null, replyPayload.capture, replyPayload.interview)
+        ? mergeArchive(samePositionArchive ?? null, replyPayload.capture, replyPayload.interview)
         : null;
-      // This opt-in workflow needs an explicit confirmation, rather than the
-      // legacy inference that having both a date and time means confirmed.
-      if (archive && appointmentSettings(db, deviceCode).enabled) {
-        const changed = Boolean(archiveRow && (archive.interview_date !== archiveRow.interview_date || archive.interview_time !== archiveRow.interview_time));
-        const pending = pendingConsent() && !changed && consentDraft?.interview_date === archiveRow?.interview_date && consentDraft?.interview_time === archiveRow?.interview_time;
+      // Registration does not depend on the opt-in remark and group workflow.
+      if (archive && consentEnabled) {
+        const previousConfirmed = Boolean(samePositionArchive?.interview_confirmed);
+        const signal = appointmentConsentSignal(input);
         const modelConfirmed = replyPayload.interview.confirmed === true;
-        archive.interview_confirmed = resolveAppointmentConsent({query:input,pending,scheduleComplete:Boolean(archive.interview_date && archive.interview_time),
-          modelConfirmed,previousConfirmed:Boolean(archiveRow?.interview_confirmed),scheduleChanged:changed});
-        if (interviewTimeChanged || replyPayload.handoff || replyPayload.done) archive.interview_confirmed = false;
-        replyPayload.interview = {date:archive.interview_date,time:archive.interview_time,confirmed:archive.interview_confirmed};
-        if (!archive.interview_confirmed && modelConfirmed && !replyPayload.handoff && !replyPayload.done) {
-          const signal = appointmentConsentSignal(input);
-          if (signal === "ack" && !pending && !changed && !interviewTimeChanged) { replyPayload.skip = true; replyPayload.messages = []; }
-          else {
+        const invitation = recentInvitation();
+        const proposed = !replyPayload.skip && !replyPayload.handoff && !replyPayload.done
+          ? replyPayload.messages.flatMap(message => {
+            const slot = message.type === "text" && message.content ? appointmentSlotFromPrompt(message.content, today) : undefined;
+            return slot && appointmentTime(slot.date, slot.time) > Date.now() ? [slot] : [];
+          }) : [];
+        const keepBooking = previousConfirmed && isUnrelatedAppointmentQuestion(input);
+        if (keepBooking && samePositionArchive) {
+          archive.interview_date = samePositionArchive.interview_date;
+          archive.interview_time = samePositionArchive.interview_time;
+        } else if (proposed.length === 1) {
+          archive.interview_date = proposed[0].date;
+          // Preserve the configured display label when it denotes the corrected time.
+          if (!interviewTimeChanged || appointmentTime(archive.interview_date, archive.interview_time)
+              !== appointmentTime(proposed[0].date, proposed[0].time)) archive.interview_time = proposed[0].time;
+        } else if (invitation && !previousConfirmed && !replyPayload.interview.date && !replyPayload.interview.time) {
+          archive.interview_date = invitation.date;
+          archive.interview_time = invitation.time;
+        }
+        const stamp = appointmentTime(archive.interview_date, archive.interview_time);
+        if (!Number.isFinite(stamp) && !previousConfirmed && !interviewTimeChanged) {
+          if (archive.interview_date && !Number.isFinite(appointmentTime(archive.interview_date, "00:00"))) archive.interview_date = "";
+          if (archive.interview_time && !Number.isFinite(appointmentTime(today, archive.interview_time))) archive.interview_time = "";
+        }
+        const scheduleComplete = stamp > Date.now();
+        const pending = Boolean(invitation?.immediate && stamp === appointmentTime(invitation.date, invitation.time));
+        const changed = Boolean(samePositionArchive && (archive.interview_date !== samePositionArchive.interview_date || archive.interview_time !== samePositionArchive.interview_time));
+        archive.interview_confirmed = resolveAppointmentConsent({ query: input, pending, scheduleComplete,
+          modelConfirmed, previousConfirmed, scheduleChanged: changed });
+        if (!keepBooking && (interviewTimeChanged || replyPayload.handoff || replyPayload.done)) archive.interview_confirmed = false;
+        const recheck = Boolean(directAppointment && !pending && !previousConfirmed && invitation && (signal === "ack" || signal === "accept")
+          && (!replyPayload.interview.date && !replyPayload.interview.time || stamp === appointmentTime(invitation.date, invitation.time)));
+        const invalidConfirmation = modelConfirmed && (scheduleComplete || changed || dispatchEnabled);
+        if (!archive.interview_confirmed && (invalidConfirmation || recheck) && !replyPayload.handoff && !replyPayload.done) {
+          if (signal === "ack" && !pending && !changed && !interviewTimeChanged && !recheck) { replyPayload.skip = true; replyPayload.messages = []; }
+          else if (!locationCard && !clarify && !address) {
+            const content = signal === "decline" ? "收到，这次面试先不安排。" : signal === "tentative"
+              ? "好的，你确定能来时告诉我，我再帮你确认面试安排。" : scheduleComplete
+                ? `面试安排是${archive.interview_date} ${archive.interview_time}，你确定能来吗？` : "你想约哪天几点来面试？";
             replyPayload.skip = false;
-            replyPayload.messages = [{type:"text",content:signal === "decline" ? "收到，这次面试先不安排。" : signal === "tentative"
-              ? "好的，你确定能来时告诉我，我再帮你确认面试安排。" : archive.interview_date && archive.interview_time
-                ? `面试安排是${archive.interview_date} ${archive.interview_time}，你确定能来吗？` : "你想约哪天几点来面试？"}];
+            replyPayload.messages = [{ type: "text", content }];
           }
         }
+        replyPayload.interview = { date: archive.interview_date, time: archive.interview_time, confirmed: archive.interview_confirmed };
       }
-      // 模型漏填姓名时按客户原话兜底一次：姓名是推群的硬条件之一，
-      // 一直空着就永远卡在「信息未齐」（2026-11-20 线上 3 条登记全卡在这里）。
-      if (archive && !archive.name) {
-        archive.name = guessCustomerName(input);
+      if (archive && !archive.name) archive.name = guessCustomerName(input);
+      if (directAppointment && archive?.interview_confirmed && appointmentTime(archive.interview_date, archive.interview_time) > Date.now()
+          && !replyPayload.handoff && !replyPayload.done) {
+        const details = [!archive.name && "姓名", !archive.phone && "手机号"].filter(Boolean).join("和");
+        const newlyConfirmed = !samePositionArchive?.interview_confirmed;
+        const suppliedDetails = archive.phone !== samePositionArchive?.phone || archive.name !== samePositionArchive?.name;
+        const requestDetails = details && (newlyConfirmed || suppliedDetails);
+        const needsReceipt = !details && (newlyConfirmed || suppliedDetails) && (replyPayload.skip || !replyPayload.messages.length);
+        if (requestDetails || needsReceipt) {
+          const content = requestDetails ? "麻烦发一下你的" + details + "，我帮你登记面试。" : "收到，面试信息已登记。";
+          const answer = replyPayload.skip || !/[？?]|地址|定位|在哪里|怎么/.test(input) ? [] : replyPayload.messages;
+          replyPayload.messages = [...answer, { type: "text", content }];
+          replyPayload.skip = false;
+        }
       }
       if (sessionKey && archive) {
         db.prepare(
@@ -1315,6 +1374,9 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
            VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
            ON CONFLICT(session_key) DO UPDATE SET
              name=excluded.name, phone=excluded.phone, city=excluded.city,
+             interview_point=CASE WHEN agent_archive.position_id=excluded.position_id THEN agent_archive.interview_point ELSE '' END,
+             interview_address=CASE WHEN agent_archive.position_id=excluded.position_id THEN agent_archive.interview_address ELSE '' END,
+             position_id=excluded.position_id,
              interview_date=excluded.interview_date, interview_time=excluded.interview_time,
              interview_confirmed=excluded.interview_confirmed, updated_at=CURRENT_TIMESTAMP`,
         ).run(
@@ -1327,11 +1389,13 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           archive.interview_time,
           archive.interview_confirmed ? 1 : 0,
         );
-        if (deviceCode && archive.interview_confirmed && !archiveRow?.interview_confirmed) noteAppointmentConfirmation(db, deviceCode, sessionKey);
-        // Legacy accounts retain their previous eligibility; the new path requires confirmation and complete identity.
+        if (deviceCode && archive.interview_confirmed && !samePositionArchive?.interview_confirmed) noteAppointmentConfirmation(db, deviceCode, sessionKey);
         const notified = db.prepare("SELECT group_notified FROM agent_archive WHERE session_key=?")
           .get(sessionKey) as { group_notified: number };
-        if (archive.phone && (archive.interview_date || archive.interview_time) && !notified.group_notified && deviceCode) {
+        const registrationComplete = directAppointment
+          ? archive.interview_confirmed && Boolean(archive.name && archive.interview_date && archive.interview_time)
+          : Boolean(archive.interview_date || archive.interview_time);
+        if (archive.phone && registrationComplete && !notified.group_notified && deviceCode) {
           const convRow = db.prepare("SELECT nickname FROM agent_conversations WHERE device_code=? AND external_conversation_id=?")
             .get(deviceCode, sessionKey) as { nickname: string } | undefined;
           if (convRow) queueArchiveNotice(deviceCode, sessionKey, () => buildArchiveNoticeLine(db, {
@@ -1342,7 +1406,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
             positionId,
             interviewDate: archive.interview_date,
             interviewTime: archive.interview_time,
-            place: String(archiveRow?.interview_address || archiveRow?.interview_point || ""),
+            place: String(samePositionArchive?.interview_address || samePositionArchive?.interview_point || ""),
           }));
         }
       }
@@ -1375,14 +1439,18 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
              context_json=excluded.context_json, updated_at=CURRENT_TIMESTAMP`,
         ).run(sessionKey, positionId, JSON.stringify(nextEntries));
       }
-      const finalReply = orderedReply || replyPayload;
+      const finalReply = orderedReply && orderedReply.skip === replyPayload.skip
+        && JSON.stringify(orderedReply.messages[0]) === JSON.stringify(replyPayload.messages[0])
+        ? { ...replyPayload, messages: orderedReply.messages, faq: orderedReply.faq, delays_before_ms: orderedReply.delays_before_ms }
+        : replyPayload;
       saveTrace("succeeded", {
         model: result.model,
         usage: result.usage,
         latency_ms: result.latency_ms,
         reply: followup ? { ...finalReply, followup } : finalReply,
       });
-      if (followup?.needed && binding && !locationCard && !interviewTimeChanged
+      const modelMarkedConfirmed = (parsed.interview as { confirmed?: unknown } | undefined)?.confirmed === true;
+      if (followup?.needed && binding && !clarify && (!locationCard || (location?.key === WORK_LOCATION_KEY && followup.stage === "work_location")) && !interviewTimeChanged && !modelMarkedConfirmed
         && !replyPayload.skip && !replyPayload.handoff && !replyPayload.done
         && !replyPayload.interview.confirmed && !archive?.interview_confirmed
         && finalReply.messages.some(item => item.type === "text" && Boolean(item.content))

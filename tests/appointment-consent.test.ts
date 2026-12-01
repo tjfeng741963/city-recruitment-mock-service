@@ -1,5 +1,5 @@
 import { describe,expect,it } from "vitest";
-import { appointmentConsentSignal, isAppointmentConfirmationPrompt, resolveAppointmentConsent } from "../src/modules/agent/appointment-consent.js";
+import { appointmentConsentSignal, appointmentSlotFromPrompt, isAppointmentConfirmationPrompt, resolveAppointmentConsent } from "../src/modules/agent/appointment-consent.js";
 
 const resolve = (query:string,over:Partial<Parameters<typeof resolveAppointmentConsent>[0]>={}) => resolveAppointmentConsent({
   query,pending:true,scheduleComplete:true,modelConfirmed:false,previousConfirmed:false,scheduleChanged:false,...over,
@@ -38,5 +38,18 @@ describe("contextual appointment consent",()=>{
     expect(isAppointmentConfirmationPrompt("面试在明天14点，工资能接受吗？")).toBe(false);
     expect(isAppointmentConfirmationPrompt("这个工资安排可以接受吗？")).toBe(false);
     expect(isAppointmentConfirmationPrompt("明天14点可以面试，你想哪天几点？")).toBe(false);
+    expect(isAppointmentConfirmationPrompt("12月7日12点可以面试。你知道地址吗？")).toBe(false);
+  });
+
+  it("reads the attendance question instead of general opening hours or travel times", () => {
+    expect(appointmentSlotFromPrompt("面试时间是12点到12点半，你12月7日下午12点能到吗？11点出门就行。", "2026-12-01"))
+      .toEqual({ date: "2026-12-07", time: "12:00" });
+    expect(appointmentSlotFromPrompt("面试12月7日12点或13点，你可以来吗？", "2026-12-01")).toBeUndefined();
+  });
+
+  it("preserves an existing booking during an unrelated question", () => {
+    expect(resolve("如果有宿舍，怎么收费？", { previousConfirmed: true })).toBe(true);
+    expect(resolve("我可能要先问下社保", { previousConfirmed: true, scheduleChanged: true })).toBe(true);
+    expect(resolve("没时间聊工资，可以发文字吗？", { previousConfirmed: true })).toBe(true);
   });
 });

@@ -104,6 +104,115 @@ describe("agent chat routes", () => {
   const anchors = () => app.db.prepare("SELECT trace_id,stage,delivered_at FROM recontact_anchors").all();
   const jobs = () => app.db.prepare("SELECT stage,due_at FROM recontact_jobs").all();
 
+  it("keeps a delivered interview invitation pending through an address question and collects missing details after consent", async () => {
+    const fixture = recontactFixture("我想来面试");
+    const bridge = new DeviceBridgeStore(app.db);
+    const date = new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const prompt = `面试安排是${date} 12:00，你能到厂面试吗？`;
+    mockAgentReply({ messages: [{ type: "text", content: prompt }] });
+    const invitation = (await fixture.chat()).json();
+    expect(invitation.archive).toMatchObject({ interview_date: date, interview_time: "12:00", interview_confirmed: false });
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:invite`, fixture.contact, prompt, "测试候选人");
+
+    const location = "面试集合点在万宝正门。";
+    mockAgentReply({ messages: [{ type: "text", content: location }] });
+    await fixture.chat({ text: "是万宝那边吗？", turn_id: "457" });
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:location`, fixture.contact, location, "测试候选人");
+
+    mockAgentReply({ skip: true });
+    const clarify = (await fixture.chat({ text: "好的", turn_id: "458" })).json();
+    expect(clarify.archive.interview_confirmed).toBe(false);
+    expect(clarify.reply.skip).toBe(false);
+    expect(clarify.reply.messages[0].content).toContain("确定能来");
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:clarify`, fixture.contact, clarify.reply.messages[0].content, "测试候选人");
+
+    mockAgentReply({ skip: true });
+    const confirmed = (await fixture.chat({ text: "好的", turn_id: "459" })).json();
+    expect(confirmed.archive.interview_confirmed).toBe(true);
+    expect(confirmed.reply.messages[0].content).toContain("姓名和手机号");
+
+    mockAgentReply({ skip: true, capture: { name: "张三" } });
+    const missingPhone = (await fixture.chat({ text: "我叫张三", turn_id: "460" })).json();
+    expect(missingPhone.reply.messages[0].content).toContain("手机号");
+    expect(missingPhone.reply.messages[0].content).not.toContain("姓名");
+  });
+
+  it("recovers a delivered legacy invitation and asks for confirmation after a location answer", async () => {
+    const fixture = recontactFixture("好的");
+    const bridge = new DeviceBridgeStore(app.db);
+    const date = new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const prompt = `面试是每周一下午12点到12点半到厂里看车间，最近一场是下周一（${date}）下午12点。你看下能不能到？到了我带你进车间看。`;
+    const location = "面试集合点在万宝正门。";
+    app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)").run(
+      fixture.contact, positionId, JSON.stringify([prompt, location].map(content => ({ role: "agent", reply: { messages: [{ type: "text", content }] } }))),
+    );
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:450`, fixture.contact, prompt, "测试候选人", new Date(Date.now() - 120000).toISOString());
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:451`, fixture.contact, location, "测试候选人", new Date(Date.now() - 60000).toISOString());
+    mockAgentReply({ skip: true });
+    const clarify = (await fixture.chat()).json();
+    expect(clarify.archive).toMatchObject({ interview_date: date, interview_time: "12:00", interview_confirmed: false });
+    expect(clarify.reply.messages[0].content).toContain("确定能来");
+  });
+
+  it("ignores an acknowledgement that was sent before the invitation reached WeCom", async () => {
+    const fixture = recontactFixture("好的");
+    const bridge = new DeviceBridgeStore(app.db);
+    const date = new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const prompt = `面试安排是${date} 12:00，你能到厂面试吗？`;
+    app.db.prepare("INSERT INTO agent_archive(session_key,position_id,interview_date,interview_time) VALUES (?,?,?,?)")
+      .run(fixture.contact, positionId, date, "12:00");
+    app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)").run(
+      fixture.contact, positionId, JSON.stringify([{ role: "agent", reply: { messages: [{ type: "text", content: prompt }], interview: { date, time: "12:00" } } }]),
+    );
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:457`, fixture.contact, prompt, "测试候选人");
+    mockAgentReply({ skip: true, interview: { confirmed: true } });
+    const result = (await fixture.chat()).json();
+    expect(result.archive.interview_confirmed).toBe(false);
+    expect(result.reply.skip).toBe(true);
+  });
+
+  it("asks which location when both are configured and a bare pin request has no context", async () => {
+    const fixture = recontactFixture("发个定位");
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
+      work_address: "上班地址", work_coordinates: "23.1,113.4",
+      interview_points: [{ name: "万宝正门", address: "面试集合地址", lat: 23.2, lng: 113.5 }],
+    }), positionId);
+    mockAgentReply({ skip: true });
+    const result = (await fixture.chat()).json();
+    expect(result.location_card).toBeUndefined();
+    expect(result.reply.messages[0].content).toContain("上班地点还是面试集合点");
+  });
+
+  it.each([
+    ["然后把工作地点发一下", true, "岗位工作地点"],
+    ["然后把工作地点发一下", false, undefined],
+    ["公司在哪？", true, "岗位工作地点"],
+    ["这活在哪做？", false, undefined],
+    ["是万宝那边吗？", true, "万宝正门"],
+    ["面试集合点发一下", true, "万宝正门"],
+    ["面试定位发一下", false, "万宝正门"],
+    ["宿舍在哪里？", true, undefined],
+    ["是别的厂那边吗？", true, undefined],
+  ])("routes %s to the correct configured location", async (question, withWork, name) => {
+    const fixture = recontactFixture(question);
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
+      work_address: "上班地址",
+      work_coordinates: withWork ? "23.1,113.4" : "",
+      interview_points: [{ name: "万宝正门", address: "面试集合地址", lat: 23.2, lng: 113.5 }],
+    }), positionId);
+    mockAgentReply({ skip: true });
+    const body = (await fixture.chat()).json();
+    expect(body.ok).toBe(true);
+    expect(body.location_card?.name).toBe(name);
+    if (question === "然后把工作地点发一下" && !withWork) {
+      expect(body.reply).toMatchObject({ skip: false, messages: [{ type: "text", content: "上班地址" }] });
+    }
+    if (name) {
+      expect(body.location_card.lng).toBe(name === "岗位工作地点" ? 113.4 : 113.5);
+      expect(body.reply).toMatchObject({ skip: false, messages: [{ type: "text" }] });
+    }
+  });
+
   it.each([
     ["公司在哪？", "在陈村基地上班。", "work_location"],
     ["这活在哪做？", "陈村那边。", "work_location"],
@@ -172,7 +281,7 @@ describe("agent chat routes", () => {
   });
 
   it("leaves skip, preview and dry runs free of follow-up anchors", async () => {
-    const fixture = recontactFixture("公司在哪？");
+    const fixture = recontactFixture("嗯");
     const model = mockAgentReply({ skip: true, followup: workFollowup });
     expect((await fixture.chat()).json()).toMatchObject({ ok: true, reply: { skip: true, messages: [] } });
     const preview = await app.inject({ method: "POST", url: "/api/v1/agent/chat", headers: admin,

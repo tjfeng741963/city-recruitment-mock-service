@@ -81,7 +81,7 @@ describe("confirmed appointment remark then group notice", () => {
     await configure({position_id:position,appointment_dispatch_enabled:false});
     const model=vi.fn(async(_url:unknown,options:any)=>{
       const prompt=JSON.parse(options.body).messages[0].content;
-      expect(prompt).not.toContain("预约口语确认");
+      expect(prompt).toContain("预约口语确认");
       return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({messages:[{type:"text",content:"你好，想了解哪个方面？"}],capture:{},interview:{},skip:false})}}]}));
     });
     vi.stubGlobal("fetch",model);
