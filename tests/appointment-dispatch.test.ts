@@ -8,11 +8,12 @@ import { queueDifyGroupNotification } from "../src/modules/dify/dify-group-notif
 describe("confirmed appointment remark then group notice", () => {
   const code = "local-device-001", account = "1688858000000001", cid = `S:${account}_7881300000000002`;
   let app: FastifyInstance, bridge: DeviceBridgeStore, admin: Record<string,string>, device: Record<string,string>, deviceId: number, position: number;
+  let interviewDate: string;
   const call = (suffix: string, body: object = {}) => app.inject({ method: "POST", url: `/api/v1/bridge/devices/${code}/${suffix}`, headers: device, payload: body });
   const configure = (payload: object) => app.inject({ method: "PUT", url: `/api/v1/agent/devices/${deviceId}`, headers: admin, payload });
   const archive = (key = cid, confirmed = 1) => {
     app.db.prepare(`INSERT INTO agent_archive(session_key,position_id,name,phone,city,interview_date,interview_time,interview_confirmed)
-      VALUES (?,?,'张三','13800138000','广州','2026-12-01','14:00',?)`).run(key,position,confirmed);
+      VALUES (?,?,'张三','13800138000','广州',?,'14:00',?)`).run(key,position,interviewDate,confirmed);
     noteAppointmentConfirmation(app.db, code, key);
     return key;
   };
@@ -20,6 +21,7 @@ describe("confirmed appointment remark then group notice", () => {
   const proof = (remark = "张三13800138000") => JSON.stringify({ account_id: account, conversation_id: cid, remark });
   const receipt = (cmd: {id:string;lease_token:string}, payload: object) => call("receipts", { command_id: cmd.id, lease_token: cmd.lease_token, ...payload });
   beforeEach(async () => {
+    interviewDate = new Date(Date.now() + 86_400_000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
     vi.stubEnv("REA_DATABASE_PATH", ":memory:");
     app = buildServer(); await app.ready();
     const login = await app.inject({method:"POST",url:"/api/v1/auth/login",payload:{username:"local-admin",password:"local-demo-only"}});
@@ -45,7 +47,7 @@ describe("confirmed appointment remark then group notice", () => {
     let confirmed = false;
     vi.stubGlobal("fetch", async () => new Response(JSON.stringify({model:"deepseek-chat",choices:[{message:{content:JSON.stringify({
       messages:[{type:"text",content:"好的"}],capture:{name:"张三",phone:"13800138000"},
-      interview:{date:"2026-12-01",time:"14:00",confirmed},handoff:false,done:false,
+      interview:{date:interviewDate,time:"14:00",confirmed},handoff:false,done:false,
     })}}]}),{status:200}));
     const chat = () => app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,
       payload:{device_code:code,position_id:position,session_key:cid,text:"明天14点"}});
@@ -117,16 +119,16 @@ describe("confirmed appointment remark then group notice", () => {
     await configure({position_id:position});
     app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({interview_time_text:"每天14:00-16:00"}),position);
     app.db.prepare(`INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time)
-      VALUES (?,?,'张三','13800138000','2026-12-01','14:00')`).run(cid,position);
-    const prompt="面试安排是2026-12-01 14:00，你确定能来吗？";
+      VALUES (?,?,'张三','13800138000',?,'14:00')`).run(cid,position,interviewDate);
+    const prompt=`面试安排是${interviewDate} 14:00，你确定能来吗？`;
     app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)").run(cid,position,JSON.stringify([
-      {role:"agent",reply:{messages:[{type:"text",content:prompt}],interview:{date:"2026-12-01",time:"14:00",confirmed:false}}},
+      {role:"agent",reply:{messages:[{type:"text",content:prompt}],interview:{date:interviewDate,time:"14:00",confirmed:false}}},
     ]));
     if(evidence!=="missing") bridge.observeOutbound(code,`${cid}:prompt`,cid,prompt,"小张",evidence==="stale" ? new Date(Date.now()-2*86400000).toISOString() : undefined);
     if(evidence==="salary") bridge.observeOutbound(code,`${cid}:salary`,cid,"这个工资安排能接受吗？","小张");
     if(evidence==="simulated") app.db.prepare("UPDATE agent_messages SET status='simulated'").run();
     vi.stubGlobal("fetch",async()=>new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({
-      skip:true,messages:[],interview:evidence==="changed" ? {date:"2026-12-01",time:"15:00",confirmed:true}
+      skip:true,messages:[],interview:evidence==="changed" ? {date:interviewDate,time:"15:00",confirmed:true}
         : /不一定|不去|吗/.test(query) ? {confirmed:true} : {},
     })}}]})));
     const chat=()=>app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,payload:{device_code:code,session_key:cid,text:query}});
@@ -147,7 +149,7 @@ describe("confirmed appointment remark then group notice", () => {
     const mode=await app.inject({method:"PUT",url:`/api/v1/agent/devices/${code}/reply-provider`,headers:admin,payload:{provider:"dify",fresh_client_state_confirmed:true}});
     expect(mode.statusCode,mode.body).toBe(200); bridge.heartbeat(code,"online",account);
     const chat=(text:string)=>app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,payload:{device_code:code,session_key:cid,text}});
-    const review=await chat("姓名：张三 电话：13800138000 日期：2026-12-01 时间：14:00 面试点：东门");
+    const review=await chat(`姓名：张三 电话：13800138000 日期：${interviewDate} 时间：14:00 面试点：东门`);
     expect(review.json(),review.body).toMatchObject({ok:true});
     const prompt=review.json().reply.messages[0].content;
     expect(prompt).toContain("这样安排可以吗");
@@ -174,7 +176,7 @@ describe("confirmed appointment remark then group notice", () => {
     await app.inject({method:"PUT",url:`/api/v1/agent/devices/${code}/reply-provider`,headers:admin,payload:{provider:"dify",fresh_client_state_confirmed:true}});
     bridge.heartbeat(code,"online",account);
     const chat=(text:string)=>app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,payload:{device_code:code,session_key:cid,text}});
-    const review=await chat("姓名：张三 电话：13800138000 日期：2026-12-01 时间：14:00 面试点：东门");
+    const review=await chat(`姓名：张三 电话：13800138000 日期：${interviewDate} 时间：14:00 面试点：东门`);
     bridge.observeOutbound(code,`${cid}:review`,cid,review.json().reply.messages[0].content,"小张");
     vi.stubEnv("AGENT_LLM_API_KEY","local-test-placeholder");
     if(outcome==="other-question") {vi.stubEnv("REA_DIFY_BASE_URL","http://127.0.0.1:5999/v1");vi.stubEnv("REA_DIFY_API_KEY","local-test-placeholder");}
@@ -182,7 +184,7 @@ describe("confirmed appointment remark then group notice", () => {
     const model=vi.fn(async(_url:unknown,options:any)=>{
       if(String(_url).endsWith("/chat-messages")) return new Response(JSON.stringify({answer:"可以先了解岗位要求。",conversation_id:"fixture"}));
       const input=JSON.parse(JSON.parse(options.body).messages[1].content);
-      expect(input.arrangement).toEqual({date:"2026-12-01",time:"14:00",point:"东门"});
+      expect(input.arrangement).toEqual({date:interviewDate,time:"14:00",point:"东门"});
       if(outcome==="provider-error") throw new Error("offline");
       if(outcome==="account-change") bridge.heartbeat(code,"online","other-account");
       if(outcome==="facts-change") app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_points[0].address','另一地址') WHERE id=?").run(inserted.id!);
@@ -204,7 +206,7 @@ describe("confirmed appointment remark then group notice", () => {
     app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({interview_time:"14:00",interview_time_text:"每天14:00面试"}),position);
     vi.stubGlobal("fetch",async()=>new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({
       messages:[{type:"text",content:"好的，明天16点来面试。"}],capture:{name:"张三",phone:"13800138000"},
-      interview:{date:"2026-12-01",time:"16:00",confirmed:true},
+      interview:{date:interviewDate,time:"16:00",confirmed:true},
     })}}]})));
     const result=await app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,payload:{device_code:code,session_key:cid,text:"明天16点过去"}});
     expect(result.json(),result.body).toMatchObject({ok:true,archive:{interview_confirmed:false,interview_time:"14点"}});
