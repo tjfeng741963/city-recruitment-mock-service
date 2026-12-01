@@ -120,12 +120,12 @@ export function asksForLocation(question: string): boolean {
   const q = question.normalize("NFC").trim();
   // 客户只要问到「怎么去 / 在哪 / 地址 / 面试地点」就补一张能点开导航的原生卡。
   // 2026-11-26：「面试地点」这类最常问的说法原先没命中，只有「定位/地址」才发卡。
-  if (!/定位|导航|地图|怎么走|怎么去|怎么到|怎么过去|在哪|哪里|哪边|地址|工作地点|上班地点|面试地点|面试点|集合点|集合地点|路线|坐地铁|坐车/.test(q)) return false;
+  if (!/定位|导航|地图|怎么走|怎么去|怎么到|怎么过去|在哪|哪里|哪边|地址|工作地点|上班地点|面试地点|面试点|集合点|集合地点|路线|坐地铁|坐车|发[^，。！？!?]{0,8}位置|位置[^，。！？!?]{0,5}发/.test(q)) return false;
   // 问宿舍/工资时顺带提了「在哪」不算问路，别把面试卡糊上去。
   return !/宿舍|住宿|食堂|餐厅|工资|薪资|待遇/.test(q);
 }
 
-const workLocationRequest = /工作地点|上班地点|工作地址|上班地址|(?:工作|上班|上工|公司|工厂|厂区|这活).{0,5}(?:在哪|哪里|哪边)/;
+const workLocationRequest = /(?:工作|上班)(?:地点|地址|位置|定位)|(?:工作|上班|上工|公司|工厂|厂区|这活).{0,5}(?:在哪|哪里|哪边)/;
 const interviewLocationRequest = /面试|集合|报到/;
 
 type AgentLocation = { location?: ReturnType<typeof flowLocationOptions>[number]; address?: string; clarify?: boolean };
@@ -1343,9 +1343,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         if (!archive.interview_confirmed && (invalidConfirmation || recheck) && !replyPayload.handoff && !replyPayload.done) {
           if (signal === "ack" && !pending && !changed && !interviewTimeChanged && !recheck) { replyPayload.skip = true; replyPayload.messages = []; }
           else if (!locationCard && !clarify && !address) {
+            const missingContact = [!archive.name && !guessCustomerName(input) && "姓名", !archive.phone && "手机号"].filter(Boolean).join("和");
+            const contactRequest = recheck && scheduleComplete && missingContact
+              ? `如果能来，麻烦把你的${missingContact}发给我。` : "";
             const content = signal === "decline" ? "收到，这次面试先不安排。" : signal === "tentative"
               ? "好的，你确定能来时告诉我，我再帮你确认面试安排。" : scheduleComplete
-                ? `面试安排是${archive.interview_date} ${archive.interview_time}，你确定能来吗？` : "你想约哪天几点来面试？";
+                ? `面试安排是${archive.interview_date} ${archive.interview_time}，你确定能来吗？${contactRequest}` : "你想约哪天几点来面试？";
             replyPayload.skip = false;
             replyPayload.messages = [{ type: "text", content }];
           }

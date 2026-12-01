@@ -21,6 +21,10 @@ describe("asksForLocation", () => {
       "怎么走啊",
       "公司在哪",
       "发个定位",
+      "发一位置",
+      "发一下位置",
+      "位置发我",
+      "发个上班位置",
       "坐地铁怎么到",
       "到哪个站下，路线怎么走",
       "冠宇商务中心在哪里",
@@ -38,6 +42,7 @@ describe("asksForLocation", () => {
       "待遇怎么样",
       "包吃住吗",
       "一天上几个小时",
+      "调整位置可以吗",
     ]) {
       expect(asksForLocation(question), question).toBe(false);
     }

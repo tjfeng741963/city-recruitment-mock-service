@@ -152,6 +152,7 @@ describe("agent chat routes", () => {
     const clarify = (await fixture.chat()).json();
     expect(clarify.archive).toMatchObject({ interview_date: date, interview_time: "12:00", interview_confirmed: false });
     expect(clarify.reply.messages[0].content).toContain("确定能来");
+    expect(clarify.reply.messages[0].content).toContain("姓名和手机号");
   });
 
   it("ignores an acknowledgement that was sent before the invitation reached WeCom", async () => {
@@ -172,7 +173,7 @@ describe("agent chat routes", () => {
   });
 
   it("asks which location when both are configured and a bare pin request has no context", async () => {
-    const fixture = recontactFixture("发个定位");
+    const fixture = recontactFixture("发一位置");
     app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
       work_address: "上班地址", work_coordinates: "23.1,113.4",
       interview_points: [{ name: "万宝正门", address: "面试集合地址", lat: 23.2, lng: 113.5 }],
@@ -191,6 +192,8 @@ describe("agent chat routes", () => {
     ["是万宝那边吗？", true, "万宝正门"],
     ["面试集合点发一下", true, "万宝正门"],
     ["面试定位发一下", false, "万宝正门"],
+    ["发一下面试位置", false, "万宝正门"],
+    ["发个上班位置", true, "岗位工作地点"],
     ["宿舍在哪里？", true, undefined],
     ["是别的厂那边吗？", true, undefined],
   ])("routes %s to the correct configured location", async (question, withWork, name) => {
