@@ -144,12 +144,13 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="操作" width="260" fixed="right">
+        <el-table-column label="操作" :width="canManageOldCustomers ? 325 : 260" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openEdit(row)">接待设置</el-button>
             <el-tooltip :content="deviceWorkflowEntry(row).reason || (row.reply_provider === 'dify' ? '进入该账号的 Dify 配置与测试' : '编辑该岗位的话术流程')">
               <span><el-button link type="primary" :disabled="!deviceWorkflowEntry(row).href" @click="openWorkflow(row)">工作流配置</el-button></span>
             </el-tooltip>
+            <el-button v-if="canManageOldCustomers" link type="primary" @click="openOldCustomers(row)">老客户名单</el-button>
             <el-dropdown trigger="click" @command="(cmd: string) => handleCommand(cmd, row)">
               <el-button link type="primary">更多</el-button>
               <template #dropdown>
@@ -372,6 +373,9 @@
       </div>
     </el-drawer>
 
+    <OldCustomerDrawer v-model="oldCustomersVisible" :code="oldCustomerDevice?.device_code || ''"
+      :name="oldCustomerDevice?.name || oldCustomerDevice?.device_name || ''" />
+
     <el-dialog v-model="cloudDialog" title="分配云电脑" width="480px"
       :close-on-click-modal="!cloudSaving" :close-on-press-escape="!cloudSaving" :show-close="!cloudSaving">
       <p>{{ cloudTarget?.name || cloudTarget?.device_name || cloudTarget?.device_code }}</p>
@@ -396,6 +400,7 @@
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import ReplyModeSwitch from '../components/agent/ReplyModeSwitch.vue'
+import OldCustomerDrawer from '../components/OldCustomerDrawer.vue'
 import { deviceWorkflowEntry, isWebTestDevice, deviceOnline } from '../components/agent/device-workflow-entry'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import NotificationGroupSelect from '../components/agent/NotificationGroupSelect.vue'
@@ -412,6 +417,13 @@ import {
 
 const auth = useAuthStore()
 const canSwitchMode = computed(() => auth.user?.role === 'admin')
+const canManageOldCustomers = computed(() => auth.user?.role === 'admin' || auth.user?.role === 'recruiter')
+const oldCustomersVisible = ref(false)
+const oldCustomerDevice = ref<AgentDeviceItem | null>(null)
+function openOldCustomers(device: AgentDeviceItem) {
+  oldCustomerDevice.value = device
+  oldCustomersVisible.value = true
+}
 const cloudRequestCode = ref('')
 const cloudDialog = ref(false)
 const cloudTarget = ref<AgentDeviceItem>()

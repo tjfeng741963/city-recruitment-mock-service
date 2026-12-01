@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { authorizeProfileRequest } from "./profile.routes.js";
+import { oldCustomerPaused, oldCustomerPolicy } from "./old-customers.js";
 import { isValidDeviceToken } from "./position-scripts.routes.js";
 import { firstFlowSegment, readFlow } from "./agent-flow.routes.js";
 import { complete, parseAgentFollowup, parseJsonObject } from "./agent-llm.js";
@@ -945,7 +946,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         !text(session_key).startsWith("S:") || typeof name !== "string") return stale();
     const blocked = db.prepare("SELECT 1 FROM agent_conversations WHERE device_code=? AND external_conversation_id=? AND (takeover=1 OR recruit_status='disqualified')")
       .get(deviceCode, text(session_key));
-    if (blocked) return stale();
+    if (blocked || oldCustomerPolicy(db, deviceCode, text(session_key)) === "paused") return stale();
     const positionId = Number(trace.position_id);
     const position = positionRow(db, positionId);
     const initial = positionOfDevice(db, deviceCode);
@@ -1014,6 +1015,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     // 「这个会话来了这句话」，不传历史；不传 session_key 走旧的无状态
     // history 参数（/dev 调试台兼容）。开场序列是岗位配置，每轮现读注入。
     const sessionKey = text(body.session_key).trim().slice(0, 120);
+    const oldReplyPaused = () => deviceCode && sessionKey && body.dry !== true && oldCustomerPolicy(db, deviceCode, sessionKey) === "paused";
+    if (oldReplyPaused()) return oldCustomerPaused;
     const isTakenOver = () => Boolean(deviceCode && sessionKey && body.dry !== true && db.prepare(
       "SELECT 1 FROM agent_conversations WHERE device_code=? AND external_conversation_id=? AND takeover=1",
     ).get(deviceCode, sessionKey));
@@ -1160,6 +1163,10 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         ? { accountId: device.account_id, modeGeneration: replyModeRow(db, deviceCode)?.generation ?? "" }
         : undefined;
       const result = await complete(messages, { db });
+      if (oldReplyPaused()) {
+        saveTrace("failed", oldCustomerPaused);
+        return { ...oldCustomerPaused, trace_id: traceId, evidence };
+      }
       if (isTakenOver()) {
         saveTrace("failed", takeoverFailure);
         return { ...takeoverFailure, trace_id: traceId, evidence };

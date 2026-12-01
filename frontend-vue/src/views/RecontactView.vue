@@ -22,7 +22,7 @@
       </div>
 
       <el-tabs v-model="tab" class="recontact-tabs">
-        <el-tab-pane name="automatic" label="自动复聊" lazy>
+        <el-tab-pane name="automatic" label="AI 自动复聊" lazy>
           <el-empty v-if="!positionId" description="选择岗位后配置自动复聊" :image-size="74" />
           <div v-else v-loading="loading" class="rules">
             <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" show-icon />
@@ -45,9 +45,15 @@
           </div>
         </el-tab-pane>
 
-        <el-tab-pane name="customers" label="老客户复聊" lazy>
+        <el-tab-pane name="customers" label="人工选择复聊" lazy>
           <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" show-icon />
           <div class="list-toolbar">
+            <el-select v-model="intentFilter" class="status-filter" aria-label="候选人意愿" @change="loadSection">
+              <el-option label="低意愿或暂拒" value="low" />
+              <el-option label="要求不再联系" value="do_not_contact" />
+              <el-option label="意愿未分类" value="unclassified" />
+              <el-option label="全部意愿" value="all" />
+            </el-select>
             <label class="inline-control">
               <span>未联系满</span>
               <el-input-number v-model="days" :min="0" :max="3650" :precision="0" aria-label="最近未联系天数" @change="loadSection" />
@@ -77,6 +83,12 @@
             @selection-change="selectCustomers">
             <el-table-column type="selection" :selectable="(row: RecontactCandidate) => !row.reason" width="52" />
             <el-table-column prop="nickname" label="候选人" min-width="128" />
+            <el-table-column label="意愿依据" min-width="145">
+              <template #default="{ row }">
+                <div>{{ intentLabels[row.intent as RecontactIntent] }}</div>
+                <div v-if="row.intent_evidence" class="job-reason">{{ row.intent_evidence }}</div>
+              </template>
+            </el-table-column>
             <el-table-column label="岗位" min-width="130">
               <template #default="{ row }">{{ positionName(row.position_id) }}</template>
             </el-table-column>
@@ -129,7 +141,7 @@
               <template #default="{ row }">{{ deviceName(row.device_code) }}</template>
             </el-table-column>
             <el-table-column label="复聊方式" min-width="100">
-              <template #default="{ row }">{{ row.source === 'auto' || row.source === 'automatic' ? '自动复聊' : '老客户复聊' }}</template>
+              <template #default="{ row }">{{ row.source === 'auto' || row.source === 'automatic' ? 'AI 自动复聊' : '人工选择复聊' }}</template>
             </el-table-column>
             <el-table-column label="预计发送" min-width="148">
               <template #default="{ row }">{{ recontactTime(row.due_at) }}</template>
@@ -283,7 +295,7 @@ import {
 import {
   recontactApi, type RecontactCandidate, type RecontactJob, type RecontactKind, type RecontactOptions,
   type RecontactPart, type RecontactPreview, type RecontactResolution, type RecontactRule, type RecontactStage,
-  type RecontactTemplate,
+  type RecontactTemplate, type RecontactIntent,
 } from '../api/recontact'
 
 type Tab = 'automatic' | 'customers' | 'records'
@@ -291,7 +303,13 @@ const route = useRoute()
 const tab = ref<Tab>(route.query.tab === 'records' ? 'records' : 'automatic')
 const positionId = ref<number | undefined>()
 const deviceCode = ref<string | undefined>()
-const days = ref<number | undefined>(3)
+const days = ref<number | undefined>(0)
+const intentFilter = ref<RecontactIntent | 'all'>('low')
+const intentLabels: Record<RecontactIntent, string> = {
+  low: '低意愿或暂拒',
+  do_not_contact: '要求不再联系',
+  unclassified: '意愿未分类',
+}
 const jobStatus = ref(typeof route.query.status === 'string' ? route.query.status : '')
 const recordKeyword = ref(typeof route.query.q === 'string' ? route.query.q : '')
 const dialogWidth = 'min(690px, calc(100vw - 24px))'
@@ -412,7 +430,8 @@ async function loadSection() {
       selected.value = []
       candidates.value = []
       const [rows, available] = await Promise.all([
-        recontactApi.candidates({ ...filters, days: days.value ?? 3 }), recontactApi.templates(),
+        recontactApi.candidates({ ...filters, days: days.value ?? 0,
+          intent: intentFilter.value === 'all' ? undefined : intentFilter.value }), recontactApi.templates(),
       ])
       if (id === requestId) {
         candidates.value = rows.data.items
@@ -583,7 +602,7 @@ async function previewBatch() {
   formError.value = ''
   try {
     const id = requestId
-    const { data } = await recontactApi.preview(selected.value.map(row => row.id), chosenTemplates.value, days.value ?? 3)
+    const { data } = await recontactApi.preview(selected.value.map(row => row.id), chosenTemplates.value, days.value ?? 0)
     if (id !== requestId) return
     preview.value = data
     batchNames.value = Object.fromEntries(data.items.map(row => [row.id, row.nickname]))

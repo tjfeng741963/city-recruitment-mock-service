@@ -15,14 +15,18 @@ export type RecipientBindingReport = {
   remark: string;
 };
 
-export function isDirectRecipient(account: string, conversation: string): boolean {
-  if (!account || !conversation.startsWith("S:")) return false;
+export function directRecipientPeer(account: string, conversation: string): string {
+  if (!account || !conversation.startsWith("S:")) return "";
   const members = conversation.slice(2);
   const prefix = `${account}_`;
   const suffix = `_${account}`;
   const peer = members.startsWith(prefix) ? members.slice(prefix.length)
     : members.endsWith(suffix) ? members.slice(0, -suffix.length) : "";
-  return Boolean(peer && peer !== account);
+  return peer !== account ? peer : "";
+}
+
+export function isDirectRecipient(account: string, conversation: string): boolean {
+  return Boolean(directRecipientPeer(account, conversation));
 }
 
 export function recipientBindings(db: DatabaseSync, device: string, account: string) {

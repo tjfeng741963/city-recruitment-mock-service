@@ -118,8 +118,7 @@ const router = createRouter({
         {
           path: 'old-friends',
           name: 'old-friends',
-          component: () => import('../views/OldFriendView.vue'),
-          meta: { title: '老友管理', group: '日常招聘' },
+          redirect: '/agent-devices',
         },
         // 复聊激活
         {
