@@ -118,12 +118,18 @@ def test_booking_receipt_failure_does_not_pause_other_automatic_replies(setup):
 
 
 @pytest.mark.parametrize("change", ["none", "account", "remark", "authorization", "group"])
-def test_group_notice_sends_exact_verified_remark_only_to_valid_group(setup, monkeypatch, change):
+def test_appointment_notice_sends_only_when_remark_account_authorization_and_group_all_match(setup, monkeypatch, change):
+    """预约通知的授权闸门：备注、账号、授权接口、群归属任一不对就不发。
+
+    2026-12 起 appointment_notice 装的是私聊通知全文（可能上百字），不能再拿
+    content 去比对企微备注，核对值改由服务端在 claim payload 里单独下发
+    appointment_remark。缺这个字段必须判失败，绝不退化成「不校验」。
+    """
     agent,store,bridge,command,current,action=setup
     text = "【图片:x】张三13800138000"
     current["remark"] = text
     command.update(kind="appointment_notice",contact_id="R:registration",nickname="报名群",content=text,
-                   appointment_account_id=ACCOUNT,appointment_conversation_id=CID)
+                   appointment_account_id=ACCOUNT,appointment_conversation_id=CID,appointment_remark=text)
     monkeypatch.setattr(agent,"_session_index",lambda _: {"报名群":"R:registration"})
     monkeypatch.setattr(agent,"_group_source_stamp",lambda _: None)
     monkeypatch.setattr(agent,"_group_conversations",lambda *args: [] if change=="group" else [{"id":"R:registration","name":"报名群"}])
