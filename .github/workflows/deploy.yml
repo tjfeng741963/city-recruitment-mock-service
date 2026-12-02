@@ -75,7 +75,28 @@ jobs:
         run: npx vitest run --testTimeout=20000
 
       - name: Run Python tests
-        run: pytest backend/tests/
+        # 用 python 包一层跑 pytest：失败时把 FAILED/ERROR 用例名写成 ::error::
+        # 注解。CI 日志要登录才能看，注解在 Actions 页面和 check-run API 都能直接
+        # 读到，红了一眼就知道是哪条用例，不用再靠猜。
+        shell: python
+        run: |
+          import pathlib
+          import subprocess
+          import sys
+
+          proc = subprocess.run(
+              [sys.executable, "-m", "pytest", "backend/tests/", "-q", "--tb=line"],
+              capture_output=True, text=True, encoding="utf-8", errors="replace",
+          )
+          output = (proc.stdout or "") + (proc.stderr or "")
+          pathlib.Path("pytest.log").write_text(output, encoding="utf-8")
+          print(output)
+          if proc.returncode != 0:
+              bad = [line for line in output.splitlines()
+                     if line.startswith(("FAILED", "ERROR", "E   "))]
+              detail = " | ".join(bad)[:900] or "pytest 退出码非 0，详见日志"
+              print(f"::error::{detail}")
+              sys.exit(1)
 
       # 旧链路 HTTP 验收（acceptance-smoke / kb-publication-smoke）已随
       # kb-publish 接口精简下线而不再适用（2026-11-18 部署实测 404）——
