@@ -39,6 +39,23 @@ def test_dify_passes_consecutive_messages_in_order_in_one_call(agent):
     assert agent._brain.chat.call_args.args[0] == "salary?\nonly one shift?"
 
 
+@pytest.mark.parametrize("first,last", [("张小明", "13800138000"), ("13800138000", "张小明")])
+def test_agent_keeps_both_registration_messages_after_retry(agent, first, last):
+    with agent.rlog._conn() as con:
+        con.execute("UPDATE reply_log SET in_text=?", (first,))
+    agent._brain.reply_provider = "agent"
+    agent.rlog.record_incoming({"id": 11, "conv_id": "S:customer", "conv_name": "Customer", "text": last, "type": 2, "time": 100})
+    success = agent._brain.chat.return_value
+    agent._brain.chat.return_value = {"ok": False, "detail": "HTTP 503"}
+    assert agent.drain(MagicMock(), CFG)["blocked"] == 1
+    assert agent._brain.chat.call_args.args[0] == f"{first}\n{last}"
+    agent.rlog.init()
+    assert agent.rlog.retry_held() == 1
+    agent._brain.chat.return_value = success
+    assert agent.drain(MagicMock(), CFG)["sent"] == 1
+    assert agent._brain.chat.call_args.args[0] == f"{first}\n{last}"
+
+
 @pytest.mark.parametrize("response", [
     {"ok": False, "detail": "HTTP 503"},
     {"ok": False, "detail": "timeout"},

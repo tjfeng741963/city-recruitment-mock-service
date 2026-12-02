@@ -684,6 +684,14 @@ export class DeviceBridgeStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.applyReceipt(command, status, messageId, simulated, observed?.source_event_id);
+      if (status === "succeeded" && !simulated && command.contact_id.startsWith("R:")
+          && command.idempotency_key.startsWith("group-notify:")) {
+        this.db.prepare("UPDATE agent_archive SET group_notified=1 WHERE session_key=?")
+          .run(command.idempotency_key.slice("group-notify:".length));
+      }
+      if (status === "failed" && command.idempotency_key.startsWith("group-notify:")) {
+        this.db.prepare("UPDATE bridge_commands SET error=? WHERE id=?").run(error.slice(0, 500), id);
+      }
       if (command.kind === "appointment_notice") this.db.prepare("UPDATE bridge_commands SET error=? WHERE id=?").run(error.slice(0,500), id);
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }

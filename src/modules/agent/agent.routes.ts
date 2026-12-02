@@ -228,7 +228,7 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
     if (Object.hasOwn(body, "group_chat")) {
       const group = typeof body.group_chat === "string" ? body.group_chat.trim() : null;
       const changed = group !== data.group_chat;
-      const resolved = changed && group && resolveDeviceInviteGroup(db, String(merged.device_code ?? ""), group);
+      const resolved = group && resolveDeviceInviteGroup(db, String(merged.device_code ?? ""), group);
       if (group === null || (group && changed && !resolved)) {
         return reply.code(422).send({ detail: "找不到该账号已同步的唯一企微群，请从群列表重新选择。" });
       }

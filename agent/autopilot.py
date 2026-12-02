@@ -3749,9 +3749,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
     # 它们时间更晚；若只按时间取最新，真正要回的文本就被挤掉，知识库拿到
     # 空字符串直接拒答（实测：Garbo_C 加好友，三条记录里只有第一条有文字）。
     newest: dict[str, dict] = {}
-    earlier_by_session: dict[str, list[dict]] = {}
+    by_session: dict[str, list[dict]] = {}
     for it in items:
         cid = it["conv_id"]
+        by_session.setdefault(cid, []).append(it)
         cur = newest.get(cid)
         if cur is None:
             newest[cid] = it
@@ -3764,10 +3765,6 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             continue
         if int(it["msg_time"] or 0) >= int(cur["msg_time"] or 0):
             newest[cid] = it
-    for it in items:
-        if newest[it["conv_id"]]["message_id"] != it["message_id"]:
-            earlier_by_session.setdefault(it["conv_id"], []).append(it)
-
     # 会话维度的时间跨度：哪个会话最后一条消息是几秒前、最老的一条排了多久。
     # 合并等待和「被更新消息覆盖」都靠它判断，避免为了等消息把队列饿死。
     now_ts = time.time()
@@ -3792,13 +3789,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         cid = it["conv_id"]
         name = str(it["conv_name"] or "").strip()
         trace = it.get("trace_id") or ""
-        dify_mode = getattr(_brain, "reply_provider", None) == "dify"
-        earlier = earlier_by_session.get(cid, [])
-        if not dify_mode:
-            for entry in earlier:
-                if not dry:
-                    rlog.mark_skipped(entry["message_id"], cid, "同会话合并到最新一条")
-                stats["merged"] += 1
+        batch = by_session[cid]
         recovery_step = it.get("last_step")
         reviewed_title_recovery = recovery_step == "reviewed-title-recovery-queued"
         title_recovery = recovery_step == "title-recovery-queued" or reviewed_title_recovery
@@ -3841,10 +3832,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 oldest_age = now_ts - float(span.get("oldest") or 0)
                 if oldest_age < merge_max_defer:
                     stats["superseded"] += 1
-                    if not dry:
-                        # 用统一的合并原因：企微未读补扫命中这些词会重新入队，
-                        # 万一新消息后续没处理到，旧消息不会被永久丢掉。
-                        rlog.mark_skipped(mid, cid, "同会话合并到最新一条")
+                    # The newer row may exist only in WeCom until the next scan.
+                    # Keep this row pending until its text has been merged.
                     log("merge_superseded", scope="queue", conv_id=cid, message_id=mid,
                         text=preview, newer_message_id=str(newer.get("message_id") or ""),
                         newer_text=str(newer.get("in_text") or "")[:40],
@@ -3955,14 +3944,13 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
 
         # 新节点流程推进期间是这一轮的唯一出口；最后一个等待节点没有
         # 后继时，本条客户回复直接交给 chat，不能消耗掉后再等客户重说。
-        hint = _inbound_hint(it)
-        if dify_mode:
-            prior = [item for item in earlier if str(item.get("in_text") or "").strip()]
-            lines = [str(item.get("dify_turn") or item["in_text"]).strip() for item in prior]
-            hint = "\n".join(filter(None, [*lines, str(it.get("dify_turn") or hint)]))[-2000:]
-            if earlier and not dry:
-                rlog.merge_dify_turn(cid, mid, [item["message_id"] for item in earlier], hint)
-                stats["merged"] += len(earlier)
+        hint = str(it.get("dify_turn") or _inbound_hint(it))
+        if len(batch) > 1:
+            lines = [str(item.get("dify_turn") or _inbound_hint(item)) for item in batch]
+            hint = "\n".join(filter(None, lines))[-2000:]
+            if not dry:
+                rlog.merge_reply_turn(cid, mid, [item["message_id"] for item in batch if item is not it], hint)
+            stats["merged"] += len(batch) - 1
         flow_state = _flow_store() if not dry else None
         flow_row = flow_state.get(cid) if flow_state is not None else None
         if recovering and flow_row is not None and flow_row.get("phase") not in ("expired", "followup_sent", "replied"):
@@ -4076,8 +4064,6 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         agent_trace_id = ""
         opening_claimed = False
         if _brain is not None:
-            if not dify_mode:
-                hint = _inbound_hint(it)
             agent_medias: list[tuple[str, str]] = []
             # 客户问定位时服务端会带一张位置卡（坐标+地址+名称），文本发完再补发。
             agent_card: dict | None = None
