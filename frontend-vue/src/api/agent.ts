@@ -42,6 +42,8 @@ export interface AgentDeviceItem extends AgentDevice {
   group_chat?: string
   appointment_dispatch_enabled?: boolean
   appointment_remark_template?: string
+  appointment_notice_template?: string
+  appointment_group_template?: string
   queue_depth?: number
   queue_stale?: string
   last_online?: string
@@ -162,6 +164,13 @@ export interface AgentConversation {
   interview_time?: string
   is_old_friend?: boolean
   external_conversation_id?: string
+  /** 会话所属企微账号；老客户名单按账号 + 名单行 id 更新 */
+  account_id?: string
+  /** 回复归属标签与原因，后端统一判定后下发 */
+  reply_owner?: string
+  reply_owner_reason?: string
+  /** 老客户名单行 id；有值时前端直接按 id 改回复设置，不再按昵称反查 */
+  old_customer_member_id?: number
   recipient_binding?: RecipientBinding
   [key: string]: unknown
 }

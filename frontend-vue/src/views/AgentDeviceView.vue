@@ -269,9 +269,41 @@
           <div class="form-hint">开启后，确认面试且姓名手机号齐全时，先修改并核验企微备注，再向上方报名群发送该备注。替代原报名通知，不补发历史登记。</div>
         </el-form-item>
         <el-form-item v-if="form.appointment_dispatch_enabled" label="企微备注格式">
-          <el-input v-model="form.appointment_remark_template" :maxlength="120" placeholder="{姓名}{手机号}" />
-          <div class="form-hint">必须包含{姓名}和{手机号}；可加入{城市}、{面试日期}、{面试时间}。实际备注最多32字。</div>
-          <div class="form-hint">群消息与修改后的备注一致，例如：{{ form.appointment_remark_template.replaceAll('{姓名}', '张三').replaceAll('{手机号}', '13800138000').replaceAll('{城市}', '广州').replaceAll('{面试日期}', '2026-12-01').replaceAll('{面试时间}', '14:00') }}</div>
+          <el-input v-model="form.appointment_remark_template" :maxlength="120" show-word-limit placeholder="{姓名}{手机号}" />
+          <div class="form-hint">模板最多 120 字；占位符替换成真实内容后，企微备注最多 32 字。</div>
+          <div class="form-hint">群消息与修改后的备注一致，例如：{{ templatePreview(form.appointment_remark_template) }}</div>
+          <div
+            v-if="remarkPreviewLength(form.appointment_remark_template) > 32"
+            class="form-hint is-error"
+            role="alert"
+          >
+            渲染后 {{ remarkPreviewLength(form.appointment_remark_template) }} 字，超过企微 32 字上限，会保存失败
+          </div>
+        </el-form-item>
+        <el-form-item v-if="form.appointment_dispatch_enabled" label="面试通知模板（私聊）">
+          <el-input
+            v-model="form.appointment_notice_template"
+            type="textarea"
+            :rows="3"
+            :maxlength="500"
+            show-word-limit
+            placeholder="{姓名}你好，面试安排：{面试日期} {面试时间}，地点：{面试地址}。"
+          />
+          <div class="form-hint">必须包含{姓名}；支持{手机号}、{城市}、{面试日期}、{面试时间}、{面试地址}。最多 500 字。</div>
+          <div class="form-hint">预览：{{ templatePreview(form.appointment_notice_template) }}</div>
+        </el-form-item>
+        <el-form-item v-if="form.appointment_dispatch_enabled" label="报名群消息模板">
+          <el-input
+            v-model="form.appointment_group_template"
+            type="textarea"
+            :rows="2"
+            :maxlength="200"
+            show-word-limit
+            placeholder="【已约面试】{姓名} {面试日期} {面试时间} {面试地址}"
+          />
+          <div class="form-hint">必须包含{姓名}；支持{手机号}、{城市}、{面试日期}、{面试时间}、{面试地址}。最多 200 字。</div>
+          <div class="form-hint">预览：{{ templatePreview(form.appointment_group_template) }}</div>
+          <div class="form-hint">面试通知发到本人私聊并附定位卡；报名群消息只发文字，不发定位卡。</div>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -623,6 +655,40 @@ interface DeviceForm {
   group_chat: string
   appointment_dispatch_enabled: boolean
   appointment_remark_template: string
+  /** 面试通知（私聊，附定位卡）模板 */
+  appointment_notice_template: string
+  /** 报名群消息（纯文字，不发定位卡）模板 */
+  appointment_group_template: string
+}
+
+const DEFAULT_REMARK_TEMPLATE = '{姓名}{手机号}'
+const DEFAULT_NOTICE_TEMPLATE = '{姓名}你好，面试安排：{面试日期} {面试时间}，地点：{面试地址}。到了请出示身份证，找不到请联系招聘老师。'
+const DEFAULT_GROUP_TEMPLATE = '【已约面试】{姓名} {面试日期} {面试时间} {面试地址}'
+
+const TEMPLATE_PREVIEW_VALUES: Record<string, string> = {
+  姓名: '张三',
+  手机号: '13800138000',
+  城市: '广州',
+  面试日期: '2026-12-01',
+  面试时间: '14:00',
+  面试地址: '广州市天河区示例路 1 号',
+}
+
+function templatePreview(template: string): string {
+  const text = String(template || '').replace(
+    /\{(姓名|手机号|城市|面试日期|面试时间|面试地址)\}/g,
+    (_, key: string) => TEMPLATE_PREVIEW_VALUES[key] ?? '',
+  )
+  return text.trim() || '（模板为空）'
+}
+
+// 备注上限卡的是「占位符替换成真实内容后」的长度（与后端入队判定一致），
+// 不是模板本身的字数，所以这里按预览值渲染后再数字数。
+function remarkPreviewLength(template: string): number {
+  return [...String(template || '').replace(
+    /\{(姓名|手机号|城市|面试日期|面试时间|面试地址)\}/g,
+    (_, key: string) => TEMPLATE_PREVIEW_VALUES[key] ?? '',
+  ).trim()].length
 }
 
 const formVisible = ref(false)
@@ -656,7 +722,9 @@ function emptyForm(): DeviceForm {
     position_id: null,
     group_chat: '',
     appointment_dispatch_enabled: false,
-    appointment_remark_template: '{姓名}{手机号}',
+    appointment_remark_template: DEFAULT_REMARK_TEMPLATE,
+    appointment_notice_template: DEFAULT_NOTICE_TEMPLATE,
+    appointment_group_template: DEFAULT_GROUP_TEMPLATE,
   }
 }
 
@@ -693,7 +761,9 @@ function openEdit(row: AgentDeviceItem): void {
     position_id: row.position_id ? Number(row.position_id) : null,
     group_chat: row.group_chat || '',
     appointment_dispatch_enabled: row.appointment_dispatch_enabled === true,
-    appointment_remark_template: row.appointment_remark_template || '{姓名}{手机号}',
+    appointment_remark_template: row.appointment_remark_template || DEFAULT_REMARK_TEMPLATE,
+    appointment_notice_template: row.appointment_notice_template || DEFAULT_NOTICE_TEMPLATE,
+    appointment_group_template: row.appointment_group_template || DEFAULT_GROUP_TEMPLATE,
   })
   formVisible.value = true
 }
@@ -773,6 +843,8 @@ async function saveDevice(): Promise<void> {
     group_chat: form.group_chat.trim(),
     appointment_dispatch_enabled: form.appointment_dispatch_enabled,
     appointment_remark_template: form.appointment_remark_template,
+    appointment_notice_template: form.appointment_notice_template,
+    appointment_group_template: form.appointment_group_template,
   }
   try {
     if (editingId.value) {
@@ -1201,6 +1273,11 @@ onUnmounted(() => { clearInterval(devicePoll); latestDeviceRequest += 1 })
   color: var(--bd-text-tertiary);
   font-size: 12px;
   line-height: 1.6;
+}
+
+.form-hint.is-error {
+  color: var(--el-color-danger);
+  font-weight: 500;
 }
 
 .dialog-hint {

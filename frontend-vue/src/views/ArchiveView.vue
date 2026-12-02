@@ -4,16 +4,26 @@
       <div class="arch-left">
         <div class="arch-card">
           <div class="card-head">
-            <b>面试登记清单（{{ items.length }} 条）</b>
+            <b>面试登记清单（{{ filteredItems.length }} 条）</b>
             <el-button link type="primary" @click="openManual">手动登记</el-button>
           </div>
+          <div class="arch-filter">
+            <el-select v-model="interviewFilter" size="small" class="arch-filter-select" aria-label="按面试状态筛选">
+              <el-option label="全部" value="all" />
+              <el-option label="已约面试" value="confirmed" />
+              <el-option label="待确认" value="pending" />
+              <el-option label="未约" value="none" />
+              <el-option label="信息不全" value="incomplete" />
+            </el-select>
+          </div>
           <div v-if="loading" class="arch-empty">加载中…</div>
-          <div v-else-if="!items.length" class="arch-empty">
-            还没有登记记录。Agent 对话收集到客户姓名、电话、面试时间后会自动出现在这里并推送群聊。
+          <div v-else-if="!filteredItems.length" class="arch-empty">
+            <template v-if="items.length">没有符合该筛选的登记。</template>
+            <template v-else>还没有登记记录。Agent 对话收集到客户姓名、电话、面试时间后会自动出现在这里并推送群聊。</template>
           </div>
           <div v-else class="arch-list">
             <div
-              v-for="item in items"
+              v-for="item in filteredItems"
               :key="item.session_key"
               class="arch-item"
               :class="{ 'is-active': selected?.session_key === item.session_key }"
@@ -21,6 +31,9 @@
             >
               <div class="item-name">
                 {{ item.name || '（未登记姓名）' }}
+                <el-tag class="item-state" :type="interviewStateMeta(item).type" size="small" effect="plain">
+                  {{ interviewStateMeta(item).label }}
+                </el-tag>
                 <span class="item-time">{{ item.interview_date }} {{ item.interview_time }}</span>
               </div>
               <div class="item-meta">
@@ -94,6 +107,12 @@
                 </span>
                 <p v-if="selected.notify_detail" class="arch-hint">{{ selected.notify_detail }}</p>
                 <p v-if="selected.appointment_dispatch" class="arch-hint">{{ selected.appointment_dispatch.verified ? '已核验备注' : '计划备注' }}：{{ selected.appointment_dispatch.remark }}</p>
+              </div>
+              <div class="k">群通知</div>
+              <div class="v">
+                <span class="pill" :class="`pill-${(selected.appointment_dispatch?.group_status || 'absent').replace(/_/g, '-')}`">
+                  {{ groupStatusText(selected.appointment_dispatch?.group_status) }}
+                </span>
               </div>
               <div class="k">更新时间</div>
               <div class="v">{{ selected.updated_at || '-' }}</div>
@@ -231,7 +250,7 @@ interface ArchiveItem {
   arrival_status?: string
   notify_status?: string
   notify_detail?: string
-  appointment_dispatch?: { remark: string; verified: boolean }
+  appointment_dispatch?: { remark: string; verified: boolean; group_status?: string }
   updated_at?: string
   has_conversation?: boolean
 }
@@ -246,6 +265,40 @@ interface DeviceRow {
 
 const items = ref<ArchiveItem[]>([])
 const linkedCount = computed(() => items.value.filter(item => item.has_conversation).length)
+
+type InterviewState = 'confirmed' | 'pending' | 'none' | 'incomplete'
+
+const interviewFilter = ref<'all' | InterviewState>('all')
+
+/**
+ * 已约/未约直接从登记字段推导：已确认且面试日期和时间都齐才算「已约」，
+ * 不拿「报名成功」冒充「已约」。缺姓名或手机号优先归到「信息不全」。
+ * 口径与后端 archive-candidates.ts 一致，只认日期+时间都齐。
+ */
+function interviewStateOf(item: ArchiveItem): InterviewState {
+  if (!String(item.name || '').trim() || !String(item.phone || '').trim()) return 'incomplete'
+  const scheduled = Boolean(String(item.interview_date || '').trim()) && Boolean(String(item.interview_time || '').trim())
+  if (!scheduled) return 'none'
+  return item.interview_confirmed ? 'confirmed' : 'pending'
+}
+
+const INTERVIEW_STATE_META: Record<InterviewState, { label: string; type: 'success' | 'warning' | 'info' | 'danger' }> = {
+  confirmed: { label: '已约面试', type: 'success' },
+  pending: { label: '待确认', type: 'warning' },
+  none: { label: '未约', type: 'info' },
+  incomplete: { label: '信息不全', type: 'danger' },
+}
+
+function interviewStateMeta(item: ArchiveItem) {
+  return INTERVIEW_STATE_META[interviewStateOf(item)]
+}
+
+const filteredItems = computed(() =>
+  interviewFilter.value === 'all'
+    ? items.value
+    : items.value.filter(item => interviewStateOf(item) === interviewFilter.value),
+)
+
 const devices = ref<DeviceRow[]>([])
 const selected = ref<ArchiveItem | null>(null)
 const followups = reactive(new Map<string, { summary?: ArchiveFollowupSummary; loading?: boolean; error?: string }>())
@@ -287,6 +340,19 @@ function statusKey(status?: string): string {
 
 function statusText(status?: string): string {
   return STATUS_TEXT[statusKey(status)] || String(status || '待推送')
+}
+
+// 群通知与私聊通知是两条独立指令，单独展示群消息的发送状态。
+const GROUP_STATUS_TEXT: Record<string, string> = {
+  queued: '待发送',
+  retrying: '待重发',
+  sent: '已发送',
+  failed: '发送失败',
+  absent: '无群通知',
+}
+
+function groupStatusText(status?: string): string {
+  return GROUP_STATUS_TEXT[String(status || 'absent')] || String(status || '无群通知')
 }
 
 async function load(): Promise<void> {
@@ -667,6 +733,14 @@ onMounted(async () => {
   gap: 8px;
 }
 
+.arch-filter {
+  margin-top: 8px;
+}
+
+.arch-filter-select {
+  width: 100%;
+}
+
 .arch-list {
   margin-top: 10px;
   display: flex;
@@ -697,8 +771,13 @@ onMounted(async () => {
   font-size: 13px;
   color: var(--bd-text-primary);
   display: flex;
+  align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.item-state {
+  flex-shrink: 0;
 }
 
 .item-time {
@@ -785,7 +864,8 @@ onMounted(async () => {
 }
 
 .pill-queued,
-.pill-pending {
+.pill-pending,
+.pill-retrying {
   background: #fff5e6;
   color: #b26a00;
 }
@@ -796,7 +876,8 @@ onMounted(async () => {
 }
 
 .pill-incomplete,
-.pill-no-group {
+.pill-no-group,
+.pill-absent {
   background: #f2f4f8;
   color: #6b7280;
 }

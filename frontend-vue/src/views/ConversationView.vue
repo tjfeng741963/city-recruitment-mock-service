@@ -7,25 +7,51 @@
           <el-button link size="small" aria-label="收起设备列表" @click="leftCollapsed = true">收起</el-button>
         </div>
         <div v-loading="devicesLoading" class="device-list">
-          <div
-            v-for="device in devices"
-            :key="device.id"
-            class="device-item"
-            :class="{ active: activeDevice?.id === device.id }"
-            @click="selectDevice(device)"
-          >
-            <span class="online-dot" :class="isOnline(device) ? 'on' : 'off'" />
-            <span class="device-name" :title="device.name || device.device_code">
-              {{ device.name || device.device_code }}
-            </span>
-            <span v-if="!isOnline(device)" class="offline-tag">掉线</span>
-            <span v-if="device.queue_depth" class="queue-indicator warn">队列 {{ device.queue_depth }}</span>
-            <el-badge
-              v-if="deviceUnread[device.id]"
-              :value="deviceUnread[device.id]"
-              :max="99"
-              class="device-badge"
-            />
+          <div v-for="device in devices" :key="device.id" class="device-block">
+            <div
+              class="device-item"
+              :class="{ active: activeDevice?.id === device.id }"
+              @click="selectDevice(device)"
+            >
+              <span class="online-dot" :class="isOnline(device) ? 'on' : 'off'" />
+              <span class="device-name" :title="device.name || device.device_code">
+                {{ device.name || device.device_code }}
+              </span>
+              <span v-if="!isOnline(device)" class="offline-tag">掉线</span>
+              <button
+                type="button"
+                class="queue-indicator"
+                :class="{ warn: (device.queue_depth || 0) > 0, paused: isDevicePaused(device) }"
+                :disabled="isDevicePaused(device)"
+                :title="
+                  isDevicePaused(device)
+                    ? '账号已暂停自动发送，恢复后再处理队列'
+                    : `查看 ${device.name || device.device_code} 的设备队列`
+                "
+                @click.stop="openQueue(device)"
+              >
+                队列 {{ device.queue_depth || 0 }} ▸
+              </button>
+              <el-badge
+                v-if="deviceUnread[device.id]"
+                :value="deviceUnread[device.id]"
+                :max="99"
+                class="device-badge"
+              />
+            </div>
+            <div v-if="isDevicePaused(device)" class="device-paused-strip">账号已暂停</div>
+            <div v-if="activeDevice?.id === device.id" id="device-ai-control" class="device-ai-control">
+              <el-button
+                size="small"
+                plain
+                :type="isDevicePaused(device) ? 'primary' : 'warning'"
+                :loading="aiControlSaving === device.device_code"
+                @click.stop="toggleAiPause(device)"
+              >
+                {{ isDevicePaused(device) ? '恢复自动发送' : '暂停自动发送' }}
+              </el-button>
+              <span class="device-ai-control-note">仅停自动发送，网页人工发送不受影响</span>
+            </div>
           </div>
           <el-empty v-if="!devicesLoading && !devices.length" description="暂无设备" :image-size="60" />
           <p v-if="devicesError" class="panel-error">{{ devicesError }}</p>
@@ -119,6 +145,20 @@
                 </span>
               </div>
               <div class="customer-msg">{{ previewMessage(conversation.last_msg) }}</div>
+              <div class="customer-owner-line">
+                <el-tooltip :content="replyOwnerReason(conversation)" placement="top" :show-after="200">
+                  <button
+                    type="button"
+                    class="reply-owner"
+                    :class="`owner-${replyOwnerOf(conversation)}`"
+                    :disabled="replyOwnerSaving === conversation.customer_id"
+                    @click.stop="toggleReplyOwner(conversation)"
+                  >
+                    <span class="owner-label">{{ replyOwnerLabel(conversation) }}</span>
+                    <span class="owner-action">{{ replyOwnerAction(conversation) }}</span>
+                  </button>
+                </el-tooltip>
+              </div>
             </div>
             <div class="customer-time">
               <span
@@ -157,28 +197,25 @@
               <el-tag :type="statusTagType(activeConversation)" size="small" effect="dark">
                 {{ statusLabel(activeConversation) }}
               </el-tag>
-              <el-tag
-                :type="takeover ? 'warning' : 'info'"
-                size="small"
-                effect="light"
-                title="这是后台保存的会话模式，企微客户端是否已同步尚未确认"
-              >
-                {{ takeover ? '人工模式已保存' : '允许 AI 自动回复' }}
-              </el-tag>
               <el-tag v-if="recipientBinding?.status === 'verified'" type="success" size="small" effect="light">
                 备注已核验
               </el-tag>
             </div>
             <div class="chat-actions">
-              <el-button
-                size="small"
-                :type="takeover ? 'primary' : 'default'"
-                plain
-                :loading="takeoverSaving"
-                @click="toggleTakeover"
-              >
-                {{ takeover ? '恢复 AI 自动回复' : '切到人工' }}
-              </el-button>
+              <div class="reply-mode" role="group" aria-label="会话回复方式">
+                <span class="reply-mode-state" :class="takeover ? 'human' : 'ai'">
+                  {{ takeover ? '人工处理中' : 'AI 接待中' }}
+                </span>
+                <el-button
+                  size="small"
+                  plain
+                  :type="takeover ? 'primary' : 'default'"
+                  :loading="takeoverSaving"
+                  @click="setTakeover(!takeover)"
+                >
+                  {{ takeover ? '启动 AI 接管' : '转人工' }}
+                </el-button>
+              </div>
               <el-button
                 v-if="normalizeStatus(activeConversation) === 'disqualified'"
                 size="small"
@@ -266,11 +303,17 @@
         </div>
       </div>
     </div>
+
+    <DeviceQueueDrawer
+      v-model="queueOpen"
+      :code="queueDevice?.device_code || ''"
+      :name="queueDevice?.name || ''"
+    />
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -280,6 +323,7 @@ import {
   Warning,
 } from '@element-plus/icons-vue'
 import ChatMessageList from '../components/ops/ChatMessageList.vue'
+import DeviceQueueDrawer from '../components/DeviceQueueDrawer.vue'
 import {
   conversationsApi,
   devicesApi,
@@ -287,6 +331,8 @@ import {
   type AgentDeviceItem,
   type AgentMessage,
 } from '../api/agent'
+import { getAiControl, getCatchup, setAiControl, type AiControlState } from '../api/ai-control'
+import { oldCustomersApi } from '../api/old-customers'
 import { createAgentStream } from '../api/realtime'
 import { formatDateTime } from '../utils/format'
 import { recontactReturnRoute } from '../components/recontact/recontact-view'
@@ -321,6 +367,13 @@ const recipientBlocked = computed(() => recipientBinding.value != null && recipi
 const takeover = computed(() => Boolean(activeConversation.value?.takeover))
 const takeoverSaving = ref(false)
 const leftCollapsed = ref(false)
+const queueOpen = ref(false)
+const queueDevice = ref<AgentDeviceItem | null>(null)
+
+/** 账号级急停：按 device_code 存，换账号后运营意图仍然有效 */
+const aiControl = ref<Record<string, AiControlState>>({})
+const aiControlSaving = ref('')
+const replyOwnerSaving = ref<number | null>(null)
 
 let convTimer: ReturnType<typeof setInterval> | null = null
 let msgTimer: ReturnType<typeof setInterval> | null = null
@@ -431,6 +484,74 @@ function shortConversationTime(value: string): string {
   return text.slice(5, 16)
 }
 
+/* ---------- 回复归属（reply_owner） ---------- */
+type ReplyOwner = 'ai' | 'human' | 'old_customer_paused' | 'old_customer_allowed' | 'account_paused'
+
+const REPLY_OWNER_VALUES: ReplyOwner[] = [
+  'ai',
+  'human',
+  'old_customer_paused',
+  'old_customer_allowed',
+  'account_paused',
+]
+
+const REPLY_OWNER_LABELS: Record<ReplyOwner, string> = {
+  ai: 'AI 接待中',
+  human: '人工处理中',
+  old_customer_paused: '老客户·暂停',
+  old_customer_allowed: '老客户·允许',
+  account_paused: '账号已暂停',
+}
+
+const REPLY_OWNER_ACTIONS: Record<ReplyOwner, string> = {
+  ai: '转人工',
+  human: '交还 AI',
+  old_customer_paused: '允许回复',
+  old_customer_allowed: '暂停回复',
+  account_paused: '去恢复',
+}
+
+/** 后端未返回原因时兜底，语义与契约的优先级保持一致 */
+const REPLY_OWNER_REASONS: Record<ReplyOwner, string> = {
+  ai: '当前由 AI 按人设自动回复',
+  human: '该会话已切到人工，AI 不会自动回复',
+  old_customer_paused: '该客户在登录时已标为老客户，当前设置为不回复；可在老客户名单里改',
+  old_customer_allowed: '该客户在登录时已标为老客户，当前允许 AI 回复；可在老客户名单里改',
+  account_paused: '所属账号已暂停自动发送，恢复后才会回复',
+}
+
+function isDevicePaused(device: AgentDeviceItem): boolean {
+  return Boolean(aiControl.value[device.device_code]?.paused)
+}
+
+function isDevicePausedCode(code: string): boolean {
+  return Boolean(code && aiControl.value[code]?.paused)
+}
+
+function replyOwnerOf(conversation: AgentConversation): ReplyOwner {
+  const raw = conversation.reply_owner
+  if (typeof raw === 'string' && (REPLY_OWNER_VALUES as string[]).includes(raw)) {
+    return raw as ReplyOwner
+  }
+  // 后端还没返回 reply_owner 时按已知状态降级，避免标签整片空白
+  if (isDevicePausedCode(conversation.device_code)) return 'account_paused'
+  return conversation.takeover ? 'human' : 'ai'
+}
+
+function replyOwnerLabel(conversation: AgentConversation): string {
+  return REPLY_OWNER_LABELS[replyOwnerOf(conversation)]
+}
+
+function replyOwnerAction(conversation: AgentConversation): string {
+  return REPLY_OWNER_ACTIONS[replyOwnerOf(conversation)]
+}
+
+function replyOwnerReason(conversation: AgentConversation): string {
+  const raw = conversation.reply_owner_reason
+  if (typeof raw === 'string' && raw.trim()) return raw.trim()
+  return REPLY_OWNER_REASONS[replyOwnerOf(conversation)]
+}
+
 /* ---------- 设备 ---------- */
 async function loadDevices(): Promise<void> {
   devicesLoading.value = true
@@ -460,11 +581,27 @@ async function loadDevices(): Promise<void> {
       if (current) activeDevice.value = current
     }
     void loadUnreadCounts()
+    void loadAiControls()
   } catch (err: any) {
     devicesError.value = err?.response?.data?.detail || '设备列表加载失败'
   } finally {
     devicesLoading.value = false
   }
+}
+
+/** 逐台读急停状态；接口未就绪或个别设备失败都按未暂停处理，不挡设备列表 */
+async function loadAiControls(): Promise<void> {
+  const entries = await Promise.allSettled(
+    devices.value.map(async (device) => {
+      const { data } = await getAiControl(device.device_code)
+      return [device.device_code, data] as const
+    }),
+  )
+  const next: Record<string, AiControlState> = {}
+  for (const entry of entries) {
+    if (entry.status === 'fulfilled') next[entry.value[0]] = entry.value[1]
+  }
+  aiControl.value = next
 }
 
 async function loadUnreadCounts(): Promise<void> {
@@ -491,6 +628,60 @@ async function selectDevice(device: AgentDeviceItem): Promise<void> {
   messages.value = []
   draft.value = ''
   await loadConversations()
+}
+
+function openQueue(device: AgentDeviceItem): void {
+  if (isDevicePaused(device)) return
+  queueDevice.value = device
+  queueOpen.value = true
+}
+
+/** 账号级急停：暂停只停 AI 自动发送，网页人工发送不受影响 */
+async function toggleAiPause(device: AgentDeviceItem): Promise<void> {
+  const code = device.device_code
+  if (!code || aiControlSaving.value === code) return
+  const paused = isDevicePaused(device)
+  if (paused) {
+    let total = 0
+    try {
+      const { data } = await getCatchup(code)
+      total = data.total || 0
+    } catch {
+      // 读不到补回复清单不阻塞恢复
+    }
+    if (total > 0) {
+      try {
+        await ElMessageBox.confirm(
+          `暂停期间有 ${total} 个客户发过消息还没回，恢复后 AI 会依次补回复。`,
+          '恢复自动发送？',
+          { confirmButtonText: '恢复并补回复', cancelButtonText: '再等等', type: 'warning' },
+        )
+      } catch {
+        return
+      }
+    }
+  }
+  aiControlSaving.value = code
+  try {
+    const { data } = await setAiControl(code, !paused)
+    aiControl.value = { ...aiControl.value, [code]: data }
+    ElMessage.success(data.paused ? '已暂停该账号的自动发送' : '已恢复自动发送')
+    void loadConversations(true)
+  } catch (err: any) {
+    ElMessage.error(err?.response?.data?.detail || '操作失败')
+  } finally {
+    aiControlSaving.value = ''
+  }
+}
+
+/** 「去恢复」：把视线带回左侧设备行的急停按钮 */
+async function scrollToDeviceControl(): Promise<void> {
+  if (leftCollapsed.value) {
+    leftCollapsed.value = false
+    await nextTick()
+  }
+  const target = document.getElementById('device-ai-control')
+  target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 
 /* ---------- 会话 ---------- */
@@ -599,32 +790,107 @@ async function loadMessages(reset = false): Promise<void> {
 }
 
 /* ---------- 工具栏 ---------- */
-async function toggleTakeover(): Promise<void> {
-  const device = activeDevice.value
+/** 只改会话归属，不弹提示；调用方决定怎么说 */
+async function applyTakeover(conversation: AgentConversation, next: boolean): Promise<void> {
+  const deviceCode = conversation.device_code || activeDevice.value?.device_code || ''
+  if (!deviceCode) throw new Error('缺少设备编号')
+  const { data } = await conversationsApi.takeover(deviceCode, conversation.customer_id, next)
+  const applied = Boolean(data.takeover)
+  conversation.takeover = applied ? 1 : 0
+  if (activeConversation.value?.customer_id === conversation.customer_id) {
+    activeConversation.value.takeover = conversation.takeover
+  }
+  const row = conversations.value.find((item) => item.customer_id === conversation.customer_id)
+  if (row) row.takeover = conversation.takeover
+}
+
+async function setTakeover(next: boolean): Promise<void> {
   const conversation = activeConversation.value
-  if (!device || !conversation || takeoverSaving.value) return
-  const next = !takeover.value
+  if (!conversation || takeoverSaving.value) return
   takeoverSaving.value = true
   try {
-    const { data } = await conversationsApi.takeover(device.device_code, conversation.customer_id, next)
-    if (activeDevice.value?.device_code === device.device_code) {
-      const current = conversations.value.find(item => item.customer_id === conversation.customer_id)
-      if (current) current.takeover = data.takeover
-      if (activeConversation.value?.customer_id === conversation.customer_id) {
-        activeConversation.value.takeover = data.takeover
-      }
-      void loadConversations(true)
-    }
-    if (data.takeover) {
+    await applyTakeover(conversation, next)
+    void loadConversations(true)
+    if (next) {
       ElMessage.warning('已切到人工。企微客户端同步前，已取到的回复仍可能发出。')
     } else {
-      ElMessage.success('已保存恢复设置，企微客户端将同步')
+      ElMessage.success('已启动 AI 接管')
     }
   } catch (err: any) {
     ElMessage.error(err?.response?.data?.detail || '操作失败')
   } finally {
     takeoverSaving.value = false
   }
+}
+
+/** 列表里的回复归属标签：点一下就地切换 */
+async function toggleReplyOwner(conversation: AgentConversation): Promise<void> {
+  if (replyOwnerSaving.value === conversation.customer_id) return
+  const owner = replyOwnerOf(conversation)
+  if (owner === 'account_paused') {
+    await scrollToDeviceControl()
+    return
+  }
+  const deviceCode = conversation.device_code || activeDevice.value?.device_code || ''
+  if (!deviceCode) return
+  replyOwnerSaving.value = conversation.customer_id
+  try {
+    if (owner === 'ai' || owner === 'human') {
+      const next = owner !== 'human'
+      await applyTakeover(conversation, next)
+      if (next) {
+        ElMessage.warning('已切到人工。企微客户端同步前，已取到的回复仍可能发出。')
+      } else {
+        ElMessage.success('已交还 AI')
+      }
+    } else {
+      await setOldCustomerReply(deviceCode, conversation, owner === 'old_customer_paused')
+    }
+    await loadConversations(true)
+  } catch (err: any) {
+    ElMessage.error(err?.response?.data?.detail || '操作失败')
+  } finally {
+    replyOwnerSaving.value = null
+  }
+}
+
+/**
+ * 老客户接口的 ids 是名单行 id，不是 customer_id。
+ * 会话列表已下发 old_customer_member_id 时直接按 id 改；昵称改名或同名都不会找错人。
+ * 只有旧接口没带 id 时才回退到按昵称检索名单再按 customer_id 对上。
+ */
+async function setOldCustomerReply(
+  deviceCode: string,
+  conversation: AgentConversation,
+  allowed: boolean,
+): Promise<void> {
+  const memberId = Number(conversation.old_customer_member_id)
+  if (Number.isSafeInteger(memberId) && memberId > 0) {
+    let accountId = String(conversation.account_id || '')
+    if (!accountId) {
+      const { data } = await oldCustomersApi.list(deviceCode, 1, '')
+      if (data.state === 'saved' && data.account_id) accountId = data.account_id
+    }
+    if (!accountId) {
+      ElMessage.warning('老客户名单还没上报，暂时改不了回复设置')
+      return
+    }
+    await oldCustomersApi.update(deviceCode, accountId, [memberId], allowed)
+    ElMessage.success(allowed ? '已允许该客户 AI 回复' : '已暂停该客户 AI 回复')
+    return
+  }
+  const { data } = await oldCustomersApi.list(deviceCode, 1, conversation.nickname || '')
+  if (data.state !== 'saved' || !data.account_id) {
+    ElMessage.warning('老客户名单还没上报，暂时改不了回复设置')
+    return
+  }
+  const member = data.items.find((item) => item.customer_id === conversation.customer_id)
+  if (!member) {
+    ElMessage.warning('老客户名单里找不到这位客户，请到老客户名单里设置')
+    return
+  }
+  await oldCustomersApi.update(deviceCode, data.account_id, [member.id], allowed)
+  ElMessage.success(allowed ? '已允许该客户 AI 回复' : '已暂停该客户 AI 回复')
 }
 
 async function restartConversation(): Promise<void> {
@@ -964,16 +1230,63 @@ onBeforeUnmount(() => {
 }
 
 .queue-indicator {
-  flex-shrink: auto;
+  flex-shrink: 0;
   padding: 1px 6px;
+  border: 0;
   border-radius: 10px;
+  background: #f0f2f5;
+  color: #606266;
+  font-family: inherit;
   font-size: 11px;
+  line-height: 1.5;
   white-space: nowrap;
+  cursor: pointer;
+}
+
+.queue-indicator:hover {
+  background: #e4e7ed;
 }
 
 .queue-indicator.warn {
   background: #fff7e6;
   color: #fa8c16;
+}
+
+.queue-indicator.warn:hover {
+  background: #ffedd1;
+}
+
+.queue-indicator.paused,
+.queue-indicator:disabled {
+  background: #f4f4f5;
+  color: #c0c4cc;
+  cursor: not-allowed;
+}
+
+.device-paused-strip {
+  padding: 2px 14px 4px;
+  background: #f4f4f5;
+  color: #909399;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.device-ai-control {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 0 14px 8px;
+}
+
+.device-ai-control .el-button {
+  width: 100%;
+  margin-left: 0;
+}
+
+.device-ai-control-note {
+  color: #909399;
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .device-badge {
@@ -1124,6 +1437,71 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
 }
 
+.customer-owner-line {
+  margin-top: 4px;
+}
+
+.reply-owner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid #e9e9eb;
+  border-radius: 3px;
+  background: #f4f4f5;
+  color: #909399;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  cursor: pointer;
+}
+
+.reply-owner:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.owner-label {
+  font-weight: 500;
+}
+
+.owner-action {
+  padding-left: 6px;
+  border-left: 1px solid currentColor;
+  opacity: 0.85;
+}
+
+.owner-ai {
+  border-color: #e1f3d8;
+  background: #f0f9eb;
+  color: #529b2e;
+}
+
+.owner-human {
+  border-color: #faecd8;
+  background: #fdf6ec;
+  color: #b88230;
+}
+
+.owner-old_customer_allowed {
+  border-color: #d9ecff;
+  background: #ecf5ff;
+  color: #337ecc;
+}
+
+.owner-old_customer_paused {
+  border-color: #e9e9eb;
+  background: #f4f4f5;
+  color: #909399;
+}
+
+.owner-account_paused {
+  border-color: #e9e9eb;
+  background: #f4f4f5;
+  color: #909399;
+}
+
 .customer-time {
   flex-shrink: 0;
   align-self: flex-start;
@@ -1208,6 +1586,33 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.reply-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.reply-mode-state {
+  padding: 1px 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.reply-mode-state.ai {
+  border-color: #c2e7b0;
+  background: #f0f9eb;
+  color: #529b2e;
+}
+
+.reply-mode-state.human {
+  border-color: #f5dab1;
+  background: #fdf6ec;
+  color: #b88230;
 }
 
 .chat-empty {
