@@ -254,18 +254,8 @@ REPORT_STATE = ROOT / ".report_state.json"   # 游标 + 上次成功的 device_c
 # 只放内存会在重启后把老客户当新好友重新打招呼（对方看到两条首句）。
 GREET_STATE = ROOT / ".greeted.json"
 GREET_STATE_LIMIT = 2000                     # 只留最近 N 个会话，文件不会无限长
-# 老客户基线只上报一次（按账号记）。后端 baseline() 幂等，重复上报返回
-# created:false；本地标记主要避免每轮心跳都发一遍整份通讯录。
-OLD_CUSTOMER_STATE = ROOT / "state" / "old-customer-reported.json"
 REPORT_INTERVAL = 30.0                       # 心跳/上报间隔（按时间戳判断，不 sleep）
 RECOVERY_REPLY_MAX_AGE = 3600
-# 账号级急停（ai_paused）的时间线：暂停期间 drain 不跑，账本积压的来信全部晚于
-# _paused_since。恢复后 age-out 的截止线不能越过这个点，否则长暂停的积压会被
-# 「消息已超过自动恢复时限」判成 held，retry_held 也捞不回来（契约 §6 要求补发）。
-# 恢复后 _paused_since 再保留 PAUSE_MEMORY_SECONDS，避免刚恢复那几轮又被 age out。
-_paused_since: float | None = None
-_paused_ended_at: float | None = None
-PAUSE_MEMORY_SECONDS = 24 * 3600
 REVIEWED_TITLE_RETRY_WINDOW = 15 * 60
 # 合并等待上限（2026-11-29）：客户一直在打字时不能无限等，超过这个秒数就
 # 按当前最新一条先回。只在 merge_delay>0 或「被更新消息覆盖」时生效。
@@ -290,45 +280,6 @@ def _llm_balance_exhausted() -> bool:
 
 
 _recipient_send_blocked = False
-# 闩锁置位时刻。没有这个时间戳时，一次收件人核验失败会让心跳一直报
-# recipient_blocked，直到「某条自动发送成功」才复位；而核验失败本身就会
-# 让后续发送全部 blocked，于是永远等不到那次成功——2026-12-02 下午就是这样：
-# 搜一个昵称带标点的求职者弹了选人窗口，AG-SJTZJU 挂在 recipient_blocked 上
-# 数小时，drain() 每轮在 desktop_send_ready 处整批返回，后面所有人都不回。
-_RECIPIENT_BLOCK_TTL = 600.0  # 10 分钟：超时后按「已恢复」重新尝试，失败会重新置位
-_recipient_send_blocked_at = 0.0
-
-
-def _mark_recipient_blocked() -> None:
-    global _recipient_send_blocked, _recipient_send_blocked_at
-    _recipient_send_blocked = True
-    _recipient_send_blocked_at = time.time()
-
-
-def _clear_recipient_blocked() -> None:
-    global _recipient_send_blocked, _recipient_send_blocked_at
-    _recipient_send_blocked = False
-    _recipient_send_blocked_at = 0.0
-
-
-def _recipient_block_active() -> bool:
-    """闩锁是否仍然有效。超时自动放行，避免一条卡住拖死整个账号。
-
-    只清「上报用」的标志，不改变任何发送前的核验：下一次发送仍会重新核对
-    收件人，失败就重新置位。所以放宽的只是「整个账号一起停」的时长，不是
-    发错人的风险。
-    """
-    global _recipient_send_blocked
-    if not _recipient_send_blocked:
-        return False
-    if time.time() - _recipient_send_blocked_at < _RECIPIENT_BLOCK_TTL:
-        return True
-    _recipient_send_blocked = False
-    log("recipient_block_expired", level="warning", scope="send",
-        ttl_seconds=int(_RECIPIENT_BLOCK_TTL))
-    return False
-
-
 # 上一次"因掉线暂停发送"的日志时间，避免每轮刷屏
 _last_block_log = 0.0
 _last_contact_scan_error_at = 0.0
@@ -712,19 +663,6 @@ def pending_count() -> int:
         return 0
 
 
-def pending_items(limit: int = 20) -> list[dict] | None:
-    """心跳附带的待发明细（契约第三节）。
-
-    读失败返回 None（心跳不带该字段，服务端保留上一次快照），
-    绝不因为账本异常让心跳失败或把运营看到的快照清空。
-    """
-    try:
-        return rlog.pending_snapshot(limit)
-    except Exception as exc:  # noqa: BLE001
-        log(f"[心跳] 待发快照读取失败（忽略）：{type(exc).__name__}", level="warning")
-        return None
-
-
 def _read_client_commit() -> str:
     """当前安装的客户端 git 版本；读不到返回空串。
 
@@ -773,18 +711,13 @@ class RuntimeHeartbeat:
         if reporter is None or (not reporter._bridge_sampled and not reporter._bridge_capture_error):
             sync = "unknown"
         bridge_state = "online" if wecom == "online" and account else "scanning" if wecom == "login_required" else "offline"
-        payload = {"state": bridge_state, "account_id": account,
-                   # commit 让服务端知道这台机器装的是哪个版本，看板上直接能看；
-                   # 旧服务端忽略未知字段，不影响心跳。
-                   "commit": _read_client_commit(),
-                   "runtime": {"wecom_available": wecom == "online" and bool(account),
-                               "reply_ready": reason == "ready", "reason": reason,
-                               "sync": sync, "backlog": min(1_000_000, queued + remaining)}}
-        # 待发快照是可选旁路：读不到就不带字段，服务端保留上一次结果。
-        items = pending_items()
-        if items is not None:
-            payload["pending_items"] = items
-        return payload
+        return {"state": bridge_state, "account_id": account,
+                # commit 让服务端知道这台机器装的是哪个版本，看板上直接能看；
+                # 旧服务端忽略未知字段，不影响心跳。
+                "commit": _read_client_commit(),
+                "runtime": {"wecom_available": wecom == "online" and bool(account),
+                            "reply_ready": reason == "ready", "reason": reason,
+                            "sync": sync, "backlog": min(1_000_000, queued + remaining)}}
 
     def _loop(self):
         path = f"/api/v1/bridge/devices/{quote(self.bridge.device_code, safe='')}/heartbeat"
@@ -1223,20 +1156,7 @@ class Reporter:
         except Exception:  # noqa: BLE001
             account_id = ""
         try:
-            # 与 client.BridgeClient.heartbeat 同一份 body，额外带可选 pending_items。
-            # 不改 client.py：这里直接走 bridge._request（本文件已有同样用法）。
-            payload = {"state": state or "offline", "account_id": (account_id or "")[:128]}
-            commit = self._client_commit()
-            if commit:
-                payload["commit"] = commit[:64]
-            items = pending_items()
-            if items is not None:
-                payload["pending_items"] = items
-            bridge._request(
-                "POST",
-                f"/api/v1/bridge/devices/{quote(bridge.device_code, safe='')}/heartbeat",
-                payload,
-            )
+            bridge.heartbeat(state, account_id=account_id, commit=self._client_commit())
             log(f"[桥接] {self.device_code} → {state} ok=True")
         except Exception as exc:  # noqa: BLE001
             log(f"[桥接] 失败（忽略，不影响主心跳）：{agent_client.describe_error(exc)}")
@@ -1992,167 +1912,6 @@ def _recipient_names(store: Store, *, allow_missing_remarks: bool = False) -> tu
         return None
 
 
-# 老客户基线重试节流：失败后 60 秒再试，避免每轮心跳都发整份通讯录。
-OLD_CUSTOMER_RETRY_INTERVAL = 60.0
-_old_customer_retry_at = 0.0
-_old_customer_last_error = ""
-
-
-def _old_customer_marker(path: Path | None = None) -> str:
-    """已上报基线的账号 id；没报过或文件损坏返回空串。"""
-    marker = path if path is not None else OLD_CUSTOMER_STATE
-    try:
-        data = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    return str(data.get("account_id") or "") if isinstance(data, dict) else ""
-
-
-def _save_old_customer_marker(account_id: str, path: Path | None = None) -> None:
-    marker = path if path is not None else OLD_CUSTOMER_STATE
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    tmp = marker.with_suffix(marker.suffix + ".tmp")
-    tmp.write_text(
-        json.dumps(
-            {"account_id": account_id, "reported_at": datetime.now(timezone.utc).isoformat()},
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-    tmp.replace(marker)
-
-
-def _external_contact_ids(store: Store) -> set[str] | None:
-    """外部联系人 id 集合（external_user_relation_v3.user_id）。
-
-    这张表只收录外部微信联系人，内部同事、群、系统号不在里面。表不存在或
-    读失败必须返回 None（而不是空集合）：空名单会被后端当成「完整基线」，
-    一旦建死，后续再报只会返回 created:false，老客户名单永远是空的。
-    """
-    con = None
-    try:
-        con = store._conn("user.db")
-        if con is None:
-            return None
-        columns = {str(row[1]) for row in con.execute("PRAGMA table_info(external_user_relation_v3)")}
-        if "user_id" not in columns:
-            return None
-        return {
-            str(row[0]).strip()
-            for row in con.execute(
-                "SELECT user_id FROM external_user_relation_v3 WHERE user_id IS NOT NULL"
-            )
-            if str(row[0] or "").strip()
-        }
-    except (OSError, sqlite3.Error, AttributeError, TypeError):
-        return None
-    finally:
-        if con is not None:
-            con.close()
-
-
-def collect_old_customer_contacts(store: Store) -> tuple[str, list[dict]] | None:
-    """当前账号的外部私聊联系人，供建立老客户基线。
-
-    返回 (account_id, [{conversation_id, nickname}])；读不到可信名单时返回
-    None，调用方应跳过上报而不是发空名单。
-    """
-    account = _recipient_account(store)
-    if not account:
-        return None
-    external = _external_contact_ids(store)
-    if external is None:
-        return None
-    try:
-        contacts = store.contacts()
-    except (OSError, sqlite3.Error, AttributeError, TypeError):
-        return None
-    if not isinstance(contacts, dict):
-        return None
-    out: list[dict] = []
-    for contact_id, nickname in contacts.items():
-        peer = str(contact_id or "").strip()
-        name = str(nickname or "").strip()
-        if not peer or peer == account or peer not in external or not name:
-            continue
-        conversation_id = f"S:{account}_{peer}"
-        if len(conversation_id) > 120:
-            continue
-        out.append({"conversation_id": conversation_id, "nickname": name[:200]})
-    # 结果为空一律不上报。旧守卫是 `external and not out`，只在「外部关系表有人
-    # 但一条都没对上」时跳过；external_user_relation_v3 可读但为空（刚登录尚未
-    # 同步）时 external 是空集合，守卫被跳过，带 contacts: [] 上报会让后端把
-    # 基线一次性建死成 0 人且无重置接口。改成看结果，等下一轮再报。
-    if not out:
-        log(
-            "[老客户] 本次没有可上报的外部联系人，跳过基线，避免建空名单",
-            level="warning",
-            scope="old-customer",
-            external_count=len(external),
-        )
-        return None
-    return account, out
-
-
-def report_old_customers(store: Store, bridge, *, marker_path: Path | None = None) -> tuple[bool, str]:
-    """把外部私聊联系人作为老客户基线 POST 给 4222（每个账号只发一次）。
-
-    返回 (是否已上报/无需上报, 日志说明)。后端 baseline() 本身幂等，重复调用
-    返回 created:false；本地 state 标记只是避免每轮都发整份通讯录。
-    """
-    if bridge is None or not getattr(bridge, "enabled", False):
-        return False, "桥接未配置，跳过老客户基线"
-    collected = collect_old_customer_contacts(store)
-    if collected is None:
-        return False, "外部联系人名单不可用，跳过老客户基线"
-    account, contacts = collected
-    if _old_customer_marker(marker_path) == account:
-        return True, ""
-    if len(contacts) > 20000:
-        return False, f"外部联系人 {len(contacts)} 人超过接口上限，未上报"
-    code = quote(str(getattr(bridge, "device_code", "") or ""), safe="")
-    if not code:
-        return False, "缺少设备编号，跳过老客户基线"
-    body = {"account_id": account, "complete": True, "contacts": contacts}
-    try:
-        # client.py 是红线文件，不加新方法；复用 BridgeClient 已有的鉴权/超时。
-        result = bridge._request("POST", f"/api/v1/bridge/devices/{code}/old-customers", body)
-    except Exception as exc:  # noqa: BLE001 - 上报失败不影响主流程
-        return False, f"老客户基线上报失败（稍后重试）：{type(exc).__name__}: {exc}"
-    if not isinstance(result, dict) or not result.get("ok"):
-        return False, "老客户基线上报被拒绝（稍后重试）"
-    try:
-        _save_old_customer_marker(account, marker_path)
-    except OSError as exc:
-        return True, f"基线已上报 {len(contacts)} 人，但本地标记写入失败：{exc}"
-    return True, f"基线已上报 {len(contacts)} 人（created={bool(result.get('created'))}）"
-
-
-def _maybe_report_old_customers(store: Store, cfg: dict, reporter: "Reporter | None") -> None:
-    """主循环调用：online 后上报一次；失败节流重试，绝不冒泡打断扫描/发送。"""
-    global _old_customer_retry_at, _old_customer_last_error
-    bridge = getattr(reporter, "bridge", None) if reporter is not None else None
-    if bridge is None or not getattr(bridge, "enabled", False) or cfg.get("dry_run"):
-        return
-    now = monotonic()
-    if now < _old_customer_retry_at:
-        return
-    try:
-        ok, detail = report_old_customers(store, bridge)
-    except Exception as exc:  # noqa: BLE001
-        ok, detail = False, f"基线上报异常（忽略）：{type(exc).__name__}: {exc}"
-    if ok:
-        if detail:
-            log(f"[老客户] {detail}")
-        _old_customer_retry_at = 0.0
-        _old_customer_last_error = ""
-        return
-    _old_customer_retry_at = now + OLD_CUSTOMER_RETRY_INTERVAL
-    if detail and detail != _old_customer_last_error:
-        _old_customer_last_error = detail
-        log(f"[老客户] {detail}")
-
-
 def _resolve_recipient(store: Store, cid: str, binding: dict | None,
                        names: tuple[dict, dict, dict[str, set[str]]] | None = None) -> tuple[str, str]:
     """Return a safe search term and any binding status to publish."""
@@ -2174,41 +1933,7 @@ def _resolve_recipient(store: Store, cid: str, binding: dict | None,
         if (real_remark or fallback) != term or owners != {other}:
             return "", "needs_confirmation" if binding["status"] == "verified" else ""
         return term, "verified"
-    if _recipient_term_owners(names, key) == {other}:
-        return term, ""
-    # 整串（含标点/emoji）在库里会命中多个联系人时，退一步用去掉标点/emoji
-    # 的主干再匹配一次。只有主干仍能唯一定位到同一个人时才允许降级；否则
-    # 保持「宁可发不出也不发错」。
-    stem = _recipient_compare_key(term)
-    if stem and stem != key and _recipient_stem_owners(names, stem) == {other}:
-        return stem, ""
-    return "", "conflict"
-
-
-def _recipient_term_owners(names: tuple[dict, dict, dict[str, set[str]]], key: str) -> set[str]:
-    """昵称/备注包含该搜索键的联系人集合（企微搜索是部分匹配，不能只比相等）。"""
-    contacts, remarks, _ = names
-    owners: set[str] = set()
-    if not key:
-        return owners
-    for contact_id in set(contacts) | set(remarks):
-        values = (str(contacts.get(contact_id) or ""), *remarks.get(contact_id, ()))
-        if any(key in _recipient_key(value) for value in values if value):
-            owners.add(str(contact_id))
-    return owners
-
-
-def _recipient_stem_owners(names: tuple[dict, dict, dict[str, set[str]]], stem: str) -> set[str]:
-    """昵称/备注去掉标点后恰好等于该主干的联系人集合（用于降级搜索词定唯一）。"""
-    contacts, remarks, _ = names
-    owners: set[str] = set()
-    if not stem:
-        return owners
-    for contact_id in set(contacts) | set(remarks):
-        values = (str(contacts.get(contact_id) or ""), *remarks.get(contact_id, ()))
-        if any(_recipient_compare_key(value) == stem for value in values if value):
-            owners.add(str(contact_id))
-    return owners
+    return (term, "") if owners == {other} else ("", "conflict")
 
 
 def _local_recipient_term(store: Store, cid: str, names=None) -> str:
@@ -2417,8 +2142,6 @@ _RECIPIENT_WIDTH = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)}
 
 
 def _recipient_key(name: str) -> str:
-    # 搜索键：只抹平 OCR 会稳定丢掉的空白/下划线/格式字符/变体选择符，
-    # 保留标点和 emoji。库内唯一性判断、owners 冲突检测都用它。
     # OCR can omit underscore glyphs or insert spaces. Apply the same matching
     # rules to all saved names so lossy matches cannot hide a duplicate.
     # OCR renders fullwidth ASCII punctuation and digits as halfwidth.
@@ -2427,14 +2150,6 @@ def _recipient_key(name: str) -> str:
                    if not character.isspace() and character != "_"
                    and unicodedata.category(character) != "Cf"
                    and not ("\ufe00" <= character <= "\ufe0f" or "\U000e0100" <= character <= "\U000e01ef"))
-
-
-def _recipient_compare_key(name: str) -> str:
-    # 比对键：在搜索键基础上再去掉标点(P*)、符号(S*)、组合记号(M*)，
-    # 只用于「OCR 标题 vs 期望名」的比对，容忍 OCR 少认/多认标点与 emoji。
-    # 不用于库内唯一性判断——那样会把「张三·」和「张三」当成同一个人。
-    return "".join(character for character in _recipient_key(name)
-                   if unicodedata.category(character)[0] not in "PSM")
 
 
 # This full-color patch includes the gap, the rainbow and the external badge.
@@ -2703,18 +2418,13 @@ def _verified_recipient_heading(heading: _RecipientHeading | None, name: str,
                                 store: Store, account: str, cid: str) -> bool:
     if not heading:
         return False
-    # 搜索键保留标点/emoji，用于查库内 owners、判断彩虹徽标；
-    # 比对键去掉标点/符号/组合记号，只用于容忍 OCR 的标点误差。
     expected = _recipient_key(name)
-    expected_compare = _recipient_compare_key(name)
-    if not expected or not expected_compare:
+    if not expected:
         return False
     # 首个非空结果仍作为冲突检测基准：如果它指向另一个同名联系人，必须拒绝，
     # 不能因为后面的灰度图「能读对」就放行（见 test_bound_recipient_route 的
     # 同名联系人用例）。提高通过率只能发生在冲突检测之后。
-    recognized = _recognize_recipient_heading(heading, name)
-    primary = _recipient_key(recognized)
-    primary_compare = _recipient_compare_key(recognized)
+    primary = _recipient_key(_recognize_recipient_heading(heading, name))
     rainbow_visible = len(heading) == 5 and heading[4]
     if rainbow_visible or _RAINBOW in expected:
         if not rainbow_visible or expected.count(_RAINBOW) != 1 or not expected.endswith(_RAINBOW):
@@ -2734,8 +2444,8 @@ def _verified_recipient_heading(heading: _RecipientHeading | None, name: str,
         if names[2].get(primary, set()) - {other}:
             return False
         native, _ = _read_native_title_words(heading[3], _recipient_ocr_language(name))
-        return _recipient_compare_key(native) == base
-    if primary_compare == expected_compare:
+        return _recipient_key(native) == base
+    if primary == expected:
         return True
     if len(heading) < 4:
         return False
@@ -2747,15 +2457,15 @@ def _verified_recipient_heading(heading: _RecipientHeading | None, name: str,
                 return False
             # 灰度图是 2x 放大的原笔画，比二值化图更准。中文引擎读不出时补一次
             # 英文引擎（现场探针证明同一张图 en-US 能读对而 zh 读错）。
-            if any(_recipient_compare_key(_read_recipient_ocr((heading[2],), language)) == expected_compare
+            if any(_recipient_key(_read_recipient_ocr((heading[2],), language)) == expected
                    for language in _recipient_ocr_languages(name)):
                 return True
     recognized, dots = _read_native_title_words(heading[3], _recipient_ocr_language(name))
-    native = _recipient_compare_key(recognized)
-    if native == expected_compare:
+    native = _recipient_key(recognized)
+    if native == expected:
         return True
     # Verify the exact disputed tilde glyph and exclude competing aliases.
-    if not _has_disputed_title_glyph(name) or native != _recipient_compare_key(expected.replace("~", "·")) or len(dots) != 1:
+    if not _has_disputed_title_glyph(name) or native != expected.replace("~", "·") or len(dots) != 1:
         return False
     if not _title_glyph_is_wave(heading[3], dots[0]):
         return False
@@ -2809,15 +2519,13 @@ def _recipient_heading_verdict(heading: _RecipientHeading | None, name: str,
         return _RECIPIENT_VERDICT_VERIFIED
     if not heading:
         return _RECIPIENT_VERDICT_UNREADABLE
-    recognized = _recognize_recipient_heading(heading, name)
-    # 比对用去标点的键，查 owners 冲突仍用保留标点的搜索键。
-    expected = _recipient_compare_key(name)
-    primary = _recipient_compare_key(recognized)
+    expected = _recipient_key(name)
+    primary = _recipient_key(_recognize_recipient_heading(heading, name))
     if not primary:
         return _RECIPIENT_VERDICT_UNREADABLE
     names = _recipient_names(store, allow_missing_remarks=True)
     other = _recipient_other(account, cid)
-    if names and other and names[2].get(_recipient_key(recognized), set()) - {other}:
+    if names and other and names[2].get(primary, set()) - {other}:
         return _RECIPIENT_VERDICT_CONFLICT
     if _recipient_heading_close_enough(primary, expected):
         return _RECIPIENT_VERDICT_MISREAD
@@ -2869,27 +2577,11 @@ def _recipient_unchanged(store: Store, cid: str) -> bool:
 
 
 def _special_recipient_name(name: str) -> bool:
-    """只有 OCR 原理上读不出的名字才走精确核验。
-
-    普通中文 + 标点 + 空格 + emoji 都能照常搜索/比对，不再判特殊——否则
-    「昵称带个标点」就会强制精确核验，撞上企微选人窗口把整条链路拦住
-    （2026-12-02 生产事故）。这里只保留四类真读不出的情况。
-    """
     name = name.strip()
-    if not name:
-        return True
-    # 这些是「渲染成空白但类别不是 Cf」的填充符：OCR 读出来是空，比对必然失败。
-    # 不单独列出来就会被 A2 的收窄漏掉，退化成普通名走宽松路径。
-    if any(character in "\u115f\u1160\u3164\uffa0" for character in name):
-        return True
-    for character in name:
-        if unicodedata.category(character) == "Cf":  # 零宽空格/连接符等
-            return True
-        if "\ufe00" <= character <= "\ufe0f" or "\U000e0100" <= character <= "\U000e01ef":
-            return True  # 变体选择符
-        if character == _RAINBOW:
-            return True  # 彩虹徽标（企业微信外部联系人标识）
-    return False
+    return bool(name) and any(
+        not character.isalnum() or character in "\u115f\u1160\u3164\uffa0"
+        for character in name
+    )
 
 
 def _needs_exact_recipient_heading(store: Store, peer: str, name: str) -> bool:
@@ -2981,8 +2673,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         # 搜索词是 send 用 Ctrl+V 粘贴进去的、我们自己的 name，库里也有权威值，
         # 没必要再用 OCR 把像素猜回文字（客户名可能是 `，`、`1`、`🐒`、`ㅤ`，
         # 猜不对反而把正确流程拦死）。真正发错会在发送后回读 conversation_id 暴露。
-        if _recipient_ocr_enabled and not special_name and _recipient_compare_key(
-                _recognize_recipient_heading(search, name)) != _recipient_compare_key(name):
+        if _recipient_ocr_enabled and not special_name and _recipient_key(
+                _recognize_recipient_heading(search, name)) != _recipient_key(name):
             return False
         if open_only and authorize is not None and not authorize():
             return False
@@ -3074,7 +2766,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                                         verify_db=True, log=on_step)
     except _RecipientUnverified as exc:
         if not open_only and route in {"auto", "opening"}:
-            _mark_recipient_blocked()
+            _recipient_send_blocked = True
         event("result", level="warning", outcome="blocked", reason_code="recipient_unverified",
               verification_stage=str(exc) or phase, duration_ms=int((monotonic() - started) * 1000))
         return "blocked", _RECIPIENT_BLOCKED, ""
@@ -3138,7 +2830,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     if guard and status == "sent" and heading:
         _recipient_proof = (cid, heading)
         if route in {"auto", "opening"}:
-            _clear_recipient_blocked()
+            _recipient_send_blocked = False
     event("result", level="info" if status == "sent" else "warning", outcome=status, reason_code=reason,
           has_conversation=bool(observed_cid), target_match=target_match, outbound_id=message_id.rpartition(":")[2],
           duration_ms=int((monotonic() - started) * 1000))
@@ -3789,7 +3481,7 @@ def _check_reply_mode(wecom_state: str, reporter=None) -> bool:
     desktop = _reply_desktop_active()
     ready = _brain.sync_reply_mode(wecom_state == "online", can_prepare=receipts_ready, desktop=desktop)
     status = {**_brain.reply_mode_status, "pid": os.getpid(), "ready": ready, "local_at": time.time(),
-              "send_issue": "recipient_verification" if _recipient_block_active() else ""}
+              "send_issue": "recipient_verification" if _recipient_send_blocked else ""}
     try:
         target = CLIENT_STATE_PATH.with_name("reply-mode-state.json")
         temporary = target.with_suffix(".tmp")
@@ -4003,47 +3695,8 @@ def _prefetch_media(parts: list[str], cfg: dict) -> None:
         log(f"    [媒体] 预取异常（忽略，只发文字）：{type(exc).__name__}: {exc}")
 
 
-def _note_ai_pause(paused: bool) -> None:
-    """记录账号级急停的起止时刻（每轮调用，幂等）。
-
-    `_paused_since` 只在「首次读到 ai_paused=true」时写入，恢复后继续保留
-    PAUSE_MEMORY_SECONDS 再清，供 `_hold_expired_replies` 计算截止线。
-    """
-    global _paused_since, _paused_ended_at
-    now = time.time()
-    if paused:
-        if _paused_since is None:
-            _paused_since = now
-            log("[急停] AI 已暂停，账本积压先攒住，恢复后按顺序补发", scope="queue")
-        _paused_ended_at = None
-        return
-    if _paused_since is None:
-        return
-    if _paused_ended_at is None:
-        _paused_ended_at = now
-        held = max(0.0, now - _paused_since)
-        log(
-            f"[急停] AI 已恢复（暂停 {held / 60:.0f} 分钟），"
-            f"{PAUSE_MEMORY_SECONDS // 3600} 小时内不再对暂停期间的积压做超时归档",
-            scope="queue",
-        )
-        return
-    if now - _paused_ended_at >= PAUSE_MEMORY_SECONDS:
-        _paused_since = None
-        _paused_ended_at = None
-
-
 def _hold_expired_replies() -> int:
-    """把超过自动恢复时限、且不在暂停保护窗口内的积压标成 held。
-
-    截止线取「现在 - 自动恢复时限」与「本轮暂停起点」里**更早**的那个：
-    `hold_before` 归档的是 msg_time < cutoff 的行，取较早值才能让暂停开始之后
-    入库的来信全部留在 pending 里，由恢复后的 drain 补发。
-    """
-    cutoff = time.time() - RECOVERY_REPLY_MAX_AGE
-    if _paused_since is not None:
-        cutoff = min(cutoff, _paused_since)
-    return rlog.hold_before(cutoff)
+    return rlog.hold_before(time.time() - RECOVERY_REPLY_MAX_AGE)
 
 
 def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "online") -> dict:
@@ -4136,8 +3789,6 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         cid = it["conv_id"]
         name = str(it["conv_name"] or "").strip()
         trace = it.get("trace_id") or ""
-        # 本轮快照里的同会话条目只作兜底；真正送进 AI 的批次在 hint 处
-        # 从账本重取，见下面的「跨轮合并」。
         batch = by_session[cid]
         recovery_step = it.get("last_step")
         reviewed_title_recovery = recovery_step == "reviewed-title-recovery-queued"
@@ -4294,59 +3945,12 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         # 新节点流程推进期间是这一轮的唯一出口；最后一个等待节点没有
         # 后继时，本条客户回复直接交给 chat，不能消耗掉后再等客户重说。
         hint = str(it.get("dify_turn") or _inbound_hint(it))
-        # ── 跨轮合并：从账本重取该会话全部待回复 ──────────────────────
-        # 客户把「姓名」和「手机号」分两条、隔着 20 秒扫描节拍发来时，两条
-        # 分属两轮快照。只合并本轮 batch，第一轮回姓名时看不到第二轮的手机号，
-        # AI 就只认最后一条（生产证据：merge_delay=0 时全是这种表现）。
-        # 这里直接查账本拿该会话所有 pending，跨轮的两条也能一起送进 AI。
-        # 只取还没回复过的（pending/failed），已 sent/skipped/held 的不会混进来。
-        # 恢复类任务（人工核对后的重发）不参与合并，避免把无关 pending 一起吞掉。
-        merged_ids: list[str] = []
-        if not recovering:
-            try:
-                fresh = rlog.pending_of(cid)
-            except Exception as exc:  # noqa: BLE001 查库失败退回本轮快照
-                fresh = []
-                log("merge_pending_of_failed", level="warning", scope="queue",
-                    message_id=mid, exception_type=type(exc).__name__)
-            if fresh:
-                batch = fresh
-            # 快照与账本之间本条被挂起时，仍要把它的正文带上，避免回空。
-            if not any(str(item["message_id"]) == str(mid) for item in batch):
-                batch = [*batch, it]
-            # (msg_time, id) 正序：保证「李升」在「18316021093」之前。
-            batch = sorted(batch, key=lambda x: (int(x.get("msg_time") or 0), int(x.get("id") or 0)))
-            merged_ids = [str(item["message_id"]) for item in batch if str(item["message_id"]) != str(mid)]
-            if merged_ids:
-                lines = [str(item.get("dify_turn") or _inbound_hint(item)) for item in batch]
-                hint = "\n".join(filter(None, lines))[-2000:]
-                log("merge_batch", scope="queue", conv_id=cid, message_id=mid,
-                    count=len(batch), merged_count=len(merged_ids),
-                    message_ids=",".join(merged_ids), hint=hint[:200])
-
-        batch_marked = False
-
-        def _mark_merged(outcome: str) -> None:
-            """把本轮合并进来的旧消息一起标记为已回复，避免下一轮重复送进 AI。
-
-            只在真正发出（或节点流程已消费）之后调用：发送失败时保持 pending，
-            下一轮还能和更新的消息一起重试；提前标记会把客户的姓名/手机号
-            静默吞掉（这正是本次要修的丢消息）。
-            """
-            nonlocal batch_marked
-            if batch_marked or dry or not merged_ids:
-                return
-            batch_marked = True
-            try:
-                rlog.merge_reply_turn(cid, mid, merged_ids, hint)
-            except Exception as exc:  # noqa: BLE001 标记失败不影响本条已发
-                log("merge_mark_failed", level="warning", scope="queue", message_id=mid,
-                    exception_type=type(exc).__name__)
-                return
-            stats["merged"] += len(merged_ids)
-            log("merge_marked", scope="queue", conv_id=cid, message_id=mid, outcome=outcome,
-                count=len(merged_ids), message_ids=",".join(merged_ids))
-
+        if len(batch) > 1:
+            lines = [str(item.get("dify_turn") or _inbound_hint(item)) for item in batch]
+            hint = "\n".join(filter(None, lines))[-2000:]
+            if not dry:
+                rlog.merge_reply_turn(cid, mid, [item["message_id"] for item in batch if item is not it], hint)
+            stats["merged"] += len(batch) - 1
         flow_state = _flow_store() if not dry else None
         flow_row = flow_state.get(cid) if flow_state is not None else None
         if recovering and flow_row is not None and flow_row.get("phase") not in ("expired", "followup_sent", "replied"):
@@ -4408,7 +4012,6 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     stats["skipped"] += 1
                     if result == "held":
                         break  # do not expand a wrong-target failure to another contact
-                    _mark_merged("flow")
                     continue
             elif flow_row.get("phase") == "running":
                 if cfg.get("_reply_mode_enabled") and _flow_recovery_expired(flow_row, time.time()):
@@ -4422,7 +4025,6 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     rlog.mark_skipped(mid, cid, "恢复已消费入站触发的流程，不重复推进")
                 if result == "held":
                     break
-                _mark_merged("flow")
                 continue
             elif flow_row.get("phase") in ("awaiting", "followup_due"):
                 if not hint:
@@ -4440,7 +4042,6 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     stats["skipped"] += 1
                     if result == "held":
                         break
-                    _mark_merged("flow")
                     continue
                 flow_state.set_phase(cid, "replied")
                 # No next node: keep this inbound available for the normal AI
@@ -4693,7 +4294,6 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                             # 加好友系统消息（type=1011 等）没有正文，播完开场就收尾
                             rlog.mark_skipped(mid, cid, "首次接触只播开场，无正文不调用 chat")
                             stats["skipped"] += 1
-                            _mark_merged("opening")
                             continue
                         # 开场播完就停：不再补一条针对首句的回复，等客户下一条消息
                         # （2026-11-25 确认）。开场里已经包含岗位清单和位置卡，再补一条
@@ -4732,7 +4332,6 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                             if not dry:
                                 rlog.mark_skipped(mid, cid, "开场已播完，等客户下一条")
                             stats["skipped"] += 1
-                            _mark_merged("opening")
                             log(f"[开场] {name} 开场已播完，等客户下一条", scope="send", message_id=mid)
                             continue
                     else:
@@ -4767,7 +4366,6 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     if not dry:
                         rlog.mark_skipped(mid, cid, res.get("detail") or "流程已结束")
                     stats["skipped"] += 1
-                    _mark_merged("skip")
                     log(f"    [flow] {res.get('detail') or '流程已结束，不再回复'}",
                         scope="flow", message_id=mid, trace_id=trace)
                     continue
@@ -4974,9 +4572,6 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 break
             elif status == "sent":
                 rlog.mark_sent(mid, cid, scene, text, duration_ms=duration_ms, verified=True)
-                # 本条确认发出后，才把本轮一起合并的旧消息标记为已回复；
-                # 发送失败/结果不明的分支不标记，保持 pending 等下一轮重试。
-                _mark_merged("sent")
                 if _brain is not None:
                     _brain.log_delivery(agent_trace_id, "sent", session_key=cid, detail=detail)
                 text_recorded = True
@@ -5175,10 +4770,7 @@ def flush_manual_receipts(bridge, *, force: bool = False) -> bool:
         for item in pending:
             try:
                 args = (item["command_id"], item["lease_token"], item["status"], item["message_id"])
-                error = str(item.get("error") or "").strip()
-                # 升级前写入的记录可能 error 为空，补一句兜底，别让服务端继续收空白。
-                if item.get("status") in ("failed", "unknown") and not error:
-                    error = "执行失败，未记录具体原因" if item["status"] == "failed" else "结果未知，请人工核对"
+                error = item.get("error", "")
                 response = bridge.receipt(*args, error) if error else bridge.receipt(*args)
                 if response.get("ok") is not True:
                     raise ValueError("Receipt response did not acknowledge success")
@@ -5337,7 +4929,7 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
         if not heading or (_recipient_proof != (cid, heading) and (
             special_name or (
                 _recipient_ocr_enabled
-                and _recipient_compare_key(_recognize_recipient_heading(heading, term)) != _recipient_compare_key(term)
+                and _recipient_key(_recognize_recipient_heading(heading, term)) != _recipient_key(term)
             )
         )):
             if not authorize():
@@ -5541,8 +5133,7 @@ def pump_commands(
         try:
             # 成功也带上说明：二维码还有效时不会点击（企微没有「刷新」可点），
             # 这句会显示在网页上，避免用户以为「点了刷新却还是同一张码」。
-            bridge.receipt(cmd_id, lease, "succeeded" if ok else "failed", "",
-                           detail or ("" if ok else "刷新登录二维码失败，未返回具体原因"))
+            bridge.receipt(cmd_id, lease, "succeeded" if ok else "failed", "", detail)
         except Exception as exc:  # noqa: BLE001
             mlog(f"[指令] 刷新二维码回执失败：{agent_client.describe_error(exc)}", level="warning")
         mlog(f"[指令] 刷新二维码：{detail}", level="info" if ok else "warning")
@@ -5581,9 +5172,7 @@ def pump_commands(
             if account_id:
                 _queue_recipient_report(account_id, conv_id, "verified", str(payload.get("remark") or ""))
         try:
-            # 改备注是生产上 error 全空的重灾区：detail 为空时补一句，绝不回空白。
-            bridge.receipt(cmd_id, lease, "succeeded" if ok else "failed", "",
-                           detail or ("" if ok else "设置备注失败，未返回具体原因"))
+            bridge.receipt(cmd_id, lease, "succeeded" if ok else "failed", "", detail)
         except Exception as exc:  # noqa: BLE001
             mlog(f"[指令] 设置备注回执失败：{agent_client.describe_error(exc)}", level="warning")
         mlog(f"[指令] 设置备注：{detail}", level="info" if ok else "warning")
@@ -5614,12 +5203,6 @@ def pump_commands(
         mlog(f"[指令] 人工发送 #{cmd_id[:8]} → {name or '(无昵称)'}：{_redact_text(content, 30)!r}")
 
     def receipt(status: str, message_id: str = "", *, error: str = "") -> None:
-        # 失败/未知必须带原因：生产上曾出现 error 全是空串，运营在后台看到一排空白。
-        # 兜底文案只在调用方漏传时生效，正常路径都传具体原因。
-        error = (error or "").strip()
-        if status in ("failed", "unknown") and not error:
-            error = "执行失败，未记录具体原因" if status == "failed" else "结果未知，请人工核对"
-        error = error[:200]
         try:
             rlog.finish_manual_command(bridge.base_url, bridge.device_code, cmd_id, lease, status, message_id, error=error)
         except Exception as exc:  # noqa: BLE001
@@ -5638,7 +5221,7 @@ def pump_commands(
             return False
         _last_error = "人工指令租约已过期或无效，停止发送并保留 unknown，请人工核对"
         mlog(f"    {_last_error}", level="warning")
-        receipt("unknown", error=_last_error)
+        receipt("unknown")
         stats["failed"] += 1
         return True
 
@@ -5668,7 +5251,7 @@ def pump_commands(
 
     if not content or not name:
         mlog("    跳过：指令缺少昵称或内容", level="warning")
-        receipt("failed", error="指令缺少昵称或内容")
+        receipt("failed")
         stats["failed"] += 1
         return stats
 
@@ -5697,12 +5280,12 @@ def pump_commands(
         if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit() and me_id not in parts[:2]:
             mlog(f"    拒绝发送：目标会话属于账号 {parts[0]}/{parts[1]}，当前登录 {me_id}"
                  f"（换账号前的历史会话，企微搜不到会发错人）", level="warning")
-            receipt("failed", error="目标会话属于其他企微账号，当前账号搜不到，未发送")
+            receipt("failed")
             stats["failed"] += 1
             return stats
     if is_system_conv(contact_id, name):
         mlog(f"    拒绝发送：{name} 是系统/官方会话，人工发送不允许", level="warning")
-        receipt("failed", error="目标会话是系统或官方会话，人工发送不允许")
+        receipt("failed")
         stats["failed"] += 1
         return stats
     def verify_group() -> bool:
@@ -5715,7 +5298,7 @@ def pump_commands(
             valid = False
         if not valid:
             mlog("    拒绝发送：本机企微无法唯一核对目标群", level="warning")
-            receipt("failed", error="本机企微无法唯一核对目标群，未发送")
+            receipt("failed")
             stats["failed"] += 1
         return valid
 
@@ -5724,13 +5307,13 @@ def pump_commands(
             return stats
     elif names and name not in names:
         mlog(f"    拒绝发送：{name} 不在企微会话列表，避免搜索落空后发错人", level="warning")
-        receipt("failed", error="目标昵称不在企微会话列表，避免搜索落空发错人，未发送")
+        receipt("failed")
         stats["failed"] += 1
         return stats
     elif not names:
         # 读不到会话列表就无法确认落点，宁可失败也不能盲发。
         mlog("    拒绝发送：读不到企微会话列表，无法确认目标会话", level="warning")
-        receipt("failed", error="读不到企微会话列表，无法确认目标会话，未发送")
+        receipt("failed")
         stats["failed"] += 1
         return stats
 
@@ -5747,11 +5330,9 @@ def pump_commands(
         # 纯媒体指令：没有文本可供回读确认落点，贴完媒体后回执 unknown 待人工核对
         mlog("    纯媒体指令（无文本），贴完媒体后需人工核对落点", level="warning")
         media_attempted = False
-        media_detail = ""
         for kind, mname in cmd_medias:
             try:
                 media_status, detail_m = _send_media(store, contact_id, mname, lambda s: mlog(f"    {s}"), route="manual")
-                media_detail = detail_m or media_detail
                 if media_status == "blocked":
                     break
                 media_attempted = True
@@ -5760,13 +5341,9 @@ def pump_commands(
                      level="info" if ok_m else "warning")
             except Exception as exc:  # noqa: BLE001
                 media_attempted = True
-                media_detail = f"媒体发送异常（{type(exc).__name__}）"
                 mlog(f"    [媒体] {kind}:{mname} 异常（忽略）：{type(exc).__name__}: {exc}",
                      level="warning")
-        if media_attempted:
-            receipt("unknown", error=(media_detail or "已贴媒体但无文本可回读，请核对落点")[:200])
-        else:
-            receipt("failed", error=(media_detail or "纯媒体指令未执行发送，已中止")[:200])
+        receipt("unknown" if media_attempted else "failed")
         stats["failed"] += 1
         return stats
     wait = cfg["cooldown"] - (time.time() - _last_reply_at)
@@ -5781,7 +5358,7 @@ def pump_commands(
     if not clipboard_ready:
         _last_error = "剪贴板被占用超过 15 秒"
         mlog("    失败：剪贴板被占用（向日葵同步？）", level="warning")
-        receipt("failed", error="剪贴板被占用超过 15 秒，未发送")
+        receipt("failed")
         stats["failed"] += 1
         return stats
 
@@ -5789,11 +5366,6 @@ def pump_commands(
     if stop_if_lease_invalid():
         return stats
     if command.get("kind") == "appointment_notice":
-        # 私聊面试通知的 content 是通知全文（可能上百字），不能用它核对企微备注。
-        # 备注核对值由服务端在 claim payload 里单独给 appointment_remark；
-        # 取不到就保守判不通过，绝不退化成「不校验」。
-        expected_remark = command.get("appointment_remark")
-        has_remark = isinstance(expected_remark, str) and bool(expected_remark.strip())
         try:
             account = str(store.self_id() or "")
             expected = str(command.get("appointment_account_id") or "")
@@ -5802,15 +5374,13 @@ def pump_commands(
             current = _recipient_names(store)
             actual_remark = next((value for value in current[1].get(peer, ()) if value), "") if current else ""
             code = quote(bridge.device_code, safe="")
-            valid = has_remark and expected and account == expected and str(store.self_id() or "") == expected \
-                and actual_remark == expected_remark and bridge._request(
-                    "POST", f"/api/v1/bridge/devices/{code}/appointment-check",
-                    {"command_id": cmd_id, "lease_token": lease}).get("ok") is True
+            valid = expected and account == expected and str(store.self_id() or "") == expected and actual_remark == content and bridge._request(
+                "POST", f"/api/v1/bridge/devices/{code}/appointment-check",
+                {"command_id": cmd_id, "lease_token": lease}).get("ok") is True
         except Exception:
             valid = False
         if not valid:
-            receipt("failed", error="缺少预约备注核对值，未发送" if not has_remark
-                    else "预约通知授权或当前账号已变化，未发送")
+            receipt("failed", error="预约通知授权或当前账号已变化，未发送")
             stats["failed"] += 1
             return stats
     if contact_id.startswith("R:") and not verify_group():
@@ -5834,8 +5404,7 @@ def pump_commands(
                 if media_status == "blocked":
                     _last_error = detail_m[:200]
                     mlog("    文本已通过回读，附件未执行发送，待核对", level="warning", message_id=message_id)
-                    receipt("unknown", message_id,
-                            error=(detail_m or "文本已回读成功，附件未执行发送，请核对落点")[:200])
+                    receipt("unknown", message_id)
                     stats["failed"] += 1
                     return stats
                 ok_m = media_status == "sent"
@@ -5843,38 +5412,17 @@ def pump_commands(
                      level="info" if ok_m else "warning")
             except Exception as exc:  # noqa: BLE001
                 mlog(f"    [媒体] {kind}:{mname} 异常（忽略）：{type(exc).__name__}: {exc}", level="warning")
-        # 面试通知私聊发完后补一张定位卡（群通知 kind=group-notify，不带这个字段）。
-        # 文本已回读确认，定位卡失败只追加到 error，不改成功回执。
-        card_error = ""
-        if command.get("kind") == "appointment_notice":
-            card = command.get("appointment_location")
-            if isinstance(card, dict) and card.get("lng") and card.get("lat"):
-                _last_reply_at = time.time()
-                try:
-                    ok_card, detail_card = _send_location_to_recipient(
-                        store, contact_id, card.get("lng"), card.get("lat"),
-                        str(card.get("address") or ""), str(card.get("name") or ""),
-                        log=lambda s: mlog(f"    {s}"),
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    ok_card, detail_card = False, f"{type(exc).__name__}: {exc}"
-                if ok_card:
-                    mlog(f"    [定位卡] {card.get('name') or ''} 已发送", message_id=message_id)
-                else:
-                    card_error = f"定位卡未发送：{detail_card or '未返回原因'}"
-                    mlog(f"    {card_error}", level="warning", message_id=message_id)
         _last_reply_at = time.time()
         _last_error = ""
         stats["sent"] += 1
         mlog("    已发送：目标会话中唯一的新消息 ID 已确认",
              message_id=message_id, duration_ms=manual_duration)
-        receipt("succeeded", message_id, error=card_error)
+        receipt("succeeded", message_id)
     else:
         _last_error = detail[:200]
         stats["failed"] += 1
         mlog(f"    {detail}", level="warning", duration_ms=manual_duration)
-        receipt("failed" if status == "blocked" else status,
-                error=(detail or "发送失败，未返回具体原因")[:200])
+        receipt("failed" if status == "blocked" else status)
     return stats
 
 
@@ -6401,11 +5949,6 @@ def main() -> int:
 
     def reception_ready(state: str) -> bool:
         allowed = _check_reply_mode(state, reporter)
-        # 账号级急停（契约 §6）：只停 AI 生成与发送，扫描和人工指令照常。
-        # 返回 False 会让主循环跳过 drain / _flow_tick，但 scan / pump 仍执行。
-        paused = cfg.get("ai_paused") is True
-        # 记暂停起止时刻：恢复后 age-out 的截止线要用它兜住积压（契约 §6）。
-        _note_ai_pause(paused)
         if runtime_heartbeat is not None:
             mode = getattr(_brain, "reply_mode_status", {})
             issue = mode.get("local_issue", "") if isinstance(mode, dict) else ""
@@ -6413,9 +5956,6 @@ def main() -> int:
                 reason = "wechat_login"
             elif state != "online":
                 reason = "wechat_unavailable"
-            elif paused:
-                # 暂停不等于设备故障：wecom_available 仍为 true，只报原因。
-                reason = "account_paused"
             elif issue == "auth":
                 reason = "authorization"
             elif not _reply_desktop_active():
@@ -6426,7 +5966,7 @@ def main() -> int:
             elif allowed and not cfg.get("dry_run"):
                 if not desktop_send_ready("health")[0]:
                     reason = "desktop_unavailable"
-                elif _recipient_block_active():
+                elif _recipient_send_blocked:
                     # 收件人核验拦下的：键鼠链路是好的，是「不敢发」而不是「发不出去」。
                     # 和 auto_send_failed 分开报，服务端才能决定该不该继续下发。
                     reason = "recipient_blocked"
@@ -6437,7 +5977,7 @@ def main() -> int:
             else:
                 reason = "reply_paused"
             runtime_heartbeat.observe(state, str(store.self_id() or ""), reason, reporter)
-        return allowed and not paused
+        return allowed
 
     # 远端配置（Node 4222 下发）：启动拉一次，成功则合并运行参数并缓存
     # config.remote.json；拉不到时 RemoteConfig 内部用缓存兜底，只记一行日志。
@@ -6472,8 +6012,6 @@ def main() -> int:
         # kind=refresh_login_qr，这正是「网页点刷新」在没登录时唯一的出口。
         # 放在闸门里会导致二维码过期后永远领不到指令（21:04 实测指令挂了 5 分钟没人领）。
         pump_safely(store, cfg, reporter, wecom_state)
-        if wecom_state == "online":
-            _maybe_report_old_customers(store, cfg, reporter)
         _flow_report(cfg)
         if reporter is not None:
             reporter.wait(25)  # 等心跳/上报发完再退出，最多 25 秒
@@ -6490,8 +6028,6 @@ def main() -> int:
         if reception_ready(wecom_state):
             _flow_tick(store, cfg, wecom_state)
     pump_safely(store, cfg, reporter, wecom_state)
-    if wecom_state == "online":
-        _maybe_report_old_customers(store, cfg, reporter)
     _flow_report(cfg)
     log("开始监听（Ctrl+C 退出）")
     while True:
@@ -6548,8 +6084,6 @@ def main() -> int:
                 refresh_store(store)
                 last_sig = sig
             ready = reception_ready(wecom_state)
-            # 扫描与发送本来就是两条独立链路：ai_paused 只让 ready=False，
-            # 这里的入库照跑，账本积压留到恢复后由 drain 补。
             n = scan_added_contacts(store, cfg)
             n += scan(store, cfg)
             if n:
@@ -6560,8 +6094,6 @@ def main() -> int:
                     _flow_tick(store, cfg, wecom_state)
             # 同上：指令泵每轮都跑，登录态下只领刷新二维码指令。
             pump_safely(store, cfg, reporter, wecom_state)
-            if wecom_state == "online":
-                _maybe_report_old_customers(store, cfg, reporter)
             _flow_report(cfg)
         except KeyboardInterrupt:
             log("已停止")
