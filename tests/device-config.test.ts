@@ -38,7 +38,8 @@ describe("device config distribution", () => {
     const res = await configOf("dev-empty", emptyToken);
     expect(res.statusCode).toBe(200);
     const body = res.json();
-    expect(body).toMatchObject({ interval_seconds: 20, cooldown: 8, merge_delay_seconds: 0, scripts: [] });
+    // 合并窗口缺省 8 秒：分段发的「姓名」「手机号」要能进同一批，0 秒等于永远合并不了。
+    expect(body).toMatchObject({ interval_seconds: 20, cooldown: 8, merge_delay_seconds: 8, scripts: [] });
     // 无话术时 version 来自 agent_devices.updated_at（设备存在即有值；无数据设备才是空串）
     expect(typeof body.version).toBe("string");
     expect(body.version).not.toBe("");
@@ -57,9 +58,13 @@ describe("device config distribution", () => {
       command_queue: { queued: 0, claimed: 0, unknown: 0 },
       interval_seconds: 35,
       cooldown: 12,
-      merge_delay_seconds: 0,
+      merge_delay_seconds: 8,
+      // 客户端读的是 merge_delay；merge_delay_seconds 保留给旧版本，两者必须一致。
+      merge_delay: 8,
       takeover_sessions: [],
       abandoned_sessions: [],
+      // 账号级急停（契约-AI急停 §2）：未暂停时恒为 false，老客户端忽略该字段。
+      ai_paused: false,
       factory_name: "",
       // 多厂绑定：未绑定时回空数组（消费方按「不限」处理）
       factory_ids: [],

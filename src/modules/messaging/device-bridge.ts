@@ -7,6 +7,7 @@ import { NOOP_NOTIFIER, type StreamNotifier } from "./stream-events.js";
 import { noteRecontactCapability, queueDueRecontact, reconcileRecontact, recontactCommandInfo, revokeRecontactDevice } from "../recontact/recontact.js";
 import { appointmentCommandValid, completeAppointmentRemark } from "../agent/appointment-dispatch.js";
 import { isAssignedCloudAgent } from "../agent/cloud-agent-assignment.js";
+import { interviewLocation } from "../../shared/interview-location.js";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 export class BridgeError extends Error {
@@ -17,6 +18,8 @@ export interface BridgeCommand {
   id: string; device_code: string; customer_id: number; contact_id: string; content: string;
   status: string; lease_token: string; message_id: string; simulated: number; idempotency_key: string;
   created_at: number;
+  /** 群通知退避：下次可领取时间与已重试次数（迁移 078）。 */
+  retry_at: number; retry_count: number;
   /** message（默认，发消息）| refresh_login_qr（让客户端刷新登录二维码） */
   kind: string;
 }
@@ -24,6 +27,44 @@ const commandSource = (command: BridgeCommand) => command.idempotency_key.endsWi
   ? command.idempotency_key.slice(0, -6) + ":outbound" : command.idempotency_key + ":outbound";
 const normalizedText = (text: string) => text.replace(/\r\n?/g, "\n").trim();
 const isDifyReminder = (command: BridgeCommand) => command.idempotency_key.startsWith("followup:") && command.idempotency_key.endsWith(":dify");
+
+/**
+ * 面试通知私聊后补发的定位卡坐标（只用于 appointment_notice 的 claim payload）。
+ *
+ * 坐标的权威来源是岗位 data_json.interview_points —— 与客户问「面试在哪」时
+ * 回复的位置卡是同一份数据；position_location 只是知识库的城市级地点，通常
+ * 没有面试点坐标，不可靠。按档案里选中的面试点名称/地址精确匹配，只有一个
+ * 面试点时直接用；取不到就返回 null，客户端据此不发卡（不影响通知文本）。
+ */
+function appointmentNoticeLocation(db: DatabaseSync, archiveKey: string, sourceJson: string) {
+  let position = 0, address = "", point = "";
+  try {
+    const src = JSON.parse(sourceJson || "{}") as Record<string, unknown>;
+    position = Number(src.position ?? 0);
+    address = String(src.address ?? "").trim();
+  } catch { /* source_json 异常时继续用档案兜底 */ }
+  if (!Number.isFinite(position) || position <= 0) return null;
+  try {
+    const row = db.prepare("SELECT interview_point,interview_address FROM agent_archive WHERE session_key=?").get(archiveKey) as
+      { interview_point?: string; interview_address?: string } | undefined;
+    point = String(row?.interview_point ?? "").trim();
+    address = String(row?.interview_address ?? "").trim() || address;
+  } catch { /* 读不到档案就用 source_json 里的地址 */ }
+  let points: unknown[] = [];
+  try {
+    const row = db.prepare("SELECT data_json FROM service_positions WHERE id=?").get(position) as { data_json?: string } | undefined;
+    const data = JSON.parse(String(row?.data_json ?? "{}")) as Record<string, unknown>;
+    points = Array.isArray(data.interview_points) ? data.interview_points : [];
+  } catch { points = []; }
+  const candidates = points.flatMap(item => {
+    const location = interviewLocation(item);
+    return location ? [location] : [];
+  });
+  const matched = candidates.filter(location => (point && location.name === point) || (address && location.address === address));
+  const chosen = matched.length === 1 ? matched[0] : candidates.length === 1 ? candidates[0] : null;
+  return chosen ? { name: chosen.name, address: chosen.address, lng: chosen.lng, lat: chosen.lat } : null;
+}
+
 
 export class DeviceBridgeStore {
   constructor(private readonly db: DatabaseSync, private readonly now: () => number = Date.now,
@@ -81,6 +122,22 @@ export class DeviceBridgeStore {
       .run(status === "unknown" ? "sending" : "failed",
         status === "unknown" ? "Device outcome unknown; manual review required" : "Device reported delivery failure", command.idempotency_key);
   }
+  /**
+   * 群通知暂时发不出去时留在队列里等群恢复，而不是直接判死。
+   * 退避 30 秒 / 2 分钟 / 10 分钟；已重试 3 次仍失败才落 failed，
+   * 让运营在登记页看到「待重发」而不是误以为已经通知过。
+   */
+  private deferGroupNotice(command: BridgeCommand, now: number, reason: string): void {
+    const retries = Number(command.retry_count ?? 0);
+    if (retries >= 3) {
+      this.db.prepare("UPDATE bridge_commands SET status='failed',retry_count=?,error=? WHERE id=? AND status='queued'")
+        .run(retries, reason, command.id);
+      return;
+    }
+    const backoff = [30_000, 120_000, 600_000][retries] ?? 600_000;
+    this.db.prepare("UPDATE bridge_commands SET retry_at=?,retry_count=?,error=? WHERE id=? AND status='queued'")
+      .run(now + backoff, retries + 1, reason, command.id);
+  }
   private refreshConversationPreview(code: string, customerId: number): void {
     // A late observation can correct a receipt's provisional send time backwards.
     const latest = this.db.prepare("SELECT content,created_at FROM agent_messages WHERE device_code=? AND customer_id=? ORDER BY julianday(created_at) DESC,id DESC LIMIT 1")
@@ -120,6 +177,9 @@ export class DeviceBridgeStore {
     const data = value as Record<string, unknown>;
     const reasons = ["ready", "starting", "loop_stalled", "authorization", "wechat_login",
       "wechat_unavailable", "desktop_unavailable", "reply_paused", "auto_send_failed",
+      // 运营在网页按了账号级急停：客户端仍能扫描入库，只是不生成/发送回复。
+      // 单独成一个值，看板才能把「主动暂停」和「故障停摆」区分开。
+      "account_paused",
       // 模型账号余额不足：客户端与企微都正常，卡在生成这一步。
       // 单独成一个值，看板才能区分「欠费」和「故障」。
       "llm_balance",
@@ -180,6 +240,44 @@ export class DeviceBridgeStore {
     // agent_devices.data_json, not from bridge_devices — mirror each heartbeat
     // there so the Vue device dot follows the bridge state.
     this.syncAgentDevice(code, state === "online");
+  }
+
+  /**
+   * 保存客户端心跳附带的待发快照（迁移 079）。
+   *
+   * 整表替换而不是追加：快照代表「此刻本机队列」，客户端每次上报都是全量；
+   * 追加会让已发出去的条目永远留在网页上。字段非法时只跳过该条或截断，
+   * 因为这是心跳的旁路数据，不能反过来让心跳失败（老客户端还要靠心跳在线）。
+   */
+  savePendingSnapshot(code: string, items: unknown): void {
+    const list = Array.isArray(items) ? items.slice(0, 20) : [];
+    const seen = new Set<string>();
+    const rows: Array<{ conv_id: string; nickname: string; preview: string; queued_at: number; error: string }> = [];
+    for (const item of list) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const data = item as Record<string, unknown>;
+      const convId = typeof data.conv_id === "string" ? data.conv_id.trim().slice(0, 200) : "";
+      // 同一会话重复会让主键冲突、整批回滚；按客户端给的倒序保留最新一条。
+      if (!convId || seen.has(convId)) continue;
+      seen.add(convId);
+      rows.push({
+        conv_id: convId,
+        nickname: typeof data.nickname === "string" ? data.nickname.trim().slice(0, 100) : "",
+        preview: typeof data.preview === "string" ? data.preview.slice(0, 60) : "",
+        queued_at: typeof data.queued_at === "number" && Number.isSafeInteger(data.queued_at) && data.queued_at > 0
+          ? data.queued_at : 0,
+        error: typeof data.error === "string" ? data.error.slice(0, 200) : "",
+      });
+    }
+    const capturedAt = this.now();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM device_pending_snapshot WHERE device_code=?").run(code);
+      const insert = this.db.prepare(`INSERT INTO device_pending_snapshot
+        (device_code,conv_id,nickname,preview,queued_at,error,captured_at) VALUES (?,?,?,?,?,?,?)`);
+      for (const row of rows) insert.run(code, row.conv_id, row.nickname, row.preview, row.queued_at, row.error, capturedAt);
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
 
   /**
@@ -515,15 +613,17 @@ export class DeviceBridgeStore {
     }
     const pending = onlyKind
       ? this.db.prepare(`SELECT c.*, NULL AS reminder_expires_at FROM bridge_commands c
-          WHERE c.device_code=? AND c.status='queued' AND c.kind=? AND c.kind NOT IN ('appointment_remark','appointment_notice') ORDER BY c.created_at,c.rowid LIMIT 1`)
+          WHERE c.device_code=? AND c.status='queued' AND c.kind=? AND c.kind NOT IN ('appointment_remark','appointment_notice')
+          AND (c.retry_at IS NULL OR c.retry_at<=?) ORDER BY c.created_at,c.rowid LIMIT 1`)
       : this.db.prepare(`SELECT c.*,r.expires_at AS reminder_expires_at FROM bridge_commands c
           LEFT JOIN dify_interview_reminders r ON r.command_id=c.id
           WHERE c.device_code=? AND c.status='queued' AND (r.command_id IS NULL OR r.due_at<=?)
           AND (c.kind<>'recontact' OR ?=1)
-          AND (c.kind NOT IN ('appointment_remark','appointment_notice') OR ?=1) ORDER BY c.created_at,c.rowid LIMIT 1`);
+          AND (c.kind NOT IN ('appointment_remark','appointment_notice') OR ?=1)
+          AND (c.retry_at IS NULL OR c.retry_at<=?) ORDER BY c.created_at,c.rowid LIMIT 1`);
     type PendingCommand = BridgeCommand & {reminder_expires_at: number | null};
     const nextQueued = () =>
-      (onlyKind ? pending.get(code, onlyKind) : pending.get(code, now,Number(supportsRecontact),Number(supportsAppointment))) as unknown as PendingCommand | undefined;
+      (onlyKind ? pending.get(code, onlyKind, now) : pending.get(code, now,Number(supportsRecontact),Number(supportsAppointment),now)) as unknown as PendingCommand | undefined;
     let next = nextQueued();
     while (next) {
       if (next.kind === "appointment_remark" || next.kind === "appointment_notice") {
@@ -578,8 +678,8 @@ export class DeviceBridgeStore {
         }
       }
       if (next.idempotency_key.startsWith("group-notify:")) {
-        this.db.prepare("UPDATE bridge_commands SET status='failed',error=? WHERE id=? AND status='queued'")
-          .run("通知群无法核对，消息未发送。请核对群绑定后处理这条登记。", next.id);
+        // 群绑定暂时核对不上：留在队列等恢复，不把这条登记判成已失败。
+        this.deferGroupNotice(next, now, "通知群无法核对，消息未发送。请核对群绑定后处理这条登记。");
       } else {
         this.db.prepare("UPDATE bridge_commands SET status='failed' WHERE id=? AND status='queued'").run(next.id);
       }
@@ -606,10 +706,18 @@ export class DeviceBridgeStore {
     const conversation = this.db.prepare("SELECT nickname FROM agent_conversations WHERE device_code=? AND customer_id=?")
       .get(code, command.customer_id) as { nickname?: string } | undefined;
     return { ...command, nickname: conversation?.nickname ?? "",
-      ...(command.kind === "appointment_notice" ? {
-        appointment_account_id: String(this.db.prepare("SELECT account_id FROM appointment_dispatch WHERE notice_command_id=?").get(command.id)?.account_id ?? ""),
-        appointment_conversation_id: String(this.db.prepare("SELECT conversation_id FROM appointment_dispatch WHERE notice_command_id=?").get(command.id)?.conversation_id ?? ""),
-      } : {}),
+      ...(command.kind === "appointment_notice" ? (() => {
+        const task = this.db.prepare("SELECT account_id,conversation_id,remark,archive_key,source_json FROM appointment_dispatch WHERE notice_command_id=?")
+          .get(command.id) as { account_id?: string; conversation_id?: string; remark?: string; archive_key?: string; source_json?: string } | undefined;
+        return {
+          appointment_account_id: String(task?.account_id ?? ""),
+          appointment_conversation_id: String(task?.conversation_id ?? ""),
+          // 备注核对值：客户端拿本机企微备注与它比对，而不是和通知全文比对。
+          appointment_remark: String(task?.remark ?? ""),
+          // 私聊通知后补发的定位卡坐标；群通知（group-notify）不带这个字段。
+          appointment_location: appointmentNoticeLocation(this.db, task?.archive_key ?? "", task?.source_json ?? ""),
+        };
+      })() : {}),
       ...(command.kind === "recontact" ? recontactCommandInfo(this.db,command.id) : {}) };
   }
   receipt(code: string, id: string, lease: string, status: "succeeded" | "failed" | "unknown", messageId = "", simulated = false, error = ""): void {

@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { authorizeProfileRequest } from "../agent/profile.routes.js";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { canAccessDevice, getUserScope } from "../../auth/user-scopes.js";
 import { BridgeError, DeviceBridgeStore } from "./device-bridge.js";
@@ -18,6 +18,7 @@ import { authorizeAppointment } from "../agent/appointment-dispatch.js";
 import { authorizeRecontactCommand, cancelInvalidRecontacts } from "../recontact/recontact.js";
 
 type DeviceRequest = { Params: { code: string }; Body: Record<string, unknown> };
+type CatchupRequest = { Params: { code: string } };
 const field = (body: Record<string, unknown>, key: string, max = 1000) => typeof body[key] === "string" && String(body[key]).length <= max ? String(body[key]) : "";
 
 // 自注册（方案 A）：客户端首次启动用共享密钥换 token，省掉管理员手工建码。
@@ -50,6 +51,25 @@ export function registerDeviceBridgeRoutes(
 ): DeviceBridgeStore {
   const store = new DeviceBridgeStore(db, Date.now, notifier);
   const events = new MessageEventService(db, { webhookSecret: process.env.REA_WEBHOOK_SECRET ?? "local-webhook-secret" });
+  // 暂停期间未回复清单是给运营看的只读页面，与 queue 一样走用户 JWT；
+  // 租户校验 fail-closed，设备行不存在或取不到租户都视为无权。
+  const canManageDevice = (request: FastifyRequest<CatchupRequest>) => {
+    const user = request.auth;
+    return user && (user.role === "admin" || user.role === "recruiter")
+      && canAccessDevice(getUserScope(db, user), request.params.code);
+  };
+  const sameTenant = (request: FastifyRequest<CatchupRequest>): boolean => {
+    const tenant = db.prepare("SELECT tenant_id FROM users WHERE id=?").get(request.auth!.id)?.tenant_id;
+    const row = db.prepare(`SELECT
+      (SELECT COUNT(*) FROM agent_devices WHERE json_extract(data_json,'$.device_code')=?) AS device_exists,
+      COALESCE(
+        (SELECT tenant_id FROM agent_devices WHERE json_extract(data_json,'$.device_code')=?),
+        (SELECT tenant_id FROM bridge_devices WHERE device_code=?)
+      ) AS tenant_id`).get(request.params.code, request.params.code, request.params.code) as
+      { device_exists: number; tenant_id: number | null | undefined };
+    if (!row.device_exists) return false;
+    return row.tenant_id !== undefined && row.tenant_id !== null && row.tenant_id === tenant;
+  };
   // Dify 用不上时宁可不回也不能把 Mock 文案发给真实客户（2026-11-16 整合）：
   // 部署没配 REA_DIFY_PROVIDER → 服务端只记录不生成，执行权归客户端 drain()。
   // AI 自动回复已由新 Agent 链路（autopilot + /agent/chat）负责，入站只做存储与事件
@@ -104,6 +124,19 @@ export function registerDeviceBridgeRoutes(
   };
   const positive = (value: unknown, fallback: number) =>
     typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
+  const MERGE_DELAY_DEFAULT = 8;
+  const MERGE_DELAY_MAX = 30;
+  /**
+   * 合并窗口下发值。为什么缺省不是 0：扫描间隔 20 秒，0 秒窗口意味着客户
+   * 分两条发的姓名和手机号永远被拆成两批，模型只认最后一条，会反复追问。
+   * 优先读新键 merge_delay，兼容老的 merge_delay_seconds；非法值回退 8。
+   */
+  const mergeDelayOf = (params: Record<string, unknown>): number => {
+    const raw = params.merge_delay ?? params.merge_delay_seconds;
+    if (raw === undefined || raw === null || raw === "") return MERGE_DELAY_DEFAULT;
+    const seconds = Number(raw);
+    return Number.isFinite(seconds) && seconds >= 0 && seconds <= MERGE_DELAY_MAX ? seconds : MERGE_DELAY_DEFAULT;
+  };
   app.get<{ Params: { code: string } }>("/api/v1/bridge/devices/:code/config", async (req, reply) => {
     const code = req.params.code;
     const token = (req.headers.authorization ?? "").replace(/^Bearer /, "");
@@ -208,14 +241,23 @@ export function registerDeviceBridgeRoutes(
       "SELECT status,COUNT(*) AS count FROM bridge_commands WHERE device_code=? AND status IN ('queued','claimed','unknown') GROUP BY status",
     ).all(code) as Array<{ status: keyof typeof commandQueue; count: number }>;
     for (const row of commandCounts) commandQueue[row.status] = row.count;
+    // 账号级急停：客户端读到 true 就停止生成/发送，但仍继续扫描入库。
+    // 老客户端忽略未知字段，不影响原有配置解析。
+    const aiPaused = (db.prepare("SELECT paused FROM agent_account_controls WHERE device_code=?")
+      .get(code) as { paused: number } | undefined)?.paused === 1;
     const account = profileRequest ? "" : store.status(code)?.account_id ?? "";
+    const mergeDelay = mergeDelayOf(params);
     return {
       version,
       ...(account ? { recipient_bindings_account_id: account, recipient_bindings: recipientBindings(db, code, account) } : {}),
       command_queue: commandQueue,
+      ai_paused: aiPaused,
       interval_seconds: positive(params.interval_seconds, 20),
       cooldown: positive(params.cooldown, 8),
-      merge_delay_seconds: positive(params.merge_delay_seconds, 0),
+      // 客户端（agent/remote_config.py）读的是 merge_delay_seconds；同时下发新键
+      // merge_delay，便于后台与后续版本统一口径。两者取值必须一致。
+      merge_delay_seconds: mergeDelay,
+      merge_delay: mergeDelay,
       // brain.mode 允许网页远程切换（kb 知识库 / flow 流程编排 / fixed 固定文本）。
       // 客户端检测到变化后会重建 Brain 实例；缺省或非法值不下发，保留客户端本地配置。
       ...(BRAIN_MODES.has(String(params.brain_mode)) ? { brain_mode: String(params.brain_mode) } : {}),
@@ -253,6 +295,66 @@ export function registerDeviceBridgeRoutes(
         agentPosition ?? 0,
         String((db.prepare("SELECT account_id FROM bridge_devices WHERE device_code=?").get(code) as { account_id?: string } | undefined)?.account_id ?? ""),
       ),
+    };
+  });
+  /**
+   * 暂停期间未回复清单（契约第四节）。只读，不补发：客户端恢复后自己扫描账本。
+   *
+   * 时间比较用 julianday 而不是直接比字符串：agent_messages.created_at 既有
+   * CURRENT_TIMESTAMP 的 `YYYY-MM-DD HH:MM:SS`，也有客户端上报的 ISO `T...Z`，
+   * 直接按字符串比会在同一天内把 `T` 当成比空格更晚，导致误排除。
+   */
+  app.get<CatchupRequest>("/api/v1/agent/devices/:code/catchup", async (request, reply) => {
+    if (!canManageDevice(request)) return reply.code(403).send({ detail: "无权管理该企微账号" });
+    if (!sameTenant(request)) return reply.code(403).send({ detail: "无权管理该企微账号" });
+    const code = request.params.code;
+    const control = db.prepare("SELECT paused_at FROM agent_account_controls WHERE device_code=?")
+      .get(code) as { paused_at: number | null } | undefined;
+    const since = Number(control?.paused_at ?? 0);
+    if (!since) return { since: 0, total: 0, items: [] };
+    const rows = db.prepare(`SELECT
+        c.customer_id,
+        c.nickname,
+        c.external_conversation_id AS conversation_id,
+        (SELECT m2.created_at FROM agent_messages m2
+          WHERE m2.device_code=m.device_code AND m2.customer_id=m.customer_id AND m2.direction='inbound'
+          ORDER BY julianday(m2.created_at) DESC,m2.id DESC LIMIT 1) AS last_inbound_at,
+        COUNT(m.id) AS inbound_count,
+        (SELECT substr(m2.content,1,60) FROM agent_messages m2
+          WHERE m2.device_code=m.device_code AND m2.customer_id=m.customer_id AND m2.direction='inbound'
+          ORDER BY julianday(m2.created_at) DESC,m2.id DESC LIMIT 1) AS inbound_preview
+      FROM agent_messages m
+      JOIN agent_conversations c ON c.device_code=m.device_code AND c.customer_id=m.customer_id
+      WHERE m.device_code=? AND m.direction='inbound'
+        AND julianday(m.created_at) >= julianday(?/1000.0,'unixepoch')
+        AND c.takeover=0
+        AND c.recruit_status<>'disqualified'
+        AND NOT EXISTS (SELECT 1 FROM agent_messages o
+          WHERE o.device_code=m.device_code AND o.customer_id=m.customer_id
+            AND o.direction='outbound'
+            AND julianday(o.created_at) >= julianday(?/1000.0,'unixepoch'))
+        AND NOT EXISTS (SELECT 1 FROM old_customer_members oc
+          WHERE oc.allowed=0 AND oc.tenant_id=c.tenant_id
+            AND (c.account_id='' OR c.account_id=oc.account_id)
+            AND c.external_conversation_id IN (oc.conversation_id,
+              'S:' || substr(oc.conversation_id,length(oc.account_id)+4) || '_' || oc.account_id))
+      GROUP BY c.customer_id,c.nickname,c.external_conversation_id
+      ORDER BY julianday(last_inbound_at) DESC
+      LIMIT 50`).all(code, since, since) as Array<{
+        customer_id: number; nickname: string; conversation_id: string | null;
+        last_inbound_at: string; inbound_count: number; inbound_preview: string | null;
+      }>;
+    return {
+      since,
+      total: rows.length,
+      items: rows.map((row) => ({
+        customer_id: Number(row.customer_id),
+        nickname: String(row.nickname ?? ""),
+        conversation_id: String(row.conversation_id ?? ""),
+        last_inbound_at: String(row.last_inbound_at),
+        inbound_preview: String(row.inbound_preview ?? ""),
+        inbound_count: Number(row.inbound_count),
+      })),
     };
   });
   app.post<DeviceRequest>("/api/v1/bridge/devices/:code/recipient-binding", async (req, reply) => {
@@ -318,6 +420,12 @@ export function registerDeviceBridgeRoutes(
         // commit：客户端当前安装的 git 版本，用于看板上核对「这台机器跑的是不是最新发布」。
         // 旧客户端不传，store 会保留上一次已知值，不会抹空。
         store.heartbeat(code, state as "online" | "offline" | "scanning", field(body, "account_id"), field(body, "commit", 64));
+        // 待发快照是可选旁路：没带字段（老客户端）保留上次结果，带了就整表替换。
+        // 任何解析/写库异常只记日志，绝不能让心跳返回失败——心跳一断设备就掉线。
+        if (Array.isArray(body.pending_items)) {
+          try { store.savePendingSnapshot(code, body.pending_items); }
+          catch (error) { req.log.error({ err: error, device_code: code }, "failed to store pending snapshot"); }
+        }
         if (runtime === undefined) store.clearRuntimeHealth(code);
         else store.updateRuntimeHealth(code, runtime);
         if (cloudAssigned) recordCloudAgentHeartbeat(db, code, token, state);

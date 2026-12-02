@@ -18,8 +18,26 @@ import { loadFactories, parseDeviceData, readDeviceFactoryIds, receptionFactoryI
 import { resolveDeviceInviteGroup, selectableDeviceInviteGroups } from "../../shared/invite-group.js";
 import { validateAppointmentSettings } from "./appointment-dispatch.js";
 import { readStatusDashboard } from "./status-dashboard.js";
+import { replyOwner } from "./reply-owner.js";
 
 const ADMIN_REQUIRED = { detail: "Admin access required" } as const;
+
+const MERGE_DELAY_DEFAULT = 8;
+const MERGE_DELAY_MAX = 30;
+
+/**
+ * 为什么默认是 8 而不是 0：合并窗口为 0 秒时，客户分两条发来的姓名和手机号
+ * 永远进不了同一批（扫描间隔 20 秒，连发两条会落在不同批次），模型只能看到
+ * 最后一条，于是反复追问同一个字段。8 秒小于一个扫描周期，能覆盖常见的连发。
+ * 非法值回退 8 而不是报错：老配置/脏数据不该让设备保存失败；0 是合法值，
+ * 表示运营主动关闭合并等待。
+ */
+function normalizeMergeDelay(value: unknown): number {
+  if (value === undefined || value === null || value === "") return MERGE_DELAY_DEFAULT;
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds < 0 || seconds > MERGE_DELAY_MAX) return MERGE_DELAY_DEFAULT;
+  return seconds;
+}
 
 function normalizeDevicePosition(
   db: DatabaseSync,
@@ -153,6 +171,14 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
         .map((row) => {
           const data = parseDeviceData(row.data_json);
           const serialized = serializeAgentDevice(row) as Record<string, unknown>;
+          const deviceCode = String(serialized.device_code ?? "");
+          // 队列积压：ConversationView 的「队列 N」直接读 queue_depth，但 agent_devices
+          // 没有这一列，必须在列表接口里按设备实时统计，否则永远显示 0、运营看不到积压。
+          // 设备量少，逐台子查询即可，不做 JOIN 优化。
+          const queueDepth = db.prepare(
+            "SELECT COUNT(*) AS n FROM bridge_commands WHERE device_code=? AND status IN ('queued','claimed')",
+          ).get(deviceCode) as { n: number };
+          serialized.queue_depth = Number(queueDepth.n);
           const mode = replyModeRow(db, String(serialized.device_code ?? ""));
           if (mode) serialized.reply_provider = mode.effective;
           const factoryIds = receptionFactoryIds(db, data, serialized.reply_provider);
@@ -205,6 +231,9 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
     }
     if ("factory_ids" in (request.body ?? {})) data.factory_ids = factoryIds;
     delete data.reply_provider; // 来源只能经专用管理员接口设置
+    // 新设备也把合并窗口落库：缺省 8 秒，避免老逻辑里「没配 = 0 秒」。
+    data.merge_delay = normalizeMergeDelay(data.merge_delay ?? data.merge_delay_seconds);
+    delete data.merge_delay_seconds;
     const appointmentError = validateAppointmentSettings(db, data);
     if (appointmentError) return reply.code(422).send({ detail: appointmentError });
     return db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES (?,?,?) RETURNING *")
@@ -293,6 +322,14 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
       const exists = db.prepare("SELECT 1 AS ok FROM vertical WHERE id=? AND status<>'deleted'").get(verticalId);
       if (!exists) return reply.code(422).send({ detail: "Unknown vertical_id" });
     }
+    // 保存接口接收并持久化合并窗口：非法值（如 35）回退 8，0 表示运营主动关闭。
+    if (Object.hasOwn(body, "merge_delay")) merged.merge_delay = normalizeMergeDelay(body.merge_delay);
+    else if (Object.hasOwn(body, "merge_delay_seconds")) merged.merge_delay = normalizeMergeDelay(body.merge_delay_seconds);
+    else if (merged.merge_delay === undefined && data.merge_delay_seconds !== undefined) {
+      // 老数据只有 merge_delay_seconds：顺手迁成新键，避免下一次读取又回到默认值。
+      merged.merge_delay = normalizeMergeDelay(data.merge_delay_seconds);
+    }
+    delete merged.merge_delay_seconds;
     const appointmentError = validateAppointmentSettings(db, merged, data);
     if (appointmentError) return reply.code(422).send({ detail: appointmentError });
     const result = db.prepare("UPDATE agent_devices SET device_name=COALESCE(?,device_name),status=COALESCE(?,status),data_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
@@ -571,10 +608,44 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
     const account = bridgeStore.status(deviceCode)?.account_id ?? "";
     const bindings = new Map((account ? recipientBindings(db, deviceCode, account) : [])
       .map(({ conversation_id, status, remark }) => [conversation_id, { status, remark }]));
+    // 回复归属所需的账号暂停与老客户名单在循环外各查一次，再按会话键在内存里匹配；
+    // 之前每个会话各查两次库，100 个会话就是 200 次查询。
+    const device = db.prepare("SELECT tenant_id, account_id FROM bridge_devices WHERE device_code=?")
+      .get(deviceCode) as { tenant_id: number; account_id: string } | undefined;
+    const paused = Number((db.prepare("SELECT paused FROM agent_account_controls WHERE device_code=?")
+      .get(deviceCode) as { paused?: number } | undefined)?.paused ?? 0) === 1;
+    const memberIndex = new Map<string, { id: number; allowed: number; account_id: string }>();
+    if (device) {
+      const members = db.prepare(`SELECT id, conversation_id, account_id, allowed FROM old_customer_members
+        WHERE tenant_id=? AND account_id=?`).all(device.tenant_id, device.account_id) as
+        Array<{ id: number; conversation_id: string; account_id: string; allowed: number }>;
+      for (const m of members) {
+        // 同时登记原始会话键与反写键，兼容 S:<账号>_<联系人> / S:<联系人>_<账号> 两种历史写法。
+        const keys = [m.conversation_id,
+          `S:${m.conversation_id.slice(m.account_id.length + 3)}_${m.account_id}`];
+        for (const key of keys) {
+          const existing = memberIndex.get(key);
+          // 与原查询 ORDER BY id LIMIT 1 一致：同一键命中多行时取最小 id。
+          if (!existing || m.id < existing.id) {
+            memberIndex.set(key, { id: m.id, allowed: m.allowed, account_id: m.account_id });
+          }
+        }
+      }
+    }
     const rows = db.prepare("SELECT * FROM agent_conversations WHERE device_code=? ORDER BY updated_at DESC").all(deviceCode);
     const items = rows.map((row) => {
       const binding = bindings.get(String(row.external_conversation_id ?? ""));
-      return binding ? { ...row, recipient_binding: binding } : row;
+      // 回复归属与后端拦截共用 replyOwner：账号暂停优先于人工接管，
+      // 前端只渲染标签，不再自己判断一套。
+      const hit = memberIndex.get(String(row.external_conversation_id ?? ""));
+      const rowAccount = String(row.account_id ?? "");
+      // 会话账号为空（历史数据）时允许任意账号成员匹配，与旧 JOIN 条件一致。
+      const member = hit && (!rowAccount || rowAccount === hit.account_id)
+        && Number(row.tenant_id ?? 0) === device?.tenant_id
+        ? { id: hit.id, allowed: hit.allowed }
+        : undefined;
+      const owner = replyOwner(paused, Number(row.takeover ?? 0), member);
+      return { ...row, ...(binding ? { recipient_binding: binding } : {}), ...owner };
     });
     return { items, total_unread: rows.reduce((sum, row) => sum + Number(row.unread ?? 0), 0) };
   });

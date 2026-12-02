@@ -214,7 +214,7 @@ describe("confirmed appointment remark then group notice", () => {
     expect(await claim()).toBeNull();
   });
 
-  it("queues once, isolates old clients, and creates exactly one notice after verified readback", async () => {
+  it("queues once, isolates old clients, and creates one private notice plus one group notice after verified readback", async () => {
     archive();
     app.db.prepare("INSERT INTO recipient_bindings VALUES (?,?,?,'verified','CR-old')").run(code,account,cid);
     expect(queueAppointmentDispatch(app.db,code,cid)).toBe(true);
@@ -225,18 +225,31 @@ describe("confirmed appointment remark then group notice", () => {
     const cmd = await claim(); expect(cmd.kind).toBe("appointment_remark");
     expect((await call("appointment-check",{command_id:cmd.id,lease_token:cmd.lease_token})).json().ok).toBe(true);
     expect((await receipt(cmd,{status:"succeeded",message_id:proof("wrong")})).statusCode).toBe(422);
-    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE kind='appointment_notice'").get()).toMatchObject({n:0});
+    // 备注读回验证前，私聊通知和群通知都还没入队。
+    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE kind IN ('appointment_notice','group-notify')").get()).toMatchObject({n:0});
     const result = await receipt(cmd,{status:"succeeded",message_id:proof()}); expect(result.statusCode,result.body).toBe(200);
     expect((await receipt(cmd,{status:"succeeded",message_id:proof()})).statusCode).toBe(200);
     expect(app.db.prepare("SELECT * FROM recipient_bindings WHERE conversation_id=?").get(cid)).toMatchObject({status:"verified",remark:"张三13800138000"});
     expect(appointmentDispatchState(app.db,code,cid)).toMatchObject({status:"notice_pending",verified:true});
-    expect((await call("claim")).json().command).toBeNull();
-    const notice = await claim(); expect(notice).toMatchObject({kind:"appointment_notice",content:"张三13800138000",contact_id:"R:registration",appointment_account_id:account});
+    // 群通知是独立的 group-notify 指令：普通 claim 只领非预约指令，先拿到它。
+    const group = (await call("claim")).json().command;
+    expect(group).toMatchObject({kind:"group-notify",contact_id:"R:registration",idempotency_key:`group-notify:${cid}`,content:`【已约面试】张三 ${interviewDate} 14:00`});
+    // 私聊通知走 appointment_notice，发给客户本人，正文用面试通知模板。
+    const notice = await claim();
+    expect(notice).toMatchObject({kind:"appointment_notice",contact_id:cid,appointment_account_id:account,appointment_conversation_id:cid});
+    expect(notice.content).toBe(`张三你好，面试安排：${interviewDate} 14:00，地点：。到了请出示身份证，找不到请联系招聘老师。`);
+    // 私聊通知不能是模拟回执，且 message_id 必须对应该私聊会话。
     expect((await receipt(notice,{status:"succeeded",message_id:"simulated:1",simulated:true})).statusCode).toBe(422);
     expect((await receipt(notice,{status:"succeeded",message_id:"R:wrong:1"})).statusCode).toBe(422);
-    expect((await receipt(notice,{status:"succeeded",message_id:"R:registration:1"})).statusCode).toBe(200);
+    expect((await receipt(notice,{status:"succeeded",message_id:`${cid}:1`})).statusCode).toBe(200);
+    // 群通知必须用目标群的真实回执。
+    expect((await receipt(group,{status:"succeeded",message_id:"R:wrong:1"})).statusCode).toBe(422);
+    expect((await receipt(group,{status:"succeeded",message_id:"R:registration:1"})).statusCode).toBe(200);
     expect(appointmentDispatchState(app.db,code,cid)?.status).toBe("sent");
     expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE kind='appointment_notice'").get()).toMatchObject({n:1});
+    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE kind='group-notify'").get()).toMatchObject({n:1});
+    // 备注 + 私聊通知 + 群通知，共 3 条。
+    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands").get()).toMatchObject({n:3});
     const listed = await app.inject({url:"/api/v1/agent/archive/list",headers:admin});
     expect(listed.json().items.find((item:{session_key:string})=>item.session_key===cid)).toMatchObject({
       notify_status:"sent",group_chat:"报名群",appointment_dispatch:{verified:true,remark:"张三13800138000"},
@@ -301,10 +314,13 @@ describe("confirmed appointment remark then group notice", () => {
     expect(await claim()).toBeNull();
     noteAppointmentConfirmation(app.db,code,cid); queueAppointmentDispatch(app.db,code,cid);
     const cmd=await claim(); await receipt(cmd,{status:"succeeded",message_id:proof()});
-    const notice=await claim(); await receipt(notice,{status:"succeeded",message_id:"R:registration:123"});
+    // 备注验证后会同时生成私聊通知和群通知，两条都要用真实回执处理掉。
+    const notice=await claim(); await receipt(notice,{status:"succeeded",message_id:`${cid}:123`});
+    const group=await claim(); await receipt(group,{status:"succeeded",message_id:"R:registration:123"});
     await configure({appointment_dispatch_enabled:false});
     expect(queueAppointmentDispatch(app.db,code,cid)).toBe(true);
-    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands").get()).toMatchObject({n:2});
+    // 备注 + 私聊通知 + 群通知共 3 条；关闭后不再补发旧路径。
+    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands").get()).toMatchObject({n:3});
   });
 
   it("blocks notification if settings change after remark verification",async()=>{

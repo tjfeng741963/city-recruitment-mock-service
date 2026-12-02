@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { archiveCandidates } from './archive-candidates.js';
+import { archiveCandidates, type InterviewState } from './archive-candidates.js';
 type Row = Record<string, unknown>;
 const text = (...values: unknown[]) => String(values.find(value => value !== null && value !== undefined && String(value).trim()) ?? '');
 const json = (value: unknown): Row => { try { return JSON.parse(String(value || '{}')) as Row; } catch { return {}; } };
@@ -18,8 +18,8 @@ const classify = (row: Row, fallback = 'communicating'): string => {
 };
 
 /** Read-only union of the three actual sources. Never merge people by nickname or telephone. */
-export function recruitmentCandidates(db: DatabaseSync): Row[] {
-  const archives = archiveCandidates(db);
+export function recruitmentCandidates(db: DatabaseSync, interviewState?: InterviewState): Row[] {
+  const archives = archiveCandidates(db, undefined, interviewState);
   const rows: Row[] = [];
   const byCustomer = new Map<string, Row>();
   for (const archive of archives) {
@@ -90,7 +90,9 @@ export function recruitmentCandidates(db: DatabaseSync): Row[] {
       row.remind_status = text(reminder?.status, 'not_reminded');
     }
   }
-  return rows.sort((a,b) => text(b.event_at,b.created_at).localeCompare(text(a.event_at,a.created_at)));
+  // interview_state 只由登记行派生；按它筛选时，会话/事件独有行没有该字段，不能混进来。
+  return rows.filter(row => !interviewState || row.interview_state === interviewState)
+    .sort((a,b) => text(b.event_at,b.created_at).localeCompare(text(a.event_at,a.created_at)));
 }
 
 export function candidateConversation(db: DatabaseSync, id: string): {device_code:string;customer_id:string;nickname:string} | undefined {

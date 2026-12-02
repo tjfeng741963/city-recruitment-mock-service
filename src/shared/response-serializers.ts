@@ -58,6 +58,11 @@ const DEVICE_KEYS = [
   // 群聊绑定（2026-11-18 面试登记页）：登记完成自动推送的目标群聊，
   // 不透出则前端刷新后回显丢失，运营会以为没保存。
   "group_chat", "position_id", "reply_provider", "appointment_dispatch_enabled", "appointment_remark_template",
+  // 面试通知 / 报名群两个模板（2026-12-02）：不进白名单则 GET 设备列表不返回，
+  // 前端保存后重新打开会回显默认值，运营会以为没保存。
+  "appointment_notice_template", "appointment_group_template",
+  // 合并窗口：前端要能读回配置；老设备 data_json 没这个键时按 8 处理。
+  "merge_delay",
 ] as const;
 
 const DISTRIBUTION_STATES = [
@@ -221,6 +226,12 @@ function serializeTimeout(value: unknown) {
 export function serializeAgentDevice(row: Row): Row {
   const source = merged(row);
   const rawConfig = source.config && typeof source.config === "object" ? source.config as Row : {};
+  // 为什么缺省是 8：0 秒合并窗口会让客户连发的姓名/手机号永远进不了同一批；
+  // 老设备 data_json 里没有这个键，不能读成 0。0 只有在显式保存时才保留。
+  const mergeDelayRaw = source.merge_delay ?? rawConfig.merge_delay_seconds;
+  const mergeDelayNumber = mergeDelayRaw === undefined || mergeDelayRaw === null || mergeDelayRaw === ""
+    ? 8 : Number(mergeDelayRaw);
+  const mergeDelay = Number.isFinite(mergeDelayNumber) && mergeDelayNumber >= 0 ? mergeDelayNumber : 8;
   const result: Row = {
     id: source.id,
     device_code: String(source.device_code ?? ""),
@@ -244,7 +255,7 @@ export function serializeAgentDevice(row: Row): Row {
     mode: String(source.mode ?? ""),
     reply_provider: source.reply_provider === "dify" ? "dify" : "agent",
     config: {
-      merge_delay_seconds: Number(rawConfig.merge_delay_seconds ?? 0),
+      merge_delay_seconds: mergeDelay,
       merge_requery: Boolean(rawConfig.merge_requery),
       timeout: serializeTimeout(rawConfig.timeout),
       event_rules: Array.isArray(rawConfig.event_rules) ? rawConfig.event_rules : DEFAULT_EVENT_RULES,
@@ -256,6 +267,7 @@ export function serializeAgentDevice(row: Row): Row {
     last_offline: String(source.last_offline ?? ""),
     queue_depth: Number(source.queue_depth ?? 0),
     queue_stale: String(source.queue_stale ?? ""),
+    merge_delay: mergeDelay,
   };
   return project(result, DEVICE_KEYS);
 }

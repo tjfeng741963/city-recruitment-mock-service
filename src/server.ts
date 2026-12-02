@@ -21,6 +21,8 @@ import { registerFileRoutes } from "./modules/files/file.routes.js";
 import { registerAgentRoutes } from "./modules/agent/agent.routes.js";
 import { registerRecontactRoutes } from "./modules/recontact/recontact.routes.js";
 import { registerOldCustomerRoutes } from "./modules/agent/old-customers.js";
+import { registerQueueRoutes } from "./modules/agent/queue.routes.js";
+import { registerAiControlRoutes } from "./modules/agent/ai-control.routes.js";
 import { registerCloudAgentAssignment } from "./modules/agent/cloud-agent-assignment.js";
 import { registerRelationRoutes } from "./modules/relations/relations.routes.js";
 import { registerPermissionRoutes } from "./modules/permissions/permission.routes.js";
@@ -210,6 +212,8 @@ export function buildServer() {
   registerRecontactRoutes(app, db);
   const bridgeStore = registerDeviceBridgeRoutes(app, db, notifier, clearLoginVerification);
   registerOldCustomerRoutes(app, db, bridgeStore);
+  registerQueueRoutes(app, db);
+  registerAiControlRoutes(app, db);
   registerCloudAgentAssignment(app, db, bridgeStore);
   // 掉线清扫（契约：掉线提醒）：每 30s 把 60s 无心跳的“在线”设备翻成 offline，
   // 扫到几台推几台（reason='heartbeat_timeout'）。推送节流在 notifier 里做，

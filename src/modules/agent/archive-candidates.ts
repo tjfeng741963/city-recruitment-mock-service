@@ -3,8 +3,19 @@ type Row=Record<string,unknown>;
 const value=(...values:unknown[])=>String(values.find(v=>v!==null&&v!==undefined&&String(v).trim())??'');
 const object=(raw:unknown):Row=>{try{return JSON.parse(String(raw||'{}')) as Row}catch{return {}}};
 
+export type InterviewState='confirmed'|'pending'|'none'|'incomplete';
+/**
+ * 已约/未约只看真实面试安排，不拿「报名成功」冒充「已约」。
+ * 缺姓名或手机号时连人都认不出，优先判信息不全。
+ */
+export function interviewStateOf(input:{name:string;phone:string;date:string;time:string;confirmed:boolean}):InterviewState{
+  if(!input.name||!input.phone) return 'incomplete';
+  if(!input.date||!input.time) return 'none';
+  return input.confirmed?'confirmed':'pending';
+}
+
 /** One row per archive. Exact session association only; never join by nickname or phone. */
-export function archiveCandidates(db:DatabaseSync, sessionKey?: string) {
+export function archiveCandidates(db:DatabaseSync, sessionKey?: string, interviewState?: InterviewState) {
   const rows=db.prepare(`SELECT a.*, c.device_code AS conversation_device,c.customer_id,c.nickname,c.recruit_status,
     c.name AS conversation_name,c.phone AS conversation_phone,c.province,c.city AS conversation_city,c.district,
     c.factory_name AS conversation_factory,c.profile_json,c.created_at AS conversation_created,
@@ -25,7 +36,7 @@ export function archiveCandidates(db:DatabaseSync, sessionKey?: string) {
     WHERE (a.name<>'' OR a.phone<>'' OR a.interview_date<>'')
       ${sessionKey === undefined ? "" : "AND a.session_key=?"}
     ORDER BY a.updated_at DESC,a.session_key`).all(...(sessionKey === undefined ? [] : [sessionKey])) as Row[];
-  return rows.map(row=>{
+  const candidates = rows.map(row=>{
     const session=String(row.session_key),profile=object(row.profile_json),position=object(row.position_data);
     const canUseLegacyKey = !row.dify_device_code && !/^(?:dify:|manual:|group:|R:)/i.test(session);
     const matches = canUseLegacyKey
@@ -41,6 +52,7 @@ export function archiveCandidates(db:DatabaseSync, sessionKey?: string) {
     const name=value(row.name,row.conversation_name),phone=value(row.phone,row.conversation_phone);
     const city=value(row.city,row.conversation_city),province=value(row.province,profile.province),district=value(row.district,profile.district);
     const date=value(row.interview_date),time=value(row.interview_time);
+    const interviewState=interviewStateOf({name,phone,date,time,confirmed:Boolean(row.interview_confirmed)});
     const reminderPrefix=`followup:${code}:${String(row.customer_id??'')}:${date}:`;
     const reminder=db.prepare("SELECT status FROM bridge_commands WHERE device_code=? AND customer_id=? AND substr(idempotency_key,1,?)=? ORDER BY created_at DESC LIMIT 1")
       .get(code,String(row.customer_id??''),reminderPrefix.length,reminderPrefix) as Row|undefined;
@@ -51,6 +63,7 @@ export function archiveCandidates(db:DatabaseSync, sessionKey?: string) {
       name,phone,remark:value(row.remark),province,city,district,factory_name:row.dify_device_code?value(row.factory_name,position.factory_name,row.position_name):value(row.conversation_factory,row.factory_name,position.factory_name,row.position_name),
       interview_date:date,interview_time:time,interview_confirmed:Boolean(row.interview_confirmed),
       interview_point:value(row.interview_point),interview_address:value(row.interview_address),
+      interview_state:interviewState,
       event_at:value(row.updated_at),created_at:value(row.updated_at,row.conversation_created),
       summary:[name||'姓名待补',phone,[date,time].filter(Boolean).join(' ')].filter(Boolean).join(' · '),
       registration_text:value(profile.registration_text),status,
@@ -59,4 +72,5 @@ export function archiveCandidates(db:DatabaseSync, sessionKey?: string) {
       remind_count:Number(event?.remind_count??0),remind_status:value(reminder?.status,'not_reminded'),
     };
   });
+  return interviewState ? candidates.filter(item=>item.interview_state===interviewState) : candidates;
 }

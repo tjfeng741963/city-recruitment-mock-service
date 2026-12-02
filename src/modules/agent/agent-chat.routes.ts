@@ -1,5 +1,5 @@
 import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js";
-import { archiveCandidates } from './archive-candidates.js';
+import { archiveCandidates, type InterviewState } from './archive-candidates.js';
 import { buildArchiveNoticeLine } from './archive-notify.js';
 import { appointmentSettings, appointmentDispatchState, noteAppointmentConfirmation, queueAppointmentDispatch } from './appointment-dispatch.js';
 import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, isUnrelatedAppointmentQuestion, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
@@ -35,10 +35,13 @@ import { finishRecontactAnchor, markRecontactAnchor, twoRoundLocationStage } fro
 import {
   buildOrchestration,
   guessCustomerName,
+  MAX_HISTORY_ENTRIES,
   mergeArchive,
   parseScripts,
+  rebuildHistory,
   type ArchiveRecord,
   type DialogueItem,
+  type MessageFlowRow,
   type OpeningItem,
 } from "./agent-orchestrator.js";
 import { devicePositionId } from "../../shared/device-factories.js";
@@ -360,6 +363,66 @@ function normalizeReply(parsed: Record<string, unknown>) {
     // 模型判断这条不必回：客户端据此标记 skipped，不发送、也不占用发送配额。
     skip,
   };
+}
+
+// 常见疑问/应答词：客户随口一句「好的」「在哪」不能被当成姓名。
+const BACKFILL_NAME_STOPWORDS = new Set([
+  "你好", "您好", "在吗", "在么", "好的", "好吧", "可以", "行吧", "谢谢", "多谢",
+  "不用", "没事", "什么", "多少", "怎么", "哪里", "哪个", "多久", "几点", "几个",
+  "姓名", "名字", "手机", "电话", "号码", "面试", "工作", "工资", "地址", "时间",
+  "明天", "今天", "后天", "包吃", "包住", "请问", "咨询", "了解",
+]);
+// 姓名里几乎不会出现的动词/疑问/语气字：命中说明截到的是半句话。
+const BACKFILL_NAME_REJECT = [
+  "来", "找", "想", "要", "做", "干", "求", "问", "看", "说", "就", "是",
+  "不", "能", "有", "在", "去", "的", "了", "吗", "呢", "吧", "啊",
+];
+
+function backfillNameCandidates(text: string): string[] {
+  // 「我叫李升」这类明确说法优先，直接取抽出的名字，避免整句被当成候选。
+  const named = guessCustomerName(text);
+  if (named) return [named];
+  const names: string[] = [];
+  for (const raw of String(text ?? "").split(/\r?\n/)) {
+    const value = raw.trim().replace(/\s+/g, "");
+    if (!/^[\u4e00-\u9fa5]{2,4}$/.test(value)) continue;
+    if (BACKFILL_NAME_STOPWORDS.has(value)) continue;
+    if (BACKFILL_NAME_REJECT.some((char) => value.includes(char))) continue;
+    names.push(value);
+  }
+  return names;
+}
+
+function backfillPhoneCandidates(text: string): string[] {
+  return String(text ?? "").match(/1[3-9]\d{9}/g) ?? [];
+}
+
+/**
+ * 为什么需要这层兜底：模型只从「本轮输入」提取 capture，客户把姓名和手机号
+ * 分两条发、或姓名在更早的对话里已经说过时，档案会一直是空，模型就反复追问，
+ * 客户会觉得「不靠谱」。这里只在模型没给值（空值）时，从最近 6 条客户历史 +
+ * 本轮输入里找唯一候选；候选不唯一或有歧义一律不填——宁可再问一次，也不要填错。
+ * 本轮输入可能已经是客户端合并后的多行文本，所以按行拆开逐条判断。
+ */
+function backfillCaptureFromHistory(
+  capture: { name: string; phone: string },
+  history: DialogueItem[],
+  input: string,
+): void {
+  const texts = [
+    ...history.filter((item) => item.role === "customer").slice(-6).map((item) => String(item.text ?? "")),
+    input,
+  ].filter(Boolean);
+  if (!capture.name) {
+    const names = new Set<string>();
+    for (const value of texts) for (const name of backfillNameCandidates(value)) names.add(name);
+    if (names.size === 1) capture.name = [...names][0];
+  }
+  if (!capture.phone) {
+    const phones = new Set<string>();
+    for (const value of texts) for (const phone of backfillPhoneCandidates(value)) phones.add(phone);
+    if (phones.size === 1) capture.phone = [...phones][0];
+  }
 }
 
 function agentRawForCaller(content: string, admin: boolean, parsed?: Record<string, unknown>): string | undefined {
@@ -699,8 +762,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
   // 面试登记清单：运营侧看「时间 / 姓名 / 电话 / 面试时间 / 设备 / 通知状态」。
   // 通知状态从 bridge_commands 实时 join（sent=已推送群聊；queued=待设备发送；
   // failed=推送失败需人工在群里补一句；incomplete/no-group=条件未齐或群聊未配）。
-  app.get("/api/v1/agent/archive/list", async (request, reply) => {
+  app.get<{ Querystring: { interview_state?: string } }>("/api/v1/agent/archive/list", async (request, reply) => {
     if (request.auth?.role !== "admin") return reply.code(403).send({ detail: "Admin access required" });
+    // 面试状态筛选：非法值忽略（不报 422），与 candidates 接口保持同一口径。
+    const requestedState = text(request.query.interview_state).trim();
+    const interviewState = (["confirmed", "pending", "none", "incomplete"] as const)
+      .find(state => state === requestedState) as InterviewState | undefined;
     const rows = db.prepare(
       `SELECT a.session_key, a.name, a.phone, a.city, a.remark,
               a.interview_date, a.interview_time, a.interview_confirmed,
@@ -718,9 +785,11 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       WHERE device_code=? AND (idempotency_key=? OR substr(idempotency_key,1,?)=?)
       ORDER BY created_at DESC LIMIT 1`);
     const items: Array<Record<string, unknown>> = [];
-    const candidateBySession = new Map(archiveCandidates(db).map(item => [item.session_key,item]));
+    const candidateBySession = new Map(archiveCandidates(db, undefined, interviewState).map(item => [item.session_key,item]));
     for (const row of rows) {
       const sessionKey = String(row.session_key ?? "");
+      // 按面试状态筛选时，只保留命中该状态的登记。
+      if (interviewState && !candidateBySession.has(sessionKey)) continue;
       const shared = candidateBySession.get(sessionKey);
       const deviceCode = shared?.device_code || String(row.device_code ?? "");
       // agent_devices 没有 device_code 列（在 data_json 里），按 JSON 提取匹配
@@ -807,13 +876,17 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       }
       const q = request.query ?? {};
       const status = String(q.status ?? "invited");
+      // 面试状态筛选：非法值忽略（不报 422），只在四个合法值上生效。
+      const requestedInterviewState = String(q.interview_state ?? "").trim();
+      const interviewState = (["confirmed", "pending", "none", "incomplete"] as const)
+        .find(state => state === requestedInterviewState) as InterviewState | undefined;
       const recruiterFilter = String(q.recruiter_id ?? "").trim();
       const eventDate = String(q.event_date ?? "").trim();
       const interviewDate = String(q.interview_date ?? "").trim();
       const page = Math.max(1, Number(q.page ?? 1) || 1);
       const pageSize = Math.min(200, Math.max(1, Number(q.page_size ?? 50) || 50));
 
-      const all = recruitmentCandidates(db);
+      const all = recruitmentCandidates(db, interviewState);
       const stats = {
         total: all.length,
         invited: all.filter((item) => item.status === "invited").length,
@@ -1051,9 +1124,33 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       }
     }
 
-    const history: DialogueItem[] = sessionKey
-      ? sessionEntries
-      : Array.isArray(body.history)
+    // 客户消息从消息流水补全（2026-12）：agent_session 只记成功轮次，失败/跳过的
+    // 客户消息永远进不了上下文。以 agent_messages 为时间轴主线重建，assistant 轮次
+    // 仍回灌 agent_session 里的完整 JSON 信封（保住 capture/interview）。
+    // 换岗位重置时不再补旧流水，否则会把上一个岗位的对话带回来。
+    let history: DialogueItem[];
+    if (sessionKey) {
+      let flowRows: MessageFlowRow[] = [];
+      if (!sessionReset && deviceCode) {
+        const conversation = db.prepare(
+          `SELECT customer_id FROM agent_conversations
+           WHERE device_code=? AND external_conversation_id=?
+           ORDER BY updated_at DESC, id DESC LIMIT 1`,
+        ).get(deviceCode, sessionKey) as { customer_id: number } | undefined;
+        if (conversation) {
+          // 先取最近 200 条再按时间升序，避免老会话一次把整条流水读进来。
+          flowRows = db.prepare(
+            `SELECT id,direction,content,created_at FROM (
+               SELECT id,direction,content,created_at FROM agent_messages
+               WHERE device_code=? AND customer_id=?
+               ORDER BY created_at DESC, id DESC LIMIT 200
+             ) ORDER BY created_at, id`,
+          ).all(deviceCode, conversation.customer_id) as MessageFlowRow[];
+        }
+      }
+      history = rebuildHistory({ sessionEntries, messages: flowRows, limit: MAX_HISTORY_ENTRIES, input });
+    } else {
+      history = Array.isArray(body.history)
         ? (body.history as Array<Record<string, unknown>>)
             .filter((item) => item && typeof item === "object")
             .map((item) => {
@@ -1071,6 +1168,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
               };
             })
         : [];
+    }
 
     const persona = personaOf(db, positionId);
     const facts = buildFacts(db, row);
@@ -1105,7 +1203,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       ? db.prepare("SELECT interview_date,interview_time,interview_confirmed FROM agent_archive WHERE session_key=? AND position_id=?").get(sessionKey, positionId) : undefined;
     const turnId = text(body.turn_id);
     const recentPrompts: string[] = [];
-    for (const item of history.slice(-12)) {
+    for (const item of history.slice(-MAX_HISTORY_ENTRIES)) {
       if (item.role === "customer" && !isUnrelatedAppointmentQuestion(item.text || "")
         && ["decline", "tentative"].includes(appointmentConsentSignal(item.text || ""))) recentPrompts.length = 0;
       if (item.role === "agent") {
@@ -1310,6 +1408,9 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         : undefined;
       const orderedReply = planned && { ...replyPayload, ...planned, delays_before_ms: difySendDelays(planned.messages) };
 
+      // 模型没填时才从历史补：只填空值，绝不覆盖模型给出的姓名/手机号。
+      backfillCaptureFromHistory(replyPayload.capture, history, input);
+
       if (body.preview === true) return {
         ok: true, preview: true, reply: orderedReply || replyPayload, facts, knowledge,
         model: result.model, usage: result.usage, latency_ms: result.latency_ms,
@@ -1456,17 +1557,31 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         // 不会把几天前的对话当成今天，也不会把历史里的日期当明天。
         const stamp = new Date().toISOString();
         nextEntries.push({ role: "customer", text: input, at: stamp });
-        nextEntries.push({
-          role: "agent",
-          at: stamp,
-          reply: {
-            messages: replyPayload.messages,
-            capture: replyPayload.capture,
-            interview: replyPayload.interview,
-            handoff: replyPayload.handoff,
-            done: replyPayload.done,
-          },
-        });
+        // 空回复（skip / messages: []）不算一轮：生产 193 个我方轮次里 22 个是空数组，
+        // 写进历史只会占位、把真正的内容挤出上下文。客户这句仍要写，否则下一轮又丢。
+        //
+        // 但「没说话」不等于「没做决定」：模型 skip 掉回复时仍可能给出
+        // interview.confirmed 这类决策，那是档案更新的依据，丢了会让下一轮重复确认。
+        // 所以只要 capture / interview 里有实质内容，这一轮仍要落记忆。
+        const meaningful = (value: unknown): boolean => {
+          if (typeof value === "boolean") return value;
+          return String(value ?? "").trim() !== "";
+        };
+        const decided = Object.values(replyPayload.capture ?? {}).some(meaningful)
+          || Object.values(replyPayload.interview ?? {}).some(meaningful);
+        if (replyPayload.messages.length > 0 || decided) {
+          nextEntries.push({
+            role: "agent",
+            at: stamp,
+            reply: {
+              messages: replyPayload.messages,
+              capture: replyPayload.capture,
+              interview: replyPayload.interview,
+              handoff: replyPayload.handoff,
+              done: replyPayload.done,
+            },
+          });
+        }
         db.prepare(
           `INSERT INTO agent_session(session_key, position_id, context_json, updated_at)
            VALUES (?,?,?,CURRENT_TIMESTAMP)

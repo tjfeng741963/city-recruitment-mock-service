@@ -96,11 +96,11 @@ Key 由服务端加密保存，接口响应只显示是否配置。同一地址�
 
 报名通知群从 `GET /api/v1/agent/devices/:code/groups` 返回的已同步群中选择。群条目的 `selectable` 表示当前账号下能否唯一核对该群。更新 `group_chat` 时，空字符串解除绑定。重新保存唯一可识别的旧群名也会保存为企微群会话 ID，无法核对的新值返回 422。Agent 和手动登记使用群 ID。入队与领取时均核对目标群，`group_notified` 在收到目标群的真实成功回执后写入。`notify_detail` 可说明绑定或发送失败原因。
 
-预约备注：账号创建/更新接口接受 `appointment_dispatch_enabled`（默认 false）、`appointment_remark_template`（默认 `{姓名}{手机号}`）。模板必须包含姓名和手机号，支持城市、面试日期、面试时间，实际备注超过32字则不执行。沿用 `group_chat` 配置目标群。开启后新确认的预约使用串行“改备注→读回核验→群通知”，不再生成同一预约的旧群通知。旧客户端不领取新指令。
+预约备注：账号创建/更新接口接受 `appointment_dispatch_enabled`（默认 false）、`appointment_remark_template`（默认 `{姓名}{手机号}`）、`appointment_notice_template`（默认带完整时间地点，≤500 字）、`appointment_group_template`（默认 `【已约面试】{姓名} {面试日期} {面试时间} {面试地址}`，≤200 字）。备注模板必须包含姓名和手机号，实际备注超过32字则不执行；通知模板和群模板必须包含 `{姓名}`，支持 `{手机号}`、`{城市}`、`{面试日期}`、`{面试时间}`、`{面试地址}`，且不允许控制字符。沿用 `group_chat` 配置目标群。开启后新确认的预约使用串行“改备注→读回核验→私聊通知 + 群通知”：私聊 `appointment_notice` 用通知模板发给本人（定位卡由客户端按岗位配置附带），报名群 `group-notify` 用群模板且不带定位卡。渲染后的私聊通知正文留档在 `appointment_dispatch.notice`。群绑定失效不再直接判失败，改为 30 秒 / 2 分钟 / 10 分钟退避重试，3 次后仍失败才落 `failed`。不再生成同一预约的旧群通知。旧客户端不领取新指令。
 
 开启预约备注的账号支持结合具体面试安排的口语确认（如“好的”“没问题”“👌”），无需固定口令。短答须对应当前客户最近24小时已实际发送的核对消息；工资认可、疑问、否定、条件句、资料变化及未送达的核对不能自动确认。Agent 未约定时段不再默认补10点，Dify 核对后可自然应答；关闭功能的账号保留原判定路径。Dify 仅对有已送达核对上下文的未识别表达调用现有非思考模型判断语义，结果须带原话依据且未改变安排；模型异常、不确定或账号/资料发生变化时保留待确认，不执行改备注和发群。
 
-设备 `POST /api/v1/bridge/devices/:code/claim?appointment=1` 声明支持 `appointment_remark`、`appointment_notice`。执行前用 `POST /api/v1/bridge/devices/:code/appointment-check`（设备令牌，body `{command_id,lease_token}`）复核，返回 `{ok}`。备注成功回执沿用 `/receipts`，`message_id` 为 JSON 读回证据字符串 `{account_id,conversation_id,remark}`，其余消息仍要求真实消息ID。模拟成功不能授权群通知。面试登记清单增加 `appointment_dispatch` 和 `remark_pending`、`remark_verified`、`notice_pending` 状态；失败/未知不自动重放。
+设备 `POST /api/v1/bridge/devices/:code/claim?appointment=1` 声明支持 `appointment_remark`、`appointment_notice`、`group-notify`。执行前用 `POST /api/v1/bridge/devices/:code/appointment-check`（设备令牌，body `{command_id,lease_token}`）复核，返回 `{ok}`。备注成功回执沿用 `/receipts`，`message_id` 为 JSON 读回证据字符串 `{account_id,conversation_id,remark}`，其余消息仍要求真实消息ID。模拟成功不能授权通知。面试登记清单增加 `appointment_dispatch` 和 `remark_pending`、`remark_verified`、`notice_pending` 状态；失败/未知不自动重放。群通知失败后保持 `queued` 并带 `retry_at`、`retry_count`，领取时跳过未到时间的行。
 
 客户端通过 `POST /api/v1/bridge/devices/:code/groups` 上报 `{account_id, complete:true, groups:[{conv_id,name}]}`，成功读取空清单也可替换，读库失败时应跳过上报。仅接受当前已登录设备的账号，换账号后隐藏上一账号的清单。旧客户端格式兼容至首次接收账号级快照。网页群列表的 `sync_state` 为 `waiting`、`legacy`、`synced` 或 `stale`，并返回 `synced_at`。升级时已有且可唯一对应群 ID 的 Agent 配置会迁移，无法确认的旧名称保留待核对。
 
@@ -120,7 +120,23 @@ POST /api/v1/agent/devices/:code/login-qr/refresh 让客户端刷新登录二维
 
 Agent 的下发配置带当前单岗 `position_id`（已绑定时），岗位话术只含该岗位与通用条目。Dify 继续按工厂接待范围下发。
 
+合并等待窗口 `merge_delay`（单位秒，范围 0–30）随该接口下发，同时保留客户端读取的 `merge_delay_seconds`，两者取值一致。设备未配置或老数据缺少该键时按 **8 秒** 下发，而不是 0：扫描间隔 20 秒，0 秒窗口会让客户分两条发来的姓名和手机号永远进不了同一批。保存 0 表示运营主动关闭合并等待；保存超过 30 或非数字时回退为 8。
+
 该 GET 不领取任务、不回收过期租约、不改变任何任务状态；队列计数为实时值，不参与配置 `version`。启动前应读取本次响应的计数，不能复用旧缓存；`queued` 或 `claimed` 非零时先核对原任务，`unknown` 需人工核对送达结果，不应盲目重发。字段缺失表示服务尚未支持统计，不能当作队列为空。此字段仅用于检查，不会自动启动或暂停客户端。
+
+## AI 急停与暂停期间未回复清单
+
+急停是账号级开关，主键为 `device_code`：换登录账号后运营的暂停意图仍然有效。
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| GET | `/api/v1/agent/devices/:code/ai-control` | admin / recruiter | 读取急停状态 `{paused,paused_at,resumed_at,updated_by,updated_at}`，无记录返回未暂停默认值 |
+| PUT | `/api/v1/agent/devices/:code/ai-control` | admin / recruiter | 提交 `{paused: boolean}`。置 true 写 `paused_at`，重复置 true 不覆盖原值；置 false 写 `resumed_at` 并清空 `paused_at` |
+| GET | `/api/v1/agent/devices/:code/catchup` | admin / recruiter | 暂停期间未回复清单，只读不补发。`since` 为暂停时刻；排除已回复、人工接管、`disqualified` 和老客户暂停的会话，最多 50 条 |
+
+`GET /api/v1/bridge/devices/:code/config` 增加 `ai_paused: boolean`。客户端读到 true 停止 AI 生成与发送，但仍继续扫描入库；人工指令不受影响。
+
+会话列表 `GET /api/v1/agent/conversations` 每项增加 `reply_owner` 与 `reply_owner_reason`。优先级：`account_paused`（账号已暂停）> `human`（人工接管）> `old_customer_paused`（老客户暂停）> `old_customer_allowed`（老客户允许）> `ai`（AI 接待中）。账号暂停时所有会话统一显示 `account_paused`。
 
 ## 企微同名会话核验
 
@@ -200,7 +216,7 @@ curl -X POST http://127.0.0.1:8080/api/v1/agent-opening \
 | PUT | `/api/v1/agent/archive/:key/arrival` | admin | 到达状态标记，body `{arrival_status: ""/arrived/noshow}` |
 | PUT | `/api/v1/agent/archive/:key/remark` | admin | 面试登记备注，body `{remark}`（≤64 字）。备注优先于客户企微昵称，决定群通知里姓名后面那一段；只影响之后的群通知，不重发已推送的消息 |
 | POST | `/api/v1/agent/archive/:key/followup-summary` | admin | 读取当前登记精确关联的近期对话，按需生成跟进摘要 `{intent,discussed,experience,next_question,quote}`。字段无依据时返回 null。无会话或候选人文字时返回 409。结果仅用于网页，生成操作不清未读、不改登记、不发消息。 |
-| GET | `/api/v1/agent/candidates?status=&recruiter_id=&event_date=&interview_date=&page=&page_size=` | admin | 候选人员管理：由面试登记聚合出候选行 + 分页统计 |
+| GET | `/api/v1/agent/candidates?status=&recruiter_id=&event_date=&interview_date=&interview_state=&page=&page_size=` | admin | 候选人员管理：由面试登记聚合出候选行 + 分页统计。每行新增 `interview_state`：`confirmed`（已约，有确认且有日期时间）、`pending`（有日期时间未确认）、`none`（无面试安排）、`incomplete`（缺姓名或手机号）。`interview_state` 可按这四值筛选。 |
 | GET | `/api/v1/agent/candidates/:key/messages?before_id=` | admin | 只读查看登记对应的真实对话，按精确 session_key 关联设备及客户；每页最多 200 条，不清未读、不发送 |
 | POST | `/api/v1/agent/chat` | admin/设备令牌 | 一轮对话，body `{device_code,position_id,session_key,text,dry,sent_summary?,turn_id?}`。设备令牌须匹配设备码，Agent 只能读取该设备绑定的岗位。管理员可按岗位独立试答。生成期间来源或岗位发生变化时，暂停旧回复并返回 `agent_binding_changed`。 |
 | POST | `/api/v1/agent/faq-media/validate` | 对应设备令牌 | 发送前复核问答素材。提交 `{device_code,trace_id,session_key,name}`，计划仍适用于该设备、会话和岗位时返回 `{ok:true}`，配置变更时返回 409。 |
@@ -451,10 +467,25 @@ Windows 使用设备令牌。已有 `POST /api/v1/bridge/devices/:code/claim` �
 
 ---
 
+## 设备队列可见
+
+接口前缀为 `/api/v1/agent/devices/:code`，管理员或招聘者通过用户令牌访问有权限的设备。跨租户、设备不存在（含设备已删但 `bridge_commands` 仍有孤儿指令）一律返回 403。字段定义见 `过程文件/方案-20261202/契约-设备队列.md`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/queue` | 队列明细。接受 `status`（`queued`/`claimed`/`failed`/`unknown`）、`kind`、`page`、`page_size`（1–100，默认 50）、`since`（毫秒时间戳，按 `created_at` **入队时间**过滤，不是失败时间；「今天失败」页签即用本地零点）。返回 `total`、四类状态计数 `counts` 和分页 `items`。`items`/`total` 固定只含 `queued`/`claimed`/`failed`/`unknown`，`succeeded` 不会返回；`counts` 为全量统计，不受 `status/kind/since` 影响，故与 `total` 不要求相加。排序按 `claimed > queued > unknown > failed`，同状态按 `created_at` 倒序。`content_preview` 只给前 60 字，超出补 `…`；`created_at`、`lease_until` 为毫秒时间戳；`error` 为空串表示客户端未回传原因。 |
+| POST | `/queue/:id/retry` | 重试一条失败指令，返回 `{ok,id}`。仅 `status=failed` 允许，其他状态（含 `unknown`）返回 409；预约类指令需先通过 `appointmentCommandValid()`，不通过同样 409 且不改状态。**若该指令的 `error` 含「未回读到」「请核对」「已贴」「结果未知」等疑似已发出的文案，返回 409「该指令可能已经发出，请先到会话里核对实际落点，不要重试」，状态保持 `failed`**——客户端把「已发但没回读到唯一新消息」也报成 `failed`，直接重试会造成客户收到重复消息。重试后重置租约与失败原因，保留原 `created_at` 以维持顺序。 |
+| GET | `/pending` | 客户端最近一次心跳上报的待发快照，返回 `{items:[{conv_id,nickname,preview,queued_at,error}],captured_at}`，最多 20 条，按入队时间倒序。客户端未上报过时 `items` 为空、`captured_at` 为 0。 |
+
+待发快照由 `POST /api/v1/bridge/devices/:code/heartbeat` 的可选 `pending_items` 字段整表替换；不带该字段时保留上一次快照。字段非法或超过 20 条只截断跳过，不影响心跳结果。
+
+---
+
 ## 变更记录
 
 | 日期 | 改动 |
 |---|---|
+| 2026-12-02 | 新增设备队列可见接口：`GET /agent/devices/:code/queue`、`POST /agent/devices/:code/queue/:id/retry`、`GET /agent/devices/:code/pending`；心跳新增可选 `pending_items` 快照（迁移 079）；队列补 `since` 参数、默认排除 `succeeded`，重试补「疑似已发出」409 规则，设备列表补算 `queue_depth` |
 | 2026-11-17 | Dify 全链路下线：删除 src/modules/dify、message-automation、activation、wecom-kf 路由模块与 webhooks/dify；入站消息改为只落库 + SSE 直发（inbound-store.ts）；设备接口不再返回/落库 dify 字段（迁移 041 清理 data_json）；后台设备页注入扫码登录面板（theme/device-qr.js）、绑定工厂 UI 重修 |
 | 2026-11-17 | 接口精简：260 → 169 条。整体摘除 activation（含 dify 回调）/ knowledge 兼容 / unknown-questions / followup / wecom-kf / admin-overview 六组死模块；块级摘除旧岗位话术、流程节点图、老友池、候选人、评估、规则、邀约群、提醒、报表等旧链路路由；泛型注册表摘掉 knowledge/unknown-questions/rules/evaluations/activation 五行。保留 upload 与 manual-reply（编译页面在用）。/dev 目录 169 条全说明 |
 | 2026-11-17 | chat 加进设备令牌直通清单（客户端对话链路 403 断点修复，路由内校验管理员或设备令牌）；/dev 目录全量覆盖 260 条路由（route-notes.ts 一句话说明 + 在用状态标记），未归类归零 |

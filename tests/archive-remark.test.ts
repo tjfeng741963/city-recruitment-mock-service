@@ -135,7 +135,11 @@ describe("面试登记备注与群通知", () => {
     afterSwitch.heartbeat(code,"online","second-account");
     afterSwitch.saveGroups(code,groups);
     expect(afterSwitch.claim(code)).toBeNull();
-    expect(afterSwitch.command(notice.id)).toMatchObject({status:"failed"});
+    // 群绑定核对不上（账号已切换）时不再直接判死，而是按退避重发：
+    // 指令保持 queued，retry_count 递增，retry_at 推到下次可领取时间。
+    const deferred = afterSwitch.command(notice.id)!;
+    expect(deferred).toMatchObject({ status: "queued", retry_count: 1 });
+    expect(deferred.retry_at).toBe(notice.created_at + 5000 + 30_000);
   });
 
   it("Dify 名单行同样把微信名称放在姓名后面", () => {

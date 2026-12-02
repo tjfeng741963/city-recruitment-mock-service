@@ -167,6 +167,191 @@ function assistantEnvelope(item: {
   });
 }
 
+/**
+ * 历史保留上限（条）：12 条只有 6 轮，生产实测 37.5% 的会话已经撑满，
+ * 早期客户报的姓名、电话被挤出上下文，模型只能反复追问。
+ * 80 条约 40 轮，足够覆盖一次完整招工沟通。
+ */
+export const MAX_HISTORY_ENTRIES = 80;
+
+/** `agent_messages` 的一行（消息流水，时间轴主线）。 */
+export type MessageFlowRow = {
+  id?: number | string | null;
+  direction: string;
+  content?: string | null;
+  created_at?: string | null;
+};
+
+/** 文本归一化：匹配「包含关系」时忽略空白，客服文案里的换行/空格不稳定。 */
+function normalizeForMatch(text: string): string {
+  return String(text || "").replace(/\s+/g, "");
+}
+
+/**
+ * 把 ISO / SQLite 时间串解析成毫秒。
+ *
+ * SQLite 的 CURRENT_TIMESTAMP 是 UTC 的「YYYY-MM-DD HH:MM:SS」，直接交给
+ * Date 会被当成本地时间，和 ISO（带 Z）比较时整整错开 8 小时。这里补 T/Z。
+ */
+function parseMoment(value?: string | null): number | null {
+  const text = String(value ?? "").trim();
+  if (!text) return null;
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(text)
+    ? `${text.replace(" ", "T")}Z`
+    : text;
+  const parsed = Date.parse(normalized);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+/** 取一条 assistant 历史里所有文本消息（归一化），用于和 outbound 内容比对。 */
+function replyTexts(item: DialogueItem): string[] {
+  return (item.reply?.messages || [])
+    .filter((message) => String(message.type || "text") === "text")
+    .map((message) => normalizeForMatch(String(message.content || "")))
+    .filter(Boolean);
+}
+
+/** assistant 轮次是否有可回灌的内容（空回复不进历史）。 */
+function hasReplyContent(item: DialogueItem): boolean {
+  const messages = item.reply?.messages || [];
+  return messages.some((message) => {
+    const type = String(message.type || "text");
+    return type === "text" ? Boolean(String(message.content || "").trim()) : Boolean(String(message.name || "").trim());
+  });
+}
+
+/**
+ * 从消息流水重建多轮历史（2026-12 生产修复）。
+ *
+ * 为什么需要：`agent_session.context_json` 只记成功的轮次（失败/跳过不写），
+ * 客户说的话只要那一轮 AI 挂了就永远进不了模型上下文。实测「李升」分两条发
+ * 姓名和手机号，第一条被跳过 → 模型没看见 → 反复追问。
+ *
+ * 做法：以 `agent_messages`（完整消息流水）为时间轴主线——
+ *   1. 每条 inbound → 一条客户消息；
+ *   2. 每条 outbound → 匹配 `agent_session` 里对应的 assistant 轮次，匹配上就
+ *      回灌**完整 JSON 信封**（保住 capture/interview，见 assistantEnvelope 注释）；
+ *      匹配不上才退化成纯文本信封（降级路径，保证不丢消息）；
+ *   3. 把 `agent_session` 里有、流水里没有的 assistant 轮次（例如开场注入）补回来；
+ *   4. 按时间升序排好，取最后 limit 条。
+ *
+ * 客户消息只从流水取，不再叠加 `agent_session` 里的客户条目，避免同一句出现两次。
+ */
+export function rebuildHistory(options: {
+  sessionEntries: DialogueItem[];
+  messages: MessageFlowRow[];
+  limit?: number;
+  /** 本轮正在回复的客户原话：它已经落进消息流水，重建时要排除，否则会重复喂给模型。 */
+  input?: string;
+}): DialogueItem[] {
+  const limit = Math.max(1, Number(options.limit ?? MAX_HISTORY_ENTRIES) || MAX_HISTORY_ENTRIES);
+  const sessionEntries = Array.isArray(options.sessionEntries) ? options.sessionEntries : [];
+  let rows = Array.isArray(options.messages) ? options.messages : [];
+
+  // 本轮这句话通常已经由客户端写进流水；buildOrchestration 末尾会再拼一次 input，
+  // 这里不剔除就会出现「同一条客户消息两次」。只剔除最后一条、且内容完全一致的 inbound。
+  const current = String(options.input ?? "").trim();
+  if (current && rows.length) {
+    const last = rows[rows.length - 1];
+    if (String(last.direction || "") === "inbound" && String(last.content || "").trim() === current) {
+      rows = rows.slice(0, -1);
+    }
+  }
+
+  // 流水为空（例如 /dev 调试台没有真实消息）时退回 session 历史，行为与旧逻辑一致。
+  if (!rows.length) {
+    return sessionEntries.slice(-limit);
+  }
+
+  const assistantEntries = sessionEntries.filter((item) => String(item.role) === "agent");
+  const consumed = new Set<number>();
+
+  type Timed = { item: DialogueItem; time: number; seq: number };
+  const timeline: Timed[] = [];
+
+  // outbound 内容 → 对应 assistant 轮次的匹配：
+  // 优先文本包含（强信号），其次时间接近（同一轮的多条消息/纯媒体轮次）。
+  const pickAssistant = (row: MessageFlowRow, rowNorm: string, rowTime: number | null) => {
+    let best: { index: number; score: number } | null = null;
+    for (let index = 0; index < assistantEntries.length; index += 1) {
+      if (consumed.has(index)) continue;
+      const entry = assistantEntries[index];
+      const texts = replyTexts(entry);
+      const exact = texts.includes(rowNorm);
+      const contains = !exact && texts.some((text) => text.includes(rowNorm) || rowNorm.includes(text));
+      const entryTime = parseMoment(entry.at);
+      const timeDiff = rowTime !== null && entryTime !== null ? Math.abs(rowTime - entryTime) : Number.POSITIVE_INFINITY;
+      // 没有文本命中时，只有时间足够近（同一轮的多条消息）才敢认，防止误配到别的轮次。
+      if (!exact && !contains && !(timeDiff <= 60_000)) continue;
+      const tier = exact ? 0 : contains ? 1 : 2;
+      const score = tier * 1e13 + timeDiff;
+      if (!best || score < best.score) best = { index, score };
+    }
+    return best;
+  };
+
+  rows.forEach((row, index) => {
+    const direction = String(row.direction || "");
+    const content = String(row.content || "");
+    const rowTime = parseMoment(row.created_at);
+    const at = row.created_at ? String(row.created_at) : null;
+    if (direction === "inbound") {
+      const text = content.trim();
+      if (!text) return;
+      timeline.push({ item: { role: "customer", text, at }, time: rowTime ?? Number.NEGATIVE_INFINITY, seq: index });
+      return;
+    }
+    if (direction !== "outbound") return;
+    const rowNorm = normalizeForMatch(content);
+    const match = rowNorm ? pickAssistant(row, rowNorm, rowTime) : null;
+    if (match) {
+      const entry = assistantEntries[match.index];
+      consumed.add(match.index);
+      timeline.push({
+        item: {
+          role: "agent",
+          at: entry.at ?? at,
+          // 命中就回灌完整信封：capture/interview 必须还在，否则档案从第 2 轮起不再更新。
+          reply: entry.reply ?? undefined,
+          ...(entry.reply ? {} : { text: entry.text ?? content }),
+        },
+        time: rowTime ?? Number.NEGATIVE_INFINITY,
+        seq: index,
+      });
+      return;
+    }
+    // 降级路径：流水里有、session 里对不上的 outbound，用纯文本信封补上，宁可不完整也不要丢消息。
+    const text = content.trim();
+    if (!text) return;
+    timeline.push({ item: { role: "agent", text, at }, time: rowTime ?? Number.NEGATIVE_INFINITY, seq: index });
+  });
+
+  // 补回 session 里有、流水里没有的 assistant 轮次（例如开场注入的）。空回复没有内容，跳过。
+  assistantEntries.forEach((entry, index) => {
+    if (consumed.has(index) || !hasReplyContent(entry)) return;
+    timeline.push({
+      item: { role: "agent", at: entry.at ?? null, reply: entry.reply ?? undefined },
+      // 没有时间戳的多半是开场注入，放到最前面，不能排到客户最新一句后面。
+      time: parseMoment(entry.at) ?? Number.NEGATIVE_INFINITY,
+      seq: -index,
+    });
+  });
+
+  timeline.sort((a, b) => (a.time === b.time ? a.seq - b.seq : a.time - b.time));
+  const ordered = timeline.map((entry) => entry.item);
+  let trimmed = ordered.length > limit ? ordered.slice(-limit) : ordered;
+
+  // 避免历史以 assistant 开头：若截断后第一条是 agent，把紧挨着的更早一条客户消息也带上。
+  if (trimmed.length && String(trimmed[0].role) === "agent" && ordered.length > trimmed.length) {
+    const start = ordered.length - trimmed.length;
+    const previous = ordered[start - 1];
+    if (previous && String(previous.role) === "customer") {
+      trimmed = ordered.slice(start - 1);
+    }
+  }
+  return trimmed;
+}
+
 /** 组装一轮编排：system(人设+今天日期+事实+话术库+规则) + 开场序列 + 全量历史 + 当前这句。
  *
  * 开场序列作为 assistant 历史注入（2026-11-17）：后续对话的前提是
@@ -237,6 +422,8 @@ export function buildOrchestration(options: {
       "pending=true 时客户回答好的、行、可以、没问题、嗯嗯、👌，可确认已有日期和时间；回答工资、住宿等其他问题时的认可不等于接受面试。",
       "明确承诺到场可以确认；如果、不一定、可能、考虑一下、看情况、尽量、再说、否定或单纯询问不能确认。先肯定后犹豫，以犹豫为准。",
       "没约定具体时间就补问缺少的日期或时间。客户答应到场后，收集登记所需的姓名和手机号，只问还缺的字段；已提供的信息填入 capture，不要求重复填写。",
+      // 姓名和手机号经常分两条发，甚至姓名在更早的对话里就说过；只从本轮输入提取会反复追问。
+      "姓名和手机号可能分多条消息发来，也可能在更早的对话里已经说过。先检查 history 里客户已经提供过的信息，能从历史确认的就直接填入 capture，不要再问。",
       "核对安排时，把具体日期、时间和确认问题放在同一条 text 消息里，方便客户直接回答。",
     ] : []),
   ].join("\n");
@@ -270,7 +457,12 @@ export function buildOrchestration(options: {
       });
     }
   }
-  for (const item of options.history) {
+  // 历史上限 80 条（40 轮）：12 条只有 6 轮，生产 37.5% 会话撑满，早期姓名电话被挤出。
+  // 允许最多多带 1 条更早的客户消息，避免历史以 assistant 开头（见 rebuildHistory）。
+  const recentHistory = options.history.length > MAX_HISTORY_ENTRIES + 1
+    ? options.history.slice(-(MAX_HISTORY_ENTRIES + 1))
+    : options.history;
+  for (const item of recentHistory) {
     if (String(item.role) === "agent") {
       // agent 历史：上一轮完整 JSON 输出原样 append（DeepSeek 多轮约定）；
       // 旧形状 {role,text}（/dev 调试台）退回纯文本信封。

@@ -4,20 +4,37 @@ import { ensureGroupConversation, resolveDeviceInviteGroup } from "../../shared/
 import { isDirectRecipient } from "../messaging/recipient-binding.js";
 
 const DEFAULT_TEMPLATE = "{姓名}{手机号}";
-const FIELDS = ["姓名", "手机号", "城市", "面试日期", "面试时间"];
+// 面试通知和报名群是两条通道：私聊要带完整时间地点，群里只要一眼认出是谁。
+// 默认值写在这里，运营不改配置也能用；备注模板仍保持 32 字上限。
+const DEFAULT_NOTICE_TEMPLATE = "{姓名}你好，面试安排：{面试日期} {面试时间}，地点：{面试地址}。到了请出示身份证，找不到请联系招聘老师。";
+const DEFAULT_GROUP_TEMPLATE = "【已约面试】{姓名} {面试日期} {面试时间} {面试地址}";
+const NOTICE_LIMIT = 500;
+const GROUP_LIMIT = 200;
+const FIELDS = ["姓名", "手机号", "城市", "面试日期", "面试时间", "面试地址"];
+const CONTROL = /[\p{Cc}\p{Zl}\p{Zp}]/u;
 const parse = (raw: unknown): Record<string, unknown> => {
   try { const obj: unknown = JSON.parse(String(raw || "{}")); return obj && typeof obj === "object" && !Array.isArray(obj) ? obj as Record<string, unknown> : {}; }
   catch { return {}; }
 };
+function validTextTemplate(raw: unknown, limit: number): raw is string {
+  return typeof raw === "string" && raw.trim().length > 0 && [...raw].length <= limit && !CONTROL.test(raw)
+    && !raw.replace(/\{([^{}]+)\}/g, (_, key: string) => FIELDS.includes(key) ? "" : "{").match(/[{}]/);
+}
 export function validRemarkTemplate(raw: unknown): raw is string {
-  return typeof raw === "string" && raw.trim().length > 0 && raw.length <= 120 && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(raw)
-    && !raw.replace(/\{([^{}]+)\}/g, (_, key: string) => FIELDS.includes(key) ? "" : "{").match(/[{}]/)
-    && raw.includes("{姓名}") && raw.includes("{手机号}");
+  return validTextTemplate(raw, 120) && raw.includes("{姓名}") && raw.includes("{手机号}");
+}
+export function validNoticeTemplate(raw: unknown): raw is string {
+  return validTextTemplate(raw, NOTICE_LIMIT) && raw.includes("{姓名}");
+}
+export function validGroupTemplate(raw: unknown): raw is string {
+  return validTextTemplate(raw, GROUP_LIMIT) && raw.includes("{姓名}");
 }
 export function appointmentSettings(db: DatabaseSync, code: string) {
   const row = db.prepare("SELECT data_json FROM agent_devices WHERE json_extract(data_json,'$.device_code')=? AND status='enabled'").get(code);
   const data = parse(row?.data_json);
   return { enabled: data.appointment_dispatch_enabled === true, template: String(data.appointment_remark_template ?? DEFAULT_TEMPLATE),
+    noticeTemplate: String(data.appointment_notice_template ?? DEFAULT_NOTICE_TEMPLATE),
+    groupTemplate: String(data.appointment_group_template ?? DEFAULT_GROUP_TEMPLATE),
     group: String(data.group_chat ?? ""), since: Number(data.appointment_dispatch_since ?? 0) };
 }
 export function validateAppointmentSettings(db: DatabaseSync, data: Record<string, unknown>, previous: Record<string, unknown> = {}): string | undefined {
@@ -25,6 +42,15 @@ export function validateAppointmentSettings(db: DatabaseSync, data: Record<strin
   const template = data.appointment_remark_template ?? DEFAULT_TEMPLATE;
   if (!validRemarkTemplate(template)) return "备注格式须包含{姓名}和{手机号}，可选{城市}、{面试日期}、{面试时间}，且为120字内单行文字";
   data.appointment_remark_template = template.trim();
+  // 通知模板和群模板各自独立校验：缺 {姓名} 时运营一眼能看出是哪个模板错了。
+  const noticeTemplate = data.appointment_notice_template ?? DEFAULT_NOTICE_TEMPLATE;
+  if (typeof noticeTemplate !== "string" || !noticeTemplate.includes("{姓名}")) return "面试通知模板必须包含 {姓名}";
+  if (!validNoticeTemplate(noticeTemplate)) return "面试通知模板须为500字内单行文字";
+  data.appointment_notice_template = noticeTemplate.trim();
+  const groupTemplate = data.appointment_group_template ?? DEFAULT_GROUP_TEMPLATE;
+  if (typeof groupTemplate !== "string" || !groupTemplate.includes("{姓名}")) return "报名群模板必须包含 {姓名}";
+  if (!validGroupTemplate(groupTemplate)) return "报名群模板须为200字内单行文字";
+  data.appointment_group_template = groupTemplate.trim();
   // A caller cannot set the activation boundary; turning on is prospective.
   data.appointment_dispatch_since = previous.appointment_dispatch_since ?? 0;
   if (data.appointment_dispatch_enabled === true) {
@@ -32,16 +58,29 @@ export function validateAppointmentSettings(db: DatabaseSync, data: Record<strin
     if (previous.appointment_dispatch_enabled !== true) data.appointment_dispatch_since = Date.now();
   }
 }
+export function renderTemplate(template: string, values: Record<string, string>): string {
+  return template.replace(/\{([^{}]+)\}/g, (_, field: string) => values[field] ?? "").trim();
+}
+/**
+ * 群消息按状态加前缀。模板里已经写了前缀就不再重复加：
+ * 默认群模板自带「【已约面试】」，运营改模板时也可能自己带上。
+ */
+export function groupNoticeText(template: string, values: Record<string, string>, state: "confirmed" | "pending" | "none" | "incomplete"): string {
+  const rendered = renderTemplate(template, values);
+  if (rendered.startsWith("【已约面试】") || rendered.startsWith("【报名待约】")) return rendered;
+  return (state === "confirmed" ? "【已约面试】" : "【报名待约】") + rendered;
+}
 function source(db: DatabaseSync, key: string) {
-  const row = db.prepare("SELECT name,phone,city,interview_date,interview_time,interview_confirmed,position_id,dify_device_code,dify_account_id,dify_external_session FROM agent_archive WHERE session_key=?").get(key);
+  const row = db.prepare("SELECT name,phone,city,interview_date,interview_time,interview_address,interview_confirmed,position_id,dify_device_code,dify_account_id,dify_external_session FROM agent_archive WHERE session_key=?").get(key);
   if (!row) return undefined;
   return { name: String(row.name ?? "").trim(), phone: String(row.phone ?? "").trim(), city: String(row.city ?? "").trim(),
-    date: String(row.interview_date ?? ""), time: String(row.interview_time ?? ""), confirmed: Number(row.interview_confirmed) === 1,
+    date: String(row.interview_date ?? ""), time: String(row.interview_time ?? ""), address: String(row.interview_address ?? "").trim(),
+    confirmed: Number(row.interview_confirmed) === 1,
     position: Number(row.position_id), device: String(row.dify_device_code ?? ""), account: String(row.dify_account_id ?? ""),
     conversation: String(row.dify_external_session || key) };
 }
 type Task = { id: string; device_code: string; account_id: string; archive_key: string; conversation_id: string; group_id: string; remark: string;
-  source_json: string; config_json: string; remark_command_id: string; notice_command_id: string | null; verified_at: number | null; created_at: number };
+  notice: string; source_json: string; config_json: string; remark_command_id: string; notice_command_id: string | null; verified_at: number | null; created_at: number };
 export function noteAppointmentConfirmation(db: DatabaseSync, code: string, key: string): void {
   const settings = appointmentSettings(db, code);
   if (settings.enabled) db.prepare(`INSERT INTO appointment_confirmations(device_code,archive_key,activated_at) VALUES (?,?,?)
@@ -57,21 +96,25 @@ export function queueAppointmentDispatch(db: DatabaseSync, code: string, key: st
   const src = source(db, key);
   const device = db.prepare("SELECT account_id FROM bridge_devices WHERE device_code=?").get(code);
   const account = String(device?.account_id ?? "");
-  if (!src?.confirmed || !src.name || !/^1\d{10}$/.test(src.phone) || !(src.date || src.time) || !account
+  // 「已约」必须同时有日期和时间，只有报名信息不能当已约发通知。
+  if (!src?.confirmed || !src.name || !/^1\d{10}$/.test(src.phone) || !src.date || !src.time || !account
       || !isDirectRecipient(account, src.conversation) || (src.device && (src.device !== code || src.account !== account))) return true;
   const conversations = db.prepare("SELECT nickname FROM agent_conversations WHERE device_code=? AND external_conversation_id=?").all(code, src.conversation);
   if (conversations.length !== 1 || !resolveDeviceInviteGroup(db, code, settings.group)) return true;
   if (db.prepare("SELECT 1 FROM appointment_dispatch WHERE device_code=? AND account_id=? AND archive_key=?").get(code, account, key)) return true;
   // A notice already queued by the old path must never be followed by another notice.
   if (db.prepare("SELECT 1 FROM bridge_commands WHERE device_code=? AND idempotency_key IN (?,?)").get(code, `group-notify:${key}`, `dify-group-notify:${key}`)) return true;
-  const values: Record<string, string> = { 姓名: src.name, 手机号: src.phone, 城市: src.city, 面试日期: src.date, 面试时间: src.time };
-  const remark = settings.template.replace(/\{([^{}]+)\}/g, (_, field: string) => values[field] ?? "").trim();
-  if (!validRemarkTemplate(settings.template) || !remark || [...remark].length > 32 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(remark)) return true;
+  const values: Record<string, string> = { 姓名: src.name, 手机号: src.phone, 城市: src.city, 面试日期: src.date, 面试时间: src.time, 面试地址: src.address };
+  const remark = renderTemplate(settings.template, values);
+  if (!validRemarkTemplate(settings.template) || !remark || [...remark].length > 32 || CONTROL.test(remark)) return true;
+  // 通知正文在入队时就渲染并留档：之后运营改模板，也不会改写已发生的通知内容。
+  const notice = renderTemplate(settings.noticeTemplate, values);
+  if (!notice || [...notice].length > NOTICE_LIMIT || CONTROL.test(notice)) return true;
   const id = randomUUID(), command = randomUUID(), now = Date.now();
   db.exec("SAVEPOINT appointment_create");
   try {
-    db.prepare(`INSERT INTO appointment_dispatch(id,device_code,account_id,archive_key,conversation_id,group_id,remark,source_json,config_json,remark_command_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(id, code, account, key, src.conversation, settings.group, remark, JSON.stringify(src), JSON.stringify(settings), command, now);
+    db.prepare(`INSERT INTO appointment_dispatch(id,device_code,account_id,archive_key,conversation_id,group_id,remark,notice,source_json,config_json,remark_command_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(id, code, account, key, src.conversation, settings.group, remark, notice, JSON.stringify(src), JSON.stringify(settings), command, now);
     db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,kind,created_at) VALUES (?,?,0,?,?,?,'appointment_remark',?)`)
       .run(command, code, src.conversation, JSON.stringify({ appointment_id: id, account_id: account, conversation_id: src.conversation, remark }), `appointment-remark:${id}`, now);
     db.exec("RELEASE appointment_create");
@@ -120,11 +163,25 @@ export function completeAppointmentRemark(db: DatabaseSync, code: string, comman
   db.prepare("UPDATE agent_archive SET remark=? WHERE session_key=?").run(task.remark, task.archive_key);
   db.prepare("UPDATE appointment_dispatch SET verified_at=? WHERE id=?").run(Date.now(), task.id);
   if (!canNotify) return true;
+  const settings = appointmentSettings(db, code), src = source(db, task.archive_key)!;
+  const values: Record<string, string> = { 姓名: src.name, 手机号: src.phone, 城市: src.city, 面试日期: src.date, 面试时间: src.time, 面试地址: src.address };
+  const noticeText = renderTemplate(settings.noticeTemplate, values) || task.notice || task.remark;
+  const privateChat = db.prepare("SELECT customer_id FROM agent_conversations WHERE device_code=? AND external_conversation_id=?").get(code, task.conversation_id) as { customer_id: number } | undefined;
+  if (!privateChat) return true;
   const group = resolveDeviceInviteGroup(db, code, task.group_id)!;
-  const customer = ensureGroupConversation(db, code, group.conv_id, group.name), notice = randomUUID();
+  const groupCustomer = ensureGroupConversation(db, code, group.conv_id, group.name);
+  const notice = randomUUID(), now = Date.now();
+  // 通道 A：私聊发给本人，正文是完整面试安排；定位卡由客户端按岗位配置附带。
   db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,kind,created_at) VALUES (?,?,?,?,?,?,'appointment_notice',?)`)
-    .run(notice, code, customer, group.conv_id, task.remark, `appointment-notice:${task.id}`, Date.now());
-  db.prepare("UPDATE appointment_dispatch SET verified_at=?,notice_command_id=? WHERE id=?").run(Date.now(), notice, task.id);
+    .run(notice, code, Number(privateChat.customer_id), task.conversation_id, noticeText, `appointment-notice:${task.id}`, now);
+  // 通道 B：报名群只报「这个人要面试」，用群模板且不带定位卡；
+  // 群绑定失效时由 device-bridge 按退避重试，不在这里判死。
+  const groupKey = `group-notify:${task.archive_key}`;
+  if (!db.prepare("SELECT 1 FROM bridge_commands WHERE device_code=? AND idempotency_key=?").get(code, groupKey)) {
+    db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,kind,created_at) VALUES (?,?,?,?,?,?,'group-notify',?)`)
+      .run(randomUUID(), code, groupCustomer, group.conv_id, groupNoticeText(settings.groupTemplate, values, "confirmed"), groupKey, now);
+  }
+  db.prepare("UPDATE appointment_dispatch SET verified_at=?,notice_command_id=?,notice=? WHERE id=?").run(now, notice, noticeText, task.id);
   return true;
 }
 export function appointmentDispatchState(db: DatabaseSync, code: string, key: string) {
@@ -135,5 +192,17 @@ export function appointmentDispatchState(db: DatabaseSync, code: string, key: st
   if (status === "claimed" && Number(command?.lease_until) <= Date.now()) status = "unknown";
   if (status === "queued" || status === "claimed") status = task.verified_at ? "notice_pending" : "remark_pending";
   if (status === "succeeded") status = command?.simulated ? "unknown" : task.verified_at && task.notice_command_id ? "sent" : "remark_verified";
-  return { status, remark: task.remark, group_id: task.group_id, verified: Boolean(task.verified_at), detail: String(command?.error ?? "") };
+  // 私聊通知的 status 只看 notice_command_id，群通知是另一条指令；
+  // 单独回传群通知状态，登记页才看得到群消息的待重发/失败。
+  const group = db.prepare("SELECT status,retry_count FROM bridge_commands WHERE device_code=? AND idempotency_key=?")
+    .get(code, `group-notify:${key}`) as { status: string; retry_count: number } | undefined;
+  let groupStatus = "absent";
+  if (group) {
+    const raw = String(group.status);
+    if (raw === "succeeded") groupStatus = "sent";
+    else if (raw === "failed") groupStatus = "failed";
+    else if (raw === "queued") groupStatus = Number(group.retry_count ?? 0) > 0 ? "retrying" : "queued";
+    else groupStatus = "queued"; // claimed/unknown 都还没确定送达，按待发送展示
+  }
+  return { status, remark: task.remark, notice: task.notice, group_id: task.group_id, verified: Boolean(task.verified_at), group_status: groupStatus, detail: String(command?.error ?? "") };
 }
