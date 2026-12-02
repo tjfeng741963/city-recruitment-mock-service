@@ -181,6 +181,9 @@ class RemoteConfig:
         self.version = ""
         self.scripts: list[dict] = []
         self.params: dict = {}
+        # 账号级急停（契约 §2）：服务端每次 config 响应都带 ai_paused，但它不进
+        # version，所以 sync() 每轮都要读，不能只放在 version 变化的分支里。
+        self.ai_paused = False
         # 人工接管中的会话 ID；每次 version 变化时整体替换（不是增量合并，
         # 因为「交还 AI」是删除动作，增量合并没有办法表达删除）。
         self.takeover: set[str] = set()
@@ -204,6 +207,7 @@ class RemoteConfig:
             # 重启后先按缓存里的名单工作，避免拉到新配置前误回不该回的会话
             self.takeover = _parse_takeover(cached.get("takeover_sessions"))
             self.abandoned = _parse_session_list(cached.get("abandoned_sessions"))
+            self.ai_paused = cached.get("ai_paused") is True
             global _device_scripts, _takeover_sessions, _abandoned_sessions
             _device_scripts = list(self.scripts)
             _takeover_sessions = set(self.takeover)
@@ -227,13 +231,31 @@ class RemoteConfig:
             if self._last_ok:
                 self._last_ok = False
                 self.log_fn("[远端配置] 拉取失败（忽略，用本地/缓存兜底）")
+            # 拉不到时沿用缓存里的急停状态；cfg 还没有这个键就补上，避免把
+            # 「上次已暂停」的机器重启后当成正常状态开始发送。
+            if cfg is not None and "ai_paused" not in cfg:
+                cfg["ai_paused"] = bool(self.ai_paused)
             return False
         self._last_ok = True
         global _recipient_binding_snapshot
         account, bindings = _parse_recipient_binding_snapshot(remote)
         _recipient_binding_snapshot = (account, bindings, time.monotonic())
+        # 急停字段不参与 version，必须每轮同步都读；缺字段（老服务端）时保留
+        # 上一次的值，不能默认成 False 把已暂停的机器放开发送。
+        paused_value = remote.get("ai_paused")
+        paused_changed = False
+        if isinstance(paused_value, bool):
+            if self.ai_paused != paused_value:
+                self.ai_paused = paused_value
+                paused_changed = True
+                self.log_fn(
+                    "[远端配置] AI " + ("已暂停（继续扫描，不生成/发送）" if paused_value else "已恢复")
+                )
+            if cfg is not None:
+                cfg["ai_paused"] = paused_value
         version = str(remote.get("version") or "")
-        if version != self.version:
+        version_changed = version != self.version
+        if version_changed:
             scripts = remote.get("scripts")
             self.scripts = [s for s in scripts if isinstance(s, dict)] if isinstance(scripts, list) else []
             self.params = {
@@ -256,7 +278,8 @@ class RemoteConfig:
                 save_remote_cache(
                     {"version": version, **self.params, "scripts": self.scripts,
                      "takeover_sessions": sorted(self.takeover),
-                     "abandoned_sessions": sorted(self.abandoned)},
+                     "abandoned_sessions": sorted(self.abandoned),
+                     "ai_paused": bool(self.ai_paused)},
                     self.cache_path,
                 )
             except OSError as exc:
@@ -273,4 +296,16 @@ class RemoteConfig:
             self.last_changed = apply_remote_params(cfg, self.params)
         else:
             self.last_changed = []
+        if paused_changed and not version_changed:
+            # version 不含急停状态；只翻转急停时也要落缓存，重启后仍能兜底。
+            try:
+                save_remote_cache(
+                    {"version": self.version, **self.params, "scripts": self.scripts,
+                     "takeover_sessions": sorted(self.takeover),
+                     "abandoned_sessions": sorted(self.abandoned),
+                     "ai_paused": bool(self.ai_paused)},
+                    self.cache_path,
+                )
+            except OSError as exc:
+                self.log_fn(f"[远端配置] 缓存写盘失败（忽略）：{exc}")
         return True

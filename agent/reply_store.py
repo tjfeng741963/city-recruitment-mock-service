@@ -481,6 +481,91 @@ def pending(include_failed: bool = True, limit: int = 200) -> list[dict]:
         con.close()
 
 
+def pending_of(conv_id: str) -> list[dict]:
+    """取某个会话当前全部「还没回复过」的入站消息，按消息时间正序。
+
+    合并回复时用（2026-12-02）：drain 每轮只拿一次全局快照，客户把「姓名」
+    和「手机号」分两条、隔着 20 秒扫描节拍发来时，两条会分属两轮快照。
+    只合并本轮快照里的 batch，第一轮回姓名时根本看不到第二轮的手机号，
+    AI 就只认最后一条。这里在合并前直接从账本重取该会话的全部待回复，
+    让跨轮的消息也能一起送进 AI。
+
+    只取 pending/failed（还没回复过的）：sent/skipped/held/unknown 都已经
+    有结论，混进来会重复回复，或者把人工挂起的消息悄悄再发一遍。
+    人工恢复队列（recovery-queued 等）虽然也是 pending，但它是运营核对后要
+    单独重发的，合并进普通回复再标成 skipped 会把这个流程吞掉，所以排除。
+
+    排序用 (msg_time, id) 正序，保证「李升\\n18316021093」而不是反过来；
+    同一毫秒落库的两条靠自增 id 兜底保持入队顺序。
+    """
+    con = _conn()
+    try:
+        rows = con.execute(
+            f"""SELECT selected.* FROM reply_log AS selected
+               WHERE conv_id=? AND status IN ('pending','failed')
+                 AND last_step<>'recipient-blocked'
+                 AND last_step NOT IN ({_QUEUED_RECOVERY_STEPS_SQL})
+               ORDER BY msg_time ASC, id ASC""",
+            (str(conv_id),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def pending_snapshot(limit: int = 20) -> list[dict]:
+    """心跳附带的待发快照（契约第三节），字段名不得改。
+
+    只上报「还在排队」的条目：pending + failed，排除 recipient-blocked 的
+    历史拦截（它们不会自动补发，报上去只会让运营误以为还堵着）。
+
+    截断按**会话**而不是按消息行：`reply_log` 一条入站消息一行，同一客户连发
+    5 条就有 5 行 pending；若先 LIMIT 20 再由服务端按 conv_id 去重，话多的
+    客户会挤掉其他会话，运营看到的「客户端待发」就不完整。这里先用相关子查询
+    取每个 conv_id 最新的一条，再按入队时间倒序截 limit 个会话。
+
+    queued_at 用秒级时间戳（与客户端现有口径一致）；万一历史行写成了毫秒，
+    这里换算回秒。preview 前 60 字，超出补 `…`，与服务端 content_preview 一致。
+    """
+    con = _conn()
+    try:
+        rows = con.execute(
+            """WITH ranked AS (
+                   SELECT id, conv_id, conv_name, in_text, error,
+                          CASE WHEN COALESCE(created_at,msg_time,0) >= 100000000000
+                               THEN COALESCE(created_at,msg_time,0)/1000.0
+                               ELSE COALESCE(created_at,msg_time,0) END AS queued_at
+                   FROM reply_log
+                   WHERE status IN ('pending','failed') AND last_step<>'recipient-blocked'
+               )
+               SELECT conv_id, COALESCE(NULLIF(conv_name,''), conv_id) AS nickname,
+                      COALESCE(in_text,'') AS preview, queued_at,
+                      COALESCE(error,'') AS error
+               FROM ranked
+               WHERE id = (
+                   SELECT x.id FROM ranked AS x
+                   WHERE x.conv_id = ranked.conv_id
+                   ORDER BY x.queued_at DESC, x.id DESC
+                   LIMIT 1
+               )
+               ORDER BY queued_at DESC, id DESC LIMIT ?""",
+            (int(limit),),
+        ).fetchall()
+        out = []
+        for row in rows:
+            text = str(row["preview"] or "")
+            out.append({
+                "conv_id": str(row["conv_id"] or ""),
+                "nickname": str(row["nickname"] or ""),
+                "preview": text[:60] + ("…" if len(text) > 60 else ""),
+                "queued_at": int(row["queued_at"] or 0),
+                "error": str(row["error"] or "")[:200],
+            })
+        return out
+    finally:
+        con.close()
+
+
 def newer_pending(conv_id: str, message_id: str, msg_time: float) -> dict | None:
     """同会话里比这条更新的待回复消息；没有返回 None。
 
