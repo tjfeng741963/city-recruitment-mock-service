@@ -79,6 +79,8 @@ Key 由服务端加密保存，接口响应只显示是否配置。同一地址�
 
 支持新版运行状态的设备会附带 windows_runtime，包含 connected、wecom_available、reply_ready、reason、sync、backlog。桥接心跳可上报 runtime，服务器只保存状态枚举与计数。超过 60 秒未刷新则标记离线并停止领取网页发送指令。旧客户端继续使用原心跳契约。
 
+旧客户端的 `recipient_blocked` 表示有一条会话未通过收件人核验。已启用发送的设备在企微在线且该状态仍新鲜时，可以继续领取网页发送任务。客户端领取前检查发送桌面，每条发送仍执行原有核验。分配的观察模式云电脑仍受原发送限制。
+
 `GET /api/v1/agent/devices` 的 `items[]` 附带 `cloud_assignment.state`，可为 `available`（可申请）、`unavailable`、`requested`、`assigning`、`waiting`（超过两分钟仍待客户端）、`connected`（本次配对收到过有效心跳）。当前是否在线以心跳状态为准。登记进空闲池的机器仅在管理员选机接口展示。
 
 | 方法 | 路径 | 用途 |

@@ -6,6 +6,7 @@ import type { MessageChannelProvider, OutboundMessageInput, OutboundMessageResul
 import { NOOP_NOTIFIER, type StreamNotifier } from "./stream-events.js";
 import { noteRecontactCapability, queueDueRecontact, reconcileRecontact, recontactCommandInfo, revokeRecontactDevice } from "../recontact/recontact.js";
 import { appointmentCommandValid, completeAppointmentRemark } from "../agent/appointment-dispatch.js";
+import { isAssignedCloudAgent } from "../agent/cloud-agent-assignment.js";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 export class BridgeError extends Error {
@@ -122,8 +123,7 @@ export class DeviceBridgeStore {
       // 模型账号余额不足：客户端与企微都正常，卡在生成这一步。
       // 单独成一个值，看板才能区分「欠费」和「故障」。
       "llm_balance",
-      // 收件人核验拦下：链路是好的，是「不敢发」。与 auto_send_failed 分开，
-      // 且不享受下面的 claim 豁免——一直被拦还继续下发指令没有意义。
+      // 保留旧客户端的会话级核验告警。客户端在领取前独立检查桌面。
       "recipient_blocked"];
     const reason = typeof data.reason === "string" && reasons.includes(data.reason) ? data.reason : "reply_paused";
     const sync = typeof data.sync === "string" && ["unknown", "current", "catching_up", "error"].includes(data.sync) ? data.sync : "unknown";
@@ -591,7 +591,9 @@ export class DeviceBridgeStore {
     // 用同一条 health 门槛会把这两类指令永久卡在队列里。
     if (next.kind !== "refresh_login_qr" && next.kind !== "set_remark") {
       const health = this.runtimeHealth(code);
-      if (health && !health.reply_ready && health.reason !== "auto_send_failed") return null;
+      const recipientOnly = health?.reason === "recipient_blocked" && health.wecom_available
+        && !isAssignedCloudAgent(this.db, code);
+      if (health && !health.reply_ready && health.reason !== "auto_send_failed" && !recipientOnly) return null;
     }
     const claimed = this.db.prepare("UPDATE bridge_commands SET status='claimed',lease_token=?,lease_until=? WHERE id=? AND status='queued'")
       .run(randomBytes(24).toString("hex"), Math.min(now + 60_000, next.reminder_expires_at ?? Infinity), next.id);

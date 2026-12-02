@@ -29,6 +29,28 @@ describe("independent device bridge", () => {
   });
   const call = (suffix: string, payload: object = {}) => app.inject({ method: "POST", url: `/api/v1/bridge/devices/local-device-001/${suffix}`, headers: device, payload });
 
+  it.each([
+    ["recipient_blocked", true, false, true],
+    ["recipient_blocked", true, true, false],
+    ["recipient_blocked", false, false, false],
+    ["desktop_unavailable", true, false, false],
+    ["reply_paused", true, false, false],
+  ])("isolates a recipient failure from the device claim gate: %s / WeCom available %s / cloud assigned %s", async (reason, available, assigned, permitted) => {
+    const code = "local-device-001";
+    await call("heartbeat", { state: "online", account_id: "test-account", runtime: {
+      reason, wecom_available: available, reply_ready: false,
+    } });
+    const store = new DeviceBridgeStore(app.db);
+    const customerId = store.contact(code, "S:test-account_other", "另一位客户");
+    const command = store.enqueue({ deviceCode: code, customerId, content: "测试", idempotencyKey: "other-contact" });
+    if (assigned) app.db.prepare(`INSERT INTO cloud_agent_assignments(account_id,device_code,requested_by,requested_at,machine_code)
+      SELECT id, ?, 1, 1, 'test-machine' FROM agent_devices WHERE json_extract(data_json,'$.device_code')=?`).run(code, code);
+    const claim = await call("claim");
+    expect(claim.statusCode).toBe(200);
+    if (permitted) expect(claim.json().command).toMatchObject({ id: command.id, status: "claimed" });
+    else expect(claim.json().command).toBeNull();
+  });
+
   it("accepts complete group snapshots only from the current account and distinguishes a confirmed empty list", async () => {
     const list = async () => (await app.inject({url:"/api/v1/agent/devices/local-device-001/groups",headers:admin})).json();
     await call("heartbeat",{state:"online",account_id:"first"});
