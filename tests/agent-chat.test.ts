@@ -172,16 +172,42 @@ describe("agent chat routes", () => {
     expect(result.reply.skip).toBe(true);
   });
 
-  it("asks which location when both are configured and a bare pin request has no context", async () => {
+  it.each([
+    { workCoordinates: "23.1,113.4", previous: "", expected: "万宝正门", lng: 113.5 },
+    { workCoordinates: "", previous: "", expected: "万宝正门", lng: 113.5 },
+    { workCoordinates: "23.1,113.4", previous: "公司在哪？", expected: "岗位工作地点", lng: 113.4 },
+    { workCoordinates: "", previous: "公司在哪？", expected: "万宝正门", lng: 113.5 },
+  ])("sends a location card for 发一位置 ($expected, $previous)", async ({ workCoordinates, previous, expected, lng }) => {
     const fixture = recontactFixture("发一位置");
     app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
-      work_address: "上班地址", work_coordinates: "23.1,113.4",
-      interview_points: [{ name: "万宝正门", address: "面试集合地址", lat: 23.2, lng: 113.5 }],
+      work_address: "上班地址", work_coordinates: workCoordinates,
+      interview_points: [
+        { name: "未录坐标的集合点", address: "另一处地址" },
+        { name: "万宝正门", address: "面试集合地址", lat: 23.2, lng: 113.5 },
+        { name: "第二集合点", address: "另一个集合地址", lat: 23.3, lng: 113.6 },
+      ],
     }), positionId);
+    if (previous) {
+      app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)").run(
+        fixture.contact, positionId, JSON.stringify([{ role: "customer", text: previous }]),
+      );
+    }
+    mockAgentReply({ messages: [{ type: "text", content: "你要上班地点还是面试集合点？" }] });
+    const result = (await fixture.chat()).json();
+    const address = expected === "万宝正门" ? "面试集合地址" : "上班地址";
+    expect(result.location_card).toMatchObject({ name: expected, address, lng });
+    expect(result.reply).toMatchObject({ skip: false, messages: [{ type: "text", content: expected + "：" + address }] });
+  });
+
+  it("returns the configured address for a bare location request when there are no coordinates", async () => {
+    const fixture = recontactFixture("发个位置");
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(
+      JSON.stringify({ work_address: "上班地址", interview_points: [{ name: "集合点", address: "集合地址" }] }), positionId,
+    );
     mockAgentReply({ skip: true });
     const result = (await fixture.chat()).json();
     expect(result.location_card).toBeUndefined();
-    expect(result.reply.messages[0].content).toContain("上班地点还是面试集合点");
+    expect(result.reply).toMatchObject({ skip: false, messages: [{ type: "text", content: "上班地址" }] });
   });
 
   it.each([
@@ -194,6 +220,7 @@ describe("agent chat routes", () => {
     ["面试定位发一下", false, "万宝正门"],
     ["发一下面试位置", false, "万宝正门"],
     ["发个上班位置", true, "岗位工作地点"],
+    ["在哪里上班？", true, "岗位工作地点"],
     ["宿舍在哪里？", true, undefined],
     ["是别的厂那边吗？", true, undefined],
   ])("routes %s to the correct configured location", async (question, withWork, name) => {

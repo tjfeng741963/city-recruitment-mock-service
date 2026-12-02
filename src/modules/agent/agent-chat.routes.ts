@@ -126,10 +126,15 @@ export function asksForLocation(question: string): boolean {
   return !/宿舍|住宿|食堂|餐厅|工资|薪资|待遇/.test(q);
 }
 
-const workLocationRequest = /(?:工作|上班)(?:地点|地址|位置|定位)|(?:工作|上班|上工|公司|工厂|厂区|这活).{0,5}(?:在哪|哪里|哪边)/;
+const workLocationRequest = /(?:工作|上班)(?:地点|地址|位置|定位)|(?:工作|上班|上工|公司|工厂|厂区|这活).{0,5}(?:在哪|哪里|哪边)|(?:在哪|哪里|哪边)(?:里|儿)?\s*(?:工作|上班|上工)/;
 const interviewLocationRequest = /面试|集合|报到/;
 
-type AgentLocation = { location?: ReturnType<typeof flowLocationOptions>[number]; address?: string; clarify?: boolean };
+type AgentLocation = {
+  location?: ReturnType<typeof flowLocationOptions>[number];
+  address?: string;
+  clarify?: boolean;
+  direct?: boolean;
+};
 
 function chooseAgentLocation(question: string, facts: Record<string, unknown>, previousQuestion: string): AgentLocation {
   const q = question.normalize("NFC").trim();
@@ -163,12 +168,12 @@ function chooseAgentLocation(question: string, facts: Record<string, unknown>, p
     }
     return isWorkAlias ? atWork() : atInterview(mentioned);
   }
-  if (workAddress && points.length) {
-    if (workLocationRequest.test(previousQuestion) && !interviewLocationRequest.test(previousQuestion)) return atWork();
-    if (asksForLocation(previousQuestion) && interviewLocationRequest.test(previousQuestion) && !workLocationRequest.test(previousQuestion)) return atInterview(points);
-    return { clarify: true };
-  }
-  return workAddress ? atWork() : atInterview(points);
+  const previousWasWork = workLocationRequest.test(previousQuestion) && !interviewLocationRequest.test(previousQuestion);
+  // An unspecified location request should send a configured card whenever one is available.
+  const location = (previousWasWork ? work : undefined) ?? locations[0];
+  if (location) return { location, direct: true };
+  const address = workAddress || points.find(point => point.address)?.address;
+  return address ? { address, direct: true } : {};
 }
 
 function positionRow(db: DatabaseSync, positionId: number): PositionRow | undefined {
@@ -1277,9 +1282,9 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const previousQuestion = [...history].reverse().find(item => item.role === "customer")?.text || "";
       const locationChoice = !replyPayload.handoff && !replyPayload.done
         ? chooseAgentLocation(input, safeJson(row.data_json), previousQuestion) : {};
-      const { location, clarify, address } = locationChoice;
+      const { location, clarify, address, direct } = locationChoice;
       const locationCard = location && { name: location.name, address: location.address, lng: location.lng, lat: location.lat };
-      if (clarify || ((locationCard || address) && (replyPayload.skip || !replyPayload.messages.some(message => message.type === "text")))) {
+      if (clarify || direct || ((locationCard || address) && (replyPayload.skip || !replyPayload.messages.some(message => message.type === "text")))) {
         replyPayload.skip = false;
         const content = clarify ? "你要的是上班地点还是面试集合点？" : locationCard ? locationCard.name + "：" + locationCard.address : address!;
         replyPayload.messages = [{ type: "text", content }];
