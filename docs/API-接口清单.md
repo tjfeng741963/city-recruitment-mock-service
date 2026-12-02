@@ -419,7 +419,7 @@ HTTP 仍是 200——调用方按 `ok` 判断，不要按状态码。模型输�
 | GET | `/options` | 返回岗位、设备、可用素材及该岗位的工作地点、面试点。`can_edit_rules` 标记是否有权编辑自动规则。设备带 `position_ids`、`recontact_enabled`、`recontact_account_ready`。缺少坐标的工作地址标记为 `mappable=false`。 |
 | PUT | `/devices/:code` | 提交 `{enabled}`，为有权限的当前企微账号开启或暂停复聊。开启需要设备在线、心跳在 60 秒内且已同步该账号的私聊。离线时也可暂停。切换登录账号会撤销授权，须重新开启。 |
 | GET | `/rules?position_id=` | 返回该岗位已保存的自动复聊规则。 |
-| PUT | `/rules/:position_id/:stage` | 管理员保存阶段规则，返回 `{item}`。阶段为 `work_location` 或 `interview_invite`。提交 `enabled`、`wait_minutes`、`start_minute`、`end_minute` 和 `parts`。 |
+| PUT | `/rules/:position_id/:stage` | 管理员保存阶段规则，返回 `{item}`。阶段为 `work_location` 或 `interview_invite`。提交 `enabled`、`wait_minutes`、`start_minute`、`end_minute` 和 `parts`。可选 `second_round:{wait_minutes,parts}`，省略保留原设置，传 `null` 关闭第二轮。等待时间为整数分钟。 |
 | GET | `/templates?position_id=` | 返回人工选择复聊的模板。省略岗位时，返回所有有权限的岗位模板。 |
 | POST | `/templates` | 提交 `position_id`、`name`、`parts` 创建模板，返回 `{item}`。 |
 | PUT | `/templates/:id` | 按原岗位更新模板，返回 `{item}`。 |
@@ -434,6 +434,8 @@ HTTP 仍是 200——调用方按 `ok` 判断，不要按状态码。模型输�
 Windows 使用设备令牌。已有 `POST /api/v1/bridge/devices/:code/claim` 带 `?recontact=1` 时表示客户端可领取复聊指令。复聊指令使用 `kind=recontact`，包含 `recontact_kind`、`recontact_account_id` 及本条的正文、地点链接或素材引用。`POST /api/v1/bridge/devices/:code/recontact-check` 接受 `command_id`、`lease_token`，返回 `{ok,reason?}`，供客户端在每条执行前确认任务仍有效。客户端沿用 `/receipts` 上报实际结果。
 
 自动复聊沿用岗位的工作地点、面试邀约两类触发规则，以发送回执为计时依据。低意愿、暂拒及老客户可人工选择复聊。明确要求不再联系、已登记、已转人工或已结束的会话仍受相应阻拦，预览、建任务和发送前分别复核。同一会话已有画布跟进任务时沿用原有防重检查。
+
+启用第二轮时，第一轮还需核对当前私聊的已发记录中有匹配岗位的招聘信息和地址，以触发回执和两项已发证据的最晚时间起算。第二轮从第一轮最后一条确认已发开始等待。两轮均受北京时间发送时段限制，期间收到新来信即停止剩余步骤。关闭第二轮只保留第一轮。发送记录的步骤增加 `round` 字段。旧规则及已排队的一轮任务继续沿用原规则。
 
 ## 企微老客户名单
 

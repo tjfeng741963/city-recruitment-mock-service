@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { canAccessCity, canAccessDevice, type UserScope } from "../../auth/user-scopes.js";
 import { parseDeviceData, receptionFactoryIds, resolveDevicePosition } from "../../shared/device-factories.js";
 import { flowLocationOptions } from "../../shared/flow-location.js";
+import { normalizeInterviewPoints, normalizePositionFacts } from "../../shared/position-facts.js";
 import { difyMediaName, type MediaKind } from "../../shared/media-assets.js";
 import { openingLocationReply } from "../agent/shared-opening.js";
 import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js";
@@ -13,6 +14,7 @@ export type RecontactStage = "work_location" | "interview_invite";
 export type RecontactKind = "text" | "image" | "video" | "location";
 export type RecontactIntent = "low" | "do_not_contact" | "unclassified";
 export type RecontactPart = { kind: RecontactKind; value: string; delay_ms: number };
+export type RecontactRound = { wait_minutes: number; parts: RecontactPart[] };
 type ResolvedPart = RecontactPart & { content: string; payload: string };
 type Provider = "agent" | "dify";
 type Position = { id: number; name: string; tenant_id: number; city_id: number; factory_id: number };
@@ -29,6 +31,7 @@ type Job = {
   status: string; reason: string; stop_reason: string; due_at: number; created_at: number;
 };
 type Step = ResolvedPart & {
+  round: number;
   job_id: number; seq: number; status: string; reason: string; due_at: number | null;
   confirmed_at: number | null; command_id: string | null;
 };
@@ -38,6 +41,7 @@ const ZONE_OFFSET = 8 * 3600_000;
 const SEND_START = 9 * 60;
 const SEND_END = 21 * 60;
 const ANCHOR_RECOVERY_MS = DAY;
+const OUTBOUND_PROOF_GRACE_MS = 5 * 60_000;
 const lowIntent = /^(?:我)?(?:不考虑了|暂时不考虑|暂时不去|不去(?:了)?|不接受|接受不了|不参加面试|先不面试|不感兴趣|再考虑一下|我再想想|暂时没兴趣|等我有需要再联系)[。！!\s]*$/u;
 const noContactPhrases = ["不要再联系", "别再联系", "不用联系了", "不必再联系", "不要联系我", "别联系我", "不要再发", "别再发", "不想再收到", "请勿联系"];
 
@@ -240,7 +244,7 @@ function legacyWait(db: DatabaseSync, target: RecontactTarget, includeCompleted 
 
 export function recontactFlowStage(db:DatabaseSync,positionId:number,parts:unknown[]):RecontactStage|undefined {
   const bodies=parts.flatMap(item=>item && typeof item==="object" && "body" in item && typeof item.body==="string" ? [item.body] : []);
-  return classifyStage(db,positionId,bodies,"",true);
+  return classifyStage(db,positionId,bodies,"",true) ?? twoRoundLocationStage(db,positionId,bodies);
 }
 
 export function recontactTargets(db: DatabaseSync, scope: UserScope, filters: {positionId?:number;deviceCode?:string;days?:number;intent?:RecontactIntent}) {
@@ -267,8 +271,13 @@ export function recontactPendingReason(db:DatabaseSync,target:RecontactTarget) {
 }
 
 function enqueueJob(db: DatabaseSync, target: RecontactTarget, parts: RecontactPart[], origin: string,
-  source: Job["source"], stage: Job["stage"], due: number, now: number): number | undefined {
-  const steps = resolveRecontactParts(db,target.position_id,parts);
+  source: Job["source"], stage: Job["stage"], due: number, now: number, second?: RecontactRound): number | undefined {
+  const steps = resolveRecontactParts(db,target.position_id,parts).map(part => ({...part, round: 1}));
+  if (second) {
+    steps.push(...resolveRecontactParts(db,target.position_id,second.parts).map((part,index) => ({
+      ...part, round: 2, delay_ms: index === 0 ? second.wait_minutes * 60_000 : part.delay_ms,
+    })));
+  }
   if (!steps.length || activeJob(db,target)) return;
   db.exec("SAVEPOINT recontact_job");
   try {
@@ -279,9 +288,9 @@ function enqueueJob(db: DatabaseSync, target: RecontactTarget, parts: RecontactP
         target.provider,target.mode_generation,source,stage,origin,target.baseline_inbound_id,due,now);
     const id = Number(result.lastInsertRowid);
     if (result.changes) {
-      const insert = db.prepare("INSERT INTO recontact_steps(job_id,seq,kind,content,value,payload,delay_ms,due_at) VALUES (?,?,?,?,?,?,?,?)");
+      const insert = db.prepare("INSERT INTO recontact_steps(job_id,seq,kind,content,value,payload,delay_ms,due_at,round) VALUES (?,?,?,?,?,?,?,?,?)");
       for (const [i,step] of steps.entries()) {
-        insert.run(id,i+1,step.kind,step.content,step.value,step.payload,step.delay_ms,i === 0 ? due : null);
+        insert.run(id,i+1,step.kind,step.content,step.value,step.payload,step.delay_ms,i === 0 ? due : null,step.round);
       }
     }
     db.exec("RELEASE recontact_job");
@@ -310,9 +319,59 @@ function getJob(db: DatabaseSync,id:number): Job | undefined {
   return db.prepare("SELECT * FROM recontact_jobs WHERE id=?").get(id) as Job | undefined;
 }
 
-type Rule = {enabled:number; enabled_at:number; wait_minutes:number; start_minute:number; end_minute:number; parts_json:string};
+type Rule = {enabled:number; enabled_at:number; wait_minutes:number; start_minute:number; end_minute:number; parts_json:string; second_round_json:string|null};
 const ruleOf = (db: DatabaseSync,pid:number,stage:string) =>
-  db.prepare("SELECT enabled,enabled_at,wait_minutes,start_minute,end_minute,parts_json FROM recontact_rules WHERE position_id=? AND stage=?").get(pid,stage) as Rule | undefined;
+  db.prepare("SELECT enabled,enabled_at,wait_minutes,start_minute,end_minute,parts_json,second_round_json FROM recontact_rules WHERE position_id=? AND stage=?").get(pid,stage) as Rule | undefined;
+
+const comparable = (text: string) => text.normalize("NFKC").replace(/[\s，,。；;：:]/gu, "");
+
+function recruitmentDetails(db: DatabaseSync, positionId: number) {
+  const row = db.prepare("SELECT position_name,data_json FROM service_positions WHERE id=? AND status='enabled'").get(positionId);
+  const position = normalizePositionFacts(parseDeviceData(row?.data_json));
+  const values = (entries: unknown[], minimum: number) => entries.flatMap(value =>
+    typeof value === "string" && comparable(value).length >= minimum ? [comparable(value)] : []);
+  const addresses = values([position.work_address, position.place, position.interview_address,
+    ...normalizeInterviewPoints(position.interview_points).map(point => point.address)], 3);
+  const titles = values([row?.position_name,position.job_title],2);
+  const jobFacts = [...titles,...values([position.wage_text,position.hours_text,
+    position.job_description, position.job_content], 3)];
+  return { addresses, jobFacts };
+}
+
+function includesRecruitmentFact(body: string, facts: string[]): boolean {
+  const value = comparable(body);
+  return facts.some(fact => value.includes(fact));
+}
+
+/** Only recorded, sent messages for this account's conversation can start a two-round sequence. */
+function recruitmentDeliveredAt(db: DatabaseSync, target: RecontactTarget, receipt: number, now: number): number | undefined {
+  const {addresses,jobFacts} = recruitmentDetails(db,target.position_id);
+  if (!addresses.length || !jobFacts.length) return;
+  const rows = db.prepare(`SELECT content,created_at FROM agent_messages
+    WHERE tenant_id=? AND device_code=? AND customer_id=? AND direction='outbound' AND status='sent'
+      AND julianday(created_at) BETWEEN julianday(?) AND julianday(?)
+    ORDER BY julianday(created_at) DESC,id DESC LIMIT 100`)
+    .all(target.tenant_id,target.device_code,target.customer_id,new Date(target.inbound_at-DAY).toISOString(),
+      new Date(Math.min(now,receipt+OUTBOUND_PROOF_GRACE_MS)).toISOString());
+  const address = rows.find(row => stamp(String(row.created_at)) >= target.inbound_at
+    && includesRecruitmentFact(String(row.content),addresses));
+  const job = rows.find(row => {
+    let body = comparable(String(row.content));
+    for (const address of addresses) body = body.replaceAll(address,"");
+    return jobFacts.some(fact => body.includes(fact));
+  });
+  if (!address || !job) return;
+  const latest = Math.max(stamp(String(address.created_at)),stamp(String(job.created_at)));
+  if (latest < target.inbound_at || latest < receipt - ANCHOR_RECOVERY_MS) return;
+  return Math.max(latest,receipt);
+}
+
+export function twoRoundLocationStage(db: DatabaseSync, positionId: number, bodies: string[]): RecontactStage | undefined {
+  const rule = ruleOf(db,positionId,"work_location");
+  if (!rule?.enabled || !rule.second_round_json) return;
+  const {addresses} = recruitmentDetails(db,positionId);
+  if (bodies.some(body => includesRecruitmentFact(body,addresses))) return "work_location";
+}
 
 function classifyStage(db:DatabaseSync,positionId:number,bodies:string[],question:string,canvas=false):RecontactStage|undefined {
   const position = db.prepare("SELECT data_json FROM service_positions WHERE id=? AND status='enabled'").get(positionId);
@@ -350,7 +409,7 @@ export function markDifyRecontactAnchor(db: DatabaseSync, input: RecontactAnchor
         "content" in item && typeof item.content === "string") return [item.content];
     return [];
   });
-  const stage = classifyStage(db,input.positionId,messages,input.question);
+  const stage = classifyStage(db,input.positionId,messages,input.question) ?? twoRoundLocationStage(db,input.positionId,messages);
   return stage ? markRecontactAnchor(db, { ...input, provider: "dify", stage }) : false;
 }
 
@@ -417,24 +476,40 @@ function prepareRecontactAnchors(db:DatabaseSync,device:string,now:number) {
   const anchors=db.prepare(`SELECT a.*,m.id AS inbound_id,c.id AS conversation_id FROM recontact_anchors a
     JOIN agent_messages m ON m.source_event_id=a.inbound_source AND m.direction='inbound' AND m.device_code=a.device_code
     JOIN agent_conversations c ON c.device_code=m.device_code AND c.customer_id=m.customer_id AND c.external_conversation_id=a.contact_id
-    WHERE a.device_code=? AND a.consumed=0 AND a.delivered_at>=? ORDER BY a.delivered_at LIMIT 30`)
-    .all(device,now-ANCHOR_RECOVERY_MS) as Array<{trace_id:string;conversation_id:number;account_id:string;position_id:number;mode_generation:string;
+    WHERE a.device_code=? AND a.consumed=0 AND a.delivered_at>=? AND a.retry_at<=?
+    ORDER BY a.retry_at,a.delivered_at,a.trace_id LIMIT 30`)
+    .all(device,now-ANCHOR_RECOVERY_MS,now) as Array<{trace_id:string;conversation_id:number;account_id:string;position_id:number;mode_generation:string;
     provider:Provider;inbound_id:number;stage:RecontactStage;created_at:number;delivered_at:number}>;
+  const defer = db.prepare("UPDATE recontact_anchors SET retry_at=? WHERE trace_id=? AND consumed=0");
   for (const a of anchors) {
     const target=recontactTarget(db,a.conversation_id,0,now);
-    if (target && legacyWait(db,target)) continue;
+    if (target && legacyWait(db,target)) {
+      defer.run(now + 20_000,a.trace_id);
+      continue;
+    }
+    const valid = target && !target.reason && target.account_id===a.account_id && target.provider===a.provider
+      && target.position_id===a.position_id && target.mode_generation===a.mode_generation && target.baseline_inbound_id===a.inbound_id;
+    const rule = valid ? ruleOf(db,target.position_id,a.stage) : undefined;
+    const second = rule?.second_round_json ? JSON.parse(rule.second_round_json) as RecontactRound : undefined;
+    const delivered = valid && rule?.enabled && second ? recruitmentDeliveredAt(db,target,a.delivered_at,now) : a.delivered_at;
+    // The client receipt and the transcript arrive independently. Wait for the confirmed address and job details.
+    if (delivered === undefined) {
+      defer.run(now + 20_000,a.trace_id);
+      continue;
+    }
     db.exec("SAVEPOINT recontact_anchor");
     try {
       const claimed=db.prepare("UPDATE recontact_anchors SET consumed=1 WHERE trace_id=? AND consumed=0").run(a.trace_id);
-      if (claimed.changes && target && !target.reason && target.account_id===a.account_id && target.provider===a.provider
-        && target.position_id===a.position_id && target.mode_generation===a.mode_generation && target.baseline_inbound_id===a.inbound_id) {
-        const rule=ruleOf(db,target.position_id,a.stage);
+      if (claimed.changes && valid) {
         if (rule?.enabled && a.created_at>=rule.enabled_at) {
           let parts:RecontactPart[]=[];
-          try { parts=parseRecontactParts(db,target.position_id,JSON.parse(rule.parts_json)); } catch { /* A rule can lose its asset. */ }
+          try {
+            parts=parseRecontactParts(db,target.position_id,JSON.parse(rule.parts_json));
+            if (second) second.parts = parseRecontactParts(db,target.position_id,second.parts);
+          } catch { parts=[]; }
           if (parts.length) {
-            const due=nextWindow(a.delivered_at+rule.wait_minutes*60_000,rule.start_minute,rule.end_minute);
-            enqueueJob(db,target,parts,"auto:"+a.trace_id,"auto",a.stage,due,now);
+            const due=nextWindow(delivered+rule.wait_minutes*60_000,rule.start_minute,rule.end_minute);
+            enqueueJob(db,target,parts,"auto:"+a.trace_id,"auto",a.stage,due,now,second);
           }
         }
       }
@@ -448,7 +523,8 @@ function prepareRecontactAnchors(db:DatabaseSync,device:string,now:number) {
 
 function timing(db:DatabaseSync, job:Job) {
   const rule = job.source === "auto" ? ruleOf(db,job.position_id,job.stage) : undefined;
-  return { enabled:job.source === "batch" || rule?.enabled === 1, start:rule?.start_minute ?? SEND_START, end:rule?.end_minute ?? SEND_END };
+  return { enabled:job.source === "batch" || rule?.enabled === 1, secondEnabled:Boolean(rule?.second_round_json),
+    start:rule?.start_minute ?? SEND_START, end:rule?.end_minute ?? SEND_END };
 }
 
 function nextWindow(now:number,start:number,end:number):number {
@@ -461,7 +537,12 @@ function nextWindow(now:number,start:number,end:number):number {
 function currentReason(db:DatabaseSync,job:Job,now:number): string {
   if (job.stop_reason) return job.stop_reason;
   const target = recontactTarget(db,job.conversation_id,0,now,job.source);
-  if (!timing(db,job).enabled) return "复聊规则已停用";
+  const schedule = timing(db,job);
+  if (!schedule.enabled) return "复聊规则已停用";
+  if (job.source==="auto" && !schedule.secondEnabled) {
+    const step = db.prepare("SELECT round FROM recontact_steps WHERE job_id=? AND status IN ('pending','queued','unknown','failed') ORDER BY seq LIMIT 1").get(job.id);
+    if (step?.round === 2) return "第二轮复聊已停用";
+  }
   if (!target || target.account_id !== job.account_id || target.contact_id !== job.contact_id || target.tenant_id !== job.tenant_id
     || target.provider !== job.provider || target.mode_generation !== job.mode_generation || target.position_id !== job.position_id)
     return "账号、岗位或回复模式已切换";
@@ -496,6 +577,18 @@ export function cancelInvalidRecontacts(db:DatabaseSync,filters:{device?:string;
   }
 }
 
+export function stopPendingSecondRounds(db: DatabaseSync, positionId: number, stage: RecontactStage) {
+  // While round one still has work, drop only the later steps. A later re-enable
+  // applies to new sequences and cannot revive the cancelled drafts.
+  db.prepare(`UPDATE recontact_steps SET status='cancelled',reason='第二轮复聊已停用'
+    WHERE round=2 AND status='pending' AND job_id IN (
+      SELECT j.id FROM recontact_jobs j WHERE j.position_id=? AND j.stage=? AND j.source='auto'
+        AND j.status IN ('scheduled','sending','unknown','failed')
+        AND EXISTS (SELECT 1 FROM recontact_steps s WHERE s.job_id=j.id AND s.round=1
+          AND s.status IN ('pending','queued','unknown','failed')))`).run(positionId, stage);
+  cancelInvalidRecontacts(db,{positionId,stage});
+}
+
 function advance(db:DatabaseSync,job:Job,seq:number,now:number) {
   if (job.stop_reason) { cancelJob(db,job,job.stop_reason); return; }
   const next = jobSteps(db,job.id).find(s => s.seq > seq && s.status === "pending");
@@ -503,7 +596,11 @@ function advance(db:DatabaseSync,job:Job,seq:number,now:number) {
     db.prepare("UPDATE recontact_jobs SET status='sent',reason='' WHERE id=?").run(job.id);
     return;
   }
-  const due = now + next.delay_ms;
+  let due = now + next.delay_ms;
+  if (next.round === 2) {
+    const {start,end} = timing(db,job);
+    due = nextWindow(due,start,end);
+  }
   db.prepare("UPDATE recontact_steps SET due_at=? WHERE job_id=? AND seq=?").run(due,job.id,next.seq);
   db.prepare("UPDATE recontact_jobs SET status='scheduled',due_at=?,reason='' WHERE id=?").run(due,job.id);
 }
@@ -623,7 +720,7 @@ export function recontactJobs(db:DatabaseSync,scope:UserScope,filters:{positionI
     .filter(row => canAccessDevice(scope,row.device_code) && (!positions || positions.has(row.position_id))).slice(0,250)
     .map(row => ({id:row.id,position_id:row.position_id,conversation_id:row.conversation_id,customer_id:row.customer_id,nickname:row.nickname,
       device_code:row.device_code,status:row.status,due_at:row.due_at,reason:row.reason,source:row.source,created_at:row.created_at,
-      steps:jobSteps(db,row.id).map(({kind,content,status,reason,due_at,confirmed_at,seq}) => ({kind,content,status,reason,due_at,confirmed_at,seq}))}));
+      steps:jobSteps(db,row.id).map(({kind,content,status,reason,due_at,confirmed_at,seq,round}) => ({kind,content,status,reason,due_at,confirmed_at,seq,round}))}));
 }
 
 export function reviewRecontactJob(db:DatabaseSync,id:number,scope:UserScope,resolution:"sent"|"not_sent"|"cancel"):boolean {

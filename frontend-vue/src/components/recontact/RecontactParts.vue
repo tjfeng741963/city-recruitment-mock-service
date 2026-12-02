@@ -41,10 +41,10 @@
         </el-select>
         <label v-if="index > 0" class="part-delay">
           <span>与上一条间隔</span>
-          <el-input-number :model-value="part.delay_ms / 1000" :min="0" :max="600"
-            :step="0.5" :precision="1" :disabled="disabled" aria-label="与上一条消息间隔秒数"
-            @update:model-value="replacePart(index, { delay_ms: Math.round(($event ?? 0) * 1000) })" />
-          <span>秒</span>
+          <el-input-number :model-value="part.delay_ms / 60_000" :min="0" :max="10"
+            :step="1" :precision="3" :disabled="disabled" aria-label="与上一条消息间隔分钟数"
+            @update:model-value="replacePart(index, { delay_ms: Math.round(($event ?? 0) * 60_000) })" />
+          <span>分钟</span>
         </label>
       </li>
     </ol>
@@ -70,7 +70,7 @@ const kinds: { label: string; value: RecontactKind }[] = [
 ]
 
 function addPart() {
-  model.value = [...model.value, { kind: 'text', value: '', delay_ms: model.value.length ? 2000 : 0 }]
+  model.value = [...model.value, { kind: 'text', value: '', delay_ms: 0 }]
 }
 
 function replacePart(index: number, patch: Partial<RecontactPart>) {

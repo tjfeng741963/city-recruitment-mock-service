@@ -31,7 +31,7 @@ import { faqMediaForQuestion, normalizeFaqUtterance } from "./faq-media.js";
 import { difySendDelays } from "../dify/dify-invitation.js";
 import { listExecutionTraces, newExecutionTraceId, readExecutionTrace, writeExecutionTrace } from "./execution-trace.js";
 import { updateExecutionTraceDelivery } from "./execution-trace.js";
-import { finishRecontactAnchor, markRecontactAnchor } from "../recontact/recontact.js";
+import { finishRecontactAnchor, markRecontactAnchor, twoRoundLocationStage } from "../recontact/recontact.js";
 import {
   buildOrchestration,
   guessCustomerName,
@@ -1474,14 +1474,18 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         reply: followup ? { ...finalReply, followup } : finalReply,
       });
       const modelMarkedConfirmed = (parsed.interview as { confirmed?: unknown } | undefined)?.confirmed === true;
-      if (followup?.needed && binding && !clarify && (!locationCard || (location?.key === WORK_LOCATION_KEY && followup.stage === "work_location")) && !interviewTimeChanged && !modelMarkedConfirmed
+      const verifiedLocationStage = binding && (followup?.needed || !followup)
+        ? twoRoundLocationStage(db, positionId, finalReply.messages.filter(item => item.type === "text").map(item => item.content || ""))
+        : undefined;
+      const recontactStage = followup?.needed ? followup.stage : verifiedLocationStage;
+      if (recontactStage && binding && !clarify && (verifiedLocationStage || !locationCard || (location?.key === WORK_LOCATION_KEY && recontactStage === "work_location")) && !interviewTimeChanged && !modelMarkedConfirmed
         && !replyPayload.skip && !replyPayload.handoff && !replyPayload.done
         && !replyPayload.interview.confirmed && !archive?.interview_confirmed
         && finalReply.messages.some(item => item.type === "text" && Boolean(item.content))
         && (orderedReply || finalReply.messages.every(item => item.type === "text" && !legacyInlineMedia.test(item.content || "")))) {
         try {
           markRecontactAnchor(db, { traceId, deviceCode, sessionKey, positionId,
-            provider: "agent", turnId: text(body.turn_id), stage: followup.stage, binding });
+            provider: "agent", turnId: text(body.turn_id), stage: recontactStage, binding });
         } catch (error) {
           request.log.warn({ event: "agent_recontact_anchor_failed", traceId, err: error }, "自动复聊触发记录写入失败");
         }

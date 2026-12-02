@@ -20,6 +20,7 @@ export interface RecontactRule {
   start_minute: number
   end_minute: number
   parts: RecontactPart[]
+  second_round?: { wait_minutes: number; parts: RecontactPart[] } | null
 }
 
 export interface RecontactTemplate {
@@ -82,6 +83,7 @@ export interface RecontactJob {
     reason: string
     due_at: RecontactTime
     confirmed_at: RecontactTime
+    round?: number
   }[]
 }
 

@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { migrateDatabase } from "../src/db/migrate.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
 import { parseRecontactParts, queueRecontactBatch, recontactTarget, authorizeRecontactCommand,
-  finishRecontactAnchor, markDifyRecontactAnchor, markRecontactAnchor, recontactFlowStage, setRecontactDevice } from "../src/modules/recontact/recontact.js";
+  finishRecontactAnchor, markDifyRecontactAnchor, markRecontactAnchor, recontactFlowStage, setRecontactDevice, stopPendingSecondRounds } from "../src/modules/recontact/recontact.js";
 
 describe("recontact device delivery", () => {
   let db: DatabaseSync;
@@ -129,6 +129,81 @@ describe("recontact device delivery", () => {
     bridge.observeOutbound(code,`${cid}:2`,cid,"[媒体]","测试联系人",new Date(now).toISOString());
     expect(db.prepare("SELECT COUNT(*) AS n FROM agent_messages WHERE direction='outbound'").get()?.n).toBe(1);
   });
+
+  it.each(["complete", "inbound", "failed", "missing-address", "disabled", "fair-retry"] as const)(
+    "runs two automatic rounds from confirmed delivery and handles %s", scenario => {
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        db.prepare("UPDATE service_positions SET data_json=? WHERE id=9")
+          .run(JSON.stringify({ work_address: "测试园区一号门", wage_text: "22元/小时" }));
+        const first = [{ kind: "text", value: "第一轮", delay_ms: 0 }, { kind: "text", value: "第一轮补充", delay_ms: 60_000 }];
+        const second = [{ kind: "text", value: "第二轮", delay_ms: 0 }];
+        db.prepare(`INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json,second_round_json)
+          VALUES (9,'work_location',1,5,540,1260,?,?)`).run(JSON.stringify(first), JSON.stringify({ wait_minutes: 15, parts: second }));
+        const eventId = bridge.inboundEvent(code, `${cid}:76`, cid, "这个岗位怎么样？");
+        db.prepare("INSERT INTO agent_messages(device_code,customer_id,direction,content,status,created_at,source_event_id) VALUES (?,?,'inbound','这个岗位怎么样？','received',?,?)")
+          .run(code, customerId, new Date(now - 60_000).toISOString(), eventId);
+        bridge.observeOutbound(code, `${cid}:77`, cid, "测试安检，工资22元/小时。", "测试联系人", new Date(now - 1000).toISOString());
+        bridge.observeOutbound(code, `${cid}:75`, cid, "上次给的地址：测试园区一号门", "测试联系人", new Date(now - 120_000).toISOString());
+        if (scenario === "fair-retry") {
+          const retry = db.prepare(`INSERT INTO recontact_anchors(trace_id,device_code,contact_id,account_id,position_id,mode_generation,
+            provider,inbound_source,stage,created_at,delivered_at) VALUES (?,?,?,'account',9,'','agent',?,'work_location',?,?)`);
+          for (let i=0; i<30; i++) retry.run(`prior-${i}`,code,cid,eventId,now-1000,now-1000);
+        }
+        expect(markRecontactAnchor(db, { traceId: "two-rounds", deviceCode: code, sessionKey: cid, positionId: 9, provider: "agent",
+          turnId: "76", stage: "work_location", binding: { accountId: "account", modeGeneration: "" } })).toBe(true);
+        finishRecontactAnchor(db, "two-rounds", code, cid, now);
+        expect(db.prepare("SELECT COUNT(*) n FROM recontact_jobs").get()?.n).toBe(0);
+        if (scenario === "missing-address") return;
+        bridge.observeOutbound(code, `${cid}:78`, cid, "地址：测试园区一号门", "测试联系人", new Date(now + 30_000).toISOString());
+        now += 30_000;
+        expect(bridge.claim(code, "", true)).toBeNull();
+        const claimAt = (ms: number) => {
+          now += ms;
+          bridge.heartbeat(code, "online", "account");
+          return bridge.claim(code, "", true);
+        };
+        expect(claimAt(5 * 60_000 - 1)).toBeNull();
+        const part1 = claimAt(1)!;
+        expect(part1.content).toBe("第一轮");
+        if (scenario === "failed") {
+          bridge.receipt(code, part1.id, part1.lease_token, "failed");
+          expect(claimAt(30 * 60_000)).toBeNull();
+          return;
+        }
+        bridge.receipt(code, part1.id, part1.lease_token, "succeeded", `${cid}:80`);
+        if (scenario === "disabled") {
+          const old = db.prepare("SELECT second_round_json FROM recontact_rules").get()!.second_round_json;
+          db.exec("UPDATE recontact_rules SET second_round_json=NULL");
+          stopPendingSecondRounds(db,9,"work_location");
+          db.prepare("UPDATE recontact_rules SET second_round_json=?").run(old ?? null);
+        }
+        const part2 = claimAt(60_000)!;
+        expect(part2.content).toBe("第一轮补充");
+        now += 12_000;
+        bridge.receipt(code, part2.id, part2.lease_token, "succeeded", `${cid}:81`);
+        if (scenario === "disabled") {
+          expect(claimAt(15 * 60_000)).toBeNull();
+          expect(db.prepare("SELECT status FROM recontact_steps WHERE round=2").get()?.status).toBe("cancelled");
+          return;
+        }
+        if (scenario === "inbound") {
+          db.prepare("INSERT INTO agent_messages(device_code,customer_id,direction,content,status,created_at) VALUES (?,?,'inbound','我考虑好了','received',?)")
+            .run(code, customerId, new Date(now + 500).toISOString());
+          expect(claimAt(15 * 60_000)).toBeNull();
+          expect(db.prepare("SELECT status FROM recontact_jobs").get()?.status).toBe("cancelled");
+          return;
+        }
+        expect(claimAt(15 * 60_000 - 1)).toBeNull();
+        const followup = claimAt(1)!;
+        expect(followup.content).toBe("第二轮");
+        bridge.receipt(code, followup.id, followup.lease_token, "succeeded", `${cid}:82`);
+        expect(db.prepare("SELECT round,status FROM recontact_steps ORDER BY seq").all())
+          .toEqual([{ round: 1, status: "sent" }, { round: 1, status: "sent" }, { round: 2, status: "sent" }]);
+      } finally {
+        clock.mockRestore();
+      }
+    });
 
   it("sends the configured automatic sequence in the next window with receipt-based intervals", () => {
     now = Date.parse("2026-11-27T20:45:00+08:00");

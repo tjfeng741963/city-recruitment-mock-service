@@ -36,9 +36,9 @@
                   <el-button v-if="options.can_edit_rules" type="primary" link @click="editRule(rule)">编辑规则</el-button>
                 </div>
                 <div class="rule-facts">
-                  <span>等待 {{ rule.wait_minutes }} 分钟</span>
+                  <span>第一轮 · 等待 {{ waitLabel(rule.wait_minutes) }}</span>
                   <span>{{ asClock(rule.start_minute) }}–{{ asClock(rule.end_minute) }}</span>
-                  <span>{{ rule.parts.length }} 条消息</span>
+                  <span v-if="rule.second_round">第二轮 · 再等 {{ waitLabel(rule.second_round.wait_minutes) }}</span>
                 </div>
               </article>
             </template>
@@ -119,7 +119,7 @@
               <template #default="{ row }">
                 <ol class="receipt-list">
                   <li v-for="(step, index) in row.steps" :key="index">
-                    <strong>{{ kindLabels[step.kind as RecontactKind] }}</strong>
+                    <strong><template v-if="row.source === 'auto'">第 {{ step.round || 1 }} 轮 · </template>{{ kindLabels[step.kind as RecontactKind] }}</strong>
                     <span class="receipt-content">{{ step.content }}</span>
                     <el-tag :type="statusType(step.status)" size="small" effect="plain">{{ stepLabels[step.status] || step.status }}</el-tag>
                     <span>预计 {{ recontactTime(step.due_at) }}</span>
@@ -171,9 +171,6 @@
           <el-form-item label="自动复聊">
             <el-switch v-model="ruleDraft.enabled" active-text="启用" inactive-text="停用" />
           </el-form-item>
-          <el-form-item label="等待回复（分钟）">
-            <el-input-number v-model="ruleDraft.wait_minutes" :min="1" :max="10080" :precision="0" />
-          </el-form-item>
           <el-form-item label="发送时段（北京时间）">
             <div class="time-controls">
               <el-time-select v-model="startAt" start="09:00" end="20:55" step="00:05" aria-label="最早发送时间" />
@@ -182,7 +179,26 @@
             </div>
           </el-form-item>
         </div>
-        <RecontactParts v-model="ruleDraft.parts" :assets="assetsFor(ruleDraft.position_id)" :locations="locationsFor(ruleDraft.position_id)" />
+        <section class="round-editor">
+          <h3>第一轮复聊</h3>
+          <el-form-item :label="ruleDraft.second_round ? '招聘信息和地址都已发出后，等待回复' : '触发消息确认发出后，等待回复'">
+            <RecontactWait v-model="ruleDraft.wait_minutes" label="第一轮等待" />
+          </el-form-item>
+          <RecontactParts v-model="ruleDraft.parts" :assets="assetsFor(ruleDraft.position_id)" :locations="locationsFor(ruleDraft.position_id)" />
+        </section>
+        <section class="round-editor">
+          <div class="rule-heading">
+            <h3>第二轮复聊</h3>
+            <el-switch :model-value="!!ruleDraft.second_round" aria-label="启用第二轮复聊"
+              @change="setSecondRound($event === true)" />
+          </div>
+          <template v-if="ruleDraft.second_round">
+            <el-form-item label="第一轮全部确认发出后，再等待求职者回复">
+              <RecontactWait v-model="ruleDraft.second_round.wait_minutes" label="第二轮等待" />
+            </el-form-item>
+            <RecontactParts v-model="ruleDraft.second_round.parts" :assets="assetsFor(ruleDraft.position_id)" :locations="locationsFor(ruleDraft.position_id)" />
+          </template>
+        </section>
         <el-alert v-if="formError" class="form-note" :title="formError" type="error" :closable="false" show-icon />
       </el-form>
       <template #footer>
@@ -241,7 +257,7 @@
             <li v-for="(part, index) in customer.parts" :key="index">
               <strong>{{ kindLabels[part.kind] }}</strong>
               <span>{{ part.value }}</span>
-              <span v-if="index">间隔 {{ part.delay_ms / 1000 }} 秒</span>
+              <span v-if="index && part.delay_ms">间隔 {{ Number((part.delay_ms / 60_000).toFixed(3)) }} 分钟</span>
             </li>
           </ol>
         </div>
@@ -289,6 +305,7 @@ import { isAxiosError } from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
 import RecontactParts from '../components/recontact/RecontactParts.vue'
+import RecontactWait from '../components/recontact/RecontactWait.vue'
 import {
   accountRecontactAction, asClock, conversationRoute, recontactTime, selectedTemplateIds, toMinute,
 } from '../components/recontact/recontact-view'
@@ -373,7 +390,7 @@ function errorMessage(error: unknown, fallback: string) {
 
 function defaultRules(position_id: number): RecontactRule[] {
   return (Object.keys(stageLabels) as RecontactStage[]).map(stage => ({
-    position_id, stage, enabled: false, wait_minutes: 30, start_minute: 540, end_minute: 1260, parts: [],
+    position_id, stage, enabled: false, wait_minutes: 5, start_minute: 540, end_minute: 1260, parts: [], second_round: null,
   }))
 }
 
@@ -510,9 +527,20 @@ function partsPayload(parts: RecontactPart[]) {
   return parts.map((part, index) => ({ ...part, value: part.value.trim(), delay_ms: index === 0 ? 0 : part.delay_ms }))
 }
 
+function waitLabel(minutes: number) {
+  const hours = Math.floor(minutes / 60)
+  const rest = minutes % 60
+  return hours ? `${hours} 小时${rest ? ` ${rest} 分钟` : ''}` : `${minutes} 分钟`
+}
+
+function setSecondRound(enabled: boolean) {
+  if (ruleDraft.value) ruleDraft.value.second_round = enabled ? { wait_minutes: 15, parts: [] } : null
+}
+
 function editRule(rule: RecontactRule) {
   if (!options.value.can_edit_rules) return
-  ruleDraft.value = { ...rule, parts: partsPayload(rule.parts) }
+  ruleDraft.value = { ...rule, parts: partsPayload(rule.parts),
+    second_round: rule.second_round ? { ...rule.second_round, parts: partsPayload(rule.second_round.parts) } : null }
   startAt.value = asClock(rule.start_minute)
   endAt.value = asClock(rule.end_minute)
   formError.value = ''
@@ -523,6 +551,7 @@ async function saveRule() {
   if (!options.value.can_edit_rules || !ruleDraft.value || saving.value) return
   const draft = ruleDraft.value
   const parts = partsPayload(draft.parts)
+  const second = draft.second_round
   const start = toMinute(startAt.value)
   const end = toMinute(endAt.value)
   formError.value = ''
@@ -534,13 +563,19 @@ async function saveRule() {
     formError.value = '请填写每条消息的内容，启用时至少添加一条消息'
     return
   }
+  if (second && (!Number.isInteger(second.wait_minutes) || second.wait_minutes < 1 || second.wait_minutes > 10080
+    || !second.parts.length || second.parts.some(part => !part.value.trim()))) {
+    formError.value = '第二轮至少等待 1 分钟，并填写一条完整话术'
+    return
+  }
   if (!(start >= 540 && start < end && end <= 1260)) {
     formError.value = '请在 09:00–21:00 内选择开始和结束时间'
     return
   }
   saving.value = true
   try {
-    const { data } = await recontactApi.saveRule({ ...draft, start_minute: start, end_minute: end, parts })
+    const { data } = await recontactApi.saveRule({ ...draft, start_minute: start, end_minute: end, parts,
+      second_round: second ? { ...second, parts: partsPayload(second.parts) } : null })
     rules.value = rules.value.map(rule => rule.stage === data.item.stage ? data.item : rule)
     ruleDialog.value = false
     ElMessage.success('复聊规则已保存')
@@ -669,6 +704,8 @@ onMounted(() => void fetchOptions(true))
 .rule-heading h3 { margin: 0 8px 0 0; font-size: 16px; }
 .rule-heading .el-button { margin-inline-start: auto; }
 .rule-facts { margin-top: 10px; color: var(--bd-text-secondary, #59677e); font-size: 13px; }
+.round-editor { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--el-border-color-light); }
+.round-editor h3 { margin: 0 0 10px; font-size: 15px; }
 .list-toolbar { margin: 0 0 12px; }
 .toolbar-actions { margin-inline-start: auto; }
 .list-toolbar :deep(.el-input-number) { width: 107px; }

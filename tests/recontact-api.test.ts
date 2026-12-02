@@ -63,6 +63,12 @@ describe("recontact management API", () => {
     expect(loaded.json().items).toEqual([expect.objectContaining({ ...payload, stage: "work_location" })]);
     expect((await app.inject({ method: "PUT", url, headers: admin, payload: { ...payload, start_minute: 539 } })).statusCode).toBe(422);
     expect((await app.inject({ method: "PUT", url, headers: admin, payload: { ...payload, parts: [{ kind: "video", value: "missing.mp4", delay_ms: 0 }] } })).statusCode).toBe(422);
+    const second_round = { wait_minutes: 15, parts: [{ ...part, value: "第二轮" }] };
+    const two = await app.inject({ method: "PUT", url, headers: admin, payload: { ...payload, second_round } });
+    expect(two.json().item.second_round).toEqual(second_round);
+    expect((await app.inject({ method: "PUT", url, headers: admin, payload })).json().item.second_round).toEqual(second_round);
+    expect((await app.inject({ method: "PUT", url, headers: admin, payload: { ...payload, second_round: { ...second_round, wait_minutes: 0 } } })).statusCode).toBe(422);
+    expect((await app.inject({ method: "PUT", url, headers: admin, payload: { ...payload, second_round: null } })).json().item.second_round).toBeNull();
   });
 
   it("requires an accessible position and a recruiting user", async () => {
