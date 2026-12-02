@@ -384,10 +384,11 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     const binding = deviceInviteGroupBinding(db, deviceCode);
     const group = binding.startsWith("R:") && resolveDeviceInviteGroup(db, deviceCode, binding);
     if (!group) return;
+    const idempotencyKey = `group-notify:${sessionKey}`;
+    if (db.prepare("SELECT 1 FROM bridge_commands WHERE device_code=? AND idempotency_key=?").get(deviceCode, idempotencyKey)) return;
     const customerId = ensureGroupConversation(db, deviceCode, group.conv_id, group.name);
-    bridge.enqueue({ deviceCode, customerId, content: content(), idempotencyKey: `group-notify:${sessionKey}` },
+    bridge.enqueue({ deviceCode, customerId, content: content(), idempotencyKey },
       { queueWhileOffline: true });
-    db.prepare("UPDATE agent_archive SET group_notified=1 WHERE session_key=?").run(sessionKey);
   }
 
   // ── 调试台上下文：人设 / 事实 / 开场 / 拼好的 messages ──────────
@@ -703,7 +704,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     const rows = db.prepare(
       `SELECT a.session_key, a.name, a.phone, a.city, a.remark,
               a.interview_date, a.interview_time, a.interview_confirmed,
-              a.group_notified, a.arrival_status, a.updated_at,
+              a.arrival_status, a.updated_at,
               c.nickname AS customer_nickname, c.device_code
          FROM agent_archive a
          LEFT JOIN agent_conversations c
@@ -713,7 +714,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         WHERE a.name != '' OR a.phone != '' OR a.interview_date != ''
         ORDER BY a.updated_at DESC`,
     ).all() as Array<Record<string, unknown>>;
-    const notifyStmt = db.prepare(`SELECT status, simulated, contact_id, lease_until, error FROM bridge_commands
+    const notifyStmt = db.prepare(`SELECT status, simulated, contact_id, message_id, receipt_at, lease_until, error FROM bridge_commands
       WHERE device_code=? AND (idempotency_key=? OR substr(idempotency_key,1,?)=?)
       ORDER BY created_at DESC LIMIT 1`);
     const items: Array<Record<string, unknown>> = [];
@@ -743,20 +744,24 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       } else {
         const group = groupChat.startsWith("R:") && resolveDeviceInviteGroup(db, deviceCode, groupChat);
         if (group) groupChat = group.name;
-        else if (complete && groupChat) notifyStatus = "group-unavailable";
+        else if (complete && groupChat) {
+          notifyStatus = "group-unavailable";
+          notifyDetail = "请在设备绑定群聊中重新选择当前企微账号已同步的群。";
+        }
         const key = `group-notify:${sessionKey}`;
         const prefix = key + ":";
         const cmd = notifyStmt.get(deviceCode, key, prefix.length, prefix) as
-          {status: string; simulated: number; contact_id: string; lease_until: number; error: string} | undefined;
+          {status: string; simulated: number; contact_id: string; message_id: string; receipt_at: number | null; lease_until: number; error: string} | undefined;
         if (cmd) {
-          notifyStatus = cmd.status === "succeeded" ? (cmd.simulated ? "unknown" : "sent") : cmd.status;
+          const prefix = cmd.contact_id + ":";
+          const confirmed = !cmd.simulated && cmd.receipt_at !== null && cmd.contact_id.startsWith("R:")
+            && cmd.message_id.startsWith(prefix) && Boolean(cmd.message_id.slice(prefix.length).trim());
+          notifyStatus = cmd.status === "succeeded" ? (confirmed ? "sent" : "unknown") : cmd.status;
           if (notifyStatus === "claimed" && cmd.lease_until <= Date.now()) notifyStatus = "unknown";
-          if (notifyStatus === "failed" && cmd.error === "通知群无法核对，消息未发送。请核对群绑定后处理这条登记。") {
-            notifyDetail = cmd.error;
-          }
+          notifyDetail = notifyStatus === "failed" && cmd.error ? cmd.error : "";
           const actual = resolveDeviceInviteGroup(db, deviceCode, cmd.contact_id);
           groupChat = actual?.name || cmd.contact_id;
-        } else if (notifyStatus === "pending" && sessionKey.startsWith("manual:")) {
+        } else if (notifyStatus === "pending" && (sessionKey.startsWith("manual:") || row.interview_confirmed)) {
           notifyStatus = "not-queued";
           notifyDetail = "这条登记没有进入发送队列，请人工核对后补发。";
         }
@@ -1325,8 +1330,14 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         : null;
       // Registration does not depend on the opt-in remark and group workflow.
       if (archive && consentEnabled) {
+        // A client may batch the acknowledgement and the requested contact
+        // details. Keep any other lines, including a later refusal or question.
+        const consentText = input.split(/\r?\n/u).filter(line => {
+          const value = line.trim();
+          return !value || (value !== replyPayload.capture.name && value !== replyPayload.capture.phone);
+        }).join("\n") || input;
         const previousConfirmed = Boolean(samePositionArchive?.interview_confirmed);
-        const signal = appointmentConsentSignal(input);
+        const signal = appointmentConsentSignal(consentText);
         const modelConfirmed = replyPayload.interview.confirmed === true;
         const invitation = recentInvitation();
         const proposed = !replyPayload.skip && !replyPayload.handoff && !replyPayload.done
@@ -1355,7 +1366,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const scheduleComplete = stamp > Date.now();
         const pending = Boolean(invitation?.immediate && stamp === appointmentTime(invitation.date, invitation.time));
         const changed = Boolean(samePositionArchive && (archive.interview_date !== samePositionArchive.interview_date || archive.interview_time !== samePositionArchive.interview_time));
-        archive.interview_confirmed = resolveAppointmentConsent({ query: input, pending, scheduleComplete,
+        archive.interview_confirmed = resolveAppointmentConsent({ query: consentText, pending, scheduleComplete,
           modelConfirmed, previousConfirmed, scheduleChanged: changed });
         if (!keepBooking && (interviewTimeChanged || replyPayload.handoff || replyPayload.done)) archive.interview_confirmed = false;
         const recheck = Boolean(directAppointment && !pending && !previousConfirmed && invitation && (signal === "ack" || signal === "accept")

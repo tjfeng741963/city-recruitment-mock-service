@@ -137,6 +137,22 @@ describe("agent chat routes", () => {
     expect(missingPhone.reply.messages[0].content).not.toContain("姓名");
   });
 
+  it.each([
+    ["好的\n张小明\n13800138000", true],
+    ["好的\n张小明\n13800138000\n我不一定能来", false],
+  ])("checks appointment consent in a batch of registration messages (%j)", async (input, confirmed) => {
+    const fixture = recontactFixture("我想来面试");
+    const bridge = new DeviceBridgeStore(app.db);
+    const date = new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const prompt = `面试安排是${date} 12:00，你能到厂面试吗？`;
+    mockAgentReply({ messages: [{ type: "text", content: prompt }] });
+    await fixture.chat();
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:invite`, fixture.contact, prompt, "测试候选人");
+    mockAgentReply({ skip: true, capture: { name: "张小明", phone: "13800138000" } });
+    const result = (await fixture.chat({ text: input, turn_id: "457" })).json();
+    expect(result.archive).toMatchObject({name: "张小明", phone: "13800138000", interview_confirmed: confirmed});
+  });
+
   it("recovers a delivered legacy invitation and asks for confirmation after a location answer", async () => {
     const fixture = recontactFixture("好的");
     const bridge = new DeviceBridgeStore(app.db);

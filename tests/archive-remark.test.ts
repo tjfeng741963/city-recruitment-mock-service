@@ -3,6 +3,7 @@ import { buildServer } from "../src/server.js";
 import { buildArchiveNoticeLine } from "../src/modules/agent/archive-notify.js";
 import { buildInviteLine } from "../src/shared/invite-group.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
+import { migrateDatabase } from "../src/db/migrate.js";
 
 // 面试登记备注（remark）与群通知一行文案。
 //
@@ -100,7 +101,7 @@ describe("面试登记备注与群通知", () => {
     const update = (group_chat: string) => app.inject({method:"PUT",url:`/api/v1/agent/devices/${device.id}`,headers,payload:{group_chat}});
     setGroupChat("面试通知群");
     expect((await update("用户手填的群")).statusCode).toBe(422);
-    expect((await update("R:interview")).statusCode).toBe(200);
+    expect((await update("面试通知群")).statusCode).toBe(200);
     expect(app.db.prepare("SELECT json_extract(data_json,'$.group_chat') AS binding FROM agent_devices WHERE id=?")
       .get(device.id)).toMatchObject({binding:"R:interview"});
     setGroupChat("找不到的旧群");
@@ -157,20 +158,46 @@ describe("面试登记备注与群通知", () => {
     expect(withoutRemark).toBe("深11/24 张三 13800138000");
   });
 
-  it("指令 succeeded 在登记清单里显示为 sent，不是待推送", async () => {
+  it("群通知只有目标群的真实回执才能标记已通知", async () => {
+    const code = "archive-receipt-fixture";
+    app.db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES (?,'enabled',?)")
+      .run(code, JSON.stringify({device_code:code,group_chat:"R:receipt"}));
+    const bridge = new DeviceBridgeStore(app.db);
+    bridge.pair(code);
+    bridge.heartbeat(code, "online", "test-account");
+    bridge.saveGroups(code, [{conv_id:"R:receipt",name:"回执验收群"}]);
     const res = await app.inject({
       method: "POST",
       url: "/api/v1/agent/archive/manual",
       headers,
-      payload: { name: "赵六", phone: "13600136000", interview_date: "2026-11-27", interview_time: "11:00", device_code: "local-device-001" },
+      payload: { name: "赵六", phone: "13600136000", interview_date: "2026-11-27", interview_time: "11:00", device_code: code },
     });
     const key = res.json().session_key as string;
-    const notificationKey = `group-notify:${key}`;
-    app.db
-      .prepare("UPDATE bridge_commands SET status='succeeded' WHERE device_code='local-device-001' AND idempotency_key=?")
-      .run(notificationKey);
+    const notified = () => app.db.prepare("SELECT group_notified FROM agent_archive WHERE session_key=?").get(key);
+    expect(notified()).toMatchObject({group_notified:0});
+    const command = bridge.claim(code)!;
+    expect(command.contact_id).toBe("R:receipt");
+    expect(() => bridge.receipt(code, command.id, command.lease_token, "succeeded", "R:other:1")).toThrow();
+    expect(notified()).toMatchObject({group_notified:0});
+    bridge.receipt(code, command.id, command.lease_token, "succeeded", "R:receipt:1");
+    expect(notified()).toMatchObject({group_notified:1});
     const list = (await app.inject({ url: "/api/v1/agent/archive/list", headers })).json().items as Array<Record<string, unknown>>;
     expect(list.find((row) => row.session_key === key)).toMatchObject({ notify_status: "sent" });
+  });
+
+  it("reconciles historical notified flags from the actual group command without creating another notice", async () => {
+    const seed = app.db.prepare("INSERT INTO agent_archive(session_key,position_id,group_notified) VALUES (?,1,1)");
+    seed.run("legacy-unconfirmed");
+    seed.run("legacy-confirmed");
+    const command = app.db.prepare(`INSERT INTO bridge_commands
+      (id,device_code,customer_id,contact_id,content,idempotency_key,created_at,status,message_id,receipt_at)
+      VALUES (?,'legacy-fixture',1,'R:legacy','fixture',?,1,?,?,?)`);
+    command.run("legacy-good", "group-notify:legacy-confirmed", "succeeded", "R:legacy:1", 2);
+    command.run("legacy-pending", "group-notify:legacy-unconfirmed", "queued", "", null);
+    app.db.exec("DELETE FROM schema_migrations WHERE version=75");
+    migrateDatabase(app.db);
+    expect(app.db.prepare("SELECT session_key,group_notified FROM agent_archive WHERE session_key LIKE 'legacy-%' ORDER BY session_key").all())
+      .toEqual([{session_key:"legacy-confirmed",group_notified:1},{session_key:"legacy-unconfirmed",group_notified:0}]);
   });
 
   it("备注可以改，清单里读得到", async () => {
