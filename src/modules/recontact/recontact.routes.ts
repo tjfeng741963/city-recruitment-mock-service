@@ -8,8 +8,8 @@ import { difyMediaName, type MediaKind } from "../../shared/media-assets.js";
 import { replyModeRow } from "../dify/reply-mode-transition.js";
 import {
   boundPositions, cancelInvalidRecontacts, parseRecontactParts, queueRecontactBatch, recontactDeviceStatus, recontactJobs, recontactPendingReason,
-  recontactPositions, recontactTarget, recontactTargets, recontactTenant, resolveRecontactParts, reviewRecontactJob, setRecontactDevice,
-  type RecontactPart, type RecontactTarget,
+  recontactPositions, recontactTarget, recontactTargets, recontactTenant, resolveRecontactParts, reviewRecontactJob, setRecontactDevice, stopPendingSecondRounds,
+  type RecontactPart, type RecontactRound, type RecontactTarget,
 } from "./recontact.js";
 
 const PREFIX = "/api/v1/recontact";
@@ -21,7 +21,7 @@ const stages = ["work_location", "interview_invite"] as const;
 type Stage = (typeof stages)[number];
 type RuleRow = {
   position_id: number; stage: Stage; enabled: number; wait_minutes: number;
-  start_minute: number; end_minute: number; parts_json: string;
+  start_minute: number; end_minute: number; parts_json: string; second_round_json: string | null;
 };
 type TemplateRow = { id: number; position_id: number; name: string; parts_json: string };
 type Selection = {
@@ -82,8 +82,9 @@ function readParts(db: DatabaseSync, positionId: number, value: unknown, allowEm
   catch (error) { throw new RecontactRequestError(422, error instanceof Error ? error.message : "消息内容无效"); }
 }
 
-function serializeRule({ parts_json, enabled, ...rule }: RuleRow) {
-  return { ...rule, enabled: Boolean(enabled), parts: JSON.parse(parts_json) as RecontactPart[] };
+function serializeRule({ parts_json, second_round_json, enabled, ...rule }: RuleRow) {
+  return { ...rule, enabled: Boolean(enabled), parts: JSON.parse(parts_json) as RecontactPart[],
+    second_round: second_round_json ? JSON.parse(second_round_json) as RecontactRound : null };
 }
 
 function serializeTemplate({ parts_json, ...template }: TemplateRow) {
@@ -190,13 +191,26 @@ export function registerRecontactRoutes(app: FastifyInstance, db: DatabaseSync) 
     const raw = JSON.stringify(draft.parts);
     const parts = !draft.enabled && prior?.parts_json === raw ? JSON.parse(prior.parts_json) as RecontactPart[]
       : readParts(db, position, draft.parts, !draft.enabled);
-    const row = db.prepare(`INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json,enabled_at)
-      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(position_id,stage) DO UPDATE SET enabled=excluded.enabled,
+    let second = prior?.second_round_json ?? null;
+    if (draft.second_round === null) second = null;
+    else if (draft.second_round !== undefined) {
+      const next = object(draft.second_round);
+      if (draft.enabled || JSON.stringify(next) !== second) {
+        second = JSON.stringify({
+          wait_minutes: integer(next.wait_minutes, 1, 10080, "第二轮等待时间"),
+          parts: readParts(db, position, next.parts),
+        } satisfies RecontactRound);
+      }
+    }
+    const row = db.prepare(`INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json,enabled_at,second_round_json)
+      VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(position_id,stage) DO UPDATE SET enabled=excluded.enabled,
       wait_minutes=excluded.wait_minutes,start_minute=excluded.start_minute,end_minute=excluded.end_minute,
-      parts_json=excluded.parts_json,enabled_at=CASE WHEN recontact_rules.enabled=0 AND excluded.enabled=1 THEN excluded.enabled_at ELSE recontact_rules.enabled_at END,
+      parts_json=excluded.parts_json,second_round_json=excluded.second_round_json,
+      enabled_at=CASE WHEN recontact_rules.enabled=0 AND excluded.enabled=1 THEN excluded.enabled_at ELSE recontact_rules.enabled_at END,
       updated_at=CURRENT_TIMESTAMP RETURNING *`)
-      .get(position, stage, Number(draft.enabled), minutes, start, end, JSON.stringify(parts),Date.now()) as unknown as RuleRow;
-    if (!row.enabled) cancelInvalidRecontacts(db,{positionId:position,stage});
+      .get(position, stage, Number(draft.enabled), minutes, start, end, JSON.stringify(parts),Date.now(),second) as unknown as RuleRow;
+    if (prior?.second_round_json && !second) stopPendingSecondRounds(db,position,stage);
+    else if (!row.enabled) cancelInvalidRecontacts(db,{positionId:position,stage});
     return { item: serializeRule(row) };
   });
 
