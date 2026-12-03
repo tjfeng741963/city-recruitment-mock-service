@@ -10,6 +10,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { authorizeProfileRequest } from "./profile.routes.js";
 import { oldCustomerPaused, oldCustomerPolicy } from "./old-customers.js";
+import { accountPaused } from "./reply-owner.js";
 import { isValidDeviceToken } from "./position-scripts.routes.js";
 import { firstFlowSegment, readFlow } from "./agent-flow.routes.js";
 import { complete, parseAgentFollowup, parseJsonObject } from "./agent-llm.js";
@@ -1057,6 +1058,14 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     }
     if (deviceCode && replyModePending(db, deviceCode)) {
       return { ok: false, code: "reply_mode_pending", error: "回复来源正在切换" };
+    }
+    // 账号级急停：客户端目前不读 ai_paused，所以必须由后端在生成前拦住 AI 回复。
+    // 借用 reply_mode_pending 这个 code 是为了兼容尚未升级的客户端——旧客户端对它的
+    // 处理就是「不发送、保持待回复」，正好等于急停想要的效果。等客户端能读 ai_paused
+    // 之后，可以换成独立 code（如 account_paused）再升级这里。
+    // 只拦 AI 生成；人工发送（manual-reply / bridge_commands）不受影响。
+    if (deviceCode && accountPaused(db, deviceCode)) {
+      return { ok: false, code: "reply_mode_pending", detail: "账号已暂停自动回复，请到网页处理" };
     }
     if (deviceCode && deviceReplyProvider(db, deviceCode) === "dify") {
       const input = text(body.text).trim();

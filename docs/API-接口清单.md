@@ -131,8 +131,12 @@ Agent 的下发配置带当前单岗 `position_id`（已绑定时），岗位话
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
 | GET | `/api/v1/agent/devices/:code/ai-control` | admin / recruiter | 读取急停状态 `{paused,paused_at,resumed_at,updated_by,updated_at}`，无记录返回未暂停默认值 |
-| PUT | `/api/v1/agent/devices/:code/ai-control` | admin / recruiter | 提交 `{paused: boolean}`。置 true 写 `paused_at`，重复置 true 不覆盖原值；置 false 写 `resumed_at` 并清空 `paused_at` |
-| GET | `/api/v1/agent/devices/:code/catchup` | admin / recruiter | 暂停期间未回复清单，只读不补发。`since` 为暂停时刻；排除已回复、人工接管、`disqualified` 和老客户暂停的会话，最多 50 条 |
+| PUT | `/api/v1/agent/devices/:code/ai-control` | admin / recruiter | 提交 `{paused: boolean}`。置 true 写 `paused_at`，重复置 true 不覆盖原值；置 false 写 `resumed_at` 并清空 `paused_at`，响应额外带 `pending_catchup`（恢复前剩余的待回复条数） |
+| GET | `/api/v1/agent/devices/:code/catchup` | admin / recruiter | 暂停期间未回复清单，只读不补发。`since` 为暂停时刻；排除已回复、人工接管、`disqualified`、老客户暂停和已标记「不回复」的会话，最多 50 条。每条带 `waiting_seconds`（距最后一条客户消息的秒数）和 `dismissed`（已排除，恒 false，保留字段供前端类型稳定） |
+| POST | `/api/v1/agent/devices/:code/catchup/dismiss` | admin / recruiter | 提交 `{customer_ids: number[]}`（最多 200 个，非法值跳过）。标记「不回复」，之后 catchup 不再出现。`INSERT OR REPLACE` 幂等，`dismissed_by` 记当前用户名；返回 `{ok: true, dismissed: n}` |
+| DELETE | `/api/v1/agent/devices/:code/catchup/dismiss/:customerId` | admin / recruiter | 取消「不回复」标记，该客户重新出现在 catchup 列表里。无记录也返回成功（幂等），返回 `{ok: true, removed: n}` |
+
+急停对 AI 回复的拦截在服务端完成：`POST /api/v1/agent/chat` 在账号暂停时返回 `{ok:false, code:"reply_mode_pending", detail:"账号已暂停自动回复，请到网页处理"}`，不生成回复、不入队指令。**这里复用 `reply_mode_pending` 是为了兼容尚未升级、还不读 `ai_paused` 的客户端**（旧客户端对该 code 的处理是「不发送、保持待回复」）；等客户端能读 `ai_paused` 后可改为独立 code。人工发送（`manual-reply` / `bridge_commands`）不受急停影响。
 
 `GET /api/v1/bridge/devices/:code/config` 增加 `ai_paused: boolean`。客户端读到 true 停止 AI 生成与发送，但仍继续扫描入库；人工指令不受影响。
 
@@ -461,9 +465,12 @@ Windows 使用设备令牌。已有 `POST /api/v1/bridge/devices/:code/claim` �
 |---|---|---|---|
 | GET | `/api/v1/agent/devices/:code/old-customers` | 有该设备权限的管理员或招聘者 | 接受 `page` 和昵称 `q`。返回等待首次名单 `state:waiting` 或服务端已保存 `state:saved`。后者包含当前 `account_id`、首次保存时间 `synced_at`、总数和分页名单。 |
 | PUT | `/api/v1/agent/devices/:code/old-customers` | 同上 | 提交 `{account_id,ids,allowed}`，一次至多 50 个本账号列表 ID。账号变化或任一条目不属于当前账号时整批拒绝。 |
-| POST | `/api/v1/bridge/devices/:code/old-customers` | 对应设备令牌及在线企微账号 | 接受 `{account_id,complete:true,contacts:[{conversation_id,nickname}]}`。只收当前账号的完整外部私聊名单，可明确上传空名单。首次写入后，后续上报不覆盖名单和人工选择。 |
+| POST | `/api/v1/bridge/devices/:code/old-customers` | 对应设备令牌及在线企微账号 | 接受 `{account_id,complete:true,contacts:[{conversation_id,nickname}]}`。只收当前账号的完整外部私聊名单，可明确上传空名单。首次写入后，后续上报不覆盖名单和人工选择；唯一例外是换号时服务端自动建的那份基线（只含换号那一刻已有会话），允许被这份完整名单补齐一次。 |
+| GET | `/api/v1/agent/devices/:code/account-switch` | 有该设备权限的管理员或招聘者（租户须匹配，否则 403） | 设备换登录账号的只读记录，返回 `{account_id,switched_at,baselined,in_baseline_window}`。`switched_at` 为毫秒时间戳，`baselined` 为该账号当前已登记的老客户条数，`in_baseline_window` 表示是否仍在换号后 30 分钟基线窗口内。无记录时返回 `account_id:""`、其余 0/false。 |
 
 名单按租户与企微账号保存，默认暂停名单内客户的 Agent、Dify 服务端自动回复。未上报名单的账号及首次名单之外的联系人沿用现行回复逻辑。老客户的来信正常保存，网页可人工回复。当前只实现网页与服务端，Windows 上报、开场拦截及实际执行回执留待客户端接入后验证。
+
+设备心跳里的 `account_id` 与上次记录不同即视为换号（迁移 081 `device_account_state`）：该设备 `queued`/`claimed` 的 `bridge_commands` 全部置 `failed`（`error='账号已切换，指令作废'`），清空 `device_pending_snapshot` 与 `agent_catchup_dismissed`，把换号那一刻已有的会话全部标成新账号名下的老客户（`allowed=0`），并开 30 分钟基线窗口——窗口内新入库、但消息时间早于切换时刻的会话同样补标老客户。`account_id` 为空串不触发；该逻辑失败只记日志，不影响心跳返回。
 
 ---
 

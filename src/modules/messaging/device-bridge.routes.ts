@@ -11,6 +11,7 @@ import { MessageEventService } from "./message-events.js";
 import { createMessageChannelProvider } from "./message-channel-provider.js";
 import type { StreamNotifier } from "./stream-events.js";
 import { recordInboundMessage } from "./inbound-store.js";
+import { handleAccountSwitch, markOldIfBaseline } from "../agent/account-switch.js";
 import { loadFactories, receptionFactoryIds, resolveDevicePosition } from "../../shared/device-factories.js";
 import { latestPositionScriptStamp, loadPositionScripts } from "../../shared/media-assets.js";
 import { loadPositionLocationCards } from "../../shared/location-card.js";
@@ -19,6 +20,8 @@ import { authorizeRecontactCommand, cancelInvalidRecontacts } from "../recontact
 
 type DeviceRequest = { Params: { code: string }; Body: Record<string, unknown> };
 type CatchupRequest = { Params: { code: string } };
+type CatchupDismissRequest = { Params: { code: string }; Body: Record<string, unknown> };
+type CatchupRestoreRequest = { Params: { code: string; customerId: string } };
 const field = (body: Record<string, unknown>, key: string, max = 1000) => typeof body[key] === "string" && String(body[key]).length <= max ? String(body[key]) : "";
 
 // 自注册（方案 A）：客户端首次启动用共享密钥换 token，省掉管理员手工建码。
@@ -43,6 +46,50 @@ function matchesRegisterKey(supplied: string, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+// catchup（暂停期间未回复）的过滤口径集中在这里：列表和「剩余条数」必须共用同一段
+// WHERE，否则恢复急停时提示的「还有 N 个客户没回」会和列表对不上。
+// 排除项：已回复（outbound）、人工接管、已放弃、老客户暂停、运营手动标记「不回复」。
+const CATCHUP_BODY = `
+      FROM agent_messages m
+      JOIN agent_conversations c ON c.device_code=m.device_code AND c.customer_id=m.customer_id
+      WHERE m.device_code=? AND m.direction='inbound'
+        AND julianday(m.created_at) >= julianday(?/1000.0,'unixepoch')
+        AND c.takeover=0
+        AND c.recruit_status<>'disqualified'
+        AND NOT EXISTS (SELECT 1 FROM agent_messages o
+          WHERE o.device_code=m.device_code AND o.customer_id=m.customer_id
+            AND o.direction='outbound'
+            AND julianday(o.created_at) >= julianday(?/1000.0,'unixepoch'))
+        AND NOT EXISTS (SELECT 1 FROM old_customer_members oc
+          WHERE oc.allowed=0 AND oc.tenant_id=c.tenant_id
+            AND (c.account_id='' OR c.account_id=oc.account_id)
+            AND c.external_conversation_id IN (oc.conversation_id,
+              'S:' || substr(oc.conversation_id,length(oc.account_id)+4) || '_' || oc.account_id))
+        AND NOT EXISTS (SELECT 1 FROM agent_catchup_dismissed d
+          WHERE d.device_code=m.device_code AND d.customer_id=m.customer_id)
+      GROUP BY c.customer_id,c.nickname,c.external_conversation_id`;
+
+/** 暂停期间仍未回复的会话数（不受列表 50 条上限影响）。 */
+export function catchupPendingCount(db: DatabaseSync, code: string, since: number): number {
+  if (!since) return 0;
+  const row = db.prepare(`SELECT COUNT(*) AS n FROM (SELECT c.customer_id ${CATCHUP_BODY})`)
+    .get(code, since, since) as { n: number } | undefined;
+  return Number(row?.n ?? 0);
+}
+
+/**
+ * SQLite 里 created_at 有两种写法：`CURRENT_TIMESTAMP` 的 `YYYY-MM-DD HH:MM:SS`（UTC）
+ * 和客户端显式写入的 ISO 串。都按 UTC 解析，解析失败返回 0，避免 NaN 漏到响应里。
+ */
+function parseSqlTime(value: string): number {
+  const trimmed = value.trim();
+  if (!trimmed) return 0;
+  const normalized = trimmed.includes("T") ? trimmed : trimmed.replace(" ", "T");
+  const zoned = /[zZ]$|[+-]\d{2}:\d{2}$/.test(normalized) ? normalized : `${normalized}Z`;
+  const ms = Date.parse(zoned);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 export function registerDeviceBridgeRoutes(
   app: FastifyInstance,
   db: DatabaseSync,
@@ -53,12 +100,13 @@ export function registerDeviceBridgeRoutes(
   const events = new MessageEventService(db, { webhookSecret: process.env.REA_WEBHOOK_SECRET ?? "local-webhook-secret" });
   // 暂停期间未回复清单是给运营看的只读页面，与 queue 一样走用户 JWT；
   // 租户校验 fail-closed，设备行不存在或取不到租户都视为无权。
-  const canManageDevice = (request: FastifyRequest<CatchupRequest>) => {
+  // catchup 的只读与「不回复」标记共用这套鉴权，参数只要带设备码即可。
+  const canManageDevice = (request: FastifyRequest<{ Params: { code: string } }>) => {
     const user = request.auth;
     return user && (user.role === "admin" || user.role === "recruiter")
       && canAccessDevice(getUserScope(db, user), request.params.code);
   };
-  const sameTenant = (request: FastifyRequest<CatchupRequest>): boolean => {
+  const sameTenant = (request: FastifyRequest<{ Params: { code: string } }>): boolean => {
     const tenant = db.prepare("SELECT tenant_id FROM users WHERE id=?").get(request.auth!.id)?.tenant_id;
     const row = db.prepare(`SELECT
       (SELECT COUNT(*) FROM agent_devices WHERE json_extract(data_json,'$.device_code')=?) AS device_exists,
@@ -323,39 +371,76 @@ export function registerDeviceBridgeRoutes(
         (SELECT substr(m2.content,1,60) FROM agent_messages m2
           WHERE m2.device_code=m.device_code AND m2.customer_id=m.customer_id AND m2.direction='inbound'
           ORDER BY julianday(m2.created_at) DESC,m2.id DESC LIMIT 1) AS inbound_preview
-      FROM agent_messages m
-      JOIN agent_conversations c ON c.device_code=m.device_code AND c.customer_id=m.customer_id
-      WHERE m.device_code=? AND m.direction='inbound'
-        AND julianday(m.created_at) >= julianday(?/1000.0,'unixepoch')
-        AND c.takeover=0
-        AND c.recruit_status<>'disqualified'
-        AND NOT EXISTS (SELECT 1 FROM agent_messages o
-          WHERE o.device_code=m.device_code AND o.customer_id=m.customer_id
-            AND o.direction='outbound'
-            AND julianday(o.created_at) >= julianday(?/1000.0,'unixepoch'))
-        AND NOT EXISTS (SELECT 1 FROM old_customer_members oc
-          WHERE oc.allowed=0 AND oc.tenant_id=c.tenant_id
-            AND (c.account_id='' OR c.account_id=oc.account_id)
-            AND c.external_conversation_id IN (oc.conversation_id,
-              'S:' || substr(oc.conversation_id,length(oc.account_id)+4) || '_' || oc.account_id))
-      GROUP BY c.customer_id,c.nickname,c.external_conversation_id
+      ${CATCHUP_BODY}
       ORDER BY julianday(last_inbound_at) DESC
       LIMIT 50`).all(code, since, since) as Array<{
         customer_id: number; nickname: string; conversation_id: string | null;
         last_inbound_at: string; inbound_count: number; inbound_preview: string | null;
       }>;
+    // total 是全量（同一段 WHERE/GROUP BY 的 COUNT），items 只是当前页 50 条：
+    // 积压超过 50 时若用 items.length 当总数，设备徽标和恢复确认框会低估。
+    // 与 ai-control 的 pending_catchup 共用 catchupPendingCount，保证两处口径一致。
+    const total = catchupPendingCount(db, code, since);
+    const now = Date.now();
     return {
       since,
-      total: rows.length,
-      items: rows.map((row) => ({
-        customer_id: Number(row.customer_id),
-        nickname: String(row.nickname ?? ""),
-        conversation_id: String(row.conversation_id ?? ""),
-        last_inbound_at: String(row.last_inbound_at),
-        inbound_preview: String(row.inbound_preview ?? ""),
-        inbound_count: Number(row.inbound_count),
-      })),
+      total,
+      items: rows.map((row) => {
+        const lastAt = parseSqlTime(String(row.last_inbound_at ?? ""));
+        return {
+          customer_id: Number(row.customer_id),
+          nickname: String(row.nickname ?? ""),
+          conversation_id: String(row.conversation_id ?? ""),
+          last_inbound_at: String(row.last_inbound_at),
+          inbound_preview: String(row.inbound_preview ?? ""),
+          inbound_count: Number(row.inbound_count),
+          // 前端用它显示「已等 3 分钟」；解析失败按 0 处理，不能让 NaN 进 JSON。
+          waiting_seconds: lastAt ? Math.max(0, Math.floor((now - lastAt) / 1000)) : 0,
+          // 已 dismiss 的在 SQL 里就被排除了，字段恒 false 只为前端类型稳定。
+          dismissed: false,
+        };
+      }),
     };
+  });
+  // 运营点「不回复」：只记标记，不动消息、不发指令。幂等，重复标记覆盖时间与操作人。
+  // 人工真的回复过（存在 outbound）的会话本就被 catchup 排除，因此这里不用清理历史标记。
+  app.post<CatchupDismissRequest>("/api/v1/agent/devices/:code/catchup/dismiss", async (request, reply) => {
+    if (!canManageDevice(request)) return reply.code(403).send({ detail: "无权管理该企微账号" });
+    if (!sameTenant(request)) return reply.code(403).send({ detail: "无权管理该企微账号" });
+    const code = request.params.code;
+    const raw = request.body?.customer_ids;
+    if (!Array.isArray(raw)) return reply.code(422).send({ detail: "customer_ids 必须是数组" });
+    // 一次最多 200 条：再多说明调用方在批量灌数据，不是运营在点「不回复」。
+    const ids = raw.slice(0, 200)
+      .map((value) => Number(value))
+      .filter((value) => Number.isSafeInteger(value) && value > 0);
+    const insert = db.prepare(`INSERT OR REPLACE INTO agent_catchup_dismissed
+        (device_code,customer_id,dismissed_at,dismissed_by) VALUES (?,?,?,?)`);
+    const now = Date.now();
+    const username = request.auth!.username;
+    let dismissed = 0;
+    db.exec("BEGIN");
+    try {
+      for (const id of new Set(ids)) {
+        insert.run(code, id, now, username);
+        dismissed += 1;
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    return { ok: true, dismissed };
+  });
+  // 取消「不回复」标记：让该客户重新出现在 catchup 列表里。不存在也返回成功（幂等）。
+  app.delete<CatchupRestoreRequest>("/api/v1/agent/devices/:code/catchup/dismiss/:customerId", async (request, reply) => {
+    if (!canManageDevice(request)) return reply.code(403).send({ detail: "无权管理该企微账号" });
+    if (!sameTenant(request)) return reply.code(403).send({ detail: "无权管理该企微账号" });
+    const customerId = Number(request.params.customerId);
+    if (!Number.isSafeInteger(customerId) || customerId <= 0) return reply.code(422).send({ detail: "customerId 无效" });
+    const result = db.prepare("DELETE FROM agent_catchup_dismissed WHERE device_code=? AND customer_id=?")
+      .run(request.params.code, customerId);
+    return { ok: true, removed: Number(result.changes) };
   });
   app.post<DeviceRequest>("/api/v1/bridge/devices/:code/recipient-binding", async (req, reply) => {
     const { code } = req.params;
@@ -426,6 +511,19 @@ export function registerDeviceBridgeRoutes(
           try { store.savePendingSnapshot(code, body.pending_items); }
           catch (error) { req.log.error({ err: error, device_code: code }, "failed to store pending snapshot"); }
         }
+        // 换号检测（迁移 081）：心跳里的 account_id 与上次记录不同 → 作废旧账号的
+        // 待发指令、清空旧队列、把换号那一刻已有的会话标成老客户，并开 30 分钟基线
+        // 窗口接住客户端重新扫描上报的历史会话。
+        // 放在快照写入之后：换号这条心跳本身可能还带着旧队列，清空必须最后生效。
+        // 失败只记日志，绝不能让心跳失败——心跳一断设备就掉线。
+        try {
+          const switched = handleAccountSwitch(db, code, field(body, "account_id", 128));
+          if (switched.switched) {
+            req.log.warn({ device_code: code, ...switched }, "device login account switched");
+          }
+        } catch (error) {
+          req.log.error({ err: error, device_code: code }, "failed to handle device account switch");
+        }
         if (runtime === undefined) store.clearRuntimeHealth(code);
         else store.updateRuntimeHealth(code, runtime);
         if (cloudAssigned) recordCloudAgentHeartbeat(db, code, token, state);
@@ -477,6 +575,12 @@ export function registerDeviceBridgeRoutes(
       const customerId = store.contact(code, contactId, field(body, "nickname"));
       // 落库（agent_messages + 会话摘要）——原 automation 的存储半段
       const inbound = recordInboundMessage(db, { deviceCode: code, customerId, content, sentAt, eventId: scopedId });
+      // 基线窗口内补标老客户：换号后重新扫描上报的历史会话，内容属于旧账号。
+      // 只影响老客户名单，失败不能连带这条消息入库失败（客户端遇 500 会断队列）。
+      if (inbound.created) {
+        try { markOldIfBaseline(db, code, customerId, sentAt ?? Date.now()); }
+        catch (error) { req.log.error({ err: error, device_code: code, customer_id: customerId }, "failed to mark baseline old customer"); }
+      }
       if (inbound.created) cancelInvalidRecontacts(db,{device:code,customerId});
       events.recordEvent({ eventId: scopedId, eventType: "message.created", direction: "inbound", deviceCode: code, customerId, payload: { content } });
       // SSE 推送（原由 automation 内部触发，摘除 dify 后改为路由内直发）

@@ -1,3 +1,5 @@
+import type { DatabaseSync } from "node:sqlite";
+
 export type ReplyOwner =
   | "ai"
   | "human"
@@ -52,4 +54,18 @@ export function replyOwner(
     };
   }
   return { reply_owner: "ai", reply_owner_reason: "AI 正在正常接待" };
+}
+
+/**
+ * 账号级急停查询（`agent_account_controls.paused=1`）。
+ *
+ * 与 `replyOwner` 的入参 `paused` 同源：会话列表批量查好传进来，这里是单点查询，
+ * 供 /agent/chat 在生成前拦住 AI 回复。表不存在或设备无记录一律视为未暂停——
+ * 急停是「额外加锁」，查询失败不能反过来把所有账号锁死。
+ */
+export function accountPaused(db: DatabaseSync, deviceCode: string): boolean {
+  if (!deviceCode) return false;
+  const row = db.prepare("SELECT paused FROM agent_account_controls WHERE device_code=?")
+    .get(deviceCode) as { paused: number } | undefined;
+  return Number(row?.paused ?? 0) === 1;
 }

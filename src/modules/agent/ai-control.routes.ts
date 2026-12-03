@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { canAccessDevice, getUserScope } from "../../auth/user-scopes.js";
+import { catchupPendingCount } from "../messaging/device-bridge.routes.js";
 
 type Route = { Params: { code: string }; Body: Record<string, unknown> };
 
@@ -73,6 +74,11 @@ export function registerAiControlRoutes(app: FastifyInstance, db: DatabaseSync) 
     const tenant = db.prepare("SELECT tenant_id FROM users WHERE id=?").get(user.id)?.tenant_id ?? 1;
     const existing = read(code);
     const now = Date.now();
+    // 恢复急停时带出「还有几个客户没回」：前端拿它提示运营。必须用**恢复前**的
+    // paused_at 作为 since——写库会把 paused_at 清空，之后再算就永远是 0。
+    // 暂停中（paused=true）不返回该字段，避免前端误以为还有待办。
+    // 与 GET /catchup 的 total 共用 catchupPendingCount，两处口径必须一致。
+    const pendingCatchup = paused || !existing.paused_at ? 0 : catchupPendingCount(db, code, existing.paused_at);
     // 重复置 true 不覆盖原 paused_at：catchup 的 since 依赖第一次暂停的时间，
     // 被刷新会把暂停期间早已看过的消息重新算进来。只有 false→true 才重新计时。
     const pausedAt = paused ? (existing.paused_at ?? now) : null;
@@ -88,6 +94,7 @@ export function registerAiControlRoutes(app: FastifyInstance, db: DatabaseSync) 
         updated_by=excluded.updated_by,
         updated_at=excluded.updated_at`)
       .run(code, tenant, Number(paused), pausedAt, resumedAt, user.username, now);
-    return present(read(code));
+    const view = present(read(code));
+    return paused ? view : { ...view, pending_catchup: pendingCatchup };
   });
 }
