@@ -8,6 +8,8 @@ export interface AiControlState {
   resumed_at: number | null
   updated_by: string
   updated_at: number
+  /** 仅 PUT 恢复时下发：恢复后 AI 要接手的积压会话数 */
+  pending_catchup?: number
 }
 
 export interface CatchupItem {
@@ -18,6 +20,8 @@ export interface CatchupItem {
   last_inbound_at: string
   inbound_preview: string | null
   inbound_count: number
+  /** 最后一条客户消息距今的秒数，由服务端算好 */
+  waiting_seconds: number
 }
 
 export interface CatchupResult {
@@ -39,4 +43,16 @@ export function setAiControl(code: string, paused: boolean) {
 
 export function getCatchup(code: string) {
   return http.get<CatchupResult>(`${path(code)}/catchup`)
+}
+
+/** 批量标记「不回复」；customer_ids 为会话的 customer_id */
+export function dismissCatchup(code: string, customerIds: number[]) {
+  return http.post<{ ok: boolean; dismissed: number }>(`${path(code)}/catchup/dismiss`, {
+    customer_ids: customerIds,
+  })
+}
+
+/** 取消某条忽略标记，让它重新出现在待回复里 */
+export function restoreCatchup(code: string, customerId: number) {
+  return http.delete(`${path(code)}/catchup/dismiss/${customerId}`)
 }

@@ -13,48 +13,98 @@
 
       <el-tabs v-model="tab" class="queue-tabs" @tab-change="onTabChange">
         <el-tab-pane label="服务端队列" name="queue" />
-        <el-tab-pane label="客户端待发" name="pending" />
+        <el-tab-pane label="待回复" name="catchup" />
         <el-tab-pane label="今天失败" name="failed" />
       </el-tabs>
 
-      <template v-if="tab === 'pending'">
+      <template v-if="tab === 'catchup'">
+        <p class="queue-hint">
+          这里只显示「账号暂停期间客户发来、还没人回」的会话。人工回复后会自动消失。
+        </p>
         <div class="queue-toolbar">
-          <span class="queue-caption">
-            {{ pendingCapturedText }}
-          </span>
-          <el-button size="small" :loading="pendingLoading" @click="loadPending()">刷新</el-button>
+          <el-checkbox
+            :model-value="allSelected"
+            :indeterminate="someSelected"
+            :disabled="!catchupItems.length"
+            @change="toggleSelectAll"
+          >
+            全选
+          </el-checkbox>
+          <el-button
+            size="small"
+            :disabled="!selectedRows.length"
+            :loading="bulkDismissing"
+            @click="dismissSelected"
+          >
+            批量不回复
+          </el-button>
+          <span class="queue-caption">共 {{ catchupItems.length }} 个客户在等</span>
+          <el-button size="small" :loading="catchupLoading" @click="loadCatchup()">刷新</el-button>
         </div>
-        <el-alert v-if="pendingError" :title="pendingError" type="error" :closable="false" show-icon />
-        <el-skeleton v-if="pendingLoading && !pendingItems.length" :rows="6" animated />
+        <el-alert v-if="catchupError" :title="catchupError" type="error" :closable="false" show-icon />
+        <el-skeleton v-if="catchupLoading && !catchupItems.length" :rows="6" animated />
         <el-table
           v-else
-          :data="pendingItems"
-          row-key="conv_id"
+          ref="catchupTableRef"
+          :key="catchupTableVersion"
+          :data="catchupItems"
+          row-key="customer_id"
           size="small"
-          empty-text="队列是空的"
+          empty-text="没有等待回复的客户"
           class="queue-table"
+          @selection-change="onSelectionChange"
         >
-          <el-table-column label="客户/群" min-width="130" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.nickname || row.conv_id }}</template>
-          </el-table-column>
-          <el-table-column label="内容摘要" min-width="200">
+          <el-table-column type="selection" width="40" />
+          <el-table-column label="客户" min-width="130" show-overflow-tooltip>
             <template #default="{ row }">
-              <span class="preview-cell">{{ row.preview || '-' }}</span>
+              <span>{{ row.nickname || row.customer_id }}</span>
+              <el-tag v-if="row.inbound_count > 1" size="small" type="info" effect="plain" class="inbound-tag">
+                {{ row.inbound_count }} 条
+              </el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="等待" width="88">
-            <template #default="{ row }">{{ elapsedSeconds(row.queued_at) }}</template>
-          </el-table-column>
-          <el-table-column label="原因" min-width="150">
+          <el-table-column label="最后一条" min-width="200">
             <template #default="{ row }">
-              <span v-if="row.error" class="error-cell">{{ row.error }}</span>
-              <span v-else class="empty-reason">未记录原因</span>
+              <span class="preview-cell">{{ row.inbound_preview || '-' }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="等了多久" width="96">
+            <template #default="{ row }">{{ waitText(row.waiting_seconds) }}</template>
+          </el-table-column>
+          <el-table-column label="操作" width="132">
+            <template #default="{ row }">
+              <el-button link type="primary" size="small" @click="openConversation(row)">去回复</el-button>
+              <el-button
+                link
+                type="info"
+                size="small"
+                :loading="dismissingIds.includes(row.customer_id)"
+                @click="dismissOne(row)"
+              >
+                不回复
+              </el-button>
             </template>
           </el-table-column>
         </el-table>
-        <p v-if="!pendingLoading && pendingItems.length" class="queue-footnote">
-          客户端最多上报 20 条待发，按入队时间倒序；快照会随心跳整体替换。
-        </p>
+        <el-collapse v-if="dismissedItems.length" v-model="ignoredOpen" class="ignored-panel">
+          <el-collapse-item :title="`已忽略（${dismissedItems.length}）`" name="ignored">
+            <ul class="ignored-list">
+              <li v-for="item in dismissedItems" :key="item.customer_id" class="ignored-item">
+                <span class="ignored-name">{{ item.nickname || item.customer_id }}</span>
+                <span class="ignored-preview">{{ item.inbound_preview || '-' }}</span>
+                <el-button
+                  link
+                  type="primary"
+                  size="small"
+                  :loading="restoringIds.includes(item.customer_id)"
+                  @click="restoreOne(item)"
+                >
+                  恢复
+                </el-button>
+              </li>
+            </ul>
+          </el-collapse-item>
+        </el-collapse>
       </template>
 
       <template v-else>
@@ -174,19 +224,31 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import type { TableInstance } from 'element-plus'
 import { isAxiosError } from 'axios'
 import {
-  getPending,
   getQueue,
   retryCommand,
-  type PendingItem,
   type QueueCounts,
   type QueueItem,
   type QueueStatus,
 } from '../api/device-queue'
+import { dismissCatchup, getCatchup, restoreCatchup, type CatchupItem } from '../api/ai-control'
 
-const props = defineProps<{ modelValue: boolean; code: string; name: string }>()
-const emit = defineEmits<{ 'update:modelValue': [boolean] }>()
+type DrawerTab = 'queue' | 'catchup' | 'failed'
+
+const props = defineProps<{
+  modelValue: boolean
+  code: string
+  name: string
+  /** 打开抽屉时停留的页签，父组件用它直接跳到「待回复」 */
+  initialTab?: DrawerTab
+}>()
+const emit = defineEmits<{
+  'update:modelValue': [boolean]
+  /** 点「去回复」时把 customer_id 交给父组件切会话 */
+  'open-conversation': [number]
+}>()
 
 const KIND_LABELS: Record<string, string> = {
   message: '人工发送',
@@ -205,7 +267,7 @@ const STATUS_LABELS: Record<QueueStatus, string> = {
   unknown: '结果未知',
 }
 
-const tab = ref<'queue' | 'pending' | 'failed'>('queue')
+const tab = ref<DrawerTab>('queue')
 const loading = ref(false)
 const error = ref('')
 const rows = ref<QueueItem[]>([])
@@ -217,21 +279,26 @@ const page = ref(1)
 const pageSize = ref(50)
 const retryingId = ref('')
 
-const pendingLoading = ref(false)
-const pendingError = ref('')
-const pendingItems = ref<PendingItem[]>([])
-const pendingCapturedAt = ref(0)
+const catchupLoading = ref(false)
+const catchupError = ref('')
+const catchupItems = ref<CatchupItem[]>([])
+const catchupTableRef = ref<TableInstance>()
+const catchupTableVersion = ref(0)
+const selectedRows = ref<CatchupItem[]>([])
+const dismissingIds = ref<number[]>([])
+const bulkDismissing = ref(false)
+const dismissedItems = ref<CatchupItem[]>([])
+const restoringIds = ref<number[]>([])
+const ignoredOpen = ref<string[]>([])
 
 const nowTick = ref(Date.now())
 let latestRequest = 0
 let tickTimer: ReturnType<typeof setInterval> | null = null
 
-const pendingCapturedText = computed(() => {
-  const captured = pendingCapturedAt.value
-  if (!captured) return '暂无客户端快照'
-  const ms = captured > 1e12 ? captured : captured * 1000
-  return `快照时间 ${formatClock(ms)}，${elapsedMillis(ms)}前上报`
-})
+const allSelected = computed(
+  () => catchupItems.value.length > 0 && selectedRows.value.length === catchupItems.value.length,
+)
+const someSelected = computed(() => selectedRows.value.length > 0 && !allSelected.value)
 
 function message(cause: unknown, fallback: string) {
   return isAxiosError<{ detail?: string }>(cause) ? cause.response?.data?.detail || fallback : fallback
@@ -252,12 +319,6 @@ function statusTagType(status: string): 'success' | 'warning' | 'danger' | 'info
   return 'info'
 }
 
-function formatClock(ms: number): string {
-  const date = new Date(ms)
-  const pad = (value: number) => String(value).padStart(2, '0')
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
-}
-
 function humanDuration(ms: number): string {
   const seconds = Math.floor(Math.max(0, ms) / 1000)
   if (seconds < 60) return `${seconds} 秒`
@@ -272,12 +333,6 @@ function humanDuration(ms: number): string {
 function elapsedMillis(createdAt: number): string {
   if (!createdAt) return '-'
   return humanDuration(nowTick.value - createdAt)
-}
-
-/** queued_at 是秒级时间戳（客户端口径） */
-function elapsedSeconds(queuedAt: number): string {
-  if (!queuedAt) return '-'
-  return humanDuration(nowTick.value - queuedAt * 1000)
 }
 
 function resetQueueState() {
@@ -319,39 +374,141 @@ async function loadQueue() {
   }
 }
 
-async function loadPending() {
+/** waiting_seconds 由服务端算好，这里只做展示口径转换 */
+function waitText(seconds: number): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '-'
+  return humanDuration(seconds * 1000)
+}
+
+/** 列表按最后一条客户消息倒序，最新发来的排前面 */
+function sortByInbound(list: CatchupItem[]): CatchupItem[] {
+  return [...list].sort((left, right) =>
+    (right.last_inbound_at || '').localeCompare(left.last_inbound_at || ''),
+  )
+}
+
+function resetCatchupState() {
+  catchupItems.value = []
+  catchupError.value = ''
+  selectedRows.value = []
+  catchupTableVersion.value++
+}
+
+async function loadCatchup() {
   if (!props.code) return
   const request = ++latestRequest
-  pendingLoading.value = true
-  pendingError.value = ''
+  catchupLoading.value = true
+  catchupError.value = ''
   try {
-    const { data } = await getPending(props.code)
+    const { data } = await getCatchup(props.code)
     if (request !== latestRequest) return
-    pendingItems.value = data.items || []
-    pendingCapturedAt.value = data.captured_at || 0
+    // 服务端已排除忽略项；本地再挡一层，避免取消标记失败时重复出现
+    const ignored = new Set(dismissedItems.value.map((item) => item.customer_id))
+    catchupItems.value = sortByInbound((data.items || []).filter((item) => !ignored.has(item.customer_id)))
+    selectedRows.value = []
+    catchupTableVersion.value++
   } catch (cause) {
     if (request !== latestRequest) return
-    pendingItems.value = []
-    pendingCapturedAt.value = 0
-    pendingError.value = message(cause, '读取客户端待发失败')
+    resetCatchupState()
+    catchupError.value = message(cause, '读取待回复失败')
   } finally {
-    if (request === latestRequest) pendingLoading.value = false
+    if (request === latestRequest) catchupLoading.value = false
+  }
+}
+
+/** 被父组件（暂停/恢复后）调用：只刷新「待回复」页签 */
+function refreshCatchup() {
+  if (props.modelValue && tab.value === 'catchup') void loadCatchup()
+}
+
+function onSelectionChange(selection: CatchupItem[]) {
+  selectedRows.value = selection
+}
+
+function toggleSelectAll(checked: string | number | boolean) {
+  const next = Boolean(checked)
+  catchupTableRef.value?.clearSelection()
+  if (next) {
+    catchupItems.value.forEach((row) => catchupTableRef.value?.toggleRowSelection(row, true))
+    selectedRows.value = [...catchupItems.value]
+  } else {
+    selectedRows.value = []
+  }
+}
+
+function openConversation(row: CatchupItem) {
+  emit('open-conversation', row.customer_id)
+  emit('update:modelValue', false)
+}
+
+async function dismissRows(targets: CatchupItem[]) {
+  const ids = targets.map((item) => item.customer_id)
+  if (!ids.length) return
+  const code = props.code
+  try {
+    await dismissCatchup(code, ids)
+    if (props.code !== code) return
+    const idSet = new Set(ids)
+    catchupItems.value = catchupItems.value.filter((item) => !idSet.has(item.customer_id))
+    const known = new Set(dismissedItems.value.map((item) => item.customer_id))
+    dismissedItems.value = [...targets.filter((item) => !known.has(item.customer_id)), ...dismissedItems.value]
+    selectedRows.value = []
+    catchupTableVersion.value++
+    ElMessage.success(ids.length > 1 ? `已忽略 ${ids.length} 个客户` : '已忽略该客户')
+  } catch (cause) {
+    ElMessage.error(message(cause, '操作失败'))
+  }
+}
+
+async function dismissOne(row: CatchupItem) {
+  if (dismissingIds.value.includes(row.customer_id)) return
+  dismissingIds.value = [...dismissingIds.value, row.customer_id]
+  try {
+    await dismissRows([row])
+  } finally {
+    dismissingIds.value = dismissingIds.value.filter((id) => id !== row.customer_id)
+  }
+}
+
+async function dismissSelected() {
+  if (!selectedRows.value.length || bulkDismissing.value) return
+  bulkDismissing.value = true
+  try {
+    await dismissRows([...selectedRows.value])
+  } finally {
+    bulkDismissing.value = false
+  }
+}
+
+async function restoreOne(item: CatchupItem) {
+  if (restoringIds.value.includes(item.customer_id)) return
+  const code = props.code
+  restoringIds.value = [...restoringIds.value, item.customer_id]
+  try {
+    await restoreCatchup(code, item.customer_id)
+    if (props.code !== code) return
+    dismissedItems.value = dismissedItems.value.filter((row) => row.customer_id !== item.customer_id)
+    // 重新拉一次而不是本地插回：期间人工已经回过的客户不该再出现
+    await loadCatchup()
+    ElMessage.success('已恢复到待回复')
+  } catch (cause) {
+    ElMessage.error(message(cause, '恢复失败'))
+  } finally {
+    restoringIds.value = restoringIds.value.filter((id) => id !== item.customer_id)
   }
 }
 
 function reload() {
-  if (tab.value === 'pending') return loadPending()
+  if (tab.value === 'catchup') return loadCatchup()
   return loadQueue()
 }
 
 function onTabChange() {
   latestRequest++
   loading.value = false
-  pendingLoading.value = false
-  if (tab.value === 'pending') {
-    pendingItems.value = []
-    pendingCapturedAt.value = 0
-    pendingError.value = ''
+  catchupLoading.value = false
+  if (tab.value === 'catchup') {
+    resetCatchupState()
   } else {
     resetQueueState()
   }
@@ -405,27 +562,38 @@ function stopTick() {
 }
 
 watch(
-  () => [props.modelValue, props.code],
+  () => [props.modelValue, props.code, props.initialTab],
   () => {
     latestRequest++
     loading.value = false
-    pendingLoading.value = false
+    catchupLoading.value = false
     retryingId.value = ''
-    tab.value = 'queue'
+    tab.value = props.initialTab || 'queue'
     statusFilter.value = ''
     kindFilter.value = ''
-    pendingItems.value = []
-    pendingCapturedAt.value = 0
-    pendingError.value = ''
+    resetCatchupState()
     resetQueueState()
     if (props.modelValue) {
       startTick()
-      if (props.code) void loadQueue()
+      if (props.code) void reload()
     } else {
       stopTick()
     }
   },
 )
+
+// 换设备时「已忽略」列表属于上一台账号，不能带过来
+watch(
+  () => props.code,
+  () => {
+    dismissedItems.value = []
+    restoringIds.value = []
+    dismissingIds.value = []
+    ignoredOpen.value = []
+  },
+)
+
+defineExpose({ refreshCatchup })
 
 onBeforeUnmount(stopTick)
 </script>
@@ -526,9 +694,52 @@ onBeforeUnmount(stopTick)
   justify-content: flex-end;
 }
 
-.queue-footnote {
+.queue-hint {
   margin: 0;
   font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-text-color-secondary);
+}
+
+.inbound-tag {
+  margin-left: 6px;
+}
+
+.ignored-panel {
+  margin-top: 4px;
+  border-top: 0;
+}
+
+.ignored-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ignored-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0;
+  font-size: 12px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+
+.ignored-name {
+  flex-shrink: 0;
+  max-width: 140px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--el-text-color-primary);
+}
+
+.ignored-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   color: var(--el-text-color-secondary);
 }
 </style>

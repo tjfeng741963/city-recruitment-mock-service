@@ -39,7 +39,18 @@
                 class="device-badge"
               />
             </div>
-            <div v-if="isDevicePaused(device)" class="device-paused-strip">账号已暂停</div>
+            <div v-if="isDevicePaused(device)" class="device-paused-strip">
+              <span class="paused-label">账号已暂停</span>
+              <button
+                v-if="deviceCatchup(device) > 0"
+                type="button"
+                class="catchup-badge"
+                :title="`${deviceCatchup(device)} 个客户在等回复，点击查看`"
+                @click.stop="openCatchup(device)"
+              >
+                {{ deviceCatchup(device) }} 待回复
+              </button>
+            </div>
             <div v-if="activeDevice?.id === device.id" id="device-ai-control" class="device-ai-control">
               <el-button
                 size="small"
@@ -305,9 +316,12 @@
     </div>
 
     <DeviceQueueDrawer
+      ref="queueDrawerRef"
       v-model="queueOpen"
       :code="queueDevice?.device_code || ''"
       :name="queueDevice?.name || ''"
+      :initial-tab="queueTab"
+      @open-conversation="openCatchupConversation"
     />
   </section>
 </template>
@@ -369,6 +383,10 @@ const takeoverSaving = ref(false)
 const leftCollapsed = ref(false)
 const queueOpen = ref(false)
 const queueDevice = ref<AgentDeviceItem | null>(null)
+const queueTab = ref<'queue' | 'catchup' | 'failed'>('queue')
+const queueDrawerRef = ref<InstanceType<typeof DeviceQueueDrawer> | null>(null)
+/** 暂停账号的待回复数量，按 device_code 存，用于设备行徽标 */
+const catchupCounts = ref<Record<string, number>>({})
 
 /** 账号级急停：按 device_code 存，换账号后运营意图仍然有效 */
 const aiControl = ref<Record<string, AiControlState>>({})
@@ -581,7 +599,7 @@ async function loadDevices(): Promise<void> {
       if (current) activeDevice.value = current
     }
     void loadUnreadCounts()
-    void loadAiControls()
+    void loadAiControls().then(() => loadCatchupCounts())
   } catch (err: any) {
     devicesError.value = err?.response?.data?.detail || '设备列表加载失败'
   } finally {
@@ -602,6 +620,30 @@ async function loadAiControls(): Promise<void> {
     if (entry.status === 'fulfilled') next[entry.value[0]] = entry.value[1]
   }
   aiControl.value = next
+}
+
+/** 只给暂停中的账号拉待回复数量；恢复后清空，设备行徽标跟着消失 */
+async function loadCatchupCounts(): Promise<void> {
+  const pausedDevices = devices.value.filter(isDevicePaused)
+  if (!pausedDevices.length) {
+    catchupCounts.value = {}
+    return
+  }
+  const entries = await Promise.allSettled(
+    pausedDevices.map(async (device) => {
+      const { data } = await getCatchup(device.device_code)
+      return [device.device_code, data.total || 0] as const
+    }),
+  )
+  const next: Record<string, number> = {}
+  for (const entry of entries) {
+    if (entry.status === 'fulfilled') next[entry.value[0]] = entry.value[1]
+  }
+  catchupCounts.value = next
+}
+
+function deviceCatchup(device: AgentDeviceItem): number {
+  return catchupCounts.value[device.device_code] || 0
 }
 
 async function loadUnreadCounts(): Promise<void> {
@@ -633,7 +675,35 @@ async function selectDevice(device: AgentDeviceItem): Promise<void> {
 function openQueue(device: AgentDeviceItem): void {
   if (isDevicePaused(device)) return
   queueDevice.value = device
+  queueTab.value = 'queue'
   queueOpen.value = true
+}
+
+/** 暂停中的账号仍要能看积压，所以这里不挡已暂停 */
+function openCatchup(device: AgentDeviceItem): void {
+  queueDevice.value = device
+  queueTab.value = 'catchup'
+  queueOpen.value = true
+}
+
+/** 抽屉里点「去回复」：切到对应设备并打开该客户的会话 */
+async function openCatchupConversation(customerId: number): Promise<void> {
+  const device = queueDevice.value
+  queueOpen.value = false
+  if (!device) return
+  if (activeDevice.value?.id !== device.id) await selectDevice(device)
+  const found = conversations.value.find((item) => item.customer_id === customerId)
+  if (found) {
+    await selectConversation(found)
+    return
+  }
+  // 默认只列最近 7 天，老会话可能在筛选外：清掉筛选再找一次
+  dateRange.value = null
+  statusFilter.value = 'all'
+  await loadConversations()
+  const retried = conversations.value.find((item) => item.customer_id === customerId)
+  if (retried) await selectConversation(retried)
+  else ElMessage.warning('当前设备会话列表里找不到这位客户')
 }
 
 /** 账号级急停：暂停只停 AI 自动发送，网页人工发送不受影响 */
@@ -652,9 +722,9 @@ async function toggleAiPause(device: AgentDeviceItem): Promise<void> {
     if (total > 0) {
       try {
         await ElMessageBox.confirm(
-          `暂停期间有 ${total} 个客户发过消息还没回，恢复后 AI 会依次补回复。`,
+          `暂停期间有 ${total} 个客户在等回复，恢复后 AI 会自动接手。要现在恢复吗？`,
           '恢复自动发送？',
-          { confirmButtonText: '恢复并补回复', cancelButtonText: '再等等', type: 'warning' },
+          { confirmButtonText: '恢复并交给 AI', cancelButtonText: '再等等', type: 'warning' },
         )
       } catch {
         return
@@ -665,7 +735,11 @@ async function toggleAiPause(device: AgentDeviceItem): Promise<void> {
   try {
     const { data } = await setAiControl(code, !paused)
     aiControl.value = { ...aiControl.value, [code]: data }
+    catchupCounts.value = { ...catchupCounts.value, [code]: 0 }
     ElMessage.success(data.paused ? '已暂停该账号的自动发送' : '已恢复自动发送')
+    // 暂停/恢复都让「待回复」页签重算一次，运营不用手动刷新
+    queueDrawerRef.value?.refreshCatchup()
+    void loadCatchupCounts()
     void loadConversations(true)
   } catch (err: any) {
     ElMessage.error(err?.response?.data?.detail || '操作失败')
@@ -1017,6 +1091,8 @@ function startTimers(): void {
   convTimer = setInterval(() => {
     if (document.hidden) return
     if (activeDevice.value) void loadConversations(true)
+    // 只轮询暂停中的账号，积压数量变化时设备行徽标能跟上
+    if (devices.value.some(isDevicePaused)) void loadCatchupCounts()
   }, 10000)
   msgTimer = setInterval(() => {
     if (document.hidden || !activeConversation.value) return
@@ -1264,11 +1340,36 @@ onBeforeUnmount(() => {
 }
 
 .device-paused-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding: 2px 14px 4px;
   background: #f4f4f5;
   color: #909399;
   font-size: 11px;
   line-height: 1.5;
+}
+
+.paused-label {
+  flex-shrink: 0;
+}
+
+.catchup-badge {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border: 1px solid #faecd8;
+  border-radius: 9px;
+  background: #fdf6ec;
+  color: #b88230;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.catchup-badge:hover {
+  background: #faecd8;
 }
 
 .device-ai-control {
