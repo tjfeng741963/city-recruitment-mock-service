@@ -3852,6 +3852,23 @@ def _is_first_contact(cid: str, seen: set[str]) -> bool:
     return True
 
 
+# 位置卡与上一条消息之间强制的最小间隔（秒）。
+# 2026-12-03 实测：开场「文本 → 位置卡」间隔 0 秒时，10:41「清晨」、14:30「动摇」
+# 两次刚按完回车企微就被踢回登录页；14:30 那张卡压根没进库，客户只看到招聘信息。
+# 这段属于编排层等待（何时发），不改 location_card 的发送动作，也不进动作层补丁。
+_LOCATION_MIN_GAP = 3.0
+
+
+def _opening_card_due(now: float, delay: float, cooldown: float) -> float:
+    """位置卡续发时间：配置间隔、会话冷却、最小间隔三者取最大。
+
+    2026-12-03 实测：开场「文本 → 位置卡」间隔 0 秒（页面显示「间隔 0 秒继续」）时，
+    10:41「清晨」、14:30「动摇」两次刚按完回车企微就被踢回登录页，14:30 那张卡
+    压根没进本地库，客户只看到招聘信息。位置卡不允许紧跟文字发。
+    """
+    return float(now) + max(0.0, float(delay), float(cooldown), _LOCATION_MIN_GAP)
+
+
 def _opening_needed(cid: str, greeted: set[str]) -> bool:
     """这一轮要不要发开场。
 
@@ -4351,7 +4368,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         def stage_following_cards(index: int, delay: float) -> None:
                             if not opening_version or not opening_text_id:
                                 return
-                            due = time.time() + max(0, delay, float(cfg["cooldown"]))
+                            due = _opening_card_due(time.time(), delay, float(cfg["cooldown"]))
                             for after in ores["items"][index + 1:]:
                                 kind = after.get("kind")
                                 if kind == "location":
