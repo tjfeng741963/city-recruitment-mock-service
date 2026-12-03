@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { canAccessDevice, getUserScope } from "../../auth/user-scopes.js";
 import { catchupPendingCount } from "../messaging/device-bridge.routes.js";
+import { pauseAutomaticRecontacts } from "../recontact/recontact.js";
 
 type Route = { Params: { code: string }; Body: Record<string, unknown> };
 
@@ -94,6 +95,7 @@ export function registerAiControlRoutes(app: FastifyInstance, db: DatabaseSync) 
         updated_by=excluded.updated_by,
         updated_at=excluded.updated_at`)
       .run(code, tenant, Number(paused), pausedAt, resumedAt, user.username, now);
+    if (paused) pauseAutomaticRecontacts(db,code);
     const view = present(read(code));
     return paused ? view : { ...view, pending_catchup: pendingCatchup };
   });

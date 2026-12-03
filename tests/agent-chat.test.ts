@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildServer } from "../src/server.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
-import { setRecontactDevice } from "../src/modules/recontact/recontact.js";
+import { cancelInvalidRecontacts, setRecontactDevice } from "../src/modules/recontact/recontact.js";
 
 // Agent 会话接口（src/modules/agent/agent-chat.routes.ts）
 //
@@ -103,6 +103,30 @@ describe("agent chat routes", () => {
 
   const anchors = () => app.db.prepare("SELECT trace_id,stage,delivered_at FROM recontact_anchors").all();
   const jobs = () => app.db.prepare("SELECT stage,due_at FROM recontact_jobs").all();
+
+  it("starts and rearms the opt-in interview schedule after real Agent delivery without rewriting the main answer",async()=>{
+    const fixture=recontactFixture("工资多少");
+    const schedule={rounds:[{enabled:true,mode:"after",wait_minutes:360,text:"固定跟进"}],min_gap_minutes:60,expiry_minutes:1440};
+    app.db.prepare("UPDATE recontact_rules SET schedule_json=?,parts_json='[]' WHERE position_id=? AND stage='interview_invite'").run(JSON.stringify(schedule),positionId);
+    const messages=[{type:"text",content:"你方便来面试吗？"}];
+    mockAgentReply({messages,followup:{needed:false}});
+    const body=(await fixture.chat()).json();
+    expect(body.reply.messages).toEqual(messages);
+    expect(anchors()).toEqual([expect.objectContaining({stage:"interview_invite",delivered_at:null})]);
+    expect(jobs()).toEqual([]);
+    await fixture.delivery(body.trace_id,"sent");expect(jobs()).toHaveLength(1);
+    fixture.recordInbound("457","再考虑一下");
+    cancelInvalidRecontacts(app.db,{device:fixture.code});
+    const nextMessages=[{type:"text",content:"好的，有问题可以随时问我。"}];
+    mockAgentReply({messages:nextMessages,followup:{needed:false}});
+    const next=(await fixture.chat({text:"再考虑一下",turn_id:"457"})).json();
+    expect(next.reply.messages).toEqual(nextMessages);
+    expect(anchors()).toHaveLength(2);
+    expect(app.db.prepare("SELECT COUNT(*) n FROM recontact_jobs WHERE status='scheduled'").get()!.n).toBe(0);
+    await fixture.delivery(next.trace_id,"sent");
+    expect(app.db.prepare("SELECT COUNT(*) n FROM recontact_jobs WHERE status='scheduled'").get()!.n).toBe(1);
+    expect(app.db.prepare("SELECT COUNT(*) n FROM recontact_interview_cycles").get()!.n).toBe(1);
+  });
 
   it("keeps a delivered interview invitation pending through an address question and collects missing details after consent", async () => {
     const fixture = recontactFixture("我想来面试");

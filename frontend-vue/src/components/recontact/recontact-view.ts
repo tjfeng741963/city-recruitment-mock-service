@@ -1,4 +1,43 @@
-import type { RecontactDevice, RecontactPart, RecontactTime } from '../../api/recontact'
+import type { InterviewSchedule, RecontactDevice, RecontactPart, RecontactTime } from '../../api/recontact'
+
+export function defaultInterviewSchedule(): InterviewSchedule {
+  return {
+    rounds: [
+      {enabled: true, mode: 'after', wait_minutes: 360, text: '你好，还考虑来面试吗？'},
+      {enabled: true, mode: 'after', wait_minutes: 720, text: '你好，面试时间考虑得怎么样了？'},
+      {enabled: true, mode: 'next_day', wait_minutes: 1440, text: '你好，还需要帮你安排面试吗？'},
+    ],
+    min_gap_minutes: 60,
+    expiry_minutes: 1440,
+  }
+}
+
+export function interviewScheduleError(schedule: InterviewSchedule): string {
+  const active=schedule.rounds.filter(r=>r.enabled)
+  if (!active.length || schedule.rounds.length>3) return '请启用 1–3 轮跟进'
+  if (schedule.rounds.some(r=>!r.text.trim() || r.text.length>2000 || /【(?:图片|视频|文件)[:：]/.test(r.text)))
+    return '每轮请填写完整文字话术（最多 2000 字）'
+  const times=active.map(r=>r.mode==='next_day'?1440:r.wait_minutes)
+  if (times.some((n,i)=>!Number.isInteger(n) || n<1 || n>10080 || (i>0 && n<=times[i-1]!)))
+    return '启用轮次的等待时间须递增，并在 1–10080 分钟内'
+  if ([schedule.min_gap_minutes,schedule.expiry_minutes].some(n=>!Number.isInteger(n)||n<60||n>10080))
+    return '最小发送间隔和过期时间请填写 60–10080 分钟'
+  return ''
+}
+
+export function interviewSchedulePreview(schedule: InterviewSchedule, origin: string, start: number, end: number): string[] {
+  const at=Date.parse(origin.replace(' ','T')+':00+08:00')
+  if (!Number.isFinite(at) || interviewScheduleError(schedule)) return []
+  const day=86400_000
+  return schedule.rounds.flatMap((r,i)=>{
+    if (!r.enabled) return []
+    let due=at+(r.mode==='next_day'?1440:r.wait_minutes)*60_000
+    const midnight=Math.floor((due+8*3600_000)/day)*day-8*3600_000
+    if (due<midnight+start*60_000) due=midnight+start*60_000
+    else if (due>=midnight+end*60_000) due=midnight+day+start*60_000
+    return ['第 '+(i+1)+' 轮：'+new Date(due+8*3600_000).toISOString().slice(0,16).replace('T',' ')]
+  })
+}
 
 type Query = Record<string, unknown>
 

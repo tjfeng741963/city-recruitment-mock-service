@@ -38,10 +38,16 @@
                   <el-button v-if="options.can_edit_rules" type="primary" link @click="editRule(rule)">编辑规则</el-button>
                 </div>
                 <div class="rule-facts">
-                  <span>第一轮 · 等待 {{ waitLabel(rule.wait_minutes) }}</span>
+                  <template v-if="rule.schedule">
+                    <span v-for="(round,index) in rule.schedule.rounds.filter(r => r.enabled)" :key="index">
+                      第 {{ index+1 }} 轮 · {{ round.mode === 'next_day' ? '隔天同一时间' : '等待 '+waitLabel(round.wait_minutes) }}
+                    </span>
+                  </template>
+                  <span v-else>第一轮 · 等待 {{ waitLabel(rule.wait_minutes) }}</span>
                   <span>{{ asClock(rule.start_minute) }}–{{ asClock(rule.end_minute) }}</span>
                   <span v-if="rule.second_round">第二轮 · 再等 {{ waitLabel(rule.second_round.wait_minutes) }}</span>
                 </div>
+                <p v-if="rule.schedule && !options.devices.some(d => d.position_ids?.includes(rule.position_id) && d.interview_followup_ready && (!deviceCode || d.code === deviceCode))" class="form-note">等待客户端更新并上线，定时面试跟进暂不会发送。</p>
               </article>
             </template>
           </div>
@@ -181,6 +187,45 @@
             </div>
           </el-form-item>
         </div>
+        <el-form-item v-if="ruleDraft.stage === 'interview_invite'" label="跟进方式">
+          <el-select :model-value="ruleDraft.schedule ? 'scheduled' : 'legacy'" @change="setScheduleMode">
+            <el-option label="待决定面试 · 定时固定话术" value="scheduled" />
+            <el-option label="原有消息序列" value="legacy" />
+          </el-select>
+        </el-form-item>
+        <template v-if="ruleDraft.schedule">
+          <p class="form-note">各轮从邀约确认发出后计时。客户回复会停止旧计划，正常回复完成且仍未决定后重新计时；同次邀约累计最多发送启用的轮数。</p>
+          <section v-for="(round,index) in ruleDraft.schedule.rounds" :key="index" class="round-editor">
+            <div class="rule-heading">
+              <h3>第 {{ index+1 }} 轮</h3>
+              <el-switch v-model="round.enabled" :aria-label="'启用第'+(index+1)+'轮'" />
+              <el-button v-if="ruleDraft.schedule.rounds.length > 1" link @click="ruleDraft.schedule.rounds.splice(index,1)">移除此轮</el-button>
+            </div>
+            <el-form-item label="发送时间">
+              <el-select v-model="round.mode" :aria-label="'第'+(index+1)+'轮时间方式'">
+                <el-option label="等待指定时长" value="after" />
+                <el-option label="隔天同一时间" value="next_day" />
+              </el-select>
+              <RecontactWait v-if="round.mode === 'after'" v-model="round.wait_minutes" :label="'第'+(index+1)+'轮等待'" />
+            </el-form-item>
+            <el-form-item label="固定话术">
+              <el-input v-model="round.text" type="textarea" :rows="3" :maxlength="2000" show-word-limit />
+            </el-form-item>
+          </section>
+          <el-button v-if="ruleDraft.schedule.rounds.length < 3" @click="addScheduleRound">添加一轮</el-button>
+          <el-form-item label="两次复聊最小间隔（至少 1 小时）">
+            <RecontactWait v-model="ruleDraft.schedule.min_gap_minutes" label="最小发送间隔" />
+          </el-form-item>
+          <el-form-item label="到期后超过多久不再补发（至少 1 小时）">
+            <RecontactWait v-model="ruleDraft.schedule.expiry_minutes" label="过期时间" />
+          </el-form-item>
+          <p class="form-note">超出发送时段会顺延；多轮同时到期只保留最新一轮。客户明确接受、拒绝或人工接管后停止。</p>
+          <el-form-item label="预计时间示例（北京时间）">
+            <el-date-picker v-model="previewOrigin" type="datetime" value-format="YYYY-MM-DD HH:mm" format="YYYY-MM-DD HH:mm" aria-label="示例邀约发送时间" />
+          </el-form-item>
+          <p v-for="line in schedulePreview" :key="line">{{ line }}</p>
+        </template>
+        <template v-else>
         <section class="round-editor">
           <h3>第一轮复聊</h3>
           <el-form-item :label="ruleDraft.second_round ? '招聘信息和地址都已发出后，等待回复' : '触发消息确认发出后，等待回复'">
@@ -201,6 +246,7 @@
             <RecontactParts v-model="ruleDraft.second_round.parts" :assets="assetsFor(ruleDraft.position_id)" :locations="locationsFor(ruleDraft.position_id)" />
           </template>
         </section>
+        </template>
         <el-alert v-if="formError" class="form-note" :title="formError" type="error" :closable="false" show-icon />
       </el-form>
       <template #footer>
@@ -309,7 +355,7 @@ import { Refresh } from '@element-plus/icons-vue'
 import RecontactParts from '../components/recontact/RecontactParts.vue'
 import RecontactWait from '../components/recontact/RecontactWait.vue'
 import {
-  accountRecontactAction, asClock, conversationRoute, recontactAccountNotice, recontactTime, selectedTemplateIds, toMinute,
+  accountRecontactAction, asClock, conversationRoute, defaultInterviewSchedule, interviewScheduleError, interviewSchedulePreview, recontactAccountNotice, recontactTime, selectedTemplateIds, toMinute,
 } from '../components/recontact/recontact-view'
 import {
   recontactApi, type RecontactCandidate, type RecontactJob, type RecontactKind, type RecontactOptions,
@@ -354,7 +400,7 @@ const kindLabels: Record<RecontactKind, string> = { text: '文字', image: '图�
 const jobLabels: Record<string, string> = {
   scheduled: '待发送', sending: '发送中', sent: '已发出', cancelled: '已取消', failed: '发送失败', unknown: '待核对',
 }
-const stepLabels: Record<string, string> = { ...jobLabels, pending: '等待前序消息', queued: '已排队' }
+const stepLabels: Record<string, string> = { ...jobLabels, pending: '待发送', queued: '已排队' }
 const rules = ref<RecontactRule[]>([])
 const accountNotice = computed(() => positionId.value && rules.value.some(rule => rule.enabled)
   ? recontactAccountNotice(options.value.devices, positionId.value, deviceCode.value)
@@ -373,6 +419,9 @@ const ruleDialog = ref(false)
 const ruleDraft = ref<RecontactRule | null>(null)
 const startAt = ref('09:00')
 const endAt = ref('21:00')
+const previewOrigin = ref(new Date(Date.now()+8*3600_000).toISOString().slice(0,10)+' 10:00')
+const schedulePreview = computed(()=>ruleDraft.value?.schedule
+  ? interviewSchedulePreview(ruleDraft.value.schedule,previewOrigin.value || '',toMinute(startAt.value),toMinute(endAt.value)) : [])
 const templateDialog = ref(false)
 const templateDraft = ref<RecontactTemplate | null>(null)
 const saving = ref(false)
@@ -396,6 +445,7 @@ function errorMessage(error: unknown, fallback: string) {
 function defaultRules(position_id: number): RecontactRule[] {
   return (Object.keys(stageLabels) as RecontactStage[]).map(stage => ({
     position_id, stage, enabled: false, wait_minutes: 5, start_minute: 540, end_minute: 1260, parts: [], second_round: null,
+    schedule: stage === 'interview_invite' ? defaultInterviewSchedule() : null,
   }))
 }
 
@@ -542,9 +592,24 @@ function setSecondRound(enabled: boolean) {
   if (ruleDraft.value) ruleDraft.value.second_round = enabled ? { wait_minutes: 15, parts: [] } : null
 }
 
+function setScheduleMode(mode: string) {
+  if (ruleDraft.value) {
+    ruleDraft.value.schedule=mode==='scheduled'?defaultInterviewSchedule():null
+    ruleDraft.value.second_round=null
+  }
+}
+
+function addScheduleRound() {
+  const schedule=ruleDraft.value?.schedule
+  if (!schedule || schedule.rounds.length>=3) return
+  const last=schedule.rounds.at(-1)
+  schedule.rounds.push({enabled:true,mode:'after',wait_minutes:(last?.mode==='next_day'?1440:last?.wait_minutes||0)+360,text:'你好，还需要帮你安排面试吗？'})
+}
+
 function editRule(rule: RecontactRule) {
   if (!options.value.can_edit_rules) return
   ruleDraft.value = { ...rule, parts: partsPayload(rule.parts),
+    schedule: rule.schedule ? JSON.parse(JSON.stringify(rule.schedule)) : null,
     second_round: rule.second_round ? { ...rule.second_round, parts: partsPayload(rule.second_round.parts) } : null }
   startAt.value = asClock(rule.start_minute)
   endAt.value = asClock(rule.end_minute)
@@ -560,11 +625,15 @@ async function saveRule() {
   const start = toMinute(startAt.value)
   const end = toMinute(endAt.value)
   formError.value = ''
+  if (draft.schedule) {
+    formError.value=interviewScheduleError(draft.schedule)
+    if (formError.value) return
+  }
   if (!Number.isInteger(draft.wait_minutes) || draft.wait_minutes < 1 || draft.wait_minutes > 10080) {
     formError.value = '等待时间请填写 1–10080 分钟'
     return
   }
-  if (parts.some(part => !part.value) || (draft.enabled && !parts.length)) {
+  if (!draft.schedule && (parts.some(part => !part.value) || (draft.enabled && !parts.length))) {
     formError.value = '请填写每条消息的内容，启用时至少添加一条消息'
     return
   }

@@ -21,6 +21,13 @@ export interface RecontactRule {
   end_minute: number
   parts: RecontactPart[]
   second_round?: { wait_minutes: number; parts: RecontactPart[] } | null
+  schedule?: InterviewSchedule | null
+}
+
+export interface InterviewSchedule {
+  rounds: {enabled: boolean; mode: 'after' | 'next_day'; wait_minutes: number; text: string}[]
+  min_gap_minutes: number
+  expiry_minutes: number
 }
 
 export interface RecontactTemplate {
@@ -36,6 +43,7 @@ export interface RecontactDevice {
   position_ids?: number[]
   recontact_enabled?: boolean
   recontact_account_ready?: boolean
+  interview_followup_ready?: boolean
 }
 
 export interface RecontactOptions {
