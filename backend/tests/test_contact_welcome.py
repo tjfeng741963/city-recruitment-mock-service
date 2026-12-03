@@ -86,6 +86,41 @@ def test_old_contacts_seed_only_and_new_contact_without_message_sends_saved_orde
     assert agent.scan_added_contacts(store, CFG) == 0
 
 
+@pytest.mark.parametrize(("picker_still_open", "blocked_part"), [(False, 1), (True, 1), (False, 2)])
+def test_unverified_opening_only_holds_its_contact(agent, store, monkeypatch, picker_still_open, blocked_part):
+    baseline(agent, store)
+    add(store, "first", "😔 梦醒时分 °")
+    assert agent.scan_added_contacts(store, CFG) == 1
+    add(store, "second", "普通联系人")
+    assert agent.scan_added_contacts(store, CFG) == 1
+    send = agent._send_text
+    picker = False
+
+    def attempt(store, name, cid, body, **kwargs):
+        nonlocal picker
+        if cid == "S:own_first" and kwargs["part"] == blocked_part:
+            picker = picker_still_open
+            return "blocked", agent._RECIPIENT_BLOCKED, ""
+        return send(store, name, cid, body, **kwargs)
+
+    monkeypatch.setattr(agent, "_send_text", attempt)
+    agent.desktop_send_ready.side_effect = lambda _route: (not picker, "")
+    agent.drain(store, CFG)
+    first = read(agent.rlog.DB_PATH, "SELECT status,last_step FROM reply_log WHERE conv_id=?", ("S:own_first",))
+    assert first == ([('held', 'held')] if blocked_part == 1 else [('unknown', 'partial')])
+    if blocked_part == 2:
+        agent._brain.log_receipt.assert_any_call("S:own_first", 1, "text", "sent")
+    if picker_still_open:
+        assert [row["conv_id"] for row in agent.rlog.pending()] == ["S:own_second"]
+        agent.core_send.send.assert_not_called()
+        picker = False
+        agent.drain(store, CFG)
+    agent.drain(store, CFG)
+    sent_to = ["S:own_first"] if blocked_part == 2 else []
+    assert [call.kwargs["expect_id"] for call in agent.core_send.send.call_args_list] == sent_to + ["S:own_second"] * 2
+    agent._brain.chat.assert_not_called()
+
+
 def test_new_contact_can_start_enabled_flow_without_customer_text(agent, store):
     baseline(agent, store)
     agent._brain.flow.return_value = {"position_id": 1, "version": 3, "status": "enabled", "entry_key": "intro",

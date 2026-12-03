@@ -560,7 +560,7 @@ def test_search_enter_requires_chat_before_body(recipient, monkeypatch, foregrou
 
 
 @pytest.mark.parametrize("nickname", [
-    ":  )", "小 林!", "名字！", "☀️", "🌈", "👩‍💻", "小\u200b林", "\u3164",
+    ":  )", "小 林!", "名字！", "☀️", "🌈", "👩‍💻", "小\u200b林", "\u3164", "😔 梦醒时分 °",
 ])
 def test_special_nickname_preserves_original_search_term_and_prefers_verified_remark(recipient, nickname):
     agent, store, path = recipient
