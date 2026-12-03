@@ -51,18 +51,6 @@
                 {{ deviceCatchup(device) }} 待回复
               </button>
             </div>
-            <div v-if="activeDevice?.id === device.id" id="device-ai-control" class="device-ai-control">
-              <el-button
-                size="small"
-                plain
-                :type="isDevicePaused(device) ? 'primary' : 'warning'"
-                :loading="aiControlSaving === device.device_code"
-                @click.stop="toggleAiPause(device)"
-              >
-                {{ isDevicePaused(device) ? '恢复自动发送' : '暂停自动发送' }}
-              </el-button>
-              <span class="device-ai-control-note">仅停自动发送，网页人工发送不受影响</span>
-            </div>
           </div>
           <el-empty v-if="!devicesLoading && !devices.length" description="暂无设备" :image-size="60" />
           <p v-if="devicesError" class="panel-error">{{ devicesError }}</p>
@@ -158,7 +146,11 @@
               <div class="customer-msg">{{ previewMessage(conversation.last_msg) }}</div>
               <div class="customer-owner-line">
                 <el-tooltip :content="replyOwnerReason(conversation)" placement="top" :show-after="200">
+                  <span v-if="replyOwnerOf(conversation) === 'account_paused'" class="reply-owner owner-account_paused">
+                    {{ replyOwnerLabel(conversation) }}
+                  </span>
                   <button
+                    v-else
                     type="button"
                     class="reply-owner"
                     :class="`owner-${replyOwnerOf(conversation)}`"
@@ -214,8 +206,8 @@
             </div>
             <div class="chat-actions">
               <div class="reply-mode" role="group" aria-label="会话回复方式">
-                <span class="reply-mode-state" :class="takeover ? 'human' : 'ai'">
-                  {{ takeover ? '人工处理中' : 'AI 接待中' }}
+                <span class="reply-mode-state" :class="activeAccountPaused ? 'paused' : takeover ? 'human' : 'ai'">
+                  {{ activeAccountPaused ? '账号已暂停自动回复' : takeover ? '人工处理中' : 'AI 接待中' }}
                 </span>
                 <el-button
                   size="small"
@@ -316,7 +308,6 @@
     </div>
 
     <DeviceQueueDrawer
-      ref="queueDrawerRef"
       v-model="queueOpen"
       :code="queueDevice?.device_code || ''"
       :name="queueDevice?.name || ''"
@@ -327,7 +318,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -345,7 +336,7 @@ import {
   type AgentDeviceItem,
   type AgentMessage,
 } from '../api/agent'
-import { getAiControl, getCatchup, setAiControl, type AiControlState } from '../api/ai-control'
+import { getAiControl, getCatchup, type AiControlState } from '../api/ai-control'
 import { oldCustomersApi } from '../api/old-customers'
 import { createAgentStream } from '../api/realtime'
 import { formatDateTime } from '../utils/format'
@@ -379,18 +370,17 @@ const applyingRemark = ref(false)
 const recipientBinding = computed(() => activeConversation.value?.recipient_binding)
 const recipientBlocked = computed(() => recipientBinding.value != null && recipientBinding.value.status !== 'verified')
 const takeover = computed(() => Boolean(activeConversation.value?.takeover))
+const activeAccountPaused = computed(() => activeConversation.value !== null && replyOwnerOf(activeConversation.value) === 'account_paused')
 const takeoverSaving = ref(false)
 const leftCollapsed = ref(false)
 const queueOpen = ref(false)
 const queueDevice = ref<AgentDeviceItem | null>(null)
 const queueTab = ref<'queue' | 'catchup' | 'failed'>('queue')
-const queueDrawerRef = ref<InstanceType<typeof DeviceQueueDrawer> | null>(null)
 /** 暂停账号的待回复数量，按 device_code 存，用于设备行徽标 */
 const catchupCounts = ref<Record<string, number>>({})
 
 /** 账号级急停：按 device_code 存，换账号后运营意图仍然有效 */
 const aiControl = ref<Record<string, AiControlState>>({})
-const aiControlSaving = ref('')
 const replyOwnerSaving = ref<number | null>(null)
 
 let convTimer: ReturnType<typeof setInterval> | null = null
@@ -526,7 +516,7 @@ const REPLY_OWNER_ACTIONS: Record<ReplyOwner, string> = {
   human: '交还 AI',
   old_customer_paused: '允许回复',
   old_customer_allowed: '暂停回复',
-  account_paused: '去恢复',
+  account_paused: '',
 }
 
 /** 后端未返回原因时兜底，语义与契约的优先级保持一致 */
@@ -565,9 +555,11 @@ function replyOwnerAction(conversation: AgentConversation): string {
 }
 
 function replyOwnerReason(conversation: AgentConversation): string {
+  const owner = replyOwnerOf(conversation)
+  if (owner === 'account_paused') return REPLY_OWNER_REASONS.account_paused
   const raw = conversation.reply_owner_reason
   if (typeof raw === 'string' && raw.trim()) return raw.trim()
-  return REPLY_OWNER_REASONS[replyOwnerOf(conversation)]
+  return REPLY_OWNER_REASONS[owner]
 }
 
 /* ---------- 设备 ---------- */
@@ -706,58 +698,6 @@ async function openCatchupConversation(customerId: number): Promise<void> {
   else ElMessage.warning('当前设备会话列表里找不到这位客户')
 }
 
-/** 账号级急停：暂停只停 AI 自动发送，网页人工发送不受影响 */
-async function toggleAiPause(device: AgentDeviceItem): Promise<void> {
-  const code = device.device_code
-  if (!code || aiControlSaving.value === code) return
-  const paused = isDevicePaused(device)
-  if (paused) {
-    let total = 0
-    try {
-      const { data } = await getCatchup(code)
-      total = data.total || 0
-    } catch {
-      // 读不到补回复清单不阻塞恢复
-    }
-    if (total > 0) {
-      try {
-        await ElMessageBox.confirm(
-          `暂停期间有 ${total} 个客户在等回复，恢复后 AI 会自动接手。要现在恢复吗？`,
-          '恢复自动发送？',
-          { confirmButtonText: '恢复并交给 AI', cancelButtonText: '再等等', type: 'warning' },
-        )
-      } catch {
-        return
-      }
-    }
-  }
-  aiControlSaving.value = code
-  try {
-    const { data } = await setAiControl(code, !paused)
-    aiControl.value = { ...aiControl.value, [code]: data }
-    catchupCounts.value = { ...catchupCounts.value, [code]: 0 }
-    ElMessage.success(data.paused ? '已暂停该账号的自动发送' : '已恢复自动发送')
-    // 暂停/恢复都让「待回复」页签重算一次，运营不用手动刷新
-    queueDrawerRef.value?.refreshCatchup()
-    void loadCatchupCounts()
-    void loadConversations(true)
-  } catch (err: any) {
-    ElMessage.error(err?.response?.data?.detail || '操作失败')
-  } finally {
-    aiControlSaving.value = ''
-  }
-}
-
-/** 「去恢复」：把视线带回左侧设备行的急停按钮 */
-async function scrollToDeviceControl(): Promise<void> {
-  if (leftCollapsed.value) {
-    leftCollapsed.value = false
-    await nextTick()
-  }
-  const target = document.getElementById('device-ai-control')
-  target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-}
-
 /* ---------- 会话 ---------- */
 async function loadConversations(silent = false): Promise<void> {
   const device = activeDevice.value
@@ -887,6 +827,8 @@ async function setTakeover(next: boolean): Promise<void> {
     void loadConversations(true)
     if (next) {
       ElMessage.warning('已切到人工。企微客户端同步前，已取到的回复仍可能发出。')
+    } else if (replyOwnerOf(conversation) === 'account_paused') {
+      ElMessage.warning('已交还 AI。账号暂停期间，AI 不会自动回复。')
     } else {
       ElMessage.success('已启动 AI 接管')
     }
@@ -901,10 +843,7 @@ async function setTakeover(next: boolean): Promise<void> {
 async function toggleReplyOwner(conversation: AgentConversation): Promise<void> {
   if (replyOwnerSaving.value === conversation.customer_id) return
   const owner = replyOwnerOf(conversation)
-  if (owner === 'account_paused') {
-    await scrollToDeviceControl()
-    return
-  }
+  if (owner === 'account_paused') return
   const deviceCode = conversation.device_code || activeDevice.value?.device_code || ''
   if (!deviceCode) return
   replyOwnerSaving.value = conversation.customer_id
@@ -1372,24 +1311,6 @@ onBeforeUnmount(() => {
   background: #faecd8;
 }
 
-.device-ai-control {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 0 14px 8px;
-}
-
-.device-ai-control .el-button {
-  width: 100%;
-  margin-left: 0;
-}
-
-.device-ai-control-note {
-  color: #909399;
-  font-size: 11px;
-  line-height: 1.4;
-}
-
 .device-badge {
   margin-left: auto;
 }
@@ -1601,6 +1522,7 @@ onBeforeUnmount(() => {
   border-color: #e9e9eb;
   background: #f4f4f5;
   color: #909399;
+  cursor: default;
 }
 
 .customer-time {
@@ -1714,6 +1636,12 @@ onBeforeUnmount(() => {
   border-color: #f5dab1;
   background: #fdf6ec;
   color: #b88230;
+}
+
+.reply-mode-state.paused {
+  border-color: var(--el-border-color-light);
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-regular);
 }
 
 .chat-empty {
