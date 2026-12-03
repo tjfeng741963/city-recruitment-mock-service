@@ -1811,11 +1811,16 @@ def desktop_send_ready(route: str) -> tuple[bool, str]:
     hwnd = pid = 0
     visible = False
     reason = "desktop_unavailable"
+    foreground = {}
     try:
         restored = None
         for _ in range(2):
             if not _reply_desktop_active():
                 reason = "desktop_unavailable"
+                break
+            foreground = _foreground_sample()
+            if foreground.get("window_class", "").casefold() == "weworkselectuser":
+                reason = "recipient_picker_open"
                 break
             target = win.find_window()
             if not target:
@@ -1846,7 +1851,12 @@ def desktop_send_ready(route: str) -> tuple[bool, str]:
             if gui.GetClassName(hwnd) != "WeWorkWindow" or not _is_wecom_window_owner(pid):
                 reason = "window_owner_unverified"
                 break
-            if route == "health" or not win.user32.IsIconic(hwnd):
+            minimized = route != "health" and win.user32.IsIconic(hwnd)
+            foreground = _foreground_sample()
+            if foreground.get("window_class", "").casefold() == "weworkselectuser":
+                reason = "recipient_picker_open"
+                break
+            if not minimized:
                 return True, ""
             reason = "window_minimized"
             if restored:
@@ -1857,8 +1867,12 @@ def desktop_send_ready(route: str) -> tuple[bool, str]:
     except Exception:  # A failed probe cannot authorize sending.
         reason = "window_probe_failed"
     if route != "health":
+        if reason != "recipient_picker_open":
+            foreground = _foreground_sample()
         log("wecom_send_window_blocked", level="warning", scope="send", route=route,
-            reason_code=reason, hwnd=hwnd, window_pid=pid, visible=visible, **_foreground_sample())
+            reason_code=reason, hwnd=hwnd, window_pid=pid, visible=visible, **foreground)
+    if reason == "recipient_picker_open":
+        return False, "企微停在选人窗口，待回复已保留"
     return False, "企微发送窗口不可用，本次未执行发送"
 
 
@@ -2861,6 +2875,9 @@ def _send_media(store: Store, cid: str, name: str, log_fn, *, route: str, author
 
 
 def _send_location_to_recipient(store: Store, cid: str, *args, **kwargs):
+    ready, detail = desktop_send_ready("health")
+    if not ready:
+        return False, detail
     if not _recipient_unchanged(store, cid):
         return False, _RECIPIENT_BLOCKED
     guarded = _recipient_guard_enabled(cid) or _recipient_proof is not None
@@ -4088,6 +4105,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     if ores.get("ok") and ores.get("items"):
                         sent_items = 0
                         opening_uncertain = False
+                        recipient_held = False
                         opening_source = _reply_source_identity()
                         opening_target_verified = False
 
@@ -4118,6 +4136,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                 else:
                                     rlog.mark_held(mid, cid, reason, "开场")
                                 stats["blocked"] += 1
+                                if reason == _RECIPIENT_BLOCKED and desktop_send_ready("health")[0]:
+                                    recipient_held = True
+                                    break
                                 return stats
                             seq, kind = int(item["seq"]), str(item["kind"])
                             fake_id = f"opening:{cid}:{seq}"
@@ -4169,8 +4190,13 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                     else:
                                         rlog.mark_held(mid, cid, "开场发送失败，暂停本轮，待人工核对")
                                         stats["blocked"] += 1
-                                    # The existing opening receipt contract has no unknown status.
+                                    # A single recipient failure is not an account-wide stop.
                                     _brain.log_receipt(cid, seq, kind, "failed", _last_error)
+                                    if status == "blocked" and detail == _RECIPIENT_BLOCKED:
+                                        if not desktop_send_ready("health")[0]:
+                                            return stats
+                                        recipient_held = True
+                                        break
                                     return stats
                             elif kind in ("image", "video") and (item["media_name"] or "").strip():
                                 if not opening_target_verified:
@@ -4287,6 +4313,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                 rlog.mark_skipped(fake_id, cid, f"开场项类型 {kind} 无内容")
                                 opening_trace = _brain.log_receipt(cid, seq, kind, "skipped", "无内容")
                                 _brain.log_delivery(opening_trace, "skipped", session_key=cid, detail="无内容")
+                        if recipient_held:
+                            continue
                         greeted.add(cid)
                         _save_greeted(greeted)
                         log(f"[开场] {name} 播完 {sent_items}/{len(ores['items'])} 条文本，之后进入 Agent 对话")

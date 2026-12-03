@@ -107,6 +107,8 @@ def test_brain_failure_still_blocks_input(agent):
     ("hidden", "window_hidden"),
     ("cloaked", "window_unavailable"),
     ("disabled", "window_unavailable"),
+    ("picker", "recipient_picker_open"),
+    ("picker_during_probe", "recipient_picker_open"),
     ("foreign", "window_owner_unverified"),
     ("missing", "window_missing"),
     ("locked", "desktop_unavailable"),
@@ -121,6 +123,8 @@ def test_send_window_guard_checks_current_core_choice(monkeypatch, case, reason)
     agent = load_autopilot(mock_send_window=False)
     monkeypatch.setattr(agent, "log", MagicMock())
     monkeypatch.setattr(agent, "_reply_desktop_active", lambda: case != "locked")
+    monkeypatch.setattr(agent, "_foreground_sample", lambda: {"window_class": "weWorkSelectUser"}
+                        if case == "picker" or (case == "picker_during_probe" and agent.win.find_window.called) else {})
     monkeypatch.setattr(agent, "_is_wecom_window_owner", lambda pid: pid == 9344 and case not in ("foreign", "minimized_foreign"))
     monkeypatch.setattr(agent.time, "sleep", MagicMock())
     may_restore = case in ("restored", "still_minimized", "restore_switches_window", "restore_changes_owner")
@@ -171,6 +175,18 @@ def test_send_window_guard_checks_current_core_choice(monkeypatch, case, reason)
         agent.core_send.send.assert_not_called()
         record = next(call for call in agent.log.call_args_list if call.args == ("wecom_send_window_blocked",))
         assert record.kwargs["reason_code"] == reason
+
+
+def test_location_card_does_not_start_while_picker_blocks_desktop(monkeypatch):
+    agent = load_autopilot()
+    agent._guard_recipient = False
+    agent._recipient_binding_enabled = False
+    agent.desktop_send_ready.return_value = (False, "企微停在选人窗口，待回复已保留")
+    send_card = MagicMock(return_value=(True, "sent"))
+    monkeypatch.setattr(agent.location_card, "send_card", send_card)
+    result = agent._send_location_to_recipient(MagicMock(), "S:own_one", 1, 2, "address", "site")
+    assert result == agent.desktop_send_ready.return_value
+    send_card.assert_not_called()
 
 
 def test_process_exit_during_send_leaves_a_durable_unknown(agent):
