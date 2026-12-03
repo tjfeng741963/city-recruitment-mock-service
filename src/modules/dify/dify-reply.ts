@@ -15,6 +15,9 @@ import { faqMediaForQuestion, normalizeFaqUtterance } from "../agent/faq-media.j
 import { newExecutionTraceId, writeExecutionTrace } from "../agent/execution-trace.js";
 import { markDifyRecontactAnchor } from "../recontact/recontact.js";
 import { oldCustomerPaused, oldCustomerPolicy } from "../agent/old-customers.js";
+import { flowLocationOptions } from "../../shared/flow-location.js";
+import type { InterviewLocation } from "../../shared/interview-location.js";
+import { explicitInterviewLocation, workLocationRequest } from "../../shared/location-query.js";
 
 function monetaryAmounts(value: string): string[] {
   const units: Record<string, string> = { 小时:"hour", 时:"hour", 天:"day", 班次:"shift", 班:"shift", 月:"month", 晚:"night" };
@@ -267,12 +270,18 @@ export async function generateDifyReply(db: DatabaseSync, input:{deviceCode:stri
     const turnId = ordered && input.canWriteRegistration && !input.dry ? input.turnId : undefined;
     const matchFaq = (id: number, context: ReturnType<typeof difyContext>) =>
       context && (input.preview || input.faqMedia) ? faqMediaForQuestion(db, id, input.text, context.knowledge) : undefined;
+    const savedLocations = (id: number) => {
+      const row = db.prepare("SELECT data_json FROM service_positions WHERE id=?").get(id) as { data_json: string } | undefined;
+      return flowLocationOptions(object(row?.data_json ?? ""));
+    };
     const hashFacts = (id:number) => {
       const context = difyContext(db,id);
       const faq = matchFaq(id, context);
-      return digest(JSON.stringify(faq ? [context, faq] : context));
+      const isLocationTurn = /定位|地图|导航|地址|位置/.test(input.text) || workLocationRequest.test(input.text) || explicitInterviewLocation.test(input.text);
+      const locations = isLocationTurn ? savedLocations(id) : [];
+      return digest(JSON.stringify(locations.length ? [context, faq, locations] : faq ? [context, faq] : context));
     };
-    const makeResult = (messages: DifyMessage[], model: string, latency_ms: number, faq?: { id: number; question: string }) => {
+    const makeResult = (messages: DifyMessage[], model: string, latency_ms: number, faq?: { id: number; question: string }, location?: InterviewLocation) => {
       let traceId: string | undefined;
       if (!input.preview && !input.dry && input.canWriteRegistration && ordered) {
         const trace = newExecutionTraceId();
@@ -286,10 +295,11 @@ export async function generateDifyReply(db: DatabaseSync, input:{deviceCode:stri
       }
       return {ok:true,provider:"dify",model,session_key:input.sessionKey,latency_ms,
         reply:{messages,...(ordered ? {delays_before_ms:difySendDelays(messages)} : {}), ...(faq && {faq})},
+        ...(location && { location_card: { name: location.name, address: location.address, lng: location.lng, lat: location.lat } }),
         ...(traceId && {trace_id:traceId})};
     };
-    const result = (messages: DifyMessage[], model = "Dify 招聘流程", latency = 0, faq?: { id: number; question: string }) => {
-      const response = makeResult(messages,model,latency,faq);
+    const result = (messages: DifyMessage[], model = "Dify 招聘流程", latency = 0, faq?: { id: number; question: string }, location?: InterviewLocation) => {
+      const response = makeResult(messages,model,latency,faq,location);
       if (turnId) {
         db.prepare(`INSERT INTO dify_turn_plan(identity,turn_id,query_hash,position_id,facts_hash,response_json,expires_at)
           VALUES (?,?,?,?,?,?,?) ON CONFLICT(identity) DO UPDATE SET turn_id=excluded.turn_id,query_hash=excluded.query_hash,
@@ -355,10 +365,10 @@ export async function generateDifyReply(db: DatabaseSync, input:{deviceCode:stri
     const selected=difyInput(facts,input.text);
     const faq = selected && matchFaq(positionId, { ...facts, knowledge: selected.knowledge });
     if (!input.dry) {
-      const messages=configuredMaterialReply(db,positionId,input.text,facts,scope,Boolean(faq));
-      if (messages) {
+      const material=configuredMaterialReply(db,positionId,input.text,facts,scope,Boolean(faq),savedLocations(positionId),ordered);
+      if (material) {
         if (ordered) noteInvitationQuestion(db,scope,positionId,input.text);
-        return result(messages);
+        return Array.isArray(material) ? result(material) : result(material.messages, undefined, undefined, undefined, material.location);
       }
     }
     if(!selected)return failure('dify_context_too_large','城市关键字段过长，请精简薪资、时间或面试地点；完整话术请放入原文段落或知识库');

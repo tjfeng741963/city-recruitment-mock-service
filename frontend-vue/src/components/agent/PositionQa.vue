@@ -7,7 +7,8 @@
     <ReplyMessagesPreview :messages="answer" v-if="answer.length" class="qa-answer" role="status" />
     <p v-if="usedFaq">采用问答 #{{ usedFaq.id }} · {{ usedFaq.question }}</p>
     <p v-else-if="evidence?.faq_media_candidate && !answer.length">匹配到待试答的问答 #{{ evidence.faq_media_candidate.id }} · {{ evidence.faq_media_candidate.question }}</p>
-    <el-alert v-if="locationNotice" class="qa-answer" title="位置卡预览" :description="locationNotice" type="info" :closable="false" show-icon />
+    <div v-if="locationCard" class="qa-answer"><strong>随后发送企微位置卡</strong><div>{{ locationCard.name }} · {{ locationCard.address }}</div></div>
+    <el-alert v-else-if="locationNotice" class="qa-answer" title="企微收藏预览" :description="locationNotice" type="info" :closable="false" show-icon />
     <template v-if="evidence"><p>已读取 {{ knowledge.length }} 条适用问答；这表示回答可参考这些内容，不代表每条均被本次命中。</p>
       <dl><template v-for="(value,key) in facts" :key="key"><dt>{{ factLabels[String(key)] || '岗位补充资料' }}</dt><dd>{{ value }}</dd></template></dl>
       <div v-for="item in knowledge" :key="item.id" class="qa-faq"><b>{{ item.question }}</b><p>{{ item.answer }}</p></div>
@@ -24,18 +25,20 @@ const factLabels:Record<string,string>={city:'城市',factory_name:'招聘项目
 const question=ref(''),busy=ref(false),error=ref(''),evidence=ref<Record<string,any>|null>(null)
 const answer = ref<ReplyPreviewMessage[]>([])
 const usedFaq = ref<{ id: number; question: string }>()
+const locationCard = ref<{ name: string; address: string }>()
 interface AgentPreviewResult {
   ok?: boolean
   error?: string
   reply?: { faq?: { id: number; question: string }; messages?: ReplyPreviewMessage[] }
   messages?: ReplyPreviewMessage[]
+  location_card?: { name: string; address: string }
 }
 const facts=computed(()=>evidence.value?.facts || {})
 const knowledge=computed<Array<{id:number;question:string;answer:string}>>(()=>evidence.value?.knowledge || [])
 const locationNotice=computed(()=>describeFavoriteLocation(evidence.value?.favorite_location_preview))
-watch(()=>props.positionId,()=>{evidence.value=null;answer.value=[];error.value='';usedFaq.value=undefined})
+watch(()=>props.positionId,()=>{evidence.value=null;answer.value=[];error.value='';usedFaq.value=undefined;locationCard.value=undefined})
 async function preview(generate:boolean) {
-  busy.value=true;error.value='';answer.value=[];evidence.value=null;usedFaq.value=undefined
+  busy.value=true;error.value='';answer.value=[];evidence.value=null;usedFaq.value=undefined;locationCard.value=undefined
   try {
     const {data}=await agentApi.chat({position_id:props.positionId,text:question.value,dry:true})
     evidence.value=data
@@ -44,6 +47,7 @@ async function preview(generate:boolean) {
       const value = result.data as AgentPreviewResult
       if(!value.ok) throw new Error(value.error || '模拟回答失败')
       usedFaq.value = value.reply?.faq
+      locationCard.value = value.location_card
       const messages = (value.reply?.messages ?? value.messages ?? []).filter(message => message.content || message.name)
       answer.value = messages.length ? messages : [{ content: '模型未生成可显示的回答' }]
     }

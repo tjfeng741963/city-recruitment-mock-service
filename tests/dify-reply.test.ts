@@ -266,6 +266,44 @@ describe("Dify second reply route", () => {
       rmSync(dir,{recursive:true,force:true});
     }
   });
+  it("uses the saved point and exact accompanying text in the client send plan", async () => {
+    const city = app.db.prepare("INSERT INTO cities(city_name) VALUES ('地图测试市') RETURNING id").get() as { id: number };
+    app.db.prepare("UPDATE service_positions SET city_id=? WHERE id=?").run(city.id, position);
+    const point = { name: "一号楼东门", address: "测试路 18 号", lng: 113.5, lat: 23.2 };
+    const west = { ...point, name: "二号楼西门", address: "测试路 20 号", lng: 113.6 };
+    const location_message = "到了一号门请打电话。";
+    const save = (message: string) => app.inject({ method: "PUT", url: `/api/v1/service-positions/${position}`, headers: admin,
+      payload: { interview_points: [{ ...point, location_message: message }, west], work_address: "测试大道 3 号",
+        work_coordinates: "23.3,113.7", work_location_name: "上班园区", work_location_message: "请走员工入口。" } });
+    const response = await save(location_message);
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toMatchObject({ work_location_name: "上班园区", work_location_message: "请走员工入口。" });
+    expect((await select()).statusCode).toBe(200);
+    const nativeChat = (text: string, turn_id: string) => app.inject({ method: "POST", url: "/api/v1/agent/chat", headers: device,
+      payload: { device_code: code, session_key: "S:test-account_location", text, ordered_reply: true, turn_id } });
+    const network = vi.fn();
+    vi.stubGlobal("fetch", network);
+    const question = "发一下一号楼东门面试点的定位";
+    const first = (await nativeChat(question, "east_1")).json();
+    expect(first.location_card).toEqual(point);
+    expect(first.reply.messages[0]).toEqual({ type: "text", content: `${location_message}\n一号楼东门：测试路 18 号` });
+    expect((await nativeChat("面试地点一号楼东门的地址在哪？", "east_address")).json().location_card).toEqual(point);
+    const ambiguous = (await nativeChat("发面试定位", "next")).json();
+    expect(ambiguous.location_card).toBeUndefined();
+    expect(ambiguous.reply.messages[0].content).toContain("有多个面试点");
+    const legacy = (await chat("S:legacy", question)).json();
+    expect(legacy.location_card).toBeUndefined();
+    expect(legacy.reply.messages[0].content).toContain("position=113.5,23.2");
+    const work = (await nativeChat("发一下上班地点的定位", "work_1")).json();
+    expect(work.location_card).toEqual({ name: "上班园区", address: "测试大道 3 号", lng: 113.7, lat: 23.3 });
+    expect(work.reply.messages[0].content).toContain("请走员工入口。");
+    expect((await nativeChat("发个定位", "unknown_1")).json().reply.messages[0].content).toBe("你要的是上班地点还是面试集合点？");
+    expect((await nativeChat("能发下公司定位吗", "work_2")).json().location_card?.name).toBe("上班园区");
+    await nativeChat(question, "east_2");
+    expect((await save("最新到场提示")).statusCode).toBe(200);
+    expect((await nativeChat(question, "east_2")).json().code).toBe("dify_stale_turn_plan");
+    expect(network).not.toHaveBeenCalled();
+  });
   it("uses the city in a natural Dify question and keeps each conversation on its own job", async () => {
     const cityJob = (city: string, wage: number, job?:number) => {
       const c = (app.db.prepare("SELECT id FROM cities WHERE city_name=?").get(city)

@@ -31,6 +31,7 @@
 | GET | `/api/v1/service-positions?page=1&page_size=1000` | 用户 | 岗位列表，前端用它拿岗位 id 与名称 |
 | GET | `/api/v1/service-positions/:id` | 用户 | 岗位详情。显式保存的 `interview_address` 即使没有 `work_address` 也会返回。仅为列表展示从工作地点推导 `address` 时，未设置的 `interview_address` 返回空字符串。 |
 | POST / PUT | `/api/v1/service-positions` / `/api/v1/service-positions/:id` | 用户 | 新增或更新岗位。显式面试地址 `interview_address` 优先于兼容字段 `address` 和 `store_address`。 |
+| GET | `/api/v1/position-map/search?q=地点&city=城市` | 管理员或可编辑城市岗位的用户 | 地点搜索，最多返回 6 项 `{name,address,lng,lat}`。以 `lat`、`lng` 替代 `q` 时返回标记附近的参考地址。结果是 WGS84，表单选定后转换为岗位使用的 GCJ-02。地图服务繁忙或不可用时返回 429 或 503。 |
 
 岗位列表和详情的 `is_active` 反映已保存的岗位启用状态，旧数据同样适用。
 
@@ -69,9 +70,13 @@ Key 由服务端加密保存，接口响应只显示是否配置。同一地址�
 
 `interview_points` 接受旧名称字符串及 `{name,address,interview_time?,checkin_guide?,favorite_title?}` 对象。Dify 正式预约使用所选点的地址和专属时间，未设时间沿用默认日程。收到到场消息时按登记的点名和地址查找专属指引。Agent 将各点的地址、专属时间与指引加入咨询上下文。城市资料对 Dify 的默认取值优先级沿用原有规则。
 
+地图选择保存面试点 `{name,address,lng,lat,location_message?}`，工作地点保存 `work_location_name`、`work_address`、`work_coordinates`（纬度,经度）和 `work_location_message`。随卡文字最多 500 字。命中已配置地点的定位咨询时，Agent 和支持有序回复的 Dify 返回结构化 `location_card: {name,address,lng,lat}`，正文使用已保存的随卡文字和地址。客户端确认文本发送后可尝试发送原生卡。旧 Dify 客户端收到同一地点的导航链接。
+
 `favorite_title` 是企微收藏位置卡的完整名称，支持最多 100 个字符的单行文字。`favorite_delay_ms`（0 到 60000）保存 Dify 在已确认面试点、求职者索要定位时，从地址文字发出到位置卡的计划间隔。空标题清除绑定和间隔。管理员调用 `POST /api/v1/agent/chat`（`dry` 或 `preview`）或 `POST /api/v1/dify/preview`（`dry`）询问面试定位时，可读取 `favorite_location_preview`。返回 `needs_point`、`not_configured`、`position_disabled` 或 `windows_unavailable`。Dify 命中已配置点时还返回 `trigger` 与 `after_address_delay_ms`。预览不下发发送任务，收藏名称保持独立于模型输入。
 
 管理员的 `GET/PUT /api/v1/agent-flow` 在节点 `parts` 中用历史类型 `favorite_location` 保存地址和导航链接步骤。地点标识 `interview_point` 取面试点名称，或用 `@work_address` 指向岗位工作地点。发送前等待用 `delay_before_ms`，发完后间隔用 `delay_ms`，顺序以 `parts` 为准。面试点须有详细地址及独立的经纬度。工作地点读取 `work_address` 和仅用于工作地点的 `work_coordinates`（纬度,经度）。新版 Windows 通过 `GET /api/v1/agent/flow?device_code=:code&location_links=1` 获取已启用的位置步骤，`body` 包含地址和导航链接，使用现有文字发送及回读链路。地点资料失效时返回空 `body`，客户端暂停并报告原因。旧占位步骤在流程启用并重新保存前继续跳过。旧客户端请求与旧开场兼容序列过滤该类型。若回滚客户端，在途会话的快照可能保留此步骤，旧客户端会暂停以待人工核对。
+
+画布地点步骤保存时会一并读取岗位中的随卡文字。修改岗位地点资料后重新保存流程，新会话才使用更新的地点和文字。当前画布地点步骤的发送格式是文字与导航链接。
 
 ## 微信账号列表的回复来源
 

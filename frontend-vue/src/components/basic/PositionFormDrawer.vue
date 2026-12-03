@@ -143,7 +143,11 @@
             </div>
             <div class="grid-2">
               <el-form-item label="工作地址">
-                <el-input v-model="form.work_address" placeholder="填写实际工作地点" />
+                <div class="location-address">
+                  <el-input v-model="form.work_address" placeholder="填写实际工作地点" />
+                  <el-button plain @click="openMap()">地图选点</el-button>
+                </div>
+                <span v-if="form.work_location_name" class="tab-tip">位置卡名称 · {{ form.work_location_name }}</span>
               </el-form-item>
               <el-form-item label="默认面试地址">
                 <el-input v-model="form.interview_address" placeholder="填写默认集合或面试地点" />
@@ -155,6 +159,10 @@
                 <el-input v-model="form.work_coordinates" placeholder="如 23.117692,113.39114（纬度,经度）" />
               </el-form-item>
             </div>
+            <el-form-item label="工作地点随卡文字">
+              <el-input v-model="form.work_location_message" type="textarea" :rows="2" :maxlength="LOCATION_MESSAGE_LIMIT"
+                placeholder="例如，到了园区请走员工入口。" />
+            </el-form-item>
             <el-form-item>
               <template #label>
                 <span class="field-label-with-line">可面试星期 <el-tag size="small" effect="plain" type="warning">Dify · 预约规则</el-tag></span>
@@ -175,7 +183,7 @@
             <section class="interview-points" aria-label="面试点">
               <div class="section-title point-heading">
                 <span>面试点</span>
-                <el-button type="primary" plain @click="form.interview_points.push({ name: '', address: '', lng: '', lat: '', interview_time: '', checkin_guide: '', favorite_title: '', favorite_delay_seconds: 0, location_card_sha: '' })">新增面试点</el-button>
+                <el-button type="primary" plain @click="form.interview_points.push(emptyPoint())">新增面试点</el-button>
               </div>
               <div v-for="(point, index) in form.interview_points" :key="index" class="point-card">
                 <div class="point-heading">
@@ -188,7 +196,10 @@
                     <el-input v-model="point.name" placeholder="如：地铁 1 号线面试点" />
                   </el-form-item>
                   <el-form-item label="详细地址">
-                    <el-input v-model="point.address" placeholder="预约需填详细地址，如兴业路 8 号东门" />
+                    <div class="location-address">
+                      <el-input v-model="point.address" placeholder="如兴业路 8 号东门" />
+                      <el-button plain @click="openMap(point)">地图选点</el-button>
+                    </div>
                   </el-form-item>
                   <el-form-item label="经度">
                     <el-input v-model="point.lng" placeholder="如 113.39114" />
@@ -197,7 +208,11 @@
                     <el-input v-model="point.lat" placeholder="如 23.117692" />
                   </el-form-item>
                 </div>
-                <p class="tab-tip point-time-tip">发送导航链接需要详细地址和经纬度。</p>
+                <el-form-item label="地点随卡文字">
+                  <el-input v-model="point.location_message" type="textarea" :rows="2" :maxlength="LOCATION_MESSAGE_LIMIT"
+                    placeholder="例如，到了东门请联系我。" />
+                </el-form-item>
+                <p class="tab-tip point-time-tip">地图选点会自动填写坐标。招聘问答命中此地点时，先发随卡文字，再发位置卡。</p>
                 <el-form-item label="企微收藏位置卡（可选）">
                   <el-select v-model="point.location_card_sha" class="full" clearable filterable placeholder="选择已同步的企微收藏位置卡" @change="onLocationCardChange(point, $event)">
                     <el-option v-for="card in locationCards" :key="card.sha256" :label="card.name || card.sha256.slice(0, 12)" :value="card.sha256">
@@ -257,10 +272,12 @@
         :disabled="loading || (mode !== 'create' && !original)" :loading="saving" @click="submit">保存岗位资料</el-button>
     </template>
   </el-drawer>
+  <PositionMapPicker v-if="modelValue && mapSelection" :model-value="true" :city="form.city_name" :initial="mapSelection.initial"
+    @update:model-value="mapSelection = undefined" @select="applyMapSelection" />
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../../stores/auth'
 import PositionAgentDrawer from './PositionAgentDrawer.vue'
@@ -270,6 +287,15 @@ import { citiesApi, factoriesApi, positionsApi, locationCardsApi, apiErrorMessag
 import type { City, Factory, ServicePosition, LocationCardOption } from '../../api/core'
 import { toArray } from '../../utils/format'
 import { validFlowCoordinates } from '../../../../src/shared/flow-location'
+import { LOCATION_MESSAGE_LIMIT } from '../../../../src/shared/interview-location'
+
+const PositionMapPicker = defineAsyncComponent(() => import('./PositionMapPicker.vue'))
+
+type FormPoint = { name: string; address: string; lng: string; lat: string; interview_time: string; checkin_guide: string;
+  location_message: string; favorite_title: string; favorite_delay_seconds: number; location_card_sha: string; original?: unknown }
+type MapPoint = { name: string; address: string; lng: number; lat: number }
+const emptyPoint = (): FormPoint => ({ name: '', address: '', lng: '', lat: '', interview_time: '', checkin_guide: '',
+  location_message: '', favorite_title: '', favorite_delay_seconds: 0, location_card_sha: '' })
 
 type Mode = 'create' | 'edit' | 'copy'
 
@@ -370,18 +396,39 @@ const form = reactive({
   interview_address: '',
   coordinates: '',
   work_coordinates: '',
+  work_location_name: '',
+  work_location_message: '',
   image_url: '',
   store_name: '',
   store_address: '',
   store_coordinates: '',
   interview_days: [] as string[],
-  interview_points: [] as Array<{
-    name: string; address: string; lng: string; lat: string; interview_time: string; checkin_guide: string; favorite_title: string; favorite_delay_seconds: number; location_card_sha: string; original?: unknown
-  }>,
+  interview_points: [] as FormPoint[],
   sections: { ...SECTION_LABELS } as Record<string, string>,
 })
 
 for (const key of Object.keys(SECTION_LABELS)) form.sections[key] = ''
+
+const mapSelection = ref<{ point?: FormPoint; initial: Partial<MapPoint> }>()
+function openMap(point?: FormPoint): void {
+  const [lat, lng] = point ? [Number(point.lat), Number(point.lng)] : form.work_coordinates.split(/[,，]/).map(Number)
+  mapSelection.value = { point, initial: {
+    name: point?.name ?? form.work_location_name, address: point?.address ?? form.work_address,
+    ...(validFlowCoordinates(lng, lat) ? { lng, lat } : {}),
+  } }
+}
+watch(() => props.modelValue, open => { if (!open) mapSelection.value = undefined })
+
+function applyMapSelection(location: MapPoint): void {
+  const point = mapSelection.value?.point
+  if (point) {
+    Object.assign(point, { name: location.name, address: location.address, lng: String(location.lng), lat: String(location.lat) })
+  } else {
+    form.work_location_name = location.name
+    form.work_address = location.address
+    form.work_coordinates = `${location.lat},${location.lng}`
+  }
+}
 
 const sectionGroups = SECTION_GROUPS
 
@@ -464,6 +511,8 @@ function fill(source: ServicePosition): void {
   form.interview_address = typeof source.interview_address === 'string' ? source.interview_address : legacyAddress
   form.coordinates = String(source.coordinates ?? '')
   form.work_coordinates = String(source.work_coordinates ?? '')
+  form.work_location_name = String(source.work_location_name ?? '')
+  form.work_location_message = String(source.work_location_message ?? '')
   form.image_url = String(source.image_url ?? '')
   form.store_name = String(source.store_name ?? '')
   form.store_address = String(source.store_address ?? '')
@@ -471,7 +520,7 @@ function fill(source: ServicePosition): void {
   form.interview_days = readStrings(source.interview_days)
   form.interview_points = Array.isArray(source.interview_points) ? source.interview_points.flatMap(point => {
     if (typeof point === 'string' && point.trim()) {
-      return [{ name: point, address: '', lng: '', lat: '', interview_time: '', checkin_guide: '', favorite_title: '', favorite_delay_seconds: 0, location_card_sha: '', original: point }]
+      return [{ ...emptyPoint(), name: point, original: point }]
     }
     if (point && typeof point.name === 'string' && point.name.trim()) {
       return [{
@@ -481,6 +530,7 @@ function fill(source: ServicePosition): void {
         lat: String(point.lat ?? ''),
         interview_time: typeof point.interview_time === 'string' ? point.interview_time : '',
         checkin_guide: typeof point.checkin_guide === 'string' ? point.checkin_guide : '',
+        location_message: typeof point.location_message === 'string' ? point.location_message : '',
         favorite_title: typeof point.favorite_title === 'string' ? point.favorite_title : '',
         favorite_delay_seconds: typeof point.favorite_delay_ms === 'number' ? point.favorite_delay_ms / 1000 : 0,
         location_card_sha: typeof point.location_card_sha === 'string' ? point.location_card_sha : '',
@@ -527,6 +577,8 @@ async function reset(): Promise<void> {
   form.interview_address = ''
   form.coordinates = ''
   form.work_coordinates = ''
+  form.work_location_name = ''
+  form.work_location_message = ''
   form.image_url = ''
   form.store_name = ''
   form.store_address = ''
@@ -597,6 +649,8 @@ function buildPayload(): Record<string, unknown> {
     interview_address: form.interview_address.trim(),
     coordinates: form.coordinates,
     work_coordinates: form.work_coordinates.trim(),
+    work_location_name: form.work_location_name.trim(),
+    work_location_message: form.work_location_message.trim(),
     image_url: form.image_url,
     store_name: form.store_name,
     store_address: form.store_address,
@@ -607,13 +661,16 @@ function buildPayload(): Record<string, unknown> {
       const address = point.address.trim()
       const interview_time = point.interview_time.trim()
       const checkin_guide = point.checkin_guide.trim()
+      const location_message = point.location_message.trim()
       const favorite_title = point.favorite_title.trim()
       const hasCoordinates = Boolean(point.lng.trim() && point.lat.trim())
-      if (typeof point.original === 'string' && point.original === name && !address && !hasCoordinates && !interview_time && !checkin_guide && !favorite_title) return point.original
+      if (typeof point.original === 'string' && point.original === name && !address && !hasCoordinates && !interview_time && !checkin_guide && !favorite_title && !location_message) return point.original
       const previous = point.original && typeof point.original === 'object' ? point.original : {}
       const favorite_delay_ms = favorite_title ? Math.round((point.favorite_delay_seconds || 0) * 1000) : 0
       const location_card_sha = point.location_card_sha.trim()
       const result: Record<string, unknown> = { ...previous, name, address, interview_time, checkin_guide, favorite_title, favorite_delay_ms, location_card_sha }
+      if (location_message) result.location_message = location_message
+      else delete result.location_message
       delete result.lng
       delete result.lat
       if (hasCoordinates) Object.assign(result, { lng: Number(point.lng), lat: Number(point.lat) })
@@ -646,6 +703,12 @@ async function submit(): Promise<void> {
     return
   }
   const workCoordinates = form.work_coordinates.trim()
+  const incompletePoint = form.interview_points.find(point => point.location_message.trim() && (!point.address.trim() || !point.lng.trim() || !point.lat.trim()))
+  if (incompletePoint || (form.work_location_message.trim() && (!form.work_address.trim() || !workCoordinates))) {
+    activeTab.value = 'interview'
+    ElMessage.warning(`请为「${incompletePoint?.name || '工作地点'}」先选好地图位置和详细地址，再保存随卡文字。`)
+    return
+  }
   if (workCoordinates) {
     const coordinates = workCoordinates.split(/[,，]/)
     const [lat, lng] = coordinates.map(Number)
@@ -685,6 +748,8 @@ async function submit(): Promise<void> {
 </script>
 
 <style scoped>
+.location-address { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; }
+.location-address :deep(.el-input) { flex: 1 1 140px; min-width: 0; }
 .line-legend, .agent-intro, .field-label-with-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .line-legend, .agent-intro { margin: 4px 0 16px; color: var(--el-text-color-regular); font-size: 13px; }
 .point-heading { display: flex; justify-content: space-between; align-items: center; }

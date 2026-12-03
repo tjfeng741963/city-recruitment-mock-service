@@ -17,7 +17,7 @@
           <form class="test-form" @submit.prevent="preview(true)">
             <el-select v-if="locationPoints.length" aria-label="选择要测试定位的面试点" :model-value="testPoint" :disabled="!!busy"
               placeholder="选择面试点，填入定位测试问题" @change="useLocationPoint">
-              <el-option v-for="point in locationPoints" :key="point.name" :value="point.name" :label="`${point.name} · ${point.title}`" />
+              <el-option v-for="point in locationPoints" :key="point.name" :value="point.name" :label="point.name" />
             </el-select>
             <label for="dify-question">求职者问题</label>
             <el-input id="dify-question" v-model="question" type="textarea" :rows="3" maxlength="2000"
@@ -30,7 +30,7 @@
           </form>
           <el-alert v-if="testError" :title="testError" type="error" :closable="false" show-icon />
           <p v-if="testNotice" class="hint" role="status">{{ testNotice }}</p>
-          <el-alert v-if="locationNotice" title="位置卡预览" :description="locationNotice" type="info" :closable="false" show-icon />
+          <el-alert v-if="locationNotice" title="企微收藏预览" :description="locationNotice" type="info" :closable="false" show-icon />
           <div v-if="turns.length" class="test-results" aria-live="polite">
             <div v-for="(turn, index) in turns" :key="index">
               <p><strong>求职者</strong> {{ turn.question }}</p>
@@ -38,6 +38,7 @@
               <div class="reply">
                 <strong>Dify</strong>
                 <ReplyMessagesPreview :messages="turn.messages" />
+                <p v-if="turn.location">随后发送企微位置卡 · {{ turn.location.name }} · {{ turn.location.address }}</p>
               </div>
             </div>
           </div>
@@ -88,8 +89,8 @@ const engine = ref<Engine>(props.initialEngine)
 const testPosition = ref<number | undefined>(props.initialDevice ? undefined : props.positionId || undefined)
 const question = ref('')
 const testPoint = ref<string>()
-const locationPoints = computed(() => locationPointOptions(props.positions.find(position => position.id === testPosition.value)?.interview_points))
-const turns = ref<Array<{ question: string; messages: ReplyPreviewMessage[]; faq?: { id: number; question: string } }>>([])
+const locationPoints = computed(() => locationPointOptions(props.positions.find(position => position.id === testPosition.value)?.interview_points).filter(point => !point.disabled))
+const turns = ref<Array<{ question: string; messages: ReplyPreviewMessage[]; faq?: { id: number; question: string }; location?: { name: string; address: string } }>>([])
 const evidence = ref<string | null>(null)
 const evidenceSummary = ref('')
 const testError = ref('')
@@ -159,7 +160,8 @@ async function preview(generate: boolean): Promise<void> {
     const { data: answer } = await agentApi.difyPreview({ position_id: position, text, session_key: session }, controller.signal)
     if (!current()) return
     if (!answer.ok || !answer.reply) throw new Error(answer.error || 'Dify 生成失败')
-    turns.value.push({ question: text, faq: answer.reply.faq, messages: answer.reply.messages })
+    if (answer.location_card) locationNotice.value = ''
+    turns.value.push({ question: text, faq: answer.reply.faq, messages: answer.reply.messages, location: answer.location_card })
     const duration = answer.latency_ms == null ? '' : `，耗时 ${(answer.latency_ms / 1000).toFixed(1)} 秒`
     testNotice.value = `模拟回复已生成${duration}。本次为网页预览。`
   } catch (error) {

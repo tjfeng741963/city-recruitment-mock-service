@@ -34,6 +34,7 @@ import { registerKbV3Routes } from "./modules/agent/kb-v3.routes.js";
 import { registerKbPublishRoutes } from "./modules/agent/kb-publish.routes.js";
 import { registerPositionScriptRoutes } from "./modules/agent/position-scripts.routes.js";
 import { registerLocationCardRoutes } from "./modules/agent/location-card.routes.js";
+import { registerPositionMapRoutes } from "./modules/core/position-map.routes.js";
 import { registerAgentPersonaRoutes } from "./modules/agent/agent-persona.routes.js";
 import { registerAgentChatRoutes } from "./modules/agent/agent-chat.routes.js";
 import { registerAgentModelSettings } from "./modules/agent/agent-model-settings.js";
@@ -233,6 +234,7 @@ export function buildServer() {
   registerPositionScriptRoutes(app, db);
   // 企微原生位置卡（迁移 061）：客户端上报剪贴板字节，后台按面试点绑定
   registerLocationCardRoutes(app, db);
+  registerPositionMapRoutes(app, db);
   // 岗位人设 + 开场条目（迁移 038）：一个岗位一份人设、一组有序开场
   registerAgentPersonaRoutes(app, db);
   // Agent 会话 + 调试台：开场清单、开场回执、一轮对话（人设 + 事实 + 历史）

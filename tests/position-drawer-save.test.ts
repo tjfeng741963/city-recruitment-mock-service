@@ -12,28 +12,31 @@ const submitScript = ts.transpileModule(drawer.slice(start, end), {
 
 function setup(mode: "edit" | "create" | "copy") {
   const emit = vi.fn();
-  const form = { interview_points: [], position_name: "已修改的岗位", work_coordinates: "" };
+  const form = { interview_points: [], position_name: "已修改的岗位", work_coordinates: "", work_address: "", work_location_message: "" };
   const data = { id: 7, ...form };
   const update = vi.fn(async () => ({ data }));
   const create = vi.fn();
   const formBaseline = { value: "旧表单" };
   const error = vi.fn();
+  const warning = vi.fn();
+  const activeTab = { value: "base" };
   const context = {
     props: { mode, positionId: 7 },
     formRef: { value: { validate: async () => true } },
     original: { value: { id: 7 } },
     base: { value: {} },
     form,
+    activeTab,
     formBaseline,
     saving: { value: false },
     buildPayload: () => ({ position_name: form.position_name }),
     positionsApi: { update, create },
-    ElMessage: { success: vi.fn(), error },
+    ElMessage: { success: vi.fn(), error, warning },
     apiErrorMessage: (_error: unknown, message: string) => message,
     emit,
   };
   const submit = runInNewContext(submitScript + "\nsubmit", context) as () => Promise<void>;
-  return { emit, form, update, create, formBaseline, error, submit };
+  return { emit, form, update, create, formBaseline, error, submit, warning, activeTab };
 }
 
 describe("position drawer save", () => {
@@ -60,5 +63,14 @@ describe("position drawer save", () => {
     expect(error).toHaveBeenCalledWith("保存失败");
     expect(formBaseline.value).toBe("旧表单");
     expect(emit).not.toHaveBeenCalled();
+  });
+
+  it("returns to the location form when accompanying text has no selected work location", async () => {
+    const { form, submit, update, warning, activeTab } = setup("edit");
+    form.work_location_message = "到园区后联系我。";
+    await submit();
+    expect(update).not.toHaveBeenCalled();
+    expect(activeTab.value).toBe("interview");
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("工作地点"));
   });
 });
