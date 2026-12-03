@@ -271,7 +271,7 @@
         <el-form-item v-if="form.appointment_dispatch_enabled" label="企微备注格式">
           <el-input v-model="form.appointment_remark_template" :maxlength="120" show-word-limit placeholder="{姓名}{手机号}" />
           <div class="form-hint">模板最多 120 字；占位符替换成真实内容后，企微备注最多 32 字。</div>
-          <div class="form-hint">群消息与修改后的备注一致，例如：{{ templatePreview(form.appointment_remark_template) }}</div>
+          <div class="form-hint">预览：{{ templatePreview(form.appointment_remark_template) }}</div>
           <div
             v-if="remarkPreviewLength(form.appointment_remark_template) > 32"
             class="form-hint is-error"
@@ -299,10 +299,10 @@
             :rows="2"
             :maxlength="200"
             show-word-limit
-            placeholder="【已约面试】{姓名} {面试日期} {面试时间} {面试地址}"
+            :placeholder="DEFAULT_GROUP_TEMPLATE"
           />
-          <div class="form-hint">必须包含{姓名}；支持{手机号}、{城市}、{面试日期}、{面试时间}、{面试地址}。最多 200 字。</div>
-          <div class="form-hint">预览：{{ templatePreview(form.appointment_group_template) }}</div>
+          <div class="form-hint">必须包含{姓名}；支持{手机号}、{公司}、{城市}、{面试日期}、{面试时间}、{面试地址}。最多 200 字。</div>
+          <div class="form-hint">预览：{{ templatePreview(form.appointment_group_template, true) }}</div>
           <div class="form-hint">面试通知发到本人私聊并附定位卡；报名群消息只发文字，不发定位卡。</div>
         </el-form-item>
       </el-form>
@@ -663,21 +663,24 @@ interface DeviceForm {
 
 const DEFAULT_REMARK_TEMPLATE = '{姓名}{手机号}'
 const DEFAULT_NOTICE_TEMPLATE = '{姓名}你好，面试安排：{面试日期} {面试时间}，地点：{面试地址}。到了请出示身份证，找不到请联系招聘老师。'
-const DEFAULT_GROUP_TEMPLATE = '【已约面试】{姓名} {面试日期} {面试时间} {面试地址}'
+const DEFAULT_GROUP_TEMPLATE = '{姓名}{手机号}{公司}{面试日期} {面试时间}'
+const LEGACY_GROUP_TEMPLATE = '【已约面试】{姓名} {面试日期} {面试时间} {面试地址}'
 
 const TEMPLATE_PREVIEW_VALUES: Record<string, string> = {
   姓名: '张三',
   手机号: '13800138000',
+  公司: '示例公司',
   城市: '广州',
   面试日期: '2026-12-01',
   面试时间: '14:00',
   面试地址: '广州市天河区示例路 1 号',
 }
 
-function templatePreview(template: string): string {
+function templatePreview(template: string, group = false): string {
   const text = String(template || '').replace(
-    /\{(姓名|手机号|城市|面试日期|面试时间|面试地址)\}/g,
-    (_, key: string) => TEMPLATE_PREVIEW_VALUES[key] ?? '',
+    /\{(姓名|手机号|公司|城市|面试日期|面试时间|面试地址)\}/g,
+    (_, key: string) => group && template === DEFAULT_GROUP_TEMPLATE && key === '面试日期'
+      ? '12/1' : TEMPLATE_PREVIEW_VALUES[key] ?? '',
   )
   return text.trim() || '（模板为空）'
 }
@@ -763,7 +766,8 @@ function openEdit(row: AgentDeviceItem): void {
     appointment_dispatch_enabled: row.appointment_dispatch_enabled === true,
     appointment_remark_template: row.appointment_remark_template || DEFAULT_REMARK_TEMPLATE,
     appointment_notice_template: row.appointment_notice_template || DEFAULT_NOTICE_TEMPLATE,
-    appointment_group_template: row.appointment_group_template || DEFAULT_GROUP_TEMPLATE,
+    appointment_group_template: row.appointment_group_template === LEGACY_GROUP_TEMPLATE
+      ? DEFAULT_GROUP_TEMPLATE : row.appointment_group_template || DEFAULT_GROUP_TEMPLATE,
   })
   formVisible.value = true
 }

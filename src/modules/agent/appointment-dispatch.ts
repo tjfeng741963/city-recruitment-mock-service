@@ -2,12 +2,12 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { ensureGroupConversation, resolveDeviceInviteGroup } from "../../shared/invite-group.js";
 import { isDirectRecipient } from "../messaging/recipient-binding.js";
+import { archiveNoticeCompany, buildArchiveNoticeLine, cleanGroupNoticeText, currentGroupTemplate, DEFAULT_GROUP_TEMPLATE } from "./archive-notify.js";
 
 const DEFAULT_TEMPLATE = "{姓名}{手机号}";
 // 面试通知和报名群是两条通道：私聊要带完整时间地点，群里只要一眼认出是谁。
 // 默认值写在这里，运营不改配置也能用；备注模板仍保持 32 字上限。
 const DEFAULT_NOTICE_TEMPLATE = "{姓名}你好，面试安排：{面试日期} {面试时间}，地点：{面试地址}。到了请出示身份证，找不到请联系招聘老师。";
-const DEFAULT_GROUP_TEMPLATE = "【已约面试】{姓名} {面试日期} {面试时间} {面试地址}";
 const NOTICE_LIMIT = 500;
 const GROUP_LIMIT = 200;
 const FIELDS = ["姓名", "手机号", "城市", "面试日期", "面试时间", "面试地址"];
@@ -16,9 +16,9 @@ const parse = (raw: unknown): Record<string, unknown> => {
   try { const obj: unknown = JSON.parse(String(raw || "{}")); return obj && typeof obj === "object" && !Array.isArray(obj) ? obj as Record<string, unknown> : {}; }
   catch { return {}; }
 };
-function validTextTemplate(raw: unknown, limit: number): raw is string {
+function validTextTemplate(raw: unknown, limit: number, fields = FIELDS): raw is string {
   return typeof raw === "string" && raw.trim().length > 0 && [...raw].length <= limit && !CONTROL.test(raw)
-    && !raw.replace(/\{([^{}]+)\}/g, (_, key: string) => FIELDS.includes(key) ? "" : "{").match(/[{}]/);
+    && !raw.replace(/\{([^{}]+)\}/g, (_, key: string) => fields.includes(key) ? "" : "{").match(/[{}]/);
 }
 export function validRemarkTemplate(raw: unknown): raw is string {
   return validTextTemplate(raw, 120) && raw.includes("{姓名}") && raw.includes("{手机号}");
@@ -27,14 +27,14 @@ export function validNoticeTemplate(raw: unknown): raw is string {
   return validTextTemplate(raw, NOTICE_LIMIT) && raw.includes("{姓名}");
 }
 export function validGroupTemplate(raw: unknown): raw is string {
-  return validTextTemplate(raw, GROUP_LIMIT) && raw.includes("{姓名}");
+  return validTextTemplate(raw, GROUP_LIMIT, [...FIELDS, "公司"]) && raw.includes("{姓名}");
 }
 export function appointmentSettings(db: DatabaseSync, code: string) {
   const row = db.prepare("SELECT data_json FROM agent_devices WHERE json_extract(data_json,'$.device_code')=? AND status='enabled'").get(code);
   const data = parse(row?.data_json);
   return { enabled: data.appointment_dispatch_enabled === true, template: String(data.appointment_remark_template ?? DEFAULT_TEMPLATE),
     noticeTemplate: String(data.appointment_notice_template ?? DEFAULT_NOTICE_TEMPLATE),
-    groupTemplate: String(data.appointment_group_template ?? DEFAULT_GROUP_TEMPLATE),
+    groupTemplate: currentGroupTemplate(String(data.appointment_group_template ?? DEFAULT_GROUP_TEMPLATE)),
     group: String(data.group_chat ?? ""), since: Number(data.appointment_dispatch_since ?? 0) };
 }
 export function validateAppointmentSettings(db: DatabaseSync, data: Record<string, unknown>, previous: Record<string, unknown> = {}): string | undefined {
@@ -63,10 +63,12 @@ export function renderTemplate(template: string, values: Record<string, string>)
 }
 /**
  * 群消息按状态加前缀。模板里已经写了前缀就不再重复加：
- * 默认群模板自带「【已约面试】」，运营改模板时也可能自己带上。
+ * 自定义模板可自行提供状态前缀，默认的已确认通知直接显示报名字段。
  */
 export function groupNoticeText(template: string, values: Record<string, string>, state: "confirmed" | "pending" | "none" | "incomplete"): string {
-  const rendered = renderTemplate(template, values);
+  const effective = currentGroupTemplate(template);
+  const rendered = cleanGroupNoticeText(renderTemplate(effective, values));
+  if (state === "confirmed" && effective === DEFAULT_GROUP_TEMPLATE) return rendered;
   if (rendered.startsWith("【已约面试】") || rendered.startsWith("【报名待约】")) return rendered;
   return (state === "confirmed" ? "【已约面试】" : "【报名待约】") + rendered;
 }
@@ -126,12 +128,14 @@ function readTask(db: DatabaseSync, code: string, command: string): Task | undef
 }
 function validTask(db: DatabaseSync, task: Task): boolean {
   const settings = appointmentSettings(db, task.device_code);
+  const savedSettings = parse(task.config_json);
+  if (typeof savedSettings.groupTemplate === "string") savedSettings.groupTemplate = currentGroupTemplate(savedSettings.groupTemplate);
   const device = db.prepare("SELECT account_id,state FROM bridge_devices WHERE device_code=?").get(task.device_code);
   const src = source(db, task.archive_key);
   const conversations = db.prepare("SELECT takeover,recruit_status FROM agent_conversations WHERE device_code=? AND external_conversation_id=?").all(task.device_code, task.conversation_id);
   return device?.account_id === task.account_id && device.state === "online" && settings.enabled
     && conversations.length === 1 && !conversations[0].takeover && conversations[0].recruit_status !== "disqualified"
-    && JSON.stringify(settings) === task.config_json && src?.confirmed === true && JSON.stringify(src) === task.source_json
+    && JSON.stringify(settings) === JSON.stringify(savedSettings) && src?.confirmed === true && JSON.stringify(src) === task.source_json
     && Boolean(db.prepare("SELECT 1 FROM service_positions WHERE id=? AND status='enabled'").get(src.position))
     && Boolean(resolveDeviceInviteGroup(db, task.device_code, task.group_id));
 }
@@ -178,8 +182,11 @@ export function completeAppointmentRemark(db: DatabaseSync, code: string, comman
   // 群绑定失效时由 device-bridge 按退避重试，不在这里判死。
   const groupKey = `group-notify:${task.archive_key}`;
   if (!db.prepare("SELECT 1 FROM bridge_commands WHERE device_code=? AND idempotency_key=?").get(code, groupKey)) {
+    const groupContent = settings.groupTemplate === DEFAULT_GROUP_TEMPLATE
+      ? buildArchiveNoticeLine(db, {name: src.name, phone: src.phone, positionId: src.position, interviewDate: src.date, interviewTime: src.time})
+      : groupNoticeText(settings.groupTemplate, {...values, 公司: archiveNoticeCompany(db, src.position)}, "confirmed");
     db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,kind,created_at) VALUES (?,?,?,?,?,?,'group-notify',?)`)
-      .run(randomUUID(), code, groupCustomer, group.conv_id, groupNoticeText(settings.groupTemplate, values, "confirmed"), groupKey, now);
+      .run(randomUUID(), code, groupCustomer, group.conv_id, groupContent, groupKey, now);
   }
   db.prepare("UPDATE appointment_dispatch SET verified_at=?,notice_command_id=?,notice=? WHERE id=?").run(now, notice, noticeText, task.id);
   return true;

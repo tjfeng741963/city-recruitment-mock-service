@@ -233,7 +233,7 @@ describe("confirmed appointment remark then group notice", () => {
     expect(appointmentDispatchState(app.db,code,cid)).toMatchObject({status:"notice_pending",verified:true});
     // 群通知是独立的 group-notify 指令：普通 claim 只领非预约指令，先拿到它。
     const group = (await call("claim")).json().command;
-    expect(group).toMatchObject({kind:"group-notify",contact_id:"R:registration",idempotency_key:`group-notify:${cid}`,content:`【已约面试】张三 ${interviewDate} 14:00`});
+    expect(group).toMatchObject({kind:"group-notify",contact_id:"R:registration",idempotency_key:`group-notify:${cid}`,content:`张三13800138000本地示例工厂${Number(interviewDate.slice(5,7))}/${Number(interviewDate.slice(8))} 14:00`});
     // 私聊通知走 appointment_notice，发给客户本人，正文用面试通知模板。
     const notice = await claim();
     expect(notice).toMatchObject({kind:"appointment_notice",contact_id:cid,appointment_account_id:account,appointment_conversation_id:cid});
@@ -343,13 +343,14 @@ describe("confirmed appointment remark then group notice", () => {
   it("replaces the Dify notice path while enabled and preserves the old path while disabled",async()=>{
     const key="dify:test"; archive(key);
     app.db.prepare("UPDATE agent_archive SET dify_device_code=?,dify_account_id=?,dify_external_session=? WHERE session_key=?").run(code,account,cid,key);
-    queueDifyGroupNotification(app.db,code,key,{title:"岗位",factory:"工厂"});
+    queueDifyGroupNotification(app.db,code,key);
     expect((await claim()).kind).toBe("appointment_remark");
     expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE idempotency_key LIKE 'dify-group-notify:%'").get()).toMatchObject({n:0});
     await configure({appointment_dispatch_enabled:false});
     const another="dify:legacy"; archive(another);
-    app.db.prepare("UPDATE agent_archive SET dify_device_code=?,dify_account_id=?,dify_external_session=? WHERE session_key=?").run(code,account,cid,another);
-    queueDifyGroupNotification(app.db,code,another,{title:"岗位",factory:"工厂"});
-    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE idempotency_key LIKE 'dify-group-notify:%'").get()).toMatchObject({n:1});
+    app.db.prepare("UPDATE agent_archive SET dify_device_code=?,dify_account_id=?,dify_external_session=?,remark='企微昵称' WHERE session_key=?").run(code,account,cid,another);
+    queueDifyGroupNotification(app.db,code,another);
+    expect(app.db.prepare("SELECT content FROM bridge_commands WHERE idempotency_key=?").get(`dify-group-notify:${another}`))
+      .toMatchObject({content:`张三13800138000本地示例工厂${Number(interviewDate.slice(5,7))}/${Number(interviewDate.slice(8))} 14:00`});
   });
 });

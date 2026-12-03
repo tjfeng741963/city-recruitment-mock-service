@@ -15,7 +15,7 @@ import { archiveCandidates, interviewStateOf } from "../src/modules/agent/archiv
 describe("appointment notice templates and group retry", () => {
   const code = "local-device-001", account = "1688858000000001", cid = `S:${account}_7881300000000002`;
   const noticeTemplate = "通知：{姓名} {面试日期} {面试时间} 到 {面试地址} 面试";
-  const groupTemplate = "【已约面试】{姓名} {面试日期} {面试时间} {面试地址}";
+  const groupTemplate = "{姓名}{手机号}{公司}{面试日期} {面试时间}";
   let app: FastifyInstance, bridge: DeviceBridgeStore, admin: Record<string, string>, device: Record<string, string>;
   let deviceId: number, position: number, interviewDate: string;
   const call = (suffix: string, body: object = {}) => app.inject({ method: "POST", url: `/api/v1/bridge/devices/${code}/${suffix}`, headers: device, payload: body });
@@ -106,7 +106,7 @@ describe("appointment notice templates and group retry", () => {
     expect(group).toMatchObject({
       kind: "group-notify",
       contact_id: "R:registration",
-      content: `【已约面试】张三 ${interviewDate} 14:00 广州市天河区测试路1号`,
+      content: `张三13800138000本地示例工厂${Number(interviewDate.slice(5,7))}/${Number(interviewDate.slice(8))} 14:00`,
     });
     // 群通知是纯文字：不能把定位卡的坐标/文件字段带进群消息。
     expect(String(group.content)).not.toContain("location_card");

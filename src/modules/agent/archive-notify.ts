@@ -1,36 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
+import { pointToMinutes } from "./interview-time-guard.js";
 
-/**
- * 面试登记群通知的正文：**一条消息、一行字**。
- *
- *    张三 微信名称 13800138000 富士康 普工 11/24 09:00 龙华面试点
- *
- * 为什么是这个形状（2026-11-23 用户明确要求）：
- * - 群里认人靠「微信名称」，不是身份证姓名。姓名后面必须紧跟客户在企微里的
- *   昵称，否则群里不知道来的是谁；备注字段可以覆盖这个昵称。
- * - 一条消息发完，不再分「【面试登记】/时间/姓名/电话/客户/设备」多行——
- *   群消息越短越好核对，缺项直接省略，不留空标签。
- * - 工厂和岗位由 position_id 反查（service_positions → factories），
- *   不像以前那样只有姓名电话。
- *
- * 字段来源：
- *   name           agent_archive.name（模型 capture，缺了用客户原话兜底）
- *   remark         agent_archive.remark（运营填的，优先）
- *   nickname       agent_conversations.nickname（客户企微昵称，兜底）
- *   phone          agent_archive.phone
- *   factory/岗位   service_positions.position_name + factories.factory_name
- *   date/time      agent_archive.interview_date/time
- *   place          agent_archive.interview_address || interview_point
- */
 export interface ArchiveNoticeInput {
   name: string;
-  remark?: string;
-  nickname?: string;
   phone: string;
   positionId?: number;
   interviewDate: string;
   interviewTime: string;
-  place?: string;
 }
 
 /** "2026-11-24" → "11/24"；解析不了就原样返回。 */
@@ -39,60 +15,53 @@ export function monthDayOf(interviewDate: string): string {
   return match ? `${Number(match[2])}/${Number(match[3])}` : String(interviewDate ?? "").trim();
 }
 
-/** 岗位 → 工厂名 / 岗位名 / 默认面试点；position_id 为 0 或查不到时都返回空串。 */
-export function positionLabels(db: DatabaseSync, positionId: number): { factory: string; position: string; place: string } {
-  if (!Number.isFinite(positionId) || positionId <= 0) return { factory: "", position: "", place: "" };
-  const row = db
-    .prepare(
-      `SELECT sp.position_name AS position, sp.data_json AS data, f.factory_name AS factory
-         FROM service_positions sp LEFT JOIN factories f ON f.id=sp.factory_id
-        WHERE sp.id=?`,
-    )
-    .get(positionId) as { position?: string; factory?: string; data?: string } | undefined;
-  let data: Record<string, unknown> = {};
-  try {
-    data = JSON.parse(String(row?.data ?? "") || "{}") as Record<string, unknown>;
-  } catch {
-    data = {};
-  }
-  // 面试点：配置了面试地址就直接用；只配了一个面试点就用它的名称。
-  // 多个面试点时留空——客户没选，写哪个都可能是错的。
-  const address = String(data.interview_address ?? "").trim();
-  const points = Array.isArray(data.interview_points) ? data.interview_points : [];
-  let place = address;
-  if (!place && points.length === 1) {
-    const only = points[0];
-    place = typeof only === "string"
-      ? String(only).trim()
-      : String((only as Record<string, unknown>)?.name ?? "").trim();
-  }
-  return {
-    factory: String(row?.factory ?? "").trim(),
-    position: String(row?.position ?? "").trim(),
-    place,
-  };
+export function archiveNoticeCompany(db: DatabaseSync, positionId = 0): string {
+  if (!Number.isFinite(positionId) || positionId <= 0) return "";
+  const row = db.prepare(`SELECT f.factory_name
+    FROM service_positions sp JOIN factories f ON f.id=sp.factory_id WHERE sp.id=?`).get(positionId);
+  return String(row?.factory_name ?? "").trim();
+}
+
+export const DEFAULT_GROUP_TEMPLATE = "{姓名}{手机号}{公司}{面试日期} {面试时间}";
+const LEGACY_GROUP_TEMPLATE = "【已约面试】{姓名} {面试日期} {面试时间} {面试地址}";
+
+export function currentGroupTemplate(template: string): string {
+  return template === LEGACY_GROUP_TEMPLATE ? DEFAULT_GROUP_TEMPLATE : template;
+}
+
+// Keep registration data on one line and prevent the sender from reading it as a media marker.
+export function cleanGroupNoticeText(value: string): string {
+  return value.replace(/\s+/g, " ").replace(/【(图片|视频):/g, "〔$1:").trim();
 }
 
 export function buildArchiveNoticeLine(db: DatabaseSync, input: ArchiveNoticeInput): string {
-  const { factory, position, place } = positionLabels(db, Number(input.positionId ?? 0));
-  const raw = [
-    String(input.name ?? "").trim() || "（待补）",
-    // 备注优先，其次是客户企微昵称——两者都空时这一段自然消失
-    String(input.remark ?? "").trim() || String(input.nickname ?? "").trim(),
-    String(input.phone ?? "").trim(),
-    factory,
-    position,
-    monthDayOf(input.interviewDate),
-    String(input.interviewTime ?? "").trim(),
-    // 登记里有的面试点优先（Dify 路径客户选过），否则用岗位配的默认面试点
-    String(input.place ?? "").trim() || place,
-  ];
-  // 去重：厂名与岗位常常是「深圳地铁安检 安检员」这类包含关系，重复出现没意义
-  const parts: string[] = [];
-  for (const value of raw) {
-    if (!value) continue;
-    if (parts.includes(value)) continue;
-    parts.push(value);
+  const name = input.name.trim() || "（待补）";
+  const company = archiveNoticeCompany(db, input.positionId);
+  const rawTime = input.interviewTime.trim();
+  const minutes = pointToMinutes(rawTime);
+  const time = minutes === null || minutes >= 1440 ? rawTime
+    : `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+  const dateTime = [monthDayOf(input.interviewDate), time].filter(Boolean).join(" ");
+  return cleanGroupNoticeText(name + input.phone.trim() + company + dateTime);
+}
+
+export function reformatQueuedRegistrationNotices(db: DatabaseSync): void {
+  const rows = db.prepare(`SELECT c.id, a.name, a.phone, a.position_id, a.interview_date, a.interview_time,
+      (SELECT json_extract(t.config_json,'$.groupTemplate') FROM appointment_dispatch t
+        WHERE c.kind='group-notify' AND t.device_code=c.device_code AND t.archive_key=a.session_key
+          AND t.notice_command_id IS NOT NULL ORDER BY t.created_at DESC LIMIT 1) AS template
+    FROM bridge_commands c JOIN agent_archive a ON a.session_key=substr(c.idempotency_key,instr(c.idempotency_key,':')+1)
+    WHERE c.status='queued' AND c.lease_token='' AND c.receipt_at IS NULL AND c.contact_id LIKE 'R:%' AND a.phone<>''
+      AND (c.idempotency_key LIKE 'group-notify:%' OR
+        (c.idempotency_key LIKE 'dify-group-notify:%' AND a.dify_device_code=c.device_code))`).all() as Array<{
+    id: string; name: string; phone: string; position_id: number; interview_date: string; interview_time: string; template: string | null;
+  }>;
+  const update = db.prepare("UPDATE bridge_commands SET content=? WHERE id=?");
+  for (const row of rows) {
+    if (row.template && currentGroupTemplate(row.template) !== DEFAULT_GROUP_TEMPLATE) continue;
+    update.run(buildArchiveNoticeLine(db, {
+      name: row.name, phone: row.phone, positionId: row.position_id,
+      interviewDate: row.interview_date, interviewTime: row.interview_time,
+    }), row.id);
   }
-  return parts.join(" ");
 }

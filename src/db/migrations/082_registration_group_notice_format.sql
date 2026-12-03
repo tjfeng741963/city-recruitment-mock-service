@@ -1,0 +1,1 @@
+-- The migration runner rebuilds unissued registration notices with the same formatter used for new notices.

@@ -198,7 +198,7 @@
         <el-form-item label="备注（微信名称）">
           <el-input
             v-model="manualForm.remark"
-            placeholder="群里认人用的微信名称，如：阿三 / 龙华老李介绍"
+            placeholder="供登记核对，如：阿三 / 龙华老李介绍"
             maxlength="64"
             show-word-limit
           />
@@ -241,7 +241,7 @@ interface ArchiveItem {
   group_chat?: string
   name?: string
   phone?: string
-  /** 备注 = 群通知里姓名后面那段微信名称 */
+  /** 用于登记核对。 */
   remark?: string
   city?: string
   interview_date?: string
@@ -414,14 +414,12 @@ async function bindGroup(device: DeviceRow, value: string): Promise<void> {
   }
 }
 
-// 备注 = 群通知里姓名后面那段「微信名称」。改完只影响之后的推送，
-// 已经发到群里的那条不会重发（重发只会刷屏）。
 async function editRemark(): Promise<void> {
   if (!selected.value) return
   const key = selected.value.session_key
   try {
     const { value } = await ElMessageBox.prompt(
-      '备注会跟在姓名后面一起发到群里，用来对齐客户在企微里的名字。',
+      '备注仅用于登记核对。',
       '修改备注（微信名称）',
       {
         inputValue: selected.value.remark || selected.value.customer_nickname || '',
@@ -433,7 +431,7 @@ async function editRemark(): Promise<void> {
     )
     const { data } = await archiveApi.setRemark(key, (value || '').trim())
     if (selected.value && selected.value.session_key === key) selected.value.remark = data.remark
-    ElMessage.success('备注已保存，之后的群通知会带上')
+    ElMessage.success('备注已保存')
     await load()
   } catch (error: any) {
     if (error === 'cancel' || error === 'close') return

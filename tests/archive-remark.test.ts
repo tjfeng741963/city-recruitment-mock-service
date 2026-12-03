@@ -5,10 +5,6 @@ import { buildInviteLine } from "../src/shared/invite-group.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
 import { migrateDatabase } from "../src/db/migrate.js";
 
-// 面试登记备注（remark）与群通知一行文案。
-//
-// 需求（2026-11-23）：有人答应面试就往群里发**一条**，
-// 姓名后面紧跟客户微信名称（备注优先），再是手机 / 工厂 / 岗位 / 日期 / 时间 / 面试点。
 describe("面试登记备注与群通知", () => {
   const app = (() => {
     process.env.REA_DATABASE_PATH = ":memory:";
@@ -35,33 +31,34 @@ describe("面试登记备注与群通知", () => {
     headers = { authorization: `Bearer ${res.json().access_token}` };
     new DeviceBridgeStore(app.db).saveGroups("local-device-001", [{ conv_id: "R:interview", name: "面试通知群" }]);
     setGroupChat("R:interview");
+    app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.agent_position_id',1) WHERE json_extract(data_json,'$.device_code')=?")
+      .run("local-device-001");
   });
   afterAll(() => app.close());
 
-  it("一行文案：姓名 备注 手机 工厂 岗位 日期 时间 面试点", () => {
-    const line = buildArchiveNoticeLine(app.db, {
+  it("群通知只输出姓名、手机号、公司和预约时间", () => {
+    const registration = {
       name: "张三",
       remark: "微信名字",
       nickname: "不该出现的昵称",
       phone: "13800138000",
       positionId: 1,
       interviewDate: "2026-11-24",
-      interviewTime: "09:00",
+      interviewTime: "上午9点",
       place: "龙华面试点",
-    });
-    // 种子数据里岗位 1 = 本地示例岗位 / 工厂 = 本地示例工厂
-    expect(line).toBe("张三 微信名字 13800138000 本地示例工厂 本地示例岗位 11/24 09:00 龙华面试点");
+    };
+    expect(buildArchiveNoticeLine(app.db, registration)).toBe("张三13800138000本地示例工厂11/24 09:00");
   });
 
-  it("没填备注就用客户企微昵称，缺项自动省略", () => {
-    const withNickname = buildArchiveNoticeLine(app.db, {
+  it("缺少公司时直接省略，企微昵称不会补入", () => {
+    const registration = {
       name: "张三",
       nickname: "阿三",
       phone: "13800138000",
       interviewDate: "2026-11-24",
       interviewTime: "09:00",
-    });
-    expect(withNickname).toBe("张三 阿三 13800138000 11/24 09:00");
+    };
+    expect(buildArchiveNoticeLine(app.db, registration)).toBe("张三1380013800011/24 09:00");
     const onlyName = buildArchiveNoticeLine(app.db, { name: "张三", phone: "", interviewDate: "", interviewTime: "" });
     expect(onlyName).toBe("张三");
   });
@@ -77,7 +74,6 @@ describe("面试登记备注与群通知", () => {
         name: "李四",
         phone: "13900139000",
         remark: "微信名叫小李",
-        position_id: 1,
         interview_date: "2026-11-25",
         interview_time: "14:00",
         city: "深圳",
@@ -92,7 +88,7 @@ describe("面试登记备注与群通知", () => {
       .prepare("SELECT content,contact_id FROM bridge_commands WHERE device_code='local-device-001' AND idempotency_key=?")
       .get(`group-notify:${key}`) as { content: string; contact_id: string } | undefined;
     expect(command?.contact_id).toBe("R:interview");
-    expect(command?.content).toBe("李四 微信名叫小李 13900139000 本地示例工厂 本地示例岗位 11/25 14:00");
+    expect(command?.content).toBe("李四13900139000本地示例工厂11/25 14:00");
   });
 
   it("blocks unverified group changes, saves a verified ID, and keeps registrations with a stale group", async () => {
@@ -142,7 +138,7 @@ describe("面试登记备注与群通知", () => {
     expect(deferred.retry_at).toBe(notice.created_at + 5000 + 30_000);
   });
 
-  it("Dify 名单行同样把微信名称放在姓名后面", () => {
+  it("keeps the legacy invite-list formatter compatible", () => {
     const line = buildInviteLine({
       city: "深圳",
       interviewDate: "2026-11-24",
@@ -202,6 +198,29 @@ describe("面试登记备注与群通知", () => {
     migrateDatabase(app.db);
     expect(app.db.prepare("SELECT session_key,group_notified FROM agent_archive WHERE session_key LIKE 'legacy-%' ORDER BY session_key").all())
       .toEqual([{session_key:"legacy-confirmed",group_notified:1},{session_key:"legacy-unconfirmed",group_notified:0}]);
+  });
+
+  it("reformats queued legacy registration notices without changing issued commands", () => {
+    const archive = app.db.prepare(`INSERT INTO agent_archive
+      (session_key,position_id,name,phone,interview_date,interview_time,dify_device_code,interview_confirmed)
+      VALUES (?,1,'测试姓名','13800138000','2026-12-07','上午9点','legacy-fixture',1)`);
+    const command = app.db.prepare(`INSERT INTO bridge_commands
+      (id,device_code,customer_id,contact_id,content,idempotency_key,created_at,status)
+      VALUES (?,'legacy-fixture',1,'R:legacy','旧正文含昵称',?,1,?)`);
+    for (const [key, prefix, status] of [
+      ["queued-agent", "group-notify:", "queued"],
+      ["queued-dify", "dify-group-notify:", "queued"],
+      ["claimed-group", "group-notify:", "claimed"],
+    ]) {
+      archive.run(key);
+      command.run(key, prefix + key, status);
+    }
+    app.db.exec("DELETE FROM schema_migrations WHERE version=82");
+    migrateDatabase(app.db);
+    const content = (id: string) => app.db.prepare("SELECT content FROM bridge_commands WHERE id=?").get(id)?.content;
+    expect(content("queued-agent")).toBe("测试姓名13800138000本地示例工厂12/7 09:00");
+    expect(content("queued-dify")).toBe(content("queued-agent"));
+    expect(content("claimed-group")).toBe("旧正文含昵称");
   });
 
   it("备注可以改，清单里读得到", async () => {

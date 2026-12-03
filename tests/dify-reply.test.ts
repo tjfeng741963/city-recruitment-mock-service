@@ -359,6 +359,8 @@ describe("Dify second reply route", () => {
     bridge.saveGroups(code,[{conv_id:"R:100", name:"验收对接群"},{conv_id:"R:101", name:"验收对接群"}]);
     await chat(session,"确认报名");
     expect(app.db.prepare("SELECT count(*) n FROM bridge_commands").get()).toMatchObject({n:0});
+    app.db.prepare("UPDATE agent_archive SET dify_notify_content=? WHERE dify_device_code=?")
+      .run("小陈 虚构验收联系人 13800000000 旧群通知",code);
     bridge.saveGroups(code,[{conv_id:"R:100", name:"验收对接群"},{conv_id:"R:101", name:"其他群"}]);
     const poll = async () => (await app.inject({method:"POST",url:`/api/v1/bridge/devices/${code}/claim`,headers:device})).json().command;
     const command = await poll();
@@ -370,7 +372,7 @@ describe("Dify second reply route", () => {
     ]);
     expect(app.db.prepare("SELECT count(*) n FROM bridge_commands").get()).toMatchObject({n:1});
     const [,month,day] = date.split("-").map(Number);
-    expect(command).toMatchObject({contact_id:"R:100", nickname:"验收对接群", content:`验${month}/${day} 小陈 13800000000 验收厂 青竹区分拣岗 15:00 青竹路20号`});
+    expect(command).toMatchObject({contact_id:"R:100", nickname:"验收对接群", content:`小陈13800000000验收厂${month}/${day} 15:00`});
     expect((await archiveList())[0].notify_status).toBe("claimed");
     const receipt = (message_id:string) => app.inject({method:"POST",url:`/api/v1/bridge/devices/${code}/receipts`,
       headers:device,payload:{command_id:command.id,lease_token:command.lease_token,status:"succeeded",message_id}});
