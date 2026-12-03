@@ -55,6 +55,25 @@ describe("agent opening state", () => {
     expect(body.source).toBe("");
   });
 
+  it("authorizes only the current device, recipient and location configuration", async () => {
+    app.db.prepare("UPDATE bridge_devices SET account_id=? WHERE device_code='AG-TEST'").run("1688858099955512");
+    app.db.prepare(`UPDATE agent_devices SET data_json=json_set(data_json,'$.agent_position_id',1)
+      WHERE json_extract(data_json,'$.device_code')='AG-TEST'`).run();
+    app.db.prepare("UPDATE service_positions SET status='enabled' WHERE id=1").run();
+    app.db.prepare(`INSERT INTO position_opening(position_id,seq,kind,content,status)
+      VALUES (1,99,'location',?,'enabled')`).run(JSON.stringify({lng:113.3,lat:23.1,name:"正门",address:"园区正门"}));
+    const opening = (await app.inject({url:"/api/v1/agent/opening?device_code=AG-TEST",headers})).json();
+    const permission = (version = opening.opening_version, session = conv, code = "AG-TEST") => app.inject({
+      url:`/api/v1/agent/opening/state?device_code=${code}&session_key=${encodeURIComponent(session)}&card_version=${version}&card_seq=99`, headers,
+    });
+    expect((await permission()).json()).toMatchObject({card_permission:"allow"});
+    expect((await permission("stale")).json()).toMatchObject({card_permission:"hold"});
+    expect((await permission(opening.opening_version,"S:foreign_peer")).json()).toMatchObject({card_permission:"hold"});
+    expect((await permission(opening.opening_version,conv,"other-device")).statusCode).toBe(403);
+    app.db.prepare("UPDATE agent_conversations SET takeover=1 WHERE external_conversation_id=?").run(conv);
+    expect((await permission()).json()).toMatchObject({card_permission:"hold"});
+  });
+
   it("回执 status=sent 后标记已发，且不会覆盖首次时间", async () => {
     const send = async () =>
       app.inject({

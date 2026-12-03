@@ -105,6 +105,15 @@ class Brain:
         self._refresh_config("opening", force)
         return self._config_snapshot("opening")
 
+    def opening_card_permission(self, session_key: str, version: str, seq: int) -> str:
+        params = {"device_code": self.device_code, "session_key": session_key,
+                  "card_version": version, "card_seq": str(seq)}
+        try:
+            data = self._get("/api/v1/agent/opening/state", params, timeout=3)
+        except (httpx.HTTPError, ValueError):
+            return "retry"
+        return data.get("card_permission", "retry") if isinstance(data, dict) else "retry"
+
     def opening_state(self, session_key: str) -> dict[str, Any]:
         """该会话是否已经发过开场 —— 服务端权威标记，每个用户只发一次。
 

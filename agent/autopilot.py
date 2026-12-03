@@ -38,6 +38,7 @@ import math
 import os
 import re
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -658,7 +659,7 @@ def pending_count() -> int:
     """待发送条数（pending + failed），作为心跳的 queue_size。"""
     try:
         st = rlog.stats()
-        return int(st.get("pending", 0)) + int(st.get("failed", 0))
+        return int(st.get("pending", 0)) + int(st.get("failed", 0)) + rlog.opening_card_pending_count()
     except Exception:  # noqa: BLE001
         return 0
 
@@ -2613,6 +2614,7 @@ def _needs_exact_recipient_heading(store: Store, peer: str, name: str) -> bool:
 def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                log_fn, readback_before: dict[str, str] | None = None,
                require_recipient: bool = False, authorize=None, authorize_before_paste=None, open_only: bool = False,
+               capture_recipient: bool = False,
                **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
     global _recipient_proof, _recipient_send_blocked
@@ -2736,7 +2738,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             if not heading:
                 raise _RecipientUnverified("heading_capture")
             # A stable frame alone does not identify the search result.
-            if picker_open or special_name:
+            if picker_open or special_name or route == "opening_card_recovery":
                 if not _verified_recipient_heading(heading, name, store, account, cid):
                     raise _RecipientUnverified("heading_identity_unverified")
             elif _recipient_ocr_enabled:
@@ -2752,6 +2754,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             phase = "send"
             if not heading or _recipient_heading() != heading:
                 raise _RecipientUnverified("heading_changed_before_send")
+        elif capture_recipient and step == "步骤3":
+            heading = _recipient_heading()
         if step == "步骤4":
             send_enter_dispatched = send_enter_verified
         if step in ("步骤0", "步骤3", "步骤4"):
@@ -2845,6 +2849,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         _recipient_proof = (cid, heading)
         if route in {"auto", "opening"}:
             _recipient_send_blocked = False
+    elif capture_recipient and status == "sent" and heading and _recipient_heading() == heading:
+        _recipient_proof = (cid, heading)
     event("result", level="info" if status == "sent" else "warning", outcome=status, reason_code=reason,
           has_conversation=bool(observed_cid), target_match=target_match, outbound_id=message_id.rpartition(":")[2],
           duration_ms=int((monotonic() - started) * 1000))
@@ -2874,19 +2880,25 @@ def _send_media(store: Store, cid: str, name: str, log_fn, *, route: str, author
     return ("sent" if ok else "unknown"), str(detail)
 
 
-def _send_location_to_recipient(store: Store, cid: str, *args, **kwargs):
+def _send_location_to_recipient(store: Store, cid: str, *args, authorize=None, authorize_enter=None, **kwargs):
     ready, detail = desktop_send_ready("health")
     if not ready:
         return False, detail
-    if not _recipient_unchanged(store, cid):
+    vetoed = False
+
+    def permitted(check) -> bool:
+        nonlocal vetoed
+        vetoed = not ((check is None or check()) and _recipient_unchanged(store, cid))
+        return not vetoed
+
+    if not permitted(authorize):
         return False, _RECIPIENT_BLOCKED
-    guarded = _recipient_guard_enabled(cid) or _recipient_proof is not None
+    guarded = _recipient_guard_enabled(cid) or _recipient_proof is not None or authorize is not None
 
-    def permitted() -> bool:
-        return _recipient_unchanged(store, cid)
-
-    with _check_recipient_at_enter(guarded, permitted, before_paste=permitted):
-        return location_card.send_card(*args, **kwargs)
+    with _check_recipient_at_enter(guarded, lambda: permitted(authorize_enter or authorize),
+                                   before_paste=lambda: permitted(authorize)):
+        ok, detail = location_card.send_card(*args, **kwargs)
+    return (False, _RECIPIENT_BLOCKED) if vetoed else (ok, detail)
 
 
 def _send_dify_media(store: Store, cid: str, step: dict, log_fn) -> tuple[str, str]:
@@ -3206,6 +3218,229 @@ def _location_value(card: object) -> dict | None:
 
 def _location_navigation_text(point: dict) -> str:
     return f"{point['name']}：{point['address']}\n导航：https://uri.amap.com/marker?position={point['lng']},{point['lat']}"
+
+
+def _location_outbound(store: Store, cid: str, text_id: str) -> dict[str, bytes] | None:
+    account = _recipient_account(store)
+    prefix = cid + ":"
+    if not account or not text_id.startswith(prefix) or not text_id[len(prefix):]:
+        return None
+    try:
+        con = store._conn("message.db")
+        if con is None:
+            return None
+        with closing(con):
+            text = con.execute("""SELECT send_time,message_id FROM message_table WHERE conversation_id=? AND sender_id=?
+                 AND message_id=? AND content_type IN (0,2,573)""", (cid, account, text_id[len(prefix):])).fetchone()
+            if text is None:
+                return None
+            rows = con.execute("""SELECT message_id,content FROM message_table WHERE conversation_id=? AND sender_id=?
+                AND content_type IN (6,48) AND (send_time,message_id)>(?,?)
+                ORDER BY send_time DESC,message_id DESC LIMIT 101""", (cid, account, *text)).fetchall()
+            if len(rows) > 100:
+                return None
+            return {str(mid): body for mid, body in rows}
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def _matching_location(body: bytes, card: dict) -> bool:
+    address, name = (card[key].encode("utf-8") for key in ("address", "name"))
+    prefix = (b"\x09" + struct.pack("<d", card["lng"]) + b"\x11" + struct.pack("<d", card["lat"])
+              + b"\x1a" + location_card._varint(len(address)) + address
+              + b"\x22" + location_card._varint(len(name)) + name)
+    return isinstance(body, bytes) and body.startswith(prefix) and body[len(prefix):len(prefix)+1] in (b"", b"\x29")
+
+
+def _opening_account_matches(store: Store, account: str) -> bool:
+    try:
+        current = find_data_dir()
+        return bool(current and store.data_dir.resolve() == current.resolve() and _recipient_account(store) == account)
+    except (OSError, RuntimeError, KeyError, AttributeError):
+        return False
+
+
+def _opening_card_guard(store: Store, cid: str, account: str, source: tuple, version: str, seq: int):
+    proof = _recipient_proof
+    bound = _recipient_binding_enabled
+    binding = deepcopy(remote_cfg.recipient_bindings(account).get(cid)) if bound else None
+    checked = float("-inf")
+
+    def locally_allowed() -> bool:
+        return bool(proof and proof[0] == cid and proof == _recipient_proof
+                    and _opening_account_matches(store, account) and _reply_source_identity() == source
+                    and _recipient_binding_enabled == bound
+                    and (not bound or (remote_cfg.recipient_binding_account_active(account)
+                                       and remote_cfg.recipient_bindings(account).get(cid) == binding))
+                    and cid not in remote_cfg.takeover_sessions() and cid not in remote_cfg.abandoned_sessions())
+
+    def allowed(*, renew: bool = False) -> bool:
+        nonlocal checked
+        if not locally_allowed():
+            return False
+        if renew or monotonic() - checked >= 4:
+            if _brain.opening_card_permission(cid, version, seq) != "allow":
+                return False
+            checked = monotonic()
+        return locally_allowed() and desktop_send_ready("health")[0]
+
+    return allowed, lambda: allowed(renew=True)
+
+
+def _send_opening_card(store: Store, cid: str, card: dict, before: dict[str, bytes], text_id: str,
+                       authorize, authorize_enter) -> tuple[str, str, str]:
+    ready, detail = desktop_send_ready("health")
+    if not ready:
+        return "deferred", detail, ""
+    pasted = False
+
+    def before_enter():
+        nonlocal pasted
+        pasted = True
+        return authorize_enter()
+
+    try:
+        ok, detail = _send_location_to_recipient(store, cid, card["lng"], card["lat"], card["address"], card["name"],
+                                                 authorize=authorize, authorize_enter=before_enter,
+                                                 log=lambda value: log(f"    {value}"))
+    except Exception as exc:
+        return "unknown", f"位置卡发送异常（{type(exc).__name__}），需核对落点", ""
+    if not ok:
+        if pasted or detail == "企微窗口持续隐藏，位置卡发送中止":
+            return "unknown", "位置卡可能留在输入框或已发送，需核对落点", ""
+        if detail == _RECIPIENT_BLOCKED:
+            return "deferred", detail, ""
+        if detail in {"没找到企业微信窗口", "抢不到前台，位置卡中止", "写剪贴板失败",
+                      "企微窗口持续隐藏，位置卡中止"}:
+            return "blocked", detail, ""
+        return "unknown", detail, ""
+    for attempt in range(4):
+        try:
+            refresh_store(store)
+            after = _location_outbound(store, cid, text_id)
+        except Exception:
+            after = None
+        delta = after.keys() - before.keys() if after is not None else set()
+        if len(delta) == 1:
+            mid = next(iter(delta))
+            if _matching_location(after[mid], card):
+                return "sent", "目标会话已回读到位置卡", f"{cid}:{mid}"
+        if attempt < 3:
+            time.sleep(0.5)
+    return "unknown", "未回读到目标会话中唯一匹配的位置卡，需核对落点", ""
+
+
+def _report_opening_card(cid: str, seq: int, status: str, detail: str, message_id: str) -> None:
+    trace = _brain.log_receipt(cid, seq, "location", "sent" if status == "sent" else "failed", "" if status == "sent" else detail)
+    _brain.log_delivery(trace, status if status in {"sent", "unknown"} else "failed",
+                        session_key=cid, detail=detail, message_id=message_id)
+
+
+def _opening_card_matches(cid: str, card: dict, outbound: dict[str, bytes]) -> list[str]:
+    used = rlog.opening_card_evidence(cid)
+    return [f"{cid}:{mid}" for mid, body in outbound.items()
+            if f"{cid}:{mid}" not in used and _matching_location(body, card)]
+
+
+def _attempt_opening_card(store: Store, cid: str, seq: int, version: str, text_id: str, card: dict,
+                          authorize, authorize_enter) -> str:
+    global _last_reply_at
+    if not rlog.begin_opening_card(cid, seq, version):
+        return "blocked"
+    try:
+        refresh_store(store)
+        before = _location_outbound(store, cid, text_id)
+    except Exception:
+        before = None
+    matches = _opening_card_matches(cid, card, before or {})
+    if len(matches) == 1:
+        status, detail, message_id = "sent", "目标会话已有该位置卡", matches[0]
+    elif matches:
+        status, detail, message_id = "unknown", "目标会话已有多条匹配位置卡，需核对落点", ""
+    elif before is None:
+        status, detail, message_id = "deferred", "招聘文字的原发送记录暂不可核对，位置卡未执行", ""
+    else:
+        _last_reply_at = time.time()
+        status, detail, message_id = _send_opening_card(store, cid, card, before, text_id, authorize, authorize_enter)
+    rlog.finish_opening_card(cid, seq, version, "ready" if status == "blocked" else status, detail, message_id)
+    _report_opening_card(cid, seq, status, detail, message_id)
+    return status
+
+
+def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
+    global _last_reply_at
+    if not _brain or getattr(_brain, "reply_provider", "") != "agent":
+        return
+    rows = rlog.pending_opening_cards(time.time())
+    if not rows or not desktop_send_ready("health")[0]:
+        return
+    opening = _brain.opening()
+    if opening.get("pending") or opening.get("blocked") or not opening.get("version"):
+        return
+    source = _reply_source_identity()
+    for row in rows:
+        cid, seq, version = row["conv_id"], row["seq"], row["version"]
+        peer = _recipient_other(account, cid)
+        item = next((i for i in opening.get("items", ()) if i.get("seq") == seq and i.get("kind") == "location"), None)
+        card = _location_value(item.get("location")) if item else None
+        hold_reason = ""
+        if not peer:
+            hold_reason = "企微登录账号已变化"
+        elif row["created_at"] < time.time() - RECOVERY_REPLY_MAX_AGE:
+            hold_reason = "超过位置卡恢复时限"
+        elif opening.get("version") != version or not card:
+            hold_reason = "岗位位置卡配置已变化"
+        if row["state"] == "unknown":
+            if hold_reason:
+                rlog.reconcile_opening_card(cid, seq, version, "held", hold_reason)
+                continue
+            if not _opening_account_matches(store, account):
+                return
+            try:
+                refresh_store(store)
+                outbound = _location_outbound(store, cid, row["text_id"])
+            except (OSError, RuntimeError, sqlite3.Error):
+                outbound = None
+            matches = _opening_card_matches(cid, card, outbound or {})
+            if len(matches) == 1:
+                detail = "从企微出站补核到该位置卡"
+                rlog.reconcile_opening_card(cid, seq, version, "sent", detail, matches[0])
+                _report_opening_card(cid, seq, "sent", detail, matches[0])
+            else:
+                rlog.reconcile_opening_card(cid, seq, version, "unknown", row["error"])
+            continue
+        if hold_reason:
+            rlog.defer_opening_card(cid, seq, version, hold=True, detail=hold_reason)
+            continue
+        if not _opening_account_matches(store, account):
+            return
+        name = str(store.contacts().get(peer) or "")
+        if not name or not match_target({"conv_id": cid, "conv_name": name}, cfg["target"]):
+            rlog.defer_opening_card(cid, seq, version, hold=False, detail="等待可核对的联系人")
+            continue
+        if _sequence_block_reason(cid, cfg, source, store, name):
+            rlog.defer_opening_card(cid, seq, version, hold=False, detail="等待当前会话允许自动发送")
+            continue
+        permission = _brain.opening_card_permission(cid, version, seq)
+        if permission != "allow":
+            rlog.defer_opening_card(cid, seq, version, hold=permission == "hold", detail="服务端未批准该位置卡续发")
+            continue
+        if _location_outbound(store, cid, row["text_id"]) is None:
+            rlog.defer_opening_card(cid, seq, version, hold=False, detail="等待原招聘文字回读")
+            continue
+        wait = float(cfg.get("cooldown", 0)) - (time.time() - _last_reply_at)
+        if wait > 0:
+            return
+        _last_reply_at = time.time()
+        opened, detail, _ = _send_text(store, name, cid, "", route="opening_card_recovery", log_fn=log,
+                                      open_only=True, authorize=lambda: _opening_account_matches(store, account))
+        if opened != "ready":
+            rlog.defer_opening_card(cid, seq, version, hold=False, detail=detail)
+            return
+
+        _attempt_opening_card(store, cid, seq, version, row["text_id"], card,
+                              *_opening_card_guard(store, cid, account, source, version, seq))
+        return
 
 
 def _send_flow_part(store: Store, name: str, cid: str, part: dict, log_fn, *,
@@ -3751,6 +3986,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             if expired:
                 log("reply_recovery_age_hold", level="warning", scope="send", count=expired)
     account = _recipient_account(store) if not dry else ""
+    if account:
+        _resume_opening_cards(store, cfg, account)
     managed = bool(_recipient_binding_enabled and account and remote_cfg.recipient_binding_account_active(account))
     bindings = remote_cfg.recipient_bindings(account) if managed else {}
     if managed:
@@ -4108,6 +4345,22 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         recipient_held = False
                         opening_source = _reply_source_identity()
                         opening_target_verified = False
+                        opening_text_id = ""
+                        opening_version = str(ores.get("version") or "")
+
+                        def stage_following_cards(index: int, delay: float) -> None:
+                            if not opening_version or not opening_text_id:
+                                return
+                            due = time.time() + max(0, delay, float(cfg["cooldown"]))
+                            for after in ores["items"][index + 1:]:
+                                kind = after.get("kind")
+                                if kind == "location":
+                                    if _location_value(after.get("location")):
+                                        rlog.stage_opening_card(cid, int(after["seq"]), opening_version,
+                                                                opening_text_id, due, trigger_id=mid)
+                                elif (kind == "text" and str(after.get("content") or "").strip()
+                                      or kind in ("image", "video") and after.get("media_name")):
+                                    break
 
                         def _finish_opening_on_media_failure(detail_m: str) -> None:
                             """媒体没确认时只记日志，收尾交给 for 循环之后的统一逻辑。
@@ -4124,7 +4377,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                             """
                             log(f"[开场] {name} 文本已确认 {sent_items} 条，媒体未确认：{detail_m}",
                                 level="warning", scope="send", message_id=mid, trace_id=trace)
-                        for item in ores["items"]:
+                        for index, item in enumerate(ores["items"]):
                             backoff = 1 + min(_consecutive_send_failures, 3)
                             wait = cfg["cooldown"] * backoff - (time.time() - _last_reply_at)
                             if wait > 0:
@@ -4153,18 +4406,22 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                         return stats
                                     opening_claimed = True
                                 _last_reply_at = time.time()
-                                status, detail, _ = _send_text(
+                                status, detail, outgoing_id = _send_text(
                                     store, name, cid, item["content"], route="opening",
                                     log_fn=lambda s: log(f"    {s}"), part=seq,
                                     message_id=mid, trace_id=trace,
+                                    capture_recipient=bool(opening_version and any(
+                                        after.get("kind") == "location" for after in ores["items"][index + 1:])),
                                 )
                                 if status == "sent":
                                     opening_target_verified = True
+                                    opening_text_id = outgoing_id
+                                    stage_following_cards(index, float(item.get("delay_ms", 2000)) / 1000.0)
                                     _last_error, _consecutive_send_failures = "", 0
                                     rlog.mark_sent(fake_id, cid, "开场", str(item["content"]))
                                     opening_trace = _brain.log_receipt(cid, seq, kind, "sent")
                                     _brain.log_delivery(opening_trace, "sent", session_key=cid,
-                                                        detail=detail)
+                                                        detail=detail, message_id=outgoing_id)
                                     sent_items += 1
                                     log(f"    [开场 {seq}/{len(ores['items'])}] 已发送", scope="send")
                                     # This is the configured orchestration gap,
@@ -4249,6 +4506,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                         stats["blocked"] += 1
                                     return stats
                                 if media_status == "sent":
+                                    stage_following_cards(index, float(item.get("delay_ms", 2000)) / 1000.0)
                                     rlog.mark_sent(fake_id, cid, f"开场-{kind}", f"{kind}:{item['media_name']}")
                                     opening_trace = _brain.log_receipt(cid, seq, kind, "sent")
                                     _brain.log_delivery(opening_trace, "sent", session_key=cid,
@@ -4277,37 +4535,25 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                     _brain.log_receipt(cid, seq, kind, "failed", detail_c)
                                     stats["blocked"] += 1
                                     return stats
-                                card = item.get("location") or {}
-                                if not (card.get("lng") and card.get("lat")):
-                                    rlog.mark_skipped(fake_id, cid, "位置卡缺少坐标")
+                                card = _location_value(item.get("location"))
+                                if not card or not opening_version or not opening_text_id:
+                                    _brain.log_receipt(cid, seq, kind, "failed", "位置卡缺少有效配置或招聘文字回执")
                                     continue
-                                if not opening_claimed:
-                                    if not rlog.begin_reply_attempt(mid, cid, "开场"):
-                                        stats["blocked"] += 1
-                                        return stats
-                                    opening_claimed = True
-                                _last_reply_at = time.time()
-                                ok_card, detail_c = _send_location_to_recipient(
-                                    store, cid, card.get("lng"), card.get("lat"),
-                                    str(card.get("address") or ""), str(card.get("name") or ""),
-                                    log=lambda s: log(f"    {s}"),
+                                rlog.stage_opening_card(cid, seq, opening_version, opening_text_id,
+                                                        time.time() + 60, trigger_id=mid)
+                                card_status = _attempt_opening_card(
+                                    store, cid, seq, opening_version, opening_text_id, card,
+                                    *_opening_card_guard(store, cid, account, opening_source, opening_version, seq),
                                 )
-                                if ok_card:
-                                    rlog.mark_sent(fake_id, cid, "开场-位置卡", f"位置卡:{card.get('name')}")
-                                    opening_trace = _brain.log_receipt(cid, seq, kind, "sent")
-                                    _brain.log_delivery(opening_trace, "sent", session_key=cid, detail=detail_c)
+                                if card_status == "sent":
+                                    stage_following_cards(index, float(item.get("delay_ms", 2000)) / 1000.0)
                                     sent_items += 1
                                     log(f"    [开场 {seq}/{len(ores['items'])}] 位置卡已发送", scope="send")
                                     time.sleep(max(0.0, float(item.get("delay_ms", 2000)) / 1000.0))
                                 else:
-                                    opening_uncertain = True
-                                    _brain.log_receipt(cid, seq, kind, "failed", detail_c)
-                                    log(f"    [开场 {seq}] 位置卡发送失败：{detail_c}", level="warning")
-                                    if sent_items:
-                                        break
-                                    rlog.mark_unknown(mid, cid, detail_c, "开场")
-                                    stats["unknown"] += 1
-                                    return stats
+                                    log("opening_location_incomplete", level="warning", scope="send", conv_id=cid,
+                                        part=seq, outcome=card_status)
+                                    break
                             else:
                                 # 空内容/未知类型：跳过并上报
                                 rlog.mark_skipped(fake_id, cid, f"开场项类型 {kind} 无内容")

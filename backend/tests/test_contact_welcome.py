@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import struct
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -71,6 +72,169 @@ def baseline(agent, store):
     add(store, "old", "Old customer")
     assert agent.scan_added_contacts(store, CFG) == 0
     assert agent.rlog.pending() == []
+
+
+def location_messages(agent, store):
+    path = store.data_dir / "message.db"
+    with sqlite3.connect(path) as con:
+        con.execute("""CREATE TABLE message_table (
+            message_id INTEGER PRIMARY KEY, conversation_id TEXT, sender_id TEXT,
+            send_time INTEGER, content_type INTEGER, content BLOB)""")
+        con.execute("INSERT INTO message_table VALUES (10,'S:own_new','own',100,2,?)", (b"Recruiting",))
+    user_connection = store._conn.side_effect
+    store._conn.side_effect = lambda name: (
+        sqlite3.connect(path) if name == "message.db" else user_connection(name))
+    return path
+
+
+CARD = {"lng": 113.3, "lat": 23.1, "name": "正门", "address": "园区正门"}
+CID = "S:own_new"
+
+
+def location_body(agent, card):
+    address, name = card["address"].encode(), card["name"].encode()
+    return (b"\x09" + struct.pack("<d", card["lng"]) + b"\x11" + struct.pack("<d", card["lat"])
+            + b"\x1a" + agent.location_card._varint(len(address)) + address
+            + b"\x22" + agent.location_card._varint(len(name)) + name + b"\x29" + b"\0" * 8)
+
+
+@pytest.mark.parametrize("recipient,longitude,expected", [
+    (CID, CARD["lng"], "sent"),
+    ("S:own_other", CARD["lng"], "unknown"),
+    (CID, 114, "unknown"),
+])
+def test_opening_card_requires_matching_new_outbound(agent, store, monkeypatch, recipient, longitude, expected):
+    path = location_messages(agent, store)
+    older = location_body(agent, CARD)
+    with sqlite3.connect(path) as con:
+        con.execute("INSERT INTO message_table VALUES (9,?,'own',100,6,?)", (CID, older))
+    monkeypatch.setattr(agent, "_recipient_unchanged", lambda *_: True)
+
+    def send_card(*args, **kwargs):
+        with sqlite3.connect(path) as con:
+            con.execute("INSERT INTO message_table VALUES (11,?,'own',101,6,?)",
+                        (recipient, location_body(agent, {**CARD, "lng": longitude})))
+        return True, "已回车"
+
+    monkeypatch.setattr(agent.location_card, "send_card", send_card)
+    before = agent._location_outbound(store, CID, f"{CID}:10")
+    assert before == {}
+    status, _, outbound = agent._send_opening_card(store, CID, CARD, before, f"{CID}:10", lambda: True, lambda: True)
+    assert status == expected
+    assert outbound == (f"{CID}:11" if expected == "sent" else "")
+
+
+@pytest.mark.parametrize("deny_before_paste", [True, False])
+def test_opening_card_renewal_denial_stops_enter_even_if_sender_catches(agent, store, monkeypatch, deny_before_paste):
+    monkeypatch.setattr(agent, "_recipient_unchanged", lambda *_: True)
+    tap = agent.win.tap
+
+    def send_card(*args, **kwargs):
+        try:
+            agent.win.hotkey("ctrl", "v")
+            agent.win.tap("enter")
+        except agent._RecipientUnverified:
+            return False, "sender caught denial"
+        return True, "已回车"
+
+    monkeypatch.setattr(agent.location_card, "send_card", send_card)
+    status, _, outbound = agent._send_opening_card(
+        store, CID, CARD, {}, f"{CID}:10", lambda: not deny_before_paste, lambda: False)
+    assert (status, outbound) == ("deferred" if deny_before_paste else "unknown", "")
+    tap.assert_not_called()
+
+
+@pytest.mark.parametrize("landed", [False, True])
+def test_opening_card_restart_reconciles_without_replay(agent, store, monkeypatch, landed):
+    path = location_messages(agent, store)
+    now = agent.time.time()
+    version = "a" * 64
+    baseline(agent, store)
+    add(store, "new")
+    assert agent.scan_added_contacts(store, CFG) == 1
+    trigger_id = agent.rlog.pending()[0]["message_id"]
+    assert agent.rlog.begin_reply_attempt(trigger_id, CID, "开场")
+    assert agent.rlog.has_unconfirmed_opening(CID)
+    agent.rlog.stage_opening_card(CID, 2, version, f"{CID}:10", now, trigger_id=trigger_id)
+    assert agent.rlog.begin_opening_card(CID, 2, version)
+    if landed:
+        with sqlite3.connect(path) as con:
+            con.execute("INSERT INTO message_table VALUES (11,?,'own',101,6,?)", (CID, location_body(agent, CARD)))
+    agent.rlog = load_reply_store(agent.rlog.DB_PATH)
+    agent.rlog.recover_interrupted_replies()
+    assert not agent.rlog.has_unconfirmed_opening(CID)
+    assert agent.rlog.opening_sent(CID)
+    monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
+    monkeypatch.setattr(agent.time, "time", lambda: now + 120)
+    agent._brain.opening.return_value = {"ok": True, "version": version,
+                                        "items": [{"seq": 2, "kind": "location", "location": CARD}]}
+    send = MagicMock()
+    monkeypatch.setattr(agent.location_card, "send_card", send)
+    agent._resume_opening_cards(store, CFG, "own")
+    send.assert_not_called()
+    assert read(agent.rlog.DB_PATH, "SELECT state,message_id FROM opening_cards") == (
+        [("sent", f"{CID}:11")] if landed else [("unknown", "")])
+
+
+def test_opening_card_is_held_when_opening_is_disabled(agent, store):
+    agent.rlog.stage_opening_card(CID, 2, "a" * 64, f"{CID}:10", agent.time.time())
+    agent._brain.opening.return_value = {"ok": False, "version": "b" * 64, "items": []}
+    agent._resume_opening_cards(store, CFG, "own")
+    assert read(agent.rlog.DB_PATH, "SELECT state FROM opening_cards") == [("held",)]
+    agent._brain.opening_card_permission.assert_not_called()
+
+
+def test_opening_card_does_not_bypass_an_earlier_failed_media(agent, store, monkeypatch):
+    baseline(agent, store)
+    add(store, "new")
+    assert agent.scan_added_contacts(store, CFG) == 1
+    agent._brain.opening.return_value = {"ok": True, "version": "a" * 64, "items": [
+        {"seq": 1, "kind": "text", "content": "Recruiting", "delay_ms": 0},
+        {"seq": 2, "kind": "video", "media_name": "intro.mp4", "delay_ms": 0},
+        {"seq": 3, "kind": "location", "location": CARD, "delay_ms": 0},
+    ]}
+    monkeypatch.setattr(agent, "_send_agent_media", lambda *args, **kwargs: ("unknown", "未确认"))
+    agent.drain(store, CFG)
+    assert read(agent.rlog.DB_PATH, "SELECT state FROM opening_cards") == []
+    agent._brain.opening_card_permission.assert_not_called()
+
+
+@pytest.mark.parametrize("may_have_sent", [False, True])
+def test_opening_card_is_recovered_without_replaying_recruitment_text(agent, store, monkeypatch, may_have_sent):
+    baseline(agent, store)
+    add(store, "new", "New customer")
+    assert agent.scan_added_contacts(store, CFG) == 1
+    card = CARD
+    monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
+    agent._brain.opening_card_permission.return_value = "allow"
+    agent._brain.opening.return_value = {"ok": True, "position_id": 33, "version": "a" * 64, "items": [
+        {"seq": 1, "kind": "text", "content": "Recruiting", "delay_ms": 0},
+        {"seq": 2, "kind": "location", "location": card, "delay_ms": 0},
+    ]}
+    monkeypatch.setattr(agent, "_location_outbound", lambda *_: {})
+    send_card = MagicMock(side_effect=[("unknown" if may_have_sent else "blocked", "失败", ""),
+                                       ("sent", "已回读", "S:own_new:123")])
+    monkeypatch.setattr(agent, "_send_opening_card", send_card)
+    def reopen(store, name, cid, body, **kwargs):
+        if kwargs.get("open_only"):
+            agent._recipient_proof = (cid, (1, b"heading"))
+            return "ready", "", ""
+        return "sent", "", f"{cid}:text-id"
+    send_text = MagicMock(side_effect=reopen)
+    monkeypatch.setattr(agent, "_send_text", send_text)
+    agent.drain(store, CFG)
+    assert send_card.call_count == 1
+    agent.rlog = load_reply_store(agent.rlog.DB_PATH)
+    now = agent.time.time()
+    monkeypatch.setattr(agent.time, "time", lambda: now + 120)
+    agent.drain(store, CFG)
+    agent.drain(store, CFG)
+    assert send_card.call_count == (1 if may_have_sent else 2)
+    assert [call.args[3] for call in send_text.call_args_list if not call.kwargs.get("open_only")] == ["Recruiting"]
+    if not may_have_sent:
+        agent._brain.log_receipt.assert_any_call("S:own_new", 2, "location", "sent", "")
+    assert read(agent.rlog.DB_PATH, "SELECT state,message_id FROM opening_cards") == (
+        [("unknown", "")] if may_have_sent else [("sent", "S:own_new:123")])
 
 
 def test_old_contacts_seed_only_and_new_contact_without_message_sends_saved_order(agent, store):
