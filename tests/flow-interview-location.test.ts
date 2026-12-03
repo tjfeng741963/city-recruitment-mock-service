@@ -61,12 +61,13 @@ describe("完整地点步骤的保存与设备下发", () => {
     expect(response.json().nodes[0].parts[1]).not.toHaveProperty("location");
   });
   it("修改岗位坐标不会修改已保存流程，重新保存才采用新地点",async()=>{
-    await app.inject({method:"PUT",url:`/api/v1/service-positions/${id}`,headers:admin,payload:{interview_points:[{...card,lng:114}]}});
+    await app.inject({method:"PUT",url:`/api/v1/service-positions/${id}`,headers:admin,payload:{interview_points:[{...card,lng:114,location_message:"到正门后请联系我。"}]}});
     let flow=await app.inject({url:"/api/v1/agent/flow?device_code=local-device-001&location_links=1",headers:device});
     expect(flow.json().nodes[0].parts[1].body).toContain(`position=${card.lng},${card.lat}`);
     await app.inject({method:"PUT",url:"/api/v1/agent-flow",headers:admin,payload:graph()});
     flow=await app.inject({url:"/api/v1/agent/flow?device_code=local-device-001&location_links=1",headers:device});
     expect(flow.json().nodes[0].parts[1].body).toContain(`position=114,${card.lat}`);
+    expect(flow.json().nodes[0].parts[1].body).toMatch(/^到正门后请联系我。\n/u);
   });
   it("原生卡客户端继续执行普通消息，已启用导航但快照缺失时新版不发送",async()=>{
     const old=await app.inject({url:"/api/v1/agent/flow?device_code=local-device-001&location_steps=1",headers:device});

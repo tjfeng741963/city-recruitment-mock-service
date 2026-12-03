@@ -1,4 +1,4 @@
-import { interviewLocation, resolveInterviewLocation, type InterviewLocation } from "./interview-location.js";
+import { interviewLocation, locationMessage, resolveInterviewLocation, type InterviewLocation } from "./interview-location.js";
 
 export const WORK_LOCATION_KEY = "@work_address";
 const WORK_LOCATION_NAME = "岗位工作地点";
@@ -22,7 +22,9 @@ export function flowLocationOptions(position: Record<string, unknown> | null): A
   const coordinates = typeof position.work_coordinates === "string" ? position.work_coordinates.split(/[,，]/) : [];
   const [lat, lng] = coordinates.map(Number);
   if (address && coordinates.length === 2 && validFlowCoordinates(lng, lat)) {
-    locations.push({ key: WORK_LOCATION_KEY, name: WORK_LOCATION_NAME, address, lng, lat });
+    const name = typeof position.work_location_name === "string" ? position.work_location_name.trim().slice(0, 100) : "";
+    const message = locationMessage(position.work_location_message);
+    locations.push({ key: WORK_LOCATION_KEY, name: name || WORK_LOCATION_NAME, address, lng, lat, ...(message && { location_message: message }) });
   }
   return locations;
 }

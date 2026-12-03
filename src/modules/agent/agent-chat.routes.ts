@@ -25,6 +25,8 @@ import { DeviceBridgeStore } from "../messaging/device-bridge.js";
 import { isDirectRecipient } from "../messaging/recipient-binding.js";
 import { normalizeInterviewPoints, normalizePositionFacts } from "../../shared/position-facts.js";
 import { flowLocationOptions, WORK_LOCATION_KEY } from "../../shared/flow-location.js";
+import { locationReplyText } from "../../shared/interview-location.js";
+import { interviewLocationRequest, locationSendRefused, otherLocationRequest, workLocationRequest } from "../../shared/location-query.js";
 import { enforceInterviewTime } from "./interview-time-guard.js";
 import { previewFavoriteLocation } from "../../shared/favorite-location.js";
 import { positionKnowledge } from './position-knowledge.js';
@@ -130,19 +132,16 @@ export function asksForLocation(question: string): boolean {
   return !/宿舍|住宿|食堂|餐厅|工资|薪资|待遇/.test(q);
 }
 
-const workLocationRequest = /(?:工作|上班)(?:地点|地址|位置|定位)|(?:工作|上班|上工|公司|工厂|厂区|这活).{0,5}(?:在哪|哪里|哪边)|(?:在哪|哪里|哪边)(?:里|儿)?\s*(?:工作|上班|上工)/;
-const interviewLocationRequest = /面试|集合|报到/;
-
 type AgentLocation = {
   location?: ReturnType<typeof flowLocationOptions>[number];
   address?: string;
-  clarify?: boolean;
+  clarify?: string;
   direct?: boolean;
 };
 
 function chooseAgentLocation(question: string, facts: Record<string, unknown>, previousQuestion: string): AgentLocation {
   const q = question.normalize("NFC").trim();
-  if (/宿舍|住宿|食堂|餐厅|工资|薪资|待遇/.test(q)) return {};
+  if (otherLocationRequest.test(q) || locationSendRefused.test(q) || /工资|薪资|待遇/.test(q)) return {};
   const locations = flowLocationOptions(facts);
   const work = locations.find(location => location.key === WORK_LOCATION_KEY);
   const workAddress = text(facts.work_address).trim();
@@ -153,7 +152,9 @@ function chooseAgentLocation(question: string, facts: Record<string, unknown>, p
   if (!asksForLocation(q) && !alias && !(mentioned.length && /[吗么？?]/.test(q))) return {};
   const asksWork = workLocationRequest.test(q);
   const asksInterview = interviewLocationRequest.test(q);
-  if (asksWork && asksInterview) return { clarify: true };
+  const clarifyKind = "你要的是上班地点还是面试集合点？";
+  const clarifyPoint = `你要哪个面试集合点？${points.map(point => point.name).join("、")}`;
+  if (asksWork && asksInterview) return { clarify: clarifyKind };
   const atWork = () => work ? { location: work } : workAddress ? { address: workAddress } : {};
   const atInterview = (candidates: typeof points) => {
     if (candidates.length !== 1) return {};
@@ -161,23 +162,30 @@ function chooseAgentLocation(question: string, facts: Record<string, unknown>, p
     return location ? { location } : candidates[0].address ? { address: candidates[0].address } : {};
   };
   if (asksWork) return atWork();
-  if (asksInterview) return points.length > 1 && !alias && !mentioned.length
-    ? { clarify: true } : atInterview(alias || mentioned.length ? mentioned : points);
+  if (asksInterview) {
+    const candidates = alias || mentioned.length ? mentioned : points;
+    return candidates.length > 1 ? { clarify: clarifyPoint } : atInterview(candidates);
+  }
   if (alias || mentioned.length) {
     const isWorkAlias = Boolean(alias && workAddress.includes(alias));
     if (isWorkAlias && mentioned.length) {
       const interview = atInterview(mentioned).location;
       return interview && work && interview.lat === work.lat && interview.lng === work.lng
-        ? { location: interview } : { clarify: true };
+        ? { location: interview } : { clarify: clarifyKind };
     }
-    return isWorkAlias ? atWork() : atInterview(mentioned);
+    return isWorkAlias ? atWork() : mentioned.length > 1 ? { clarify: clarifyPoint } : atInterview(mentioned);
   }
-  const previousWasWork = workLocationRequest.test(previousQuestion) && !interviewLocationRequest.test(previousQuestion);
-  // An unspecified location request should send a configured card whenever one is available.
-  const location = (previousWasWork ? work : undefined) ?? locations[0];
-  if (location) return { location, direct: true };
-  const address = workAddress || points.find(point => point.address)?.address;
-  return address ? { address, direct: true } : {};
+  const previousWasWork = workLocationRequest.test(previousQuestion);
+  const previousWasInterview = interviewLocationRequest.test(previousQuestion);
+  if (otherLocationRequest.test(previousQuestion)) return {};
+  if (previousWasWork && !previousWasInterview) return { ...atWork(), direct: Boolean(workAddress) };
+  if (workAddress && points.length && !previousWasInterview) return { clarify: clarifyKind };
+  if (points.length > 1) {
+    const previousPoints = points.filter(point => previousQuestion.includes(point.name));
+    return previousPoints.length === 1 ? { ...atInterview(previousPoints), direct: Boolean(previousPoints[0].address) } : { clarify: clarifyPoint };
+  }
+  if (points.length || previousWasInterview) return { ...atInterview(points), direct: Boolean(points[0]?.address) };
+  return workAddress ? { ...atWork(), direct: true } : {};
 }
 
 function positionRow(db: DatabaseSync, positionId: number): PositionRow | undefined {
@@ -1395,12 +1403,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
 
       const previousQuestion = [...history].reverse().find(item => item.role === "customer")?.text || "";
       const locationChoice = !replyPayload.handoff && !replyPayload.done
-        ? chooseAgentLocation(input, safeJson(row.data_json), previousQuestion) : {};
+        ? chooseAgentLocation(input, safeJson(positionRow(db, positionId)?.data_json ?? ""), previousQuestion) : {};
       const { location, clarify, address, direct } = locationChoice;
       const locationCard = location && { name: location.name, address: location.address, lng: location.lng, lat: location.lat };
-      if (clarify || direct || ((locationCard || address) && (replyPayload.skip || !replyPayload.messages.some(message => message.type === "text")))) {
+      if (clarify || direct || location?.location_message || ((locationCard || address) && (replyPayload.skip || !replyPayload.messages.some(message => message.type === "text")))) {
         replyPayload.skip = false;
-        const content = clarify ? "你要的是上班地点还是面试集合点？" : locationCard ? locationCard.name + "：" + locationCard.address : address!;
+        const content = clarify || (location ? locationReplyText(location) : address!);
         replyPayload.messages = [{ type: "text", content }];
       }
 

@@ -1,6 +1,10 @@
 import { statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { difyMediaName, mediaAbsolutePath, type MediaKind } from "../../shared/media-assets.js";
+import { WORK_LOCATION_KEY } from "../../shared/flow-location.js";
+import { locationReplyText, type InterviewLocation } from "../../shared/interview-location.js";
+import { explicitInterviewLocation, interviewLocationRequest, locationSendRefused, otherLocationRequest, workLocationRequest } from "../../shared/location-query.js";
+import { openingLocationReply } from "../agent/shared-opening.js";
 import type { difyContext } from "./dify-context.js";
 
 type Context = NonNullable<ReturnType<typeof difyContext>>;
@@ -56,7 +60,8 @@ export function clearMaterialFollowup(db: DatabaseSync, identity: string) {
   db.prepare("DELETE FROM dify_material_followup WHERE identity=?").run(identity);
 }
 
-export function configuredMaterialReply(db:DatabaseSync,positionId:number,query:string,context:Context,identity?:string,preferFaq=false):Message[] | undefined {
+export function configuredMaterialReply(db:DatabaseSync,positionId:number,query:string,context:Context,identity?:string,preferFaq=false,
+  locations: Array<InterviewLocation & { key: string }> = [], nativeCards = false): Message[] | { messages: Message[]; location: InterviewLocation } | undefined {
   const question=query.normalize("NFKC").trim();
   const now = Date.now();
   const pending = identity ? db.prepare(`DELETE FROM dify_material_followup WHERE identity=?
@@ -71,9 +76,14 @@ export function configuredMaterialReply(db:DatabaseSync,positionId:number,query:
   const kind = asksForMedia && (wantsPhoto || wantsVideo)
     ? (wantsPhoto && wantsVideo ? "both" : wantsPhoto ? "image" : "video")
     : shortTopic ? previousKind : undefined;
-  const workAddress = /(?:工作|上班|住宿|宿舍|食堂)(?:地点|地址|定位|地图|导航)/.test(question) && !/面试/.test(question);
-  const requestsMap = !workAddress && /发.{0,15}(?:定位|导航|地图|地址)|给.{0,10}(?:定位|导航|地图|地址)|(?:面试|集合).{0,8}(?:定位|地图|导航)(?:呢|吗|[？?]|$)|^(?:定位|发个定位|导航|地图)(?:呢|吗|[？?])?$/.test(question);
-  if (!kind && !requestsMap) return;
+  const asksWork = workLocationRequest.test(question) && /发|给|在哪|哪里|哪边|怎么|[?？]/.test(question);
+  const asksInterview = interviewLocationRequest.test(question);
+  const requestsMap = !asksWork && !otherLocationRequest.test(question) && !locationSendRefused.test(question)
+    && (explicitInterviewLocation.test(question) || /发.{0,30}(?:定位|导航|地图|地址|位置)|给.{0,15}(?:定位|导航|地图|地址|位置)|^(?:定位|导航|地图)(?:呢|吗|[？?])?$/.test(question));
+  const work = !kind && !otherLocationRequest.test(question) && !locationSendRefused.test(question)
+    ? locations.find(point => point.key === WORK_LOCATION_KEY) : undefined;
+  if (asksWork && asksInterview && work) return [text("你要的是上班地点还是面试集合点？")];
+  if (!kind && !requestsMap && !(asksWork && work)) return;
   const topic=requestsMap ? "interview" : topicFor(question);
   if (!topic && kind) {
     if (identity) {
@@ -91,9 +101,16 @@ export function configuredMaterialReply(db:DatabaseSync,positionId:number,query:
   const otherCity=(db.prepare("SELECT city_name FROM cities WHERE city_name<>?").all(city) as {city_name:string}[])
     .some(row=>row.city_name.length>=2 && question.includes(row.city_name));
   if (otherCity) return [text("请先选择你要咨询的城市和岗位。可以回复「推荐岗位」。")];
+  const locationReply = (location: InterviewLocation, other: Message[] = []) => nativeCards
+    ? { messages: [text(locationReplyText(location)), ...other], location }
+    : [text(openingLocationReply(location)), ...other];
+  if (asksWork && work) return locationReply(work);
 
   const points=context.interview_points;
   const mentions=points.filter(point=>point.name && question.includes(point.name));
+  if (requestsMap && !asksInterview && !mentions.length && work) {
+    return points.length ? [text("你要的是上班地点还是面试集合点？")] : locationReply(work);
+  }
   const point=mentions.length===1 ? mentions[0] : points.length===1 ? points[0] : undefined;
   if (topic==="interview" && !point && points.length>1) {
     return [text("这个岗位有多个面试点，请从岗位面试安排中选一个。可以回复「查看面试安排」。")];
@@ -114,6 +131,8 @@ export function configuredMaterialReply(db:DatabaseSync,positionId:number,query:
     if (name) messages.push({type:kind,name,content:`${kind==="image"?"图片":"视频"} · ${asset.name}`});
   }
   if (topic==="interview" && point) {
+    const saved = requestsMap && locations.find(location => location.key === point.name.normalize("NFC"));
+    if (saved) return locationReply(saved, kind ? messages : []);
     const name=cleanText(point.name);
     const address=cleanText(point.address);
     if(!address)return [text("面试地址暂未公布。")];

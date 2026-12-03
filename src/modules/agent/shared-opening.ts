@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { parseOpeningLocation, type OpeningLocation } from "../../shared/opening-location.js";
 import { validFlowCoordinates } from "../../shared/flow-location.js";
+import { locationReplyText } from "../../shared/interview-location.js";
 
 export type SharedOpeningPart = { kind: string; body: string; media_name: string; delay_ms: number;
   opening_id?: number; location?: OpeningLocation | null };
@@ -38,8 +39,8 @@ export function sharedOpeningParts(db: DatabaseSync, positionId: number): Part[]
   return rows.map(part => part.kind === "location" ? { ...part, location: parseOpeningLocation(part.body) } : part);
 }
 
-export function openingLocationReply(location: OpeningLocation): string {
-  return `${location.name || "地点"}：${location.address}\n导航：https://uri.amap.com/marker?position=${location.lng},${location.lat}`;
+export function openingLocationReply(location: OpeningLocation & { location_message?: string }): string {
+  return `${locationReplyText({ ...location, name: location.name || "地点" })}\n导航：https://uri.amap.com/marker?position=${location.lng},${location.lat}`;
 }
 
 export function openingLayout(nodes: Node[]): OpeningLayout {

@@ -454,6 +454,7 @@ export const agentApi = {
       error?: string
       inputs?: { position_data: string }
       favorite_location_preview?: import('../components/agent/favorite-location-preview').FavoriteLocationPreview
+      location_card?: { name: string; address: string; lng: number; lat: number }
       reply?: { messages: Array<{content: string; type?: string; name?: string}>; faq?: { id: number; question: string } }
       latency_ms?: number
     }>('/api/v1/dify/preview', payload, { timeout: 40000, signal }),

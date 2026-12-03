@@ -317,8 +317,9 @@
                               :disabled="locationPointsLoading || Boolean(locationPointsError)" />
                           </el-select>
                           <div v-if="locationPointsError" class="field-note" role="status">{{ locationPointsError }}</div>
-                          <div v-else-if="!locationPointsLoading && !locationPoints.length" class="field-note">请到该岗位的「面试与门店」填写面试点或工作地点的地址和经纬度，再展开此处。</div>
+                          <div v-else-if="!locationPointsLoading && !locationPoints.length" class="field-note">请到该岗位的「面试与门店」地图选点并保存，再展开此处。</div>
                           <div v-else-if="!locationPointsLoading && part.interview_point && !locationPoints.some(point => point.key === part.interview_point)" class="field-note">该地点已变更或缺少地址、经纬度，请核对岗位资料。</div>
+                          <div v-else-if="part.interview_point" class="field-note">本步骤发送岗位里填写的随卡文字、地址和导航链接。修改岗位地点后，请重新保存流程。</div>
                         </el-form-item>
                         <el-form-item label="轮到本条后等待（秒）" class="compact-item">
                           <el-input-number :model-value="(part.delay_before_ms ?? 0) / 1000" :min="0" :max="60" :step="0.5" :precision="1"
