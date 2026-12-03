@@ -87,6 +87,27 @@ describe("recontact management API", () => {
     expect(list.json().items[0]).not.toHaveProperty("account_id");
   });
 
+  it("stores opt-in interview schedules, rejects invalid timings, and preserves legacy rules",async()=>{
+    const schedule={rounds:[
+      {enabled:true,mode:"after",wait_minutes:360,text:"六小时话术"},
+      {enabled:true,mode:"after",wait_minutes:720,text:"十二小时话术"},
+      {enabled:true,mode:"next_day",wait_minutes:1440,text:"次日话术"},
+    ],min_gap_minutes:60,expiry_minutes:1440};
+    const url=base+"/rules/101/interview_invite";
+    const save=(extra={})=>app.inject({method:"PUT",url,headers:admin,payload:{...rule,enabled:false,parts:[],schedule,...extra}});
+    const response=await save();
+    expect(response.statusCode).toBe(200);
+    expect(response.json().item).toMatchObject({enabled:false,schedule,parts:[],second_round:null});
+    expect(app.db.prepare("SELECT COUNT(*) n FROM recontact_jobs").get()!.n).toBe(0);
+    expect((await save({enabled:true})).statusCode).toBe(200);
+    expect((await save({schedule:{...schedule,rounds:[schedule.rounds[1],schedule.rounds[0]]}})).statusCode).toBe(422);
+    expect((await save({schedule:{...schedule,min_gap_minutes:0}})).statusCode).toBe(422);
+    expect((await app.inject({method:"PUT",url:base+"/rules/101/work_location",headers:admin,payload:{...rule,schedule}})).statusCode).toBe(422);
+    const old=await save({schedule:null,parts:[part]});
+    expect(old.json().item).toMatchObject({schedule:null,parts:[part]});
+    expect((await app.inject({method:"GET",url:base+"/options",headers:admin})).json().devices[0].interview_followup_ready).toBe(false);
+  });
+
   it("preserves the previewed batch, skips new inbound, and confirms only once", async () => {
     expect((await setDevice(admin, true)).statusCode).toBe(200);
     const template = await app.inject({ method: "POST", url: `${base}/templates`, headers: admin,

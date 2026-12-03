@@ -1,0 +1,164 @@
+import { afterEach,beforeEach,describe,expect,it,vi } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { migrateDatabase } from "../src/db/migrate.js";
+import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
+import { authorizeRecontactCommand,cancelInvalidRecontacts,finishRecontactAnchor,markDifyRecontactAnchor,markRecontactAnchor,noteInterviewInbound,pauseAutomaticRecontacts,pendingInterviewStage,setRecontactDevice } from "../src/modules/recontact/recontact.js";
+import { interviewRoundTimes,parseInterviewSchedule } from "../src/modules/recontact/interview-schedule.js";
+import { defaultInterviewSchedule,interviewScheduleError,interviewSchedulePreview } from "../frontend-vue/src/components/recontact/recontact-view.js";
+
+const HOUR=3600_000, code="followup-test", cid="S:self_candidate";
+const schedule={rounds:[60,120,180].map((wait_minutes,i)=>({enabled:true,mode:"after" as const,wait_minutes,text:"固定话术"+(i+1)})),min_gap_minutes:60,expiry_minutes:1440};
+
+describe("pending interview follow-up",()=>{
+  let db:DatabaseSync,bridge:DeviceBridgeStore,now:number,t0:number,customer:number,conversation:number,turn:number;
+  beforeEach(()=>{
+    now=t0=Date.parse("2026-12-03T10:00:00+08:00"); turn=0;
+    vi.spyOn(Date,"now").mockImplementation(()=>now);
+    db=new DatabaseSync(":memory:"); migrateDatabase(db); bridge=new DeviceBridgeStore(db,()=>now);
+    db.prepare("INSERT INTO service_positions(id,position_name,status,data_json) VALUES (9,'测试岗位','enabled','{}')").run();
+    db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES (?,'enabled',?)").run(code,JSON.stringify({device_code:code,agent_position_id:9}));
+    bridge.pair(code); bridge.heartbeat(code,"online","self"); customer=bridge.contact(code,cid,"测试联系人");
+    bridge.claim(code,"",true); expect(setRecontactDevice(db,code,true,now)).toBe(true);
+    conversation=Number(db.prepare("SELECT id FROM agent_conversations WHERE device_code=?").get(code)!.id);
+    db.prepare("INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json,schedule_json,enabled_at) VALUES (9,'interview_invite',1,5,540,1260,'[]',?,?)")
+      .run(JSON.stringify(schedule),now);
+  });
+  afterEach(()=>{db.close();vi.restoreAllMocks();});
+  function incoming(text="工作怎么样"){
+    turn++;
+    const event=bridge.inboundEvent(code,cid+":"+turn,cid,text);
+    db.prepare("INSERT INTO agent_messages(device_code,customer_id,direction,content,status,created_at,source_event_id) VALUES (?,?,'inbound',?,'received',?,?)")
+      .run(code,customer,text,new Date(now).toISOString(),event);
+    noteInterviewInbound(db,code,cid,text); cancelInvalidRecontacts(db,{device:code,customerId:customer},now);
+  }
+  function mark(provider:"agent"|"dify"="agent",question="工作怎么样"){
+    const context={traceId:"trace-"+turn,deviceCode:code,sessionKey:cid,positionId:9,turnId:String(turn),question};
+    return provider==="agent"?markRecontactAnchor(db,{...context,provider,stage:"interview_invite",binding:{accountId:"self",modeGeneration:""}})
+      :markDifyRecontactAnchor(db,{...context,messages:[{type:"text",content:"你方便来面试吗？"}]});
+  }
+  function delivered(){finishRecontactAnchor(db,"trace-"+turn,code,cid,now);}
+  function claim(delta=0,safe=true,defer=false){
+    now+=delta;bridge.heartbeat(code,"online","self");
+    return bridge.claim(code,"",true,false,defer,safe);
+  }
+  function sent(command:NonNullable<ReturnType<typeof claim>>){
+    expect(authorizeRecontactCommand(db,code,command.id,command.lease_token,now)).toEqual({ok:true});
+    bridge.receipt(code,command.id,command.lease_token,"succeeded",cid+":sent-"+turn+"-"+now);
+  }
+  it.each(["agent","dify"] as const)("starts %s only after delivery, with absolute round deadlines",provider=>{
+    if(provider==="dify") db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.reply_provider','dify','$.position_id',9)").run();
+    incoming();expect(mark(provider)).toBe(true);expect(claim(2*HOUR)).toBeNull();
+    delivered();
+    const steps=db.prepare("SELECT due_at FROM recontact_steps ORDER BY seq").all();
+    expect(steps.map(s=>s.due_at)).toEqual([now+HOUR,now+2*HOUR,now+3*HOUR]);
+    const first=claim(HOUR)!;expect(first.content).toBe("固定话术1");sent(first);
+    expect(claim(HOUR-1)).toBeNull();const second=claim(1)!;expect(second.content).toBe("固定话术2");sent(second);
+    const third=claim(HOUR)!;expect(third.content).toBe("固定话术3");sent(third);expect(claim(HOUR)).toBeNull();
+    expect(db.prepare("SELECT attempts FROM recontact_interview_cycles").get()!.attempts).toBe(3);
+  });
+  it("never backfills historical conversations, and requires the upgraded client",()=>{
+    incoming();expect(claim(4*HOUR)).toBeNull();
+    expect(db.prepare("SELECT COUNT(*) n FROM recontact_jobs").get()!.n).toBe(0);
+    mark();delivered();expect(claim(HOUR,false)).toBeNull();
+    expect(claim()!.content).toBe("固定话术1");
+  });
+  it("sends only the latest overdue round after restart, with no catch-up burst",()=>{
+    incoming();mark();delivered();bridge=new DeviceBridgeStore(db,()=>now);
+    const last=claim(4*HOUR)!;expect(last.content).toBe("固定话术3");sent(last);
+    expect(claim()).toBeNull();
+    expect(db.prepare("SELECT status FROM recontact_steps ORDER BY seq").all()).toEqual([{status:"cancelled"},{status:"cancelled"},{status:"sent"}]);
+  });
+  it("stops old plans on inbound, rearms only after a normal reply receipt, and keeps the cycle cap",()=>{
+    incoming();mark();delivered();sent(claim(HOUR)!);
+    incoming("再考虑一下");expect(pendingInterviewStage(db,code,cid,9,"再考虑一下")).toBe("interview_invite");
+    expect(claim()).toBeNull();mark("agent","再考虑一下");expect(claim(HOUR)).toBeNull();
+    delivered();sent(claim(HOUR)!);sent(claim(HOUR)!);
+    expect(claim(HOUR)).toBeNull();
+    incoming("时间还没确定");
+    expect(pendingInterviewStage(db,code,cid,9,"时间还没确定")).toBeUndefined();
+    expect(mark("agent","时间还没确定")).toBe(false);
+    expect(db.prepare("SELECT COUNT(*) n FROM recontact_interview_cycles").get()!.n).toBe(1);
+    expect(db.prepare("SELECT attempts FROM recontact_interview_cycles").get()!.attempts).toBe(3);
+  });
+  it.each(["我不去了","考虑了一下，这个岗位不考虑了","我再考虑了一下还是不去了","我会准时去面试","不要再联系我"])("stops immediately for %s, even when already claimed",text=>{
+    incoming();mark();delivered();const command=claim(HOUR)!;
+    incoming(text);
+    expect(authorizeRecontactCommand(db,code,command.id,command.lease_token,now).ok).toBe(false);
+    expect(mark("agent",text)).toBe(false);
+    expect(db.prepare("SELECT state FROM recontact_interview_cycles").get()!.state).toBe("closed");
+  });
+  it("treats a short acceptance after an actually sent invitation as decided",()=>{
+    incoming();mark();delivered();
+    bridge.observeOutbound(code,cid+":invite",cid,"你方便来面试吗？","测试联系人",new Date(now).toISOString());
+    incoming("好的");
+    expect(claim(HOUR)).toBeNull();
+    expect(db.prepare("SELECT state FROM recontact_interview_cycles").get()!.state).toBe("closed");
+  });
+  it("does not interfere with manual commands while normal replies have priority",()=>{
+    incoming();mark();delivered();expect(claim(HOUR,true,true)).toBeNull();
+    bridge.enqueue({deviceCode:code,customerId:customer,content:"人工消息",idempotencyKey:"manual"});
+    expect(claim(0,true,true)!.content).toBe("人工消息");
+    db.prepare("INSERT INTO device_pending_snapshot(device_code,conv_id,captured_at) VALUES (?,?,?)").run(code,"another",now);
+    expect(claim()).toBeNull();
+    db.prepare("DELETE FROM device_pending_snapshot").run();
+    const command=claim()!;
+    db.prepare("INSERT INTO device_pending_snapshot(device_code,conv_id,captured_at) VALUES (?,?,?)").run(code,"another",now);
+    expect(authorizeRecontactCommand(db,code,command.id,command.lease_token,now)).toMatchObject({ok:false,reason:"优先处理正常回复"});
+  });
+  it("AI pause permanently cancels old automatic plans without revoking manual access",()=>{
+    incoming();mark();delivered();const command=claim(HOUR)!;
+    db.prepare("INSERT INTO agent_account_controls(device_code,tenant_id,paused,updated_at) VALUES (?,1,1,?)").run(code,now);
+    pauseAutomaticRecontacts(db,code);
+    db.prepare("UPDATE agent_account_controls SET paused=0").run();
+    expect(authorizeRecontactCommand(db,code,command.id,command.lease_token,now).ok).toBe(false);
+    expect(db.prepare("SELECT consumed FROM recontact_anchors").get()!.consumed).toBe(1);
+    incoming("谢谢");expect(mark("agent","谢谢")).toBe(false);
+    incoming("我考虑好了，现在可以面试");expect(mark("agent","我考虑好了，现在可以面试")).toBe(true);
+  });
+  it("snapshots fixed wording and deadlines; disabled rules veto before final send",()=>{
+    incoming();mark();delivered();
+    db.prepare("UPDATE recontact_rules SET schedule_json=?").run(JSON.stringify({...schedule,rounds:[{...schedule.rounds[0],text:"新版"}]}));
+    const first=claim(HOUR)!;expect(first.content).toBe("固定话术1");
+    db.prepare("UPDATE recontact_rules SET enabled=0").run();
+    expect(authorizeRecontactCommand(db,code,first.id,first.lease_token,now).ok).toBe(false);
+  });
+  it("does not send stale plans beyond the expiry window",()=>{
+    incoming();mark();delivered();expect(claim(48*HOUR)).toBeNull();
+    expect(db.prepare("SELECT status,reason FROM recontact_jobs").get()).toMatchObject({status:"cancelled",reason:"跟进已过期，不补发"});
+  });
+  it("keeps the real send gap when short configured rounds become overdue",()=>{
+    db.prepare("UPDATE recontact_rules SET schedule_json=?").run(JSON.stringify({...schedule,rounds:schedule.rounds.map((r,i)=>({...r,wait_minutes:i+1}))}));
+    incoming();mark();delivered();sent(claim(60_000)!);
+    expect(claim(60_000)).toBeNull();
+    const latest=claim(59*60_000)!;expect(latest.content).toBe("固定话术3");sent(latest);
+    expect(claim()).toBeNull();
+  });
+  it("keeps an uncertain send pending manual review and never replays it",()=>{
+    incoming();mark();delivered();const first=claim(HOUR)!;
+    bridge.receipt(code,first.id,first.lease_token,"unknown","");
+    expect(claim(HOUR)).toBeNull();
+    expect(db.prepare("SELECT status FROM recontact_jobs").get()!.status).toBe("unknown");
+    expect(db.prepare("SELECT attempts FROM recontact_interview_cycles").get()!.attempts).toBe(1);
+  });
+  it("opens a new cycle after the limit only for renewed customer interest and a new invitation",()=>{
+    db.prepare("UPDATE recontact_rules SET schedule_json=?").run(JSON.stringify({...schedule,rounds:[schedule.rounds[0]]}));
+    incoming();mark();delivered();sent(claim(HOUR)!);
+    incoming("谢谢");expect(mark("agent","谢谢")).toBe(false);
+    incoming("现在可以安排面试吗？");expect(mark("agent","现在可以安排面试吗？")).toBe(true);
+    delivered();expect(claim(HOUR)!.content).toBe("固定话术1");
+    expect(db.prepare("SELECT state FROM recontact_interview_cycles ORDER BY rowid").all()).toEqual([{state:"closed"},{state:"pending"}]);
+  });
+  it("uses Beijing next-day time and collapses quiet-window collisions",()=>{
+    const config=defaultInterviewSchedule();
+    expect(interviewScheduleError(config)).toBe("");
+    const parsed=parseInterviewSchedule(config), at=Date.parse("2026-12-03T20:00:00+08:00");
+    expect(interviewRoundTimes(parsed,at,540,1260).map(r=>new Date(r.due_at).toISOString()))
+      .toEqual(["2026-12-04T01:00:00.000Z","2026-12-04T01:00:00.000Z","2026-12-04T12:00:00.000Z"]);
+    expect(()=>parseInterviewSchedule({...config,rounds:[config.rounds[1],config.rounds[0]]})).toThrow();
+    expect(()=>parseInterviewSchedule({...config,rounds:[{...config.rounds[0],text:"【图片:x】"}]})).toThrow();
+    expect(interviewScheduleError({...config,min_gap_minutes:0})).not.toBe("");
+    expect(defaultInterviewSchedule()).not.toBe(config);
+    expect(interviewSchedulePreview(config,"2026-12-03 20:00",540,1260))
+      .toEqual(["第 1 轮：2026-12-04 09:00","第 2 轮：2026-12-04 09:00","第 3 轮：2026-12-04 20:00"]);
+  });
+});

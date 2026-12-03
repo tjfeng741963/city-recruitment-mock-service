@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { DIFY_GROUP_NOTIFICATION_PREFIX, deviceInviteGroupBinding, ensureGroupConversation, resolveDeviceInviteGroup } from "../../shared/invite-group.js";
 import type { MessageChannelProvider, OutboundMessageInput, OutboundMessageResult } from "./message-channel-provider.js";
 import { NOOP_NOTIFIER, type StreamNotifier } from "./stream-events.js";
-import { noteRecontactCapability, queueDueRecontact, reconcileRecontact, recontactCommandInfo, revokeRecontactDevice } from "../recontact/recontact.js";
+import { mainReplyBusy, noteRecontactCapability, queueDueRecontact, reconcileRecontact, recontactCommandInfo, revokeRecontactDevice } from "../recontact/recontact.js";
 import { appointmentCommandValid, completeAppointmentRemark } from "../agent/appointment-dispatch.js";
 import { isAssignedCloudAgent } from "../agent/cloud-agent-assignment.js";
 import { interviewLocation } from "../../shared/interview-location.js";
@@ -590,7 +590,7 @@ export class DeviceBridgeStore {
    * 也发不出去；客户端只要 `refresh_login_qr`，不能去碰消息队列（碰了会把
    * 真实待发消息白占 60 秒租约）。
    */
-  claim(code: string, onlyKind = "", supportsRecontact = false, supportsAppointment = false):
+  claim(code: string, onlyKind = "", supportsRecontact = false, supportsAppointment = false, deferRecontact = false, supportsInterviewFollowup = false):
     (BridgeCommand & { nickname: string } & Partial<NonNullable<ReturnType<typeof recontactCommandInfo>>>) | null {
     this.expireClaims(code);
     const device = this.status(code);
@@ -603,13 +603,14 @@ export class DeviceBridgeStore {
     const offlineAllowed = onlyKind === "refresh_login_qr" || onlyKind === "set_remark";
     if (device?.state !== "online" && !(offlineAllowed && heartbeatFresh)) return null;
     const now = this.now();
+    deferRecontact = deferRecontact || mainReplyBusy(this.db,code,now);
     // Dify 提醒只在正常回复态排队；登录态只领刷新指令，不碰消息队列。
     if (!onlyKind && device?.state === "online" && this.db.prepare("SELECT 1 FROM agent_devices WHERE json_extract(data_json,'$.device_code')=? AND json_extract(data_json,'$.reply_provider')='dify'").get(code)) {
       this.queueDueDifyReminder(code, device?.account_id ?? "", now);
     }
     if (!onlyKind && supportsRecontact && device?.state === "online") {
-      noteRecontactCapability(this.db,code,device.account_id,now);
-      queueDueRecontact(this.db,code,now);
+      noteRecontactCapability(this.db,code,device.account_id,now,supportsInterviewFollowup);
+      if (!deferRecontact) queueDueRecontact(this.db,code,now,supportsInterviewFollowup);
     }
     const pending = onlyKind
       ? this.db.prepare(`SELECT c.*, NULL AS reminder_expires_at FROM bridge_commands c
@@ -619,11 +620,12 @@ export class DeviceBridgeStore {
           LEFT JOIN dify_interview_reminders r ON r.command_id=c.id
           WHERE c.device_code=? AND c.status='queued' AND (r.command_id IS NULL OR r.due_at<=?)
           AND (c.kind<>'recontact' OR ?=1)
+          AND (?=1 OR NOT EXISTS (SELECT 1 FROM recontact_steps s JOIN recontact_jobs j ON j.id=s.job_id WHERE s.command_id=c.id AND j.schedule_json IS NOT NULL))
           AND (c.kind NOT IN ('appointment_remark','appointment_notice') OR ?=1)
           AND (c.retry_at IS NULL OR c.retry_at<=?) ORDER BY c.created_at,c.rowid LIMIT 1`);
     type PendingCommand = BridgeCommand & {reminder_expires_at: number | null};
     const nextQueued = () =>
-      (onlyKind ? pending.get(code, onlyKind, now) : pending.get(code, now,Number(supportsRecontact),Number(supportsAppointment),now)) as unknown as PendingCommand | undefined;
+      (onlyKind ? pending.get(code, onlyKind, now) : pending.get(code, now,Number(supportsRecontact && !deferRecontact),Number(supportsInterviewFollowup),Number(supportsAppointment),now)) as unknown as PendingCommand | undefined;
     let next = nextQueued();
     while (next) {
       if (next.kind === "appointment_remark" || next.kind === "appointment_notice") {

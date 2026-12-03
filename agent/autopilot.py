@@ -5049,7 +5049,7 @@ def flush_manual_receipts(bridge, *, force: bool = False) -> bool:
     global _last_receipt_retry_at, _last_error
     pending = None
     def blocks(rows):
-        return rows is None or any(item.get("purpose") not in {"appointment_remark", "appointment_notice"} for item in rows)
+        return rows is None or any(item.get("purpose") not in {"appointment_remark", "appointment_notice", "recontact"} for item in rows)
     try:
         server, device = bridge.base_url, bridge.device_code
         pending = rlog.pending_manual_receipts(server, device)
@@ -5075,11 +5075,11 @@ def flush_manual_receipts(bridge, *, force: bool = False) -> bool:
                     log(f"[回执] {_last_error}", level="warning",
                         scope="manual", command_id=item["command_id"])
                     continue
-                if item.get("purpose") not in {"appointment_remark", "appointment_notice"}:
+                if item.get("purpose") not in {"appointment_remark", "appointment_notice", "recontact"}:
                     raise
                 log("[预约] 回执暂未确认，仅暂停该预约任务", level="warning", scope="manual", command_id=item["command_id"])
             except Exception:
-                if item.get("purpose") not in {"appointment_remark", "appointment_notice"}:
+                if item.get("purpose") not in {"appointment_remark", "appointment_notice", "recontact"}:
                     raise
                 log("[预约] 回执暂未确认，仅暂停该预约任务", level="warning", scope="manual", command_id=item["command_id"])
         return not blocks(rlog.pending_manual_receipts(server, device))
@@ -5087,6 +5087,13 @@ def flush_manual_receipts(bridge, *, force: bool = False) -> bool:
         _last_error = f"回执未确认：{agent_client.describe_error(exc)}"[:200]
         log(f"[回执] {_last_error}；保留记录，稍后只补传回执", level="warning", scope="manual")
         return not blocks(pending)
+
+
+def _recontact_main_busy() -> bool:
+    try:
+        return bool(rlog.pending(limit=1) or rlog.opening_card_pending_count())
+    except Exception:  # A damaged local queue must never authorize an automatic follow-up.
+        return True
 
 
 def _recontact_latest_inbound(store: Store, account: str, cid: str) -> tuple[float, str] | None:
@@ -5147,6 +5154,8 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
         nonlocal denial, last_stamp, last_inbound
         if deadline <= time.time() * 1000:
             denial = "复聊指令已过期"
+        elif _recontact_main_busy():
+            denial = "优先处理正常回复"
         elif not active_account_matches():
             denial = "本机企微登录账号已切换或无法核对"
         elif cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions():
@@ -5368,7 +5377,8 @@ def pump_commands(
     try:
         if not only_kind and isinstance(bridge, agent_client.BridgeClient):
             code = quote(bridge.device_code, safe="")
-            response = bridge._request("POST", f"/api/v1/bridge/devices/{code}/claim?recontact=1&appointment=1", {})
+            defer = "&interview_followup=1" + ("&defer_recontact=1" if _recontact_main_busy() else "")
+            response = bridge._request("POST", f"/api/v1/bridge/devices/{code}/claim?recontact=1&appointment=1{defer}", {})
             command = response.get("command")
         else:
             command = bridge.claim(only=only_kind)
@@ -5478,7 +5488,7 @@ def pump_commands(
 
     try:
         purpose = str(command.get("kind") or "")
-        extra = {"purpose": purpose} if purpose in {"appointment_remark", "appointment_notice"} else {}
+        extra = {"purpose": purpose} if purpose in {"appointment_remark", "appointment_notice", "recontact"} else {}
         if not rlog.begin_manual_command(bridge.base_url, bridge.device_code, cmd_id, lease, **extra):
             mlog(f"[指令] #{cmd_id[:8]} 已有执行记录，本轮不再发送")
             return stats

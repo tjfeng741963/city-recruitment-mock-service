@@ -31,7 +31,7 @@ def setup(tmp_path, monkeypatch):
 
     def request(method, path, body):
         assert method == "POST"
-        if path.endswith("/claim?recontact=1&appointment=1"):
+        if "/claim?recontact=1&appointment=1&interview_followup=1" in path:
             return {"command": command}
         if path.endswith("/recontact-check"):
             assert body == {"command_id": command["id"], "lease_token": command["lease_token"]}
@@ -65,6 +65,41 @@ def test_location_uses_text_sender_and_confirmed_target_receipt(setup):
     assert kwargs["require_recipient"] is True
     assert kwargs["authorize"]()
     agent.core_send.split_media_marks.assert_not_called()
+
+
+def test_pending_main_reply_defers_only_recontact_claim(setup, monkeypatch):
+    agent, store, bridge, command = setup
+    monkeypatch.setattr(agent.rlog, "pending", MagicMock(return_value=[{"conv_id": "another"}]))
+    bridge._request.side_effect = lambda method, path, body: {"command": None}
+    assert agent.pump_commands(store, {"cooldown": 0}, bridge=bridge)["claimed"] == 0
+    assert "interview_followup=1&defer_recontact=1" in bridge._request.call_args.args[1]
+    agent._send_text.assert_not_called()
+
+
+def test_new_main_backlog_vetoes_the_final_authorization(setup, monkeypatch):
+    agent, store, bridge, command = setup
+    assert agent.pump_commands(store, {"cooldown": 0}, bridge=bridge)["sent"] == 1
+    authorize = agent._send_text.call_args.kwargs["authorize"]
+    monkeypatch.setattr(agent.rlog, "pending", MagicMock(return_value=[{"conv_id": "another"}]))
+    assert authorize() is False
+
+
+def test_followup_receipt_timeout_is_isolated_and_never_replays_ui(setup):
+    agent, store, bridge, command = setup
+    original = bridge._request.side_effect
+    def timeout(method, path, body):
+        if path.endswith("/receipts"):
+            raise TimeoutError("receipt unavailable")
+        return original(method, path, body)
+    bridge._request.side_effect = timeout
+    assert agent.pump_commands(store, {"cooldown": 0}, bridge=bridge)["sent"] == 1
+    pending = agent.rlog.pending_manual_receipts(bridge.base_url, bridge.device_code)
+    assert pending[0]["purpose"] == "recontact"
+    assert pending[0]["status"] == "succeeded"
+    assert agent.flush_manual_receipts(bridge, force=True) is True
+    agent._last_claim_at = 0
+    agent.pump_commands(store, {"cooldown": 0}, bridge=bridge)
+    agent._send_text.assert_called_once()
 
 
 def test_same_second_new_local_reply_stops_recontact(setup):
