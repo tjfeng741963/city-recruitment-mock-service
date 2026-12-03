@@ -104,6 +104,48 @@ describe("agent chat routes", () => {
   const anchors = () => app.db.prepare("SELECT trace_id,stage,delivered_at FROM recontact_anchors").all();
   const jobs = () => app.db.prepare("SELECT stage,due_at FROM recontact_jobs").all();
 
+  it("keeps the normal Agent answer when optional follow-up state cannot be read",async()=>{
+    const fixture=recontactFixture("工资多少");
+    const messages=[{type:"text",content:"工资22元/小时。"}];
+    mockAgentReply({messages});
+    const prepare=app.db.prepare.bind(app.db);
+    const spy=vi.spyOn(app.db,"prepare").mockImplementation((sql:string)=>{
+      if(sql.includes("SELECT c.* FROM recontact_interview_cycles")) throw new Error("follow-up read unavailable");
+      return prepare(sql);
+    });
+    try {
+      const response=await fixture.chat();
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({ok:true,reply:{messages}});
+    } finally {spy.mockRestore();}
+  });
+  it("keeps the main delivery receipt successful when follow-up job creation fails",async()=>{
+    const fixture=recontactFixture("工资多少");
+    mockAgentReply({messages:[{type:"text",content:"你方便来面试吗？"}],followup:{needed:true,stage:"interview_invite",reason:"已发面试邀约，等待答复"}});
+    const body=(await fixture.chat()).json();
+    expect(anchors()).toHaveLength(1);
+    app.db.exec("CREATE TRIGGER fail_followup_job BEFORE INSERT ON recontact_jobs BEGIN SELECT RAISE(ABORT,'job storage unavailable'); END");
+    const receipt=await fixture.delivery(body.trace_id,"sent");
+    expect(receipt.statusCode).toBe(200);
+    expect(receipt.json()).toMatchObject({ok:true,delivery_status:"sent"});
+    expect(jobs()).toHaveLength(0);
+  });
+  it("lets operators take over even when an existing follow-up snapshot is malformed",async()=>{
+    const fixture=recontactFixture("工资多少");
+    const schedule={rounds:[{enabled:true,mode:"after",wait_minutes:360,text:"跟进"}],min_gap_minutes:60,expiry_minutes:1440};
+    app.db.prepare("UPDATE recontact_rules SET schedule_json=?,parts_json='[]' WHERE position_id=? AND stage='interview_invite'").run(JSON.stringify(schedule),positionId);
+    mockAgentReply({messages:[{type:"text",content:"你方便来面试吗？"}]});
+    const body=(await fixture.chat()).json();await fixture.delivery(body.trace_id,"sent");
+    expect(jobs()).toHaveLength(1);
+    app.db.prepare("UPDATE recontact_jobs SET schedule_json='broken-json'").run();
+    const customerId=Number(app.db.prepare("SELECT customer_id FROM agent_conversations WHERE device_code=?").get(fixture.code)!.customer_id);
+    const response=await app.inject({method:"POST",url:"/api/v1/agent/takeover",headers:admin,
+      payload:{device_code:fixture.code,customer_id:customerId,takeover:true}});
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({success:true,takeover:true});
+    expect(app.db.prepare("SELECT status FROM recontact_jobs").get()!.status).toBe("cancelled");
+  });
+
   it("starts and rearms the opt-in interview schedule after real Agent delivery without rewriting the main answer",async()=>{
     const fixture=recontactFixture("工资多少");
     const schedule={rounds:[{enabled:true,mode:"after",wait_minutes:360,text:"固定跟进"}],min_gap_minutes:60,expiry_minutes:1440};

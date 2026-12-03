@@ -1110,7 +1110,7 @@ def pending_manual_receipts(server: str, device_code: str, limit: int = 50) -> l
     try:
         return [dict(row) for row in con.execute(
             "SELECT * FROM manual_commands WHERE server=? AND device_code=? AND receipt_state='pending' "
-            "ORDER BY created_at,command_id LIMIT ?", (server, device_code, limit),
+            "ORDER BY CASE WHEN purpose='recontact' THEN 1 ELSE 0 END,created_at,command_id LIMIT ?", (server, device_code, limit),
         )]
     finally:
         con.close()

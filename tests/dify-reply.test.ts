@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildServer } from "../src/server.js";
 import type { FastifyInstance } from "fastify";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
+import { setRecontactDevice } from "../src/modules/recontact/recontact.js";
 import { difyContext, difyContextConflict, difyInput } from '../src/modules/dify/dify-context.js';
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,6 +38,21 @@ describe("Dify second reply route", () => {
     bridge.heartbeat(code,"online","test-account");return result;
   };
   const chat=(session="S:test",text="工资多少？",headers=device)=>app.inject({method:"POST",url:"/api/v1/agent/chat",headers,payload:{device_code:code,session_key:session,text}});
+  it("preserves a Dify main answer and rolls back a partial cycle when follow-up persistence fails",async()=>{
+    await select();
+    const bridge=new DeviceBridgeStore(app.db),cid="S:test-account_isolation";
+    bridge.contact(code,cid,"测试联系人");bridge.claim(code,"",true);
+    expect(setRecontactDevice(app.db,code,true)).toBe(true);
+    app.db.prepare("INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json,schedule_json) VALUES (?,'interview_invite',1,5,540,1260,'[]',?)")
+      .run(position,JSON.stringify({rounds:[{enabled:true,mode:"after",wait_minutes:360,text:"跟进"}],min_gap_minutes:60,expiry_minutes:1440}));
+    app.db.exec("CREATE TRIGGER fail_followup BEFORE INSERT ON recontact_anchors BEGIN SELECT RAISE(ABORT,'follow-up storage failure'); END");
+    vi.stubGlobal("fetch",vi.fn(async()=>new Response(JSON.stringify({answer:"你方便来面试吗？",conversation_id:"isolation"}))));
+    const response=await app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,
+      payload:{device_code:code,session_key:cid,text:"工资多少",turn_id:"123",ordered_reply:true}});
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ok:true,reply:{messages:[{type:"text",content:"你方便来面试吗？"}]}});
+    expect(app.db.prepare("SELECT COUNT(*) n FROM recontact_interview_cycles").get()!.n).toBe(0);
+  });
   it.each([
     { label: "both capabilities", capabilities: { faq_media: true, ordered_reply: true }, mediaExpected: true, orderedExpected: true },
     { label: "legacy client", capabilities: {}, mediaExpected: false, orderedExpected: false },

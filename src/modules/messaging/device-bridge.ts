@@ -5,6 +5,7 @@ import { DIFY_GROUP_NOTIFICATION_PREFIX, deviceInviteGroupBinding, ensureGroupCo
 import type { MessageChannelProvider, OutboundMessageInput, OutboundMessageResult } from "./message-channel-provider.js";
 import { NOOP_NOTIFIER, type StreamNotifier } from "./stream-events.js";
 import { mainReplyBusy, noteRecontactCapability, queueDueRecontact, reconcileRecontact, recontactCommandInfo, revokeRecontactDevice } from "../recontact/recontact.js";
+import { optionalRecontact } from "../recontact/recontact-effect.js";
 import { appointmentCommandValid, completeAppointmentRemark } from "../agent/appointment-dispatch.js";
 import { isAssignedCloudAgent } from "../agent/cloud-agent-assignment.js";
 import { interviewLocation } from "../../shared/interview-location.js";
@@ -603,14 +604,18 @@ export class DeviceBridgeStore {
     const offlineAllowed = onlyKind === "refresh_login_qr" || onlyKind === "set_remark";
     if (device?.state !== "online" && !(offlineAllowed && heartbeatFresh)) return null;
     const now = this.now();
-    deferRecontact = deferRecontact || mainReplyBusy(this.db,code,now);
+    deferRecontact = deferRecontact || optionalRecontact(this.db,()=>mainReplyBusy(this.db,code,now))!==false;
     // Dify 提醒只在正常回复态排队；登录态只领刷新指令，不碰消息队列。
     if (!onlyKind && device?.state === "online" && this.db.prepare("SELECT 1 FROM agent_devices WHERE json_extract(data_json,'$.device_code')=? AND json_extract(data_json,'$.reply_provider')='dify'").get(code)) {
       this.queueDueDifyReminder(code, device?.account_id ?? "", now);
     }
     if (!onlyKind && supportsRecontact && device?.state === "online") {
-      noteRecontactCapability(this.db,code,device.account_id,now,supportsInterviewFollowup);
-      if (!deferRecontact) queueDueRecontact(this.db,code,now,supportsInterviewFollowup);
+      const prepared=optionalRecontact(this.db,()=>{
+        noteRecontactCapability(this.db,code,device.account_id,now,supportsInterviewFollowup);
+        if (!deferRecontact) queueDueRecontact(this.db,code,now,supportsInterviewFollowup);
+        return true;
+      });
+      if (!prepared) deferRecontact=true;
     }
     const pending = onlyKind
       ? this.db.prepare(`SELECT c.*, NULL AS reminder_expires_at FROM bridge_commands c

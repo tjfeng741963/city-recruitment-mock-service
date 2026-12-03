@@ -102,6 +102,25 @@ def test_followup_receipt_timeout_is_isolated_and_never_replays_ui(setup):
     agent._send_text.assert_called_once()
 
 
+def test_followup_receipts_yield_to_pending_main_reply(setup, monkeypatch):
+    agent, store, bridge, command = setup
+    agent.rlog.begin_manual_command(bridge.base_url, bridge.device_code, "prior", "lease", purpose="recontact")
+    agent.rlog.finish_manual_command(bridge.base_url, bridge.device_code, "prior", "lease", "unknown", "")
+    monkeypatch.setattr(agent.rlog, "pending", MagicMock(return_value=[{"conv_id": "another"}]))
+    assert agent.flush_manual_receipts(bridge) is True
+    bridge._request.assert_not_called()
+    assert len(agent.rlog.pending_manual_receipts(bridge.base_url, bridge.device_code)) == 1
+
+
+def test_followup_receipt_network_failure_does_not_retry_every_pending_item(setup):
+    agent, store, bridge, command = setup
+    for index in range(5):
+        agent.rlog.begin_manual_command(bridge.base_url, bridge.device_code, "prior-"+str(index), "lease", purpose="recontact")
+    bridge._request.side_effect = TimeoutError("offline")
+    assert agent.flush_manual_receipts(bridge, force=True) is True
+    assert bridge._request.call_count == 1
+
+
 def test_same_second_new_local_reply_stops_recontact(setup):
     agent, store, bridge, command = setup
     encoded = json.dumps([bridge.device_code, CID + ":1"], separators=(",", ":")).encode()

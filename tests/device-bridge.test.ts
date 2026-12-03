@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildServer } from "../src/server.js";
 import { migrateDatabase } from "../src/db/migrate.js";
@@ -28,6 +28,21 @@ describe("independent device bridge", () => {
     }
   });
   const call = (suffix: string, payload: object = {}) => app.inject({ method: "POST", url: `/api/v1/bridge/devices/local-device-001/${suffix}`, headers: device, payload });
+
+  it("acknowledges a new inbound even when optional follow-up cancellation fails",async()=>{
+    await call("heartbeat",{state:"online",account_id:"test-account"});
+    const prepare=app.db.prepare.bind(app.db);
+    const spy=vi.spyOn(app.db,"prepare").mockImplementation((sql:string)=>{
+      if(sql.startsWith("SELECT j.* FROM recontact_jobs j WHERE")) throw new Error("follow-up read unavailable");
+      return prepare(sql);
+    });
+    try {
+      const response=await call("inbound",{event_id:"S:test-account_new:123",contact_id:"S:test-account_new",content:"工资多少？",nickname:"测试联系人"});
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({status:"stored"});
+      expect(app.db.prepare("SELECT content FROM agent_messages WHERE device_code=? AND customer_id=? AND direction='inbound'").get("local-device-001",response.json().customer_id)!.content).toBe("工资多少？");
+    } finally {spy.mockRestore();}
+  });
 
   it.each([
     ["recipient_blocked", true, false, true],
