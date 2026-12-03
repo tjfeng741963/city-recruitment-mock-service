@@ -306,3 +306,24 @@ def test_flush_cli_requires_bridge_configuration(agent, tmp_path, monkeypatch):
     monkeypatch.setattr(agent.sys, "argv", ["autopilot.py", "--flush-receipts"])
     assert agent.main() == 2
     agent.Store.assert_not_called()
+
+
+def test_flush_cli_does_not_report_success_for_an_isolated_pending_followup(agent, tmp_path, monkeypatch):
+    bridge = ReceiptBridge(receipt_error=TimeoutError("offline"))
+    agent.rlog.begin_manual_command(bridge.base_url, bridge.device_code, "followup", "lease", purpose="recontact")
+    monkeypatch.setattr(agent, "ROOT", tmp_path)
+    monkeypatch.setattr(agent.sys, "argv", ["autopilot.py", "--flush-receipts"])
+    monkeypatch.setattr(agent, "_make_bridge", lambda *args: bridge)
+    assert agent.main() == 1
+    assert len(pending(agent, bridge)) == 1
+    agent.Store.assert_not_called()
+
+
+def test_followup_receipt_backlog_cannot_hide_a_manual_receipt_beyond_the_page_limit(agent):
+    bridge = ReceiptBridge(receipt_error=TimeoutError("offline"))
+    for index in range(51):
+        agent.rlog.begin_manual_command(bridge.base_url, bridge.device_code, f"followup-{index}", "lease", purpose="recontact")
+    seed(agent, bridge)
+    assert pending(agent, bridge)[0]["command_id"] == COMMAND["id"]
+    assert agent.flush_manual_receipts(bridge, force=True) is False
+    assert bridge.receipts[0][0] == COMMAND["id"]

@@ -419,6 +419,8 @@ function interviewDecided(text:string):boolean {
   // An explicit refusal in that sentence must still stop this optional timer.
   if (lowIntent.test(normalized) && !/^(?:我)?(?:再考虑一下|再想想)[。!\s]*$/u.test(normalized)) return true;
   if (/不考虑了|暂时不考虑|不感兴趣|没兴趣|不接受|接受不了|不想(?:去|来|参加|面试)|(?:不去|不来|去不了|来不了|不面试|不参加面试)了/u.test(normalized)) return true;
+  if (/不去面试|不来面试|不参加面试|拒绝面试|取消面试/u.test(normalized)) return true;
+  if (!/[?？]|是否|能否|可以吗/u.test(normalized) && /(?:接受|同意|答应)(?:了)?(?:这次|这个|本次)?面试(?:邀请|邀约|安排)?/u.test(normalized)) return true;
   const signal=appointmentConsentSignal(text);
   return signal==="accept" || signal==="decline" || noContactPhrases.some(p=>text.includes(p))
     || (lowIntent.test(text) && signal!=="tentative");
@@ -708,7 +710,9 @@ export function cancelInvalidRecontacts(db:DatabaseSync,filters:{device?:string;
     .all(filters.device??"",filters.device??"",filters.customerId??0,filters.customerId??0,
       filters.positionId??0,filters.positionId??0,filters.stage??"",filters.stage??"") as unknown as Job[];
   for (const row of rows) {
-    const reason=currentReason(db,row,now);
+    let reason:string;
+    try { reason=currentReason(db,row,now); }
+    catch { reason="复聊数据异常，任务已停止"; }
     if (!reason) continue;
     closeStoppedCycle(db,row,reason);
     const inFlight=db.prepare(`SELECT 1 FROM recontact_steps s JOIN bridge_commands b ON b.id=s.command_id
@@ -821,7 +825,7 @@ export function queueDueRecontact(db:DatabaseSync,device:string,now:number,suppo
     const next = nextWindow(now,start,end);
     if (next !== now) {
       db.prepare("UPDATE recontact_jobs SET due_at=? WHERE id=?").run(next,job.id);
-      db.prepare("UPDATE recontact_steps SET due_at=? WHERE job_id=? AND seq=?").run(next,job.id,step.seq);
+      if (!job.schedule_json) db.prepare("UPDATE recontact_steps SET due_at=? WHERE job_id=? AND seq=?").run(next,job.id,step.seq);
       continue;
     }
     let payload = "";

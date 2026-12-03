@@ -17,6 +17,7 @@ import { latestPositionScriptStamp, loadPositionScripts } from "../../shared/med
 import { loadPositionLocationCards } from "../../shared/location-card.js";
 import { authorizeAppointment } from "../agent/appointment-dispatch.js";
 import { authorizeRecontactCommand, cancelInvalidRecontacts, noteInterviewInbound } from "../recontact/recontact.js";
+import { optionalRecontact } from "../recontact/recontact-effect.js";
 
 type DeviceRequest = { Params: { code: string }; Body: Record<string, unknown> };
 type CatchupRequest = { Params: { code: string } };
@@ -582,8 +583,10 @@ export function registerDeviceBridgeRoutes(
         catch (error) { req.log.error({ err: error, device_code: code, customer_id: customerId }, "failed to mark baseline old customer"); }
       }
       if (inbound.created) {
-        noteInterviewInbound(db,code,contactId,content);
-        cancelInvalidRecontacts(db,{device:code,customerId});
+        optionalRecontact(db,()=>{
+          noteInterviewInbound(db,code,contactId,content);
+          cancelInvalidRecontacts(db,{device:code,customerId});
+        },error=>req.log.warn({event:"recontact_inbound_cancel_failed",err:error},"复聊取消失败，保留已接收来信"));
       }
       events.recordEvent({ eventId: scopedId, eventType: "message.created", direction: "inbound", deviceCode: code, customerId, payload: { content } });
       // SSE 推送（原由 automation 内部触发，摘除 dify 后改为路由内直发）

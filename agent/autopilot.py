@@ -5055,9 +5055,16 @@ def flush_manual_receipts(bridge, *, force: bool = False) -> bool:
         pending = rlog.pending_manual_receipts(server, device)
         if not pending:
             return True
+        # A follow-up receipt is durable already. Let the normal sender drain first.
+        # Explicit --flush-receipts still attempts it while the reception loop is stopped.
+        if not force and _recontact_main_busy():
+            pending = [item for item in pending if item.get("purpose") != "recontact"]
+            if not pending:
+                return True
         if not force and time.time() - _last_receipt_retry_at < RECEIPT_RETRY_INTERVAL:
             return not blocks(pending)
         _last_receipt_retry_at = time.time()
+        pending.sort(key=lambda item: item.get("purpose") == "recontact")
         for item in pending:
             try:
                 args = (item["command_id"], item["lease_token"], item["status"], item["message_id"])
@@ -5077,11 +5084,15 @@ def flush_manual_receipts(bridge, *, force: bool = False) -> bool:
                     continue
                 if item.get("purpose") not in {"appointment_remark", "appointment_notice", "recontact"}:
                     raise
-                log("[预约] 回执暂未确认，仅暂停该预约任务", level="warning", scope="manual", command_id=item["command_id"])
+                log("[回执] 暂未确认，仅暂停对应自动任务", level="warning", scope="manual", command_id=item["command_id"])
+                if item.get("purpose") == "recontact":
+                    break
             except Exception:
                 if item.get("purpose") not in {"appointment_remark", "appointment_notice", "recontact"}:
                     raise
-                log("[预约] 回执暂未确认，仅暂停该预约任务", level="warning", scope="manual", command_id=item["command_id"])
+                log("[回执] 暂未确认，仅暂停对应自动任务", level="warning", scope="manual", command_id=item["command_id"])
+                if item.get("purpose") == "recontact":
+                    break
         return not blocks(rlog.pending_manual_receipts(server, device))
     except Exception as exc:  # noqa: BLE001
         _last_error = f"回执未确认：{agent_client.describe_error(exc)}"[:200]
@@ -6119,7 +6130,7 @@ def main() -> int:
         complete = flush_manual_receipts(bridge, force=True)
         counts = rlog.manual_receipt_counts(bridge.base_url, bridge.device_code)
         log(f"人工回执：{counts}")
-        return 0 if complete and not counts.get("rejected") else 1
+        return 0 if complete and not counts.get("pending") and not counts.get("rejected") else 1
 
     global _brain, _guard_recipient, _recipient_binding_enabled, _recipient_ocr_enabled
     _guard_recipient = cfg.get("verify_direct_chat_heading", False)

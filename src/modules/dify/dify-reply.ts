@@ -14,6 +14,7 @@ import { difySendDelays, invitationStage, invitationTurn, noteInvitationQuestion
 import { faqMediaForQuestion, normalizeFaqUtterance } from "../agent/faq-media.js";
 import { newExecutionTraceId, writeExecutionTrace } from "../agent/execution-trace.js";
 import { markDifyRecontactAnchor } from "../recontact/recontact.js";
+import { optionalRecontact } from "../recontact/recontact-effect.js";
 import { oldCustomerPaused, oldCustomerPolicy } from "../agent/old-customers.js";
 import { flowLocationOptions } from "../../shared/flow-location.js";
 import type { InterviewLocation } from "../../shared/interview-location.js";
@@ -285,13 +286,17 @@ export async function generateDifyReply(db: DatabaseSync, input:{deviceCode:stri
       let traceId: string | undefined;
       if (!input.preview && !input.dry && input.canWriteRegistration && ordered) {
         const trace = newExecutionTraceId();
-        const followup = markDifyRecontactAnchor(db,{traceId:trace,deviceCode:input.deviceCode,sessionKey:input.sessionKey,
-          positionId,question:input.text,messages,turnId});
-        if (faq || followup) traceId = writeExecutionTrace(db, {
+        const writeTrace = () => writeExecutionTrace(db, {
           traceId:trace,engine:"dify",stage:faq?"岗位问答随答案发送":"复聊计时前置回复",
           deviceCode:input.deviceCode,sessionKey:input.sessionKey,positionId,requestText:input.text,
           status:"succeeded",model,reply:{messages,faq},
         });
+        const followupTrace = optionalRecontact(db,()=>{
+          const followup=markDifyRecontactAnchor(db,{traceId:trace,deviceCode:input.deviceCode,sessionKey:input.sessionKey,
+            positionId,question:input.text,messages,turnId});
+          return followup && !faq ? writeTrace() : undefined;
+        });
+        traceId=faq ? writeTrace() : followupTrace;
       }
       return {ok:true,provider:"dify",model,session_key:input.sessionKey,latency_ms,
         reply:{messages,...(ordered ? {delays_before_ms:difySendDelays(messages)} : {}), ...(faq && {faq})},

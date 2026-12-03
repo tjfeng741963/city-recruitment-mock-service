@@ -126,6 +126,32 @@ describe("pending interview follow-up",()=>{
     incoming();mark();delivered();expect(claim(48*HOUR)).toBeNull();
     expect(db.prepare("SELECT status,reason FROM recontact_jobs").get()).toMatchObject({status:"cancelled",reason:"跟进已过期，不补发"});
   });
+  it("does not reset an overdue round's expiry by passing through another quiet window",()=>{
+    incoming();mark();delivered();
+    expect(claim(12*HOUR)).toBeNull(); // 22:00, next window is tomorrow 09:00.
+    expect(claim(35*HOUR)).toBeNull(); // missed another day; original round is stale.
+    expect(db.prepare("SELECT reason FROM recontact_jobs").get()!.reason).toBe("跟进已过期，不补发");
+  });
+  it.each(["我再考虑一下，但不去面试","我接受面试邀请"])("stops for an explicit decision mixed with tentative words: %s",text=>{
+    incoming();mark();delivered();incoming(text);
+    expect(db.prepare("SELECT state FROM recontact_interview_cycles").get()!.state).toBe("closed");
+  });
+  it("does not let broken follow-up data block manual command claims",()=>{
+    incoming();mark();delivered();
+    db.prepare("UPDATE recontact_jobs SET schedule_json='broken-json'").run();
+    bridge.enqueue({deviceCode:code,customerId:customer,content:"人工消息",idempotencyKey:"manual-isolated"});
+    expect(claim(HOUR)!.content).toBe("人工消息");
+    expect(db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE kind='recontact'").get()!.n).toBe(0);
+  });
+  it("still cancels a broken plan when AI is paused and never revives it after resume",()=>{
+    incoming();mark();delivered();
+    db.prepare("UPDATE recontact_jobs SET schedule_json='broken-json'").run();
+    db.prepare("INSERT INTO agent_account_controls(device_code,tenant_id,paused,updated_at) VALUES (?,1,1,?)").run(code,now);
+    expect(()=>pauseAutomaticRecontacts(db,code)).not.toThrow();
+    expect(db.prepare("SELECT status FROM recontact_jobs").get()!.status).toBe("cancelled");
+    db.prepare("UPDATE agent_account_controls SET paused=0").run();
+    expect(claim(HOUR)).toBeNull();
+  });
   it("keeps the real send gap when short configured rounds become overdue",()=>{
     db.prepare("UPDATE recontact_rules SET schedule_json=?").run(JSON.stringify({...schedule,rounds:schedule.rounds.map((r,i)=>({...r,wait_minutes:i+1}))}));
     incoming();mark();delivered();sent(claim(60_000)!);

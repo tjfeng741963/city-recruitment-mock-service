@@ -35,6 +35,7 @@ import { difySendDelays } from "../dify/dify-invitation.js";
 import { listExecutionTraces, newExecutionTraceId, readExecutionTrace, writeExecutionTrace } from "./execution-trace.js";
 import { updateExecutionTraceDelivery } from "./execution-trace.js";
 import { finishRecontactAnchor, markRecontactAnchor, newInterviewStage, pendingInterviewStage, twoRoundLocationStage } from "../recontact/recontact.js";
+import { optionalRecontact } from "../recontact/recontact-effect.js";
 import {
   buildOrchestration,
   guessCustomerName,
@@ -561,7 +562,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       });
       if (!updated) return reply.code(404).send({ detail: "Execution trace not found" });
       if (status === "sent" && ownsReceiptDevice) {
-        finishRecontactAnchor(db,traceId,deviceCode,sessionKey);
+        optionalRecontact(db,()=>finishRecontactAnchor(db,traceId,deviceCode,sessionKey),
+          error=>request.log.warn({event:"recontact_receipt_failed",traceId,err:error},"复聊调度失败，保留原回复回执"));
       }
       return { ok: true, trace_id: traceId, delivery_status: status };
     },
@@ -1632,26 +1634,24 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         latency_ms: result.latency_ms,
         reply: followup ? { ...finalReply, followup } : finalReply,
       });
-      const modelMarkedConfirmed = (parsed.interview as { confirmed?: unknown } | undefined)?.confirmed === true;
-      const verifiedLocationStage = binding && (followup?.needed || !followup)
-        ? twoRoundLocationStage(db, positionId, finalReply.messages.filter(item => item.type === "text").map(item => item.content || ""))
-        : undefined;
-      const scheduledInterview = pendingInterviewStage(db,deviceCode,sessionKey,positionId,input)
-        ?? newInterviewStage(db,positionId,finalReply.messages.filter(item=>item.type==="text").map(item=>item.content||""),input);
-      const recontactStage = scheduledInterview
-        ?? (followup?.needed ? followup.stage : verifiedLocationStage);
-      if (recontactStage && binding && !clarify && (verifiedLocationStage || (scheduledInterview && orderedReply) || !locationCard || (location?.key === WORK_LOCATION_KEY && recontactStage === "work_location")) && !interviewTimeChanged && !modelMarkedConfirmed
-        && !replyPayload.skip && !replyPayload.handoff && !replyPayload.done
-        && !replyPayload.interview.confirmed && !archive?.interview_confirmed
-        && finalReply.messages.some(item => item.type === "text" && Boolean(item.content))
-        && (orderedReply || finalReply.messages.every(item => item.type === "text" && !legacyInlineMedia.test(item.content || "")))) {
-        try {
+      optionalRecontact(db,()=>{
+        const modelMarkedConfirmed = (parsed.interview as { confirmed?: unknown } | undefined)?.confirmed === true;
+        const verifiedLocationStage = binding && (followup?.needed || !followup)
+          ? twoRoundLocationStage(db, positionId, finalReply.messages.filter(item => item.type === "text").map(item => item.content || ""))
+          : undefined;
+        const scheduledInterview = pendingInterviewStage(db,deviceCode,sessionKey,positionId,input)
+          ?? newInterviewStage(db,positionId,finalReply.messages.filter(item=>item.type==="text").map(item=>item.content||""),input);
+        const recontactStage = scheduledInterview
+          ?? (followup?.needed ? followup.stage : verifiedLocationStage);
+        if (recontactStage && binding && !clarify && (verifiedLocationStage || (scheduledInterview && orderedReply) || !locationCard || (location?.key === WORK_LOCATION_KEY && recontactStage === "work_location")) && !interviewTimeChanged && !modelMarkedConfirmed
+          && !replyPayload.skip && !replyPayload.handoff && !replyPayload.done
+          && !replyPayload.interview.confirmed && !archive?.interview_confirmed
+          && finalReply.messages.some(item => item.type === "text" && Boolean(item.content))
+          && (orderedReply || finalReply.messages.every(item => item.type === "text" && !legacyInlineMedia.test(item.content || "")))) {
           markRecontactAnchor(db, { traceId, deviceCode, sessionKey, positionId,
             provider: "agent", turnId: text(body.turn_id), stage: recontactStage, binding, question:input });
-        } catch (error) {
-          request.log.warn({ event: "agent_recontact_anchor_failed", traceId, err: error }, "自动复聊触发记录写入失败");
         }
-      }
+      },error=>request.log.warn({event:"agent_recontact_anchor_failed",traceId,err:error},"自动复聊触发记录写入失败"));
       return {
         ok: true,
         trace_id: traceId,
