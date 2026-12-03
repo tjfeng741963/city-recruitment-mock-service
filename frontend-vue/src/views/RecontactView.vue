@@ -27,11 +27,13 @@
           <div v-else v-loading="loading" class="rules">
             <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" show-icon />
             <template v-else>
+              <el-alert v-if="accountNotice && !optionsLoading && !optionsError" class="rule-account-status"
+                :title="accountNotice.text" :type="accountNotice.type" :closable="false" show-icon />
               <article v-for="rule in rules" :key="rule.stage" class="rule-card">
                 <div class="rule-heading">
                   <h3>{{ stageLabels[rule.stage] }}</h3>
                   <el-tag :type="rule.enabled ? 'success' : 'info'" effect="plain">
-                    {{ rule.enabled ? '已启用' : '已停用' }}
+                    {{ rule.enabled ? '规则已启用' : '规则已停用' }}
                   </el-tag>
                   <el-button v-if="options.can_edit_rules" type="primary" link @click="editRule(rule)">编辑规则</el-button>
                 </div>
@@ -307,7 +309,7 @@ import { Refresh } from '@element-plus/icons-vue'
 import RecontactParts from '../components/recontact/RecontactParts.vue'
 import RecontactWait from '../components/recontact/RecontactWait.vue'
 import {
-  accountRecontactAction, asClock, conversationRoute, recontactTime, selectedTemplateIds, toMinute,
+  accountRecontactAction, asClock, conversationRoute, recontactAccountNotice, recontactTime, selectedTemplateIds, toMinute,
 } from '../components/recontact/recontact-view'
 import {
   recontactApi, type RecontactCandidate, type RecontactJob, type RecontactKind, type RecontactOptions,
@@ -354,6 +356,9 @@ const jobLabels: Record<string, string> = {
 }
 const stepLabels: Record<string, string> = { ...jobLabels, pending: '等待前序消息', queued: '已排队' }
 const rules = ref<RecontactRule[]>([])
+const accountNotice = computed(() => positionId.value && rules.value.some(rule => rule.enabled)
+  ? recontactAccountNotice(options.value.devices, positionId.value, deviceCode.value)
+  : undefined)
 const candidates = ref<RecontactCandidate[]>([])
 const selected = ref<RecontactCandidate[]>([])
 const jobs = ref<RecontactJob[]>([])
@@ -716,6 +721,7 @@ onMounted(() => void fetchOptions(true))
 .time-controls { gap: 6px; }
 .time-controls .el-select { width: 110px; }
 .form-note, .recontact-panel :deep(.el-alert) { margin-block: 10px; }
+.recontact-panel :deep(.rule-account-status) { margin-block: 0; }
 .job-reason { color: var(--bd-text-secondary, #59677e); font-size: 13px; overflow-wrap: anywhere; }
 .conversation-link { color: var(--el-color-primary); text-decoration: underline; }
 .receipt-list, .preview-messages { margin: 0; padding: 10px 22px 10px 38px; }

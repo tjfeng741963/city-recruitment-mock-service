@@ -14,6 +14,32 @@ export function accountRecontactAction(device?: Pick<RecontactDevice, 'recontact
   }
 }
 
+export function recontactAccountNotice(devices: RecontactDevice[], positionId: number, selectedCode?: string):
+  { type: 'info' | 'warning'; text: string } {
+  const bound = devices.filter(device => device.position_ids?.includes(positionId) && (!selectedCode || device.code === selectedCode))
+  if (!bound.length) {
+    return { type: 'warning', text: '当前没有绑定此岗位的企微账号，自动复聊暂不可用。' }
+  }
+  if (bound.length === 1) {
+    const [account] = bound
+    const name = `「${account.name || account.code}」`
+    if (!account.recontact_enabled) {
+      if (!account.recontact_account_ready) {
+        return { type: 'warning', text: `${name}尚未启用复聊。请让企微客户端上线并同步私聊后再启用。` }
+      }
+      const action = selectedCode ? '点击上方「启用此账号复聊」' : '在上方选择该企微账号，点击「启用此账号复聊」'
+      return { type: 'warning', text: `${name}尚未启用复聊。请${action}。` }
+    }
+    return account.recontact_account_ready
+      ? { type: 'info', text: `${name}已启用复聊，等待符合规则的新对话。` }
+      : { type: 'warning', text: `${name}已启用复聊，客户端暂未就绪。` }
+  }
+  const ready = bound.filter(device => device.recontact_enabled && device.recontact_account_ready).length
+  return ready === bound.length
+    ? { type: 'info', text: `${ready} 个企微账号已启用且就绪，等待符合规则的新对话。` }
+    : { type: 'warning', text: `${ready} / ${bound.length} 个企微账号已启用且就绪。可在上方选择账号查看状态。` }
+}
+
 export function conversationRoute(
   row: { device_code: string; customer_id: number },
   filters: { position_id?: string; device_code?: string; status?: string; q?: string },
