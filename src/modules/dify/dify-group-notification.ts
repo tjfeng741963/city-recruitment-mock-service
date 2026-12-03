@@ -1,10 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
-  buildInviteMessage, DIFY_GROUP_NOTIFICATION_PREFIX, deviceInviteGroupBinding, ensureGroupConversation,
-  readInviteGroupConfig, resolveDeviceInviteGroup,
+  DIFY_GROUP_NOTIFICATION_PREFIX, deviceInviteGroupBinding, ensureGroupConversation, resolveDeviceInviteGroup,
 } from "../../shared/invite-group.js";
 import { DeviceBridgeStore } from "../messaging/device-bridge.js";
 import { appointmentSettings, queueAppointmentDispatch } from "../agent/appointment-dispatch.js";
+import { buildArchiveNoticeLine } from "../agent/archive-notify.js";
 
 const notificationKey = (archiveKey: string) => DIFY_GROUP_NOTIFICATION_PREFIX + archiveKey;
 
@@ -27,9 +27,7 @@ export function difyGroupNotificationState(db: DatabaseSync, deviceCode: string,
   return { status: group ? "pending" : "group-unavailable", target: group ? group.name : target };
 }
 
-export function queueDifyGroupNotification(db: DatabaseSync, deviceCode: string, archiveKey: string, job: {
-  title: string; factory: string;
-}) {
+export function queueDifyGroupNotification(db: DatabaseSync, deviceCode: string, archiveKey: string) {
   if (queueAppointmentDispatch(db, deviceCode, archiveKey)) return;
   const idempotencyKey = notificationKey(archiveKey);
   if (db.prepare("SELECT 1 FROM bridge_commands WHERE device_code=? AND idempotency_key=?").get(deviceCode, idempotencyKey)) return;
@@ -37,17 +35,11 @@ export function queueDifyGroupNotification(db: DatabaseSync, deviceCode: string,
   const binding = deviceInviteGroupBinding(db, deviceCode);
   if (!binding) return;
 
-  const archive = db.prepare(`SELECT name, phone, city, remark, interview_date, interview_time, interview_address, interview_point,
-      dify_notify_binding, dify_notify_content
+  const archive = db.prepare(`SELECT name, phone, position_id, interview_date, interview_time, dify_notify_binding
     FROM agent_archive WHERE session_key=? AND dify_device_code=? AND interview_confirmed=1`)
-    .get(archiveKey, deviceCode) as Record<string, string> | undefined;
+    .get(archiveKey, deviceCode) as (Registration & { dify_notify_binding: string }) | undefined;
   if (!archive || (archive.dify_notify_binding && archive.dify_notify_binding !== binding)) return;
-  const content = archive.dify_notify_content || buildInviteMessage({
-    city: archive.city, interviewDate: archive.interview_date, name: archive.name, phone: archive.phone,
-    remark: archive.remark,   // 备注 = 群里认人的微信名称，和 Agent 链路同一语义
-    cityAbbr: readInviteGroupConfig(db).cityAbbr, factoryName: job.factory, jobTitle: job.title,
-    interviewTime: archive.interview_time, interviewPlace: archive.interview_address || archive.interview_point,
-  }).replace(/\s+/g, " ").replace(/【/g, "〔").replace(/】/g, "〕").trim();
+  const content = registrationNotice(db, archive);
   if (!content) return;
   const group = resolveDeviceInviteGroup(db, deviceCode, binding);
   if (group) {
@@ -56,6 +48,19 @@ export function queueDifyGroupNotification(db: DatabaseSync, deviceCode: string,
     db.prepare("UPDATE agent_archive SET dify_notify_binding=?,dify_notify_content=? WHERE session_key=?")
       .run(binding, content, archiveKey);
   }
+}
+
+type Registration = {
+  name: string; phone: string; position_id: number;
+  interview_date: string; interview_time: string;
+};
+
+function registrationNotice(db: DatabaseSync, row: Registration): string {
+  if (!row.name.trim() || !/^1[3-9]\d{9}$/.test(row.phone.trim()) || !row.interview_date) return "";
+  return buildArchiveNoticeLine(db, {
+    name: row.name, phone: row.phone, positionId: row.position_id,
+    interviewDate: row.interview_date, interviewTime: row.interview_time,
+  });
 }
 
 function enqueueDifyNotice(db: DatabaseSync, deviceCode: string, archiveKey: string, content: string, group: {
@@ -73,16 +78,21 @@ export function queuePendingDifyGroupNotifications(db: DatabaseSync, deviceCode:
   if (!accountId) return;
   const binding = deviceInviteGroupBinding(db, deviceCode);
   if (!binding) return;
-  const readPending = db.prepare(`SELECT session_key, dify_notify_content FROM agent_archive
+  const readPending = db.prepare(`SELECT session_key, name, phone, position_id, interview_date, interview_time FROM agent_archive
     WHERE dify_device_code=? AND dify_account_id=? AND dify_notify_binding=? AND interview_confirmed=1
-      AND dify_notify_content<>'' ORDER BY updated_at,session_key LIMIT 25`);
+      AND dify_notify_content<>'' AND trim(name)<>'' AND interview_date<>''
+      AND length(trim(phone))=11 AND trim(phone) GLOB '1[3-9]*' AND trim(phone) NOT GLOB '*[^0-9]*'
+    ORDER BY updated_at,session_key LIMIT 25`);
   if (!readPending.get(deviceCode, accountId, binding)) return;
   const group = resolveDeviceInviteGroup(db, deviceCode, binding);
   if (!group) return;
   db.exec("BEGIN IMMEDIATE");
   try {
-    const pending = readPending.all(deviceCode, accountId, binding) as { session_key: string; dify_notify_content: string }[];
-    for (const row of pending) enqueueDifyNotice(db, deviceCode, row.session_key, row.dify_notify_content, group);
+    const pending = readPending.all(deviceCode, accountId, binding) as (Registration & { session_key: string })[];
+    for (const row of pending) {
+      const content = registrationNotice(db, row);
+      if (content) enqueueDifyNotice(db, deviceCode, row.session_key, content, group);
+    }
     db.exec("COMMIT");
   } catch (error) {
     db.exec("ROLLBACK");

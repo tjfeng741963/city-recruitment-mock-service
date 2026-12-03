@@ -211,7 +211,7 @@ export async function recruitmentTurn(db:DatabaseSync, input:{
   if (saved && (bookingStatus || confirm || starts || sendsFields || phoneOnly)) {
     const savedJob = jobs.find(job => job.id === saved.position_id);
     if (confirm && input.canWrite && input.account && savedJob) {
-      queueDifyGroupNotification(db, input.device, archiveKey, savedJob);
+      queueDifyGroupNotification(db, input.device, archiveKey);
     }
     return respond(`已登记${saved.position_name || ""}面试，${saved.interview_date} ${saved.interview_time}，${saved.interview_point}，${saved.interview_address}。`);
   }
@@ -374,7 +374,7 @@ export async function recruitmentTurn(db:DatabaseSync, input:{
         input.device,conversation[0].id,input.session,input.account,valid.point.name,valid.point.address);
     save(current.id,{});
     if (inserted.changes) noteAppointmentConfirmation(db, input.device, archiveKey);
-    queueDifyGroupNotification(db, input.device, archiveKey, current);
+    queueDifyGroupNotification(db, input.device, archiveKey);
     if (offered) queueInterviewReminder(db,{archiveKey,deviceCode:input.device,date:valid.date,time:valid.time,address:valid.point.address});
     db.exec("COMMIT");
   } catch(error) {

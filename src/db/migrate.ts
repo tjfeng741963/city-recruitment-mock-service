@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { openDatabase } from "./connection.js";
 import { initializeSharedOpenings, restoreLegacyFlowOpenings } from "../modules/agent/shared-opening.js";
+import { reformatQueuedRegistrationNotices } from "../modules/agent/archive-notify.js";
 import { resolveDeviceInviteGroup } from "../shared/invite-group.js";
 
 function migrateLegacyAgentNotificationGroups(db: DatabaseSync): void {
@@ -36,6 +37,7 @@ export function migrateDatabase(db: DatabaseSync): void {
         db.exec(fs.readFileSync(path.join(migrationDirectory, file), "utf8"));
         if (file === "065_shared_agent_opening.sql") initializeSharedOpenings(db);
         if (file === "067_device_group_snapshots.sql") migrateLegacyAgentNotificationGroups(db);
+        if (file === "082_registration_group_notice_format.sql") reformatQueuedRegistrationNotices(db);
         db.prepare("INSERT INTO schema_migrations(version) VALUES (?)").run(version);
       }
     }

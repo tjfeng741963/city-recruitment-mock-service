@@ -971,9 +971,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     },
   );
 
-  // 面试登记备注：群里认人用的那一段（微信名称/介绍人）。
-  // 只改文案来源，不重发已经推过的群消息——运营要的是「下次发对」，
-  // 反复重发一条已经到群里的登记只会刷屏。
+  // 面试登记备注供登记详情核对。
   app.put<{ Params: { key: string }; Body: Record<string, unknown> }>(
     "/api/v1/agent/archive/:key/remark",
     async (request, reply) => {
@@ -1000,8 +998,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     if (!interviewDate && !interviewTime) return reply.code(422).send({ detail: "面试日期与时间至少填一项" });
     const deviceCode = text("device_code");
     const sessionKey = `manual:${randomUUID()}`;
-    const positionId = Number(body.position_id ?? 0) || 0;
-    // 备注 = 群里认人用的微信名称；不填就留空，群消息里那一段自动省略。
+    const positionId = Number(body.position_id ?? 0) || positionOfDevice(db, deviceCode);
     const remark = text("remark").slice(0, 64);
     db.prepare(
       `INSERT INTO agent_archive(session_key, position_id, name, phone, city,
@@ -1012,8 +1009,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const finalKey = `manual:${deviceCode}:${sessionKey}`;
       db.prepare("UPDATE agent_archive SET session_key=? WHERE session_key=?").run(finalKey, sessionKey);
       queueArchiveNotice(deviceCode, finalKey, () => buildArchiveNoticeLine(db, {
-        name, remark, nickname: text("customer_nickname"), phone, positionId,
-        interviewDate, interviewTime, place: text("interview_address"),
+        name, phone, positionId, interviewDate, interviewTime,
       }));
     }
     return { ok: true, session_key: deviceCode ? `manual:${deviceCode}:${sessionKey}` : sessionKey };
@@ -1432,7 +1428,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const archiveRow = sessionKey
         ? (db
             .prepare("SELECT * FROM agent_archive WHERE session_key=?")
-            .get(sessionKey) as (ArchiveRecord & { position_id: number; remark?: string; interview_point?: string; interview_address?: string }) | undefined)
+            .get(sessionKey) as (ArchiveRecord & { position_id: number }) | undefined)
         : undefined;
       const samePositionArchive = !sessionReset && archiveRow?.position_id === positionId ? archiveRow : undefined;
       const archive = sessionKey
@@ -1541,17 +1537,14 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           ? archive.interview_confirmed && Boolean(archive.name && archive.interview_date && archive.interview_time)
           : Boolean(archive.interview_date || archive.interview_time);
         if (archive.phone && registrationComplete && !notified.group_notified && deviceCode) {
-          const convRow = db.prepare("SELECT nickname FROM agent_conversations WHERE device_code=? AND external_conversation_id=?")
-            .get(deviceCode, sessionKey) as { nickname: string } | undefined;
+          const convRow = db.prepare("SELECT 1 FROM agent_conversations WHERE device_code=? AND external_conversation_id=?")
+            .get(deviceCode, sessionKey);
           if (convRow) queueArchiveNotice(deviceCode, sessionKey, () => buildArchiveNoticeLine(db, {
             name: archive.name,
-            remark: String(archiveRow?.remark ?? ""),
-            nickname: convRow.nickname,
             phone: archive.phone,
             positionId,
             interviewDate: archive.interview_date,
             interviewTime: archive.interview_time,
-            place: String(samePositionArchive?.interview_address || samePositionArchive?.interview_point || ""),
           }));
         }
       }

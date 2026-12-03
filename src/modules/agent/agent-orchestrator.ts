@@ -395,7 +395,7 @@ export function buildOrchestration(options: {
     options.now || "（未知）",
     "",
     ...(customerName
-      ? ["# 客户", `- 会话备注：${customerName}（称呼用这个，不要自己编客户名字）`, ""]
+      ? ["# 客户", `- 会话备注：${customerName}（仅用于称呼。登记姓名 capture.name 必须来自客户提供的姓名，不能从备注或昵称推断。）`, ""]
       : []),
     "# 岗位事实（这一轮唯一允许使用的数字来源）",
     factsText(options.facts),

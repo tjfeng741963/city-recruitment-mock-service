@@ -96,7 +96,7 @@ Key 由服务端加密保存，接口响应只显示是否配置。同一地址�
 
 报名通知群从 `GET /api/v1/agent/devices/:code/groups` 返回的已同步群中选择。群条目的 `selectable` 表示当前账号下能否唯一核对该群。更新 `group_chat` 时，空字符串解除绑定。重新保存唯一可识别的旧群名也会保存为企微群会话 ID，无法核对的新值返回 422。Agent 和手动登记使用群 ID。入队与领取时均核对目标群，`group_notified` 在收到目标群的真实成功回执后写入。`notify_detail` 可说明绑定或发送失败原因。
 
-预约备注：账号创建/更新接口接受 `appointment_dispatch_enabled`（默认 false）、`appointment_remark_template`（默认 `{姓名}{手机号}`）、`appointment_notice_template`（默认带完整时间地点，≤500 字）、`appointment_group_template`（默认 `【已约面试】{姓名} {面试日期} {面试时间} {面试地址}`，≤200 字）。备注模板必须包含姓名和手机号，实际备注超过32字则不执行；通知模板和群模板必须包含 `{姓名}`，支持 `{手机号}`、`{城市}`、`{面试日期}`、`{面试时间}`、`{面试地址}`，且不允许控制字符。沿用 `group_chat` 配置目标群。开启后新确认的预约使用串行“改备注→读回核验→私聊通知 + 群通知”：私聊 `appointment_notice` 用通知模板发给本人（定位卡由客户端按岗位配置附带），报名群 `group-notify` 用群模板且不带定位卡。渲染后的私聊通知正文留档在 `appointment_dispatch.notice`。群绑定失效不再直接判失败，改为 30 秒 / 2 分钟 / 10 分钟退避重试，3 次后仍失败才落 `failed`。不再生成同一预约的旧群通知。旧客户端不领取新指令。
+预约备注：账号创建/更新接口接受 `appointment_dispatch_enabled`（默认 false）、`appointment_remark_template`（默认 `{姓名}{手机号}`）、`appointment_notice_template`（默认带完整时间地点，≤500 字）、`appointment_group_template`（默认 `{姓名}{手机号}{公司}{面试日期} {面试时间}`，≤200 字）。备注模板必须包含姓名和手机号，实际备注超过32字则不执行；通知模板和群模板必须包含 `{姓名}`，支持 `{手机号}`、`{城市}`、`{面试日期}`、`{面试时间}`、`{面试地址}`，且不允许控制字符。群模板另支持 `{公司}`，默认格式日期为 M/D，企微昵称和登记备注不参与渲染。沿用 `group_chat` 配置目标群。开启后新确认的预约使用串行“改备注→读回核验→私聊通知 + 群通知”：私聊 `appointment_notice` 用通知模板发给本人（定位卡由客户端按岗位配置附带），报名群 `group-notify` 用群模板且不带定位卡。渲染后的私聊通知正文留档在 `appointment_dispatch.notice`。群绑定失效不再直接判失败，改为 30 秒 / 2 分钟 / 10 分钟退避重试，3 次后仍失败才落 `failed`。不再生成同一预约的旧群通知。旧客户端不领取新指令。
 
 开启预约备注的账号支持结合具体面试安排的口语确认（如“好的”“没问题”“👌”），无需固定口令。短答须对应当前客户最近24小时已实际发送的核对消息；工资认可、疑问、否定、条件句、资料变化及未送达的核对不能自动确认。Agent 未约定时段不再默认补10点，Dify 核对后可自然应答；关闭功能的账号保留原判定路径。Dify 仅对有已送达核对上下文的未识别表达调用现有非思考模型判断语义，结果须带原话依据且未改变安排；模型异常、不确定或账号/资料发生变化时保留待确认，不执行改备注和发群。
 
@@ -216,9 +216,9 @@ curl -X POST http://127.0.0.1:8080/api/v1/agent-opening \
 | GET | `/api/v1/agent/opening/state?device_code=:code&session_key=:key` | 设备令牌或服务令牌 | 该会话是否已经发过开场，返回 `{ok,sent,sent_at,source,position_id}`。判定按**企业微信账号**（`agent_conversations.account_id`，从会话键 `S:<account>_<contact>` 解析），同一账号换设备仍算发过；`account_id` 为空的历史行按会话键兜底。`source=conversation` 表示列值，`opening_log` 表示只有历史回执。客户端发开场前必须问一次 |
 | GET | `/api/v1/agent/archive?session_key=:key` | admin | 查面试档案：姓名 / 电话 / 城市 / 面试日期与时段（模型 JSON 判断结果累积） |
 | GET | `/api/v1/agent/archive/list` | admin | 面试登记清单。`has_conversation` 表示精确关联到一条会话。`group_chat` 显示通知对应的目标。状态包括 `incomplete`（信息未齐）、`no-group`（未绑群）、`group-unavailable`（无法确认目标群）、`not-queued`（登记已确认但通知未入队）、`pending`、`queued`、`claimed`、`sent`、`failed`、`unknown`。群会话匹配且设备回执确认实际发送后显示 `sent`。 |
-| POST | `/api/v1/agent/archive/manual` | admin | 手动新建约面试（没走 Agent 对话的客户），绑了群聊自动推送；可选 `position_id`（决定群消息里的工厂与岗位）、`remark`（备注，即群里认人的微信名称） |
+| POST | `/api/v1/agent/archive/manual` | admin | 手动新建约面试（没走 Agent 对话的客户），绑了群聊自动推送姓名、手机号、公司和预约时间。可选 `position_id`（用于查公司）和 `remark`（用于登记核对）。 |
 | PUT | `/api/v1/agent/archive/:key/arrival` | admin | 到达状态标记，body `{arrival_status: ""/arrived/noshow}` |
-| PUT | `/api/v1/agent/archive/:key/remark` | admin | 面试登记备注，body `{remark}`（≤64 字）。备注优先于客户企微昵称，决定群通知里姓名后面那一段；只影响之后的群通知，不重发已推送的消息 |
+| PUT | `/api/v1/agent/archive/:key/remark` | admin | 更新用于登记核对的备注，body `{remark}`（≤64 字）。 |
 | POST | `/api/v1/agent/archive/:key/followup-summary` | admin | 读取当前登记精确关联的近期对话，按需生成跟进摘要 `{intent,discussed,experience,next_question,quote}`。字段无依据时返回 null。无会话或候选人文字时返回 409。结果仅用于网页，生成操作不清未读、不改登记、不发消息。 |
 | GET | `/api/v1/agent/candidates?status=&recruiter_id=&event_date=&interview_date=&interview_state=&page=&page_size=` | admin | 候选人员管理：由面试登记聚合出候选行 + 分页统计。每行新增 `interview_state`：`confirmed`（已约，有确认且有日期时间）、`pending`（有日期时间未确认）、`none`（无面试安排）、`incomplete`（缺姓名或手机号）。`interview_state` 可按这四值筛选。 |
 | GET | `/api/v1/agent/candidates/:key/messages?before_id=` | admin | 只读查看登记对应的真实对话，按精确 session_key 关联设备及客户；每页最多 200 条，不清未读、不发送 |
