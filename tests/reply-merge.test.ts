@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildServer } from "../src/server.js";
 import { buildOrchestration } from "../src/modules/agent/agent-orchestrator.js";
+import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
 
 // 客户把「姓名」和「手机号」分两条发时，服务端必须保证：
 //   1) 合并窗口默认 8 秒（老设备没有该字段也按 8 下发）；
@@ -141,16 +142,83 @@ describe("回复合并窗口与 capture 回填", () => {
     return res.json() as { archive: { name: string; phone: string } };
   };
 
-  it("历史里有「李升」、本轮只有手机号时，name 回填为「李升」", async () => {
-    seedHistory("S:merge-name", [{ role: "customer", text: "李升" }]);
-    const result = await chat("S:merge-name", "18316021093", { skip: true });
-    expect(result.archive.name).toBe("李升");
-    expect(result.archive.phone).toBe("18316021093");
+  it.each([
+    ["林小舟", "13800138000，", "", "林小舟", true],
+    ["13800138000，", "林小舟", "", "林小舟", true],
+    ["收到", "13800138000，", "", "", true],
+    ["周末", "13800138000，", "", "", true],
+    ["周末", "13800138000，", "林小舟", "林小舟", true],
+    ["白班", "13800138000，", "", "", true],
+    ["深圳", "13800138000，", "", "", false],
+  ])("uses the available contact details for %s and %s with saved name %s", async (first, last, savedName, name, collectingName) => {
+    const code = "legacy-registration";
+    const sessionKey = "S:account_candidate";
+    const device = await createDevice(code);
+    app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.agent_position_id',?) WHERE id=?").run(positionId, device.id);
+    const bridge = new DeviceBridgeStore(app.db);
+    bridge.heartbeat(code, "online", "account");
+    const customerId = bridge.contact(code, sessionKey, "候选人");
+    const otherCustomer = bridge.contact(code, "S:account_other", "另一人");
+    if (savedName) app.db.prepare("INSERT INTO agent_archive(session_key,position_id,name) VALUES (?,?,?)").run(sessionKey, positionId, savedName);
+    const record = app.db.prepare(`INSERT INTO agent_messages(device_code,customer_id,direction,content,status,created_at,source_event_id)
+      VALUES (?,?,?,?,?,?,?)`);
+    const now = Date.now();
+    const prompt = collectingName ? "请发一下姓名和手机号码。" : "你想了解哪个城市的岗位？";
+    record.run(code, customerId, "outbound", prompt, "sent", new Date(now - 7000).toISOString(), "fixture-opening");
+    record.run(code, customerId, "inbound", first, "received", new Date(now - 5000).toISOString(), bridge.inboundEvent(code, `${sessionKey}:101`, sessionKey, first));
+    record.run(code, otherCustomer, "inbound", "陆小雨", "received", new Date(now - 4000).toISOString(), "fixture-other");
+    record.run(code, customerId, "inbound", last, "received", new Date(now - 2000).toISOString(), bridge.inboundEvent(code, `${sessionKey}:102`, sessionKey, last));
+
+    const success = "收到，姓名和手机号都已收到。";
+    const requestName = "手机号收到了，麻烦再发一下姓名。";
+    process.env.AGENT_LLM_API_KEY = "fixture-only";
+    const model = vi.fn(async (_url: unknown, options: RequestInit) => {
+      const prompt = JSON.parse(String(options.body)).messages as Array<{ role: string; content: string }>;
+      const known = prompt[0].content.includes('{"name":"林小舟","phone_received":true}');
+      const content = known ? success : requestName;
+      return new Response(JSON.stringify({ model: "deepseek-chat", choices: [{ message: { content: JSON.stringify({ messages: [{ type: "text", content }] }) } }] }));
+    });
+    vi.stubGlobal("fetch", model);
+    const result = await app.inject({ method: "POST", url: "/api/v1/agent/chat", headers: device.headers,
+      payload: { device_code: code, session_key: sessionKey, turn_id: "102", text: last } });
+    expect(result.json()).toMatchObject({ ok: true, archive: { name, phone: "13800138000" },
+      reply: { messages: [{ type: "text", content: name ? success : requestName }] } });
+    expect(model).toHaveBeenCalledTimes(1);
+    const modelMessages = JSON.parse(String(model.mock.calls[0][1].body)).messages;
+    expect(modelMessages[0].content).toContain(JSON.stringify({ name, phone_received: true }));
+    expect(modelMessages.filter((message: { role: string }) => message.role === "user").map((message: { content: string }) => message.content))
+      .toEqual([expect.stringContaining(first), last]);
+    expect(JSON.stringify(modelMessages)).not.toContain("陆小雨");
+  });
+
+  it("does not add the saved contact to the prompt without a conversation on the calling device", async () => {
+    const code = "unrelated-registration";
+    const sessionKey = "S:account_candidate";
+    const device = await createDevice(code);
+    app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.agent_position_id',?) WHERE id=?").run(positionId, device.id);
+    new DeviceBridgeStore(app.db).heartbeat(code, "online", "account");
+    app.db.prepare("INSERT INTO agent_archive(session_key,position_id,name,phone) VALUES (?,?,?,?)")
+      .run(sessionKey, positionId, "林小舟", "13800138000");
+
+    mockAgentReply({ skip: true });
+    const result = await app.inject({ method: "POST", url: "/api/v1/agent/chat", headers: device.headers,
+      payload: { device_code: code, session_key: sessionKey, turn_id: "102", text: "你好" } });
+    expect(result.json()).toMatchObject({ ok: true });
+    const payload = JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body));
+    expect(payload.messages[0].content).not.toContain("林小舟");
+    expect(payload.messages[0].content).not.toContain("# 本会话已收到的报名资料");
+  });
+
+  it("历史里有姓名、本轮只有手机号时，回填两个字段", async () => {
+    seedHistory("S:merge-name", [{ role: "customer", text: "林小舟" }]);
+    const result = await chat("S:merge-name", "13800138000", { skip: true });
+    expect(result.archive.name).toBe("林小舟");
+    expect(result.archive.phone).toBe("13800138000");
   });
 
   it("模型已经给出 name 时不被历史覆盖", async () => {
-    seedHistory("S:merge-model-name", [{ role: "customer", text: "李升" }]);
-    const result = await chat("S:merge-model-name", "18316021093", { capture: { name: "王五" }, skip: true });
+    seedHistory("S:merge-model-name", [{ role: "customer", text: "林小舟" }]);
+    const result = await chat("S:merge-model-name", "13800138000", { capture: { name: "王五" }, skip: true });
     expect(result.archive.name).toBe("王五");
   });
 
@@ -159,7 +227,7 @@ describe("回复合并窗口与 capture 回填", () => {
       { role: "customer", text: "张三" },
       { role: "customer", text: "李四" },
     ]);
-    const result = await chat("S:merge-ambiguous", "18316021093", { skip: true });
+    const result = await chat("S:merge-ambiguous", "13800138000", { skip: true });
     expect(result.archive.name).toBe("");
   });
 
