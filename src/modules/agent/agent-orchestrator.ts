@@ -372,6 +372,7 @@ export function buildOrchestration(options: {
   mediaFaqAnswer?: string;
   /** 会话显示名（备注优先，无备注是昵称）。备注改了下一轮就带新值。 */
   customerName?: string;
+  registrationContact?: { name: string; phone_received: boolean };
   appointmentConsent?: { date: string; time: string; pending: boolean; confirmed: boolean };
 }): { messages: ChatMessage[]; scripts: ScriptEntry[] } {
   const scripts = parseScripts(options.persona);
@@ -425,6 +426,11 @@ export function buildOrchestration(options: {
       // 姓名和手机号经常分两条发，甚至姓名在更早的对话里就说过；只从本轮输入提取会反复追问。
       "姓名和手机号可能分多条消息发来，也可能在更早的对话里已经说过。先检查 history 里客户已经提供过的信息，能从历史确认的就直接填入 capture，不要再问。",
       "核对安排时，把具体日期、时间和确认问题放在同一条 text 消息里，方便客户直接回答。",
+    ] : []),
+    ...(options.registrationContact && (options.registrationContact.name || options.registrationContact.phone_received) ? [
+      "# 本会话已收到的报名资料",
+      JSON.stringify(options.registrationContact),
+      "name 有值表示姓名已收到，phone_received=true 表示手机号已收到。客户这轮在提交报名资料时，缺哪项就只问哪项，资料未齐时不要说登记好了。如果两项都收到，简短确认后接着当前问题或面试安排，不要求重发，不复述完整手机号。收到资料不代表已约好面试。客户明确更正资料时以更正为准。",
     ] : []),
   ].join("\n");
 
