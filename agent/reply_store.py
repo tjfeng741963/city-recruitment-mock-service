@@ -98,6 +98,21 @@ CREATE TABLE IF NOT EXISTS welcome_deliveries (
     error TEXT NOT NULL DEFAULT '',
     updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS opening_cards (
+    conv_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    version TEXT NOT NULL,
+    text_id TEXT NOT NULL,
+    trigger_id TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'ready' CHECK(state IN ('ready','sending','sent','unknown','held')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    retry_at REAL NOT NULL,
+    error TEXT NOT NULL DEFAULT '',
+    message_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(conv_id,seq,version)
+);
+CREATE INDEX IF NOT EXISTS idx_opening_cards_ready ON opening_cards(state,retry_at);
 CREATE TABLE IF NOT EXISTS reply_recoveries (
     id INTEGER PRIMARY KEY,
     conv_id TEXT NOT NULL,
@@ -203,6 +218,65 @@ def _welcome_conn():
             yield con
     finally:
         con.close()
+
+
+def stage_opening_card(cid: str, seq: int, version: str, text_id: str, due_at: float, *, trigger_id: str = "") -> None:
+    with _welcome_conn() as con:
+        con.execute("""INSERT OR IGNORE INTO opening_cards(conv_id,seq,version,text_id,trigger_id,created_at,retry_at)
+                       VALUES (?,?,?,?,?,?,?)""", (cid, seq, version, text_id, trigger_id, time.time(), due_at))
+
+
+def pending_opening_cards(now: float) -> list[dict]:
+    with _welcome_conn() as con:
+        return [dict(row) for row in con.execute(
+            """SELECT task.* FROM opening_cards task
+               WHERE task.state IN ('ready','unknown') AND task.retry_at<=?
+                 AND NOT EXISTS (
+                   SELECT 1 FROM opening_cards prior
+                   WHERE prior.conv_id=task.conv_id AND prior.version=task.version AND prior.seq<task.seq
+                     AND prior.state IN ('ready','sending','unknown')
+                 )
+               ORDER BY task.retry_at,task.seq LIMIT 10""", (now,))]
+
+
+def begin_opening_card(cid: str, seq: int, version: str) -> bool:
+    with _welcome_conn() as con:
+        return con.execute("UPDATE opening_cards SET state='sending',attempts=attempts+1 WHERE conv_id=? AND seq=? AND version=? AND state='ready'",
+                           (cid, seq, version)).rowcount == 1
+
+
+def opening_card_evidence(cid: str) -> set[str]:
+    with _welcome_conn() as con:
+        return {row[0] for row in con.execute(
+            "SELECT message_id FROM opening_cards WHERE conv_id=? AND state='sent'", (cid,))}
+
+
+def reconcile_opening_card(cid: str, seq: int, version: str, state: str, detail: str, message_id: str = "") -> None:
+    with _welcome_conn() as con:
+        con.execute("""UPDATE opening_cards SET state=?,retry_at=?,error=?,message_id=?
+                       WHERE conv_id=? AND seq=? AND version=? AND state='unknown'""",
+                    (state, time.time()+60, detail[:500], message_id, cid, seq, version))
+
+
+def opening_card_pending_count() -> int:
+    with _welcome_conn() as con:
+        return con.execute("SELECT count(*) FROM opening_cards WHERE state='ready'").fetchone()[0]
+
+
+def finish_opening_card(cid: str, seq: int, version: str, state: str, detail: str, message_id: str = "") -> None:
+    with _welcome_conn() as con:
+        con.execute("""UPDATE opening_cards SET
+                    state=CASE WHEN ?='deferred' THEN 'ready'
+                               WHEN ?='ready' AND attempts>=3 THEN 'held' ELSE ? END,
+                    attempts=attempts-CASE WHEN ?='deferred' THEN 1 ELSE 0 END,
+                    retry_at=?,error=?,message_id=? WHERE conv_id=? AND seq=? AND version=? AND state='sending'""",
+                    (state, state, state, state, time.time()+60, detail[:500], message_id, cid, seq, version))
+
+
+def defer_opening_card(cid: str, seq: int, version: str, *, hold: bool, detail: str) -> None:
+    with _welcome_conn() as con:
+        con.execute("UPDATE opening_cards SET state=?,retry_at=?,error=? WHERE conv_id=? AND seq=? AND version=? AND state='ready'",
+                    ('held' if hold else 'ready', time.time()+60, detail[:500], cid, seq, version))
 
 
 def _legacy_unique_on_message_id(con: sqlite3.Connection) -> bool:
@@ -604,7 +678,10 @@ def has_unconfirmed_opening(conv_id: str) -> bool:
     con = _conn()
     try:
         return con.execute(
-            "SELECT 1 FROM reply_log WHERE conv_id=? AND scene='开场' AND status='unknown' LIMIT 1",
+            """SELECT 1 FROM reply_log AS attempt WHERE conv_id=? AND scene='开场' AND status='unknown'
+               AND NOT EXISTS (
+                   SELECT 1 FROM opening_cards WHERE conv_id=attempt.conv_id AND trigger_id=attempt.message_id
+               ) LIMIT 1""",
             (str(conv_id),),
         ).fetchone() is not None
     finally:
@@ -842,6 +919,7 @@ def recover_interrupted_replies() -> None:
     con = _conn()
     try:
         con.execute("UPDATE reply_log SET last_step='unknown' WHERE status='unknown' AND last_step='sending'")
+        con.execute("UPDATE opening_cards SET state='unknown',error='位置卡发送中断，需核对实际落点' WHERE state='sending'")
         con.commit()
     finally:
         con.close()
@@ -1102,8 +1180,9 @@ def opening_sent(conv_id: str) -> bool:
     con = _conn()
     try:
         return con.execute(
-            "SELECT 1 FROM reply_log WHERE conv_id=? AND scene='开场' AND status='sent' LIMIT 1",
-            (str(conv_id),),
+            """SELECT 1 FROM reply_log WHERE conv_id=? AND scene='开场' AND status='sent'
+               UNION ALL SELECT 1 FROM opening_cards WHERE conv_id=? LIMIT 1""",
+            (str(conv_id), str(conv_id)),
         ).fetchone() is not None
     finally:
         con.close()

@@ -219,6 +219,8 @@ curl -X POST http://127.0.0.1:8080/api/v1/agent-opening \
 | GET | `/api/v1/agent/opening?device_code=:code` | 设备令牌或服务令牌 | 按岗位读取开场，包括原生 `location` 卡的坐标和地址；显式加 `mode=flow` 只展开首个等待节点为止的消息；岗位停用时返回空清单和“岗位已停用” |
 | POST | `/api/v1/agent/opening/log` | 设备令牌或服务令牌 | 客户端逐条回执：`{session_key,device_code,position_id,seq,kind,status,error}`，返回 `trace_id` 供运营回查发送证据 |
 | GET | `/api/v1/agent/opening/state?device_code=:code&session_key=:key` | 设备令牌或服务令牌 | 该会话是否已经发过开场，返回 `{ok,sent,sent_at,source,position_id}`。判定按**企业微信账号**（`agent_conversations.account_id`，从会话键 `S:<account>_<contact>` 解析），同一账号换设备仍算发过；`account_id` 为空的历史行按会话键兜底。`source=conversation` 表示列值，`opening_log` 表示只有历史回执。客户端发开场前必须问一次 |
+
+位置卡发送前可在 `/api/v1/agent/opening/state` 额外传 `card_version`（当前开场配置版本）和 `card_seq`（位置卡序号）。该查询要求请求设备自己的令牌，并返回 `card_permission`。`allow` 允许继续本地收件人核验，`retry` 表示账号暂停或接待来源正在切换，`hold` 表示客户、岗位或位置卡配置已不符合发送条件。开场文字和位置卡各有回执，文字已发仍保留其防重发标记。
 | GET | `/api/v1/agent/archive?session_key=:key` | admin | 查面试档案：姓名 / 电话 / 城市 / 面试日期与时段（模型 JSON 判断结果累积） |
 | GET | `/api/v1/agent/archive/list` | admin | 面试登记清单。`has_conversation` 表示精确关联到一条会话。`group_chat` 显示通知对应的目标。状态包括 `incomplete`（信息未齐）、`no-group`（未绑群）、`group-unavailable`（无法确认目标群）、`not-queued`（登记已确认但通知未入队）、`pending`、`queued`、`claimed`、`sent`、`failed`、`unknown`。群会话匹配且设备回执确认实际发送后显示 `sent`。 |
 | POST | `/api/v1/agent/archive/manual` | admin | 手动新建约面试（没走 Agent 对话的客户），绑了群聊自动推送姓名、手机号、公司和预约时间。可选 `position_id`（用于查公司）和 `remark`（用于登记核对）。 |

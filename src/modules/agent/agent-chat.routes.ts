@@ -638,7 +638,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
   // ── 客户端：这个会话是不是已经发过开场（每个用户只发一次）──────
   // 权威标记在服务端（agent_conversations.opening_sent_at / opening_log），
   // 客户端本地账本会随重装丢，只有这里能保证「换机也不重发」。
-  app.get<{ Querystring: { device_code?: string; session_key?: string } }>(
+  app.get<{ Querystring: { device_code?: string; session_key?: string; card_version?: string; card_seq?: string } }>(
     "/api/v1/agent/opening/state",
     async (request, reply) => {
       if (!authorizeProfileRequest(request) && !isValidDeviceToken(db, request)) {
@@ -663,12 +663,29 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const logged = db.prepare(
         "SELECT 1 FROM opening_log WHERE session_key=? AND status='sent' LIMIT 1",
       ).get(sessionKey) as { 1?: number } | undefined;
+      const positionId = positionOfDevice(db, deviceCode);
+      let cardPermission: "allow" | "hold" | "retry" | undefined;
+      if (request.query.card_version !== undefined) {
+        if (!hasDifyDeviceToken(db, request, deviceCode)) return reply.code(403).send(ADMIN_REQUIRED);
+        const device = db.prepare("SELECT account_id FROM bridge_devices WHERE device_code=?").get(deviceCode);
+        const openings = openingOf(db, positionId);
+        const card = openings.find(item => item.seq === int(request.query.card_seq) && item.kind === "location");
+        const stopped = db.prepare(`SELECT 1 FROM agent_conversations WHERE device_code=? AND external_conversation_id=?
+          AND (takeover=1 OR recruit_status='disqualified')`).get(deviceCode, sessionKey);
+        if (replyModePending(db, deviceCode) || accountPaused(db, deviceCode)) cardPermission = "retry";
+        else if (!isDirectRecipient(String(device?.account_id ?? ""), sessionKey) || stopped
+            || oldCustomerPolicy(db, deviceCode, sessionKey) === "paused" || deviceReplyProvider(db, deviceCode) !== "agent"
+            || positionRow(db, positionId)?.status !== "enabled" || !card || !parseOpeningLocation(card.content)
+            || openingVersion(positionId, openings) !== request.query.card_version) cardPermission = "hold";
+        else cardPermission = "allow";
+      }
       return {
         ok: true,
         sent: Boolean(marked) || Boolean(logged),
         sent_at: marked,
         source: marked ? "conversation" : logged ? "opening_log" : "",
-        position_id: positionOfDevice(db, deviceCode),
+        position_id: positionId,
+        ...(cardPermission && { card_permission: cardPermission }),
       };
     },
   );
