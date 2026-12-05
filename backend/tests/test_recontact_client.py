@@ -21,6 +21,7 @@ def setup(tmp_path, monkeypatch):
     store.self_id.return_value = "self"
     store.data_dir = tmp_path
     monkeypatch.setattr(agent, "find_data_dir", MagicMock(return_value=tmp_path))
+    monkeypatch.setattr(agent, "_recontact_scan_inbound", MagicMock(return_value=True))
     command = {
         "kind": "recontact", "id": "recontact-1", "lease_token": "lease-1",
         "lease_until": 4_102_444_800_000, "contact_id": CID, "nickname": "嘉宝",
@@ -266,13 +267,15 @@ def test_inbound_arriving_during_chat_selection_vetoes_final_enter(setup, monkey
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(return_value={}))
     input_events = MagicMock()
     monkeypatch.setattr(agent.win, "tap", input_events)
-    monkeypatch.setattr(agent, "wal_signature", MagicMock(side_effect=[("before",), ("before",), ("after",)]))
-    agent._recontact_latest_inbound.side_effect = [(INBOUND, "1"), (INBOUND + 1000, "2")]
+    stamp = ["before"]
+    monkeypatch.setattr(agent, "wal_signature", lambda directory: tuple(stamp))
+    agent._recontact_latest_inbound.side_effect = lambda *args: (INBOUND, "1") if stamp[0] == "before" else (INBOUND+1000, "2")
 
     def select_and_send(active_store, name, content, *, log, **options):
         log("步骤0 前台就位")
         agent.win.tap("enter")
         log("步骤1 已进入会话")
+        stamp[0] = "after"
         log("步骤3 输入校验通过")
         agent.win.tap("enter")
         pytest.fail("Final Enter must be vetoed")
@@ -281,3 +284,62 @@ def test_inbound_arriving_during_chat_selection_vetoes_final_enter(setup, monkey
     assert agent.pump_commands(store, {"cooldown": 0}, bridge=bridge)["failed"] == 1
     assert_receipt(bridge, "failed", reason="候选人已回复")
     input_events.assert_called_once_with("enter")
+
+
+@pytest.mark.parametrize("phase", ["before_dispatch", "before_paste", "before_enter"])
+def test_other_customer_inbound_yields_without_dispatch_or_losing_plan(setup, monkeypatch, phase):
+    agent, store, bridge, _ = setup
+    agent._last_reply_at = 1234
+    monkeypatch.setattr(agent, "_send_text", agent.original_send_text)
+    monkeypatch.setattr(agent, "_resolve_recipient", MagicMock(return_value=("嘉宝", "")))
+    monkeypatch.setattr(agent, "_recipient_heading", MagicMock(return_value=(1,b"chat",b"chat")))
+    monkeypatch.setattr(agent, "_recognize_recipient_heading", MagicMock(return_value="嘉宝"))
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(return_value={}))
+    taps, hotkeys = MagicMock(), MagicMock()
+    monkeypatch.setattr(agent.win,"tap",taps)
+    monkeypatch.setattr(agent.win,"hotkey",hotkeys)
+    stamp=["before"]
+    monkeypatch.setattr(agent,"wal_signature",lambda directory:tuple(stamp))
+    def refresh(*args):
+        if stamp[0]=="after":
+            agent.rlog.record_incoming({"id":"other-1","conv_id":"S:self_other","conv_name":"Other","text":"岗位工资多少","time":int(INBOUND/1000)})
+        return True
+    agent._recontact_scan_inbound.side_effect=refresh
+    def sending(active_store,name,content,*,log,**options):
+        if phase=="before_dispatch": stamp[0]="after"
+        log("步骤0 前台就位")
+        agent.win.tap("enter")
+        log("步骤1 已进入会话")
+        if phase=="before_paste":
+            stamp[0]="after"
+            agent.win.hotkey("ctrl","v")
+        log("步骤3 输入校验通过")
+        if phase=="before_enter": stamp[0]="after"
+        agent.win.tap("enter")
+        pytest.fail("Must not dispatch the message Enter")
+    agent.core_send.send.side_effect=sending
+    assert agent.pump_commands(store,{"cooldown":0},bridge=bridge)["failed"]==1
+    assert_receipt(bridge,"failed",reason="recontact-deferred:normal_reply")
+    assert taps.call_count==int(phase!="before_dispatch")
+    assert agent._last_reply_at==1234
+    assert agent.rlog.pending()[0]["conv_id"]=="S:self_other"
+
+
+def test_cannot_read_latest_inbound_defers_only_the_claimed_followup(setup):
+    agent,store,bridge,command=setup
+    agent._recontact_scan_inbound.return_value=False
+    assert agent.pump_commands(store,{"cooldown":0},bridge=bridge)["failed"]==1
+    assert "defer_recontact=1" not in bridge._request.call_args_list[0].args[1]
+    assert_receipt(bridge,"failed",reason="recontact-deferred:source_unavailable")
+    agent._send_text.assert_not_called()
+
+
+def test_uncertain_post_enter_result_never_becomes_a_deferral(setup):
+    agent,store,bridge,command=setup
+    def unknown(*args,**kwargs):
+        agent.rlog.record_incoming({"id":"other-1","conv_id":"S:self_other","conv_name":"Other","text":"工资","time":int(INBOUND/1000)})
+        kwargs["authorize"]()
+        return "unknown","readback unavailable",""
+    agent._send_text.side_effect=unknown
+    agent.pump_commands(store,{"cooldown":0},bridge=bridge)
+    assert_receipt(bridge,"unknown",reason="readback unavailable")

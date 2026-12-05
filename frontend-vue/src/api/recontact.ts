@@ -82,9 +82,12 @@ export interface RecontactJob {
   position_id: number
   source: string
   status: string
+  revision: number
+  editable: boolean
   due_at: RecontactTime
   reason: string
   steps: {
+    seq: number
     kind: RecontactKind
     content: string
     status: string
@@ -123,4 +126,6 @@ export const recontactApi = {
     http.get<{ items: RecontactJob[] }>(`${base}/jobs`, { params }),
   review: (id: number, resolution: RecontactResolution) =>
     http.post(`${base}/jobs/${id}/review`, { resolution }),
+  manage: (id: number, payload: { action:'edit'|'pause'|'resume'; revision:number; steps?:{seq:number;due_at:number;text:string}[] }) =>
+    http.patch(`${base}/jobs/${id}`, payload),
 }

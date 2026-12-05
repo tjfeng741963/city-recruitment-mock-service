@@ -8,7 +8,7 @@ import { difyMediaName, type MediaKind } from "../../shared/media-assets.js";
 import { replyModeRow } from "../dify/reply-mode-transition.js";
 import { parseInterviewSchedule } from "./interview-schedule.js";
 import {
-  boundPositions, cancelInvalidRecontacts, parseRecontactParts, queueRecontactBatch, recontactDeviceStatus, recontactJobs, recontactPendingReason,
+  boundPositions, cancelInvalidRecontacts, manageRecontactJob, parseRecontactParts, queueRecontactBatch, recontactDeviceStatus, recontactJobs, recontactPendingReason,
   recontactPositions, recontactTarget, recontactTargets, recontactTenant, resolveRecontactParts, reviewRecontactJob, setRecontactDevice, stopPendingSecondRounds,
   type RecontactPart, type RecontactRound, type RecontactTarget,
 } from "./recontact.js";
@@ -383,5 +383,23 @@ export function registerRecontactRoutes(app: FastifyInstance, db: DatabaseSync) 
     }
     if (!reviewRecontactJob(db, jobId, scope, resolution)) throw new RecontactRequestError(409, "任务不可核对或已更新");
     return { ok: true };
+  });
+
+  app.patch<{ Params: { id: string } }>(`${PREFIX}/jobs/:id`, async request => {
+    const scope=scopeFor(db,request), body=object(request.body);
+    const action=body.action;
+    if(action!=="edit" && action!=="pause" && action!=="resume") throw new RecontactRequestError(422,"任务操作无效");
+    const revision=id(body.revision,"任务版本");
+    const raw=body.steps;
+    if(action==="edit" && (!Array.isArray(raw) || !raw.length || raw.length>3)) throw new RecontactRequestError(422,"请填写待发送轮次");
+    const steps=action==="edit" ? (raw as unknown[]).map(value=>{
+      const step=object(value);
+      return {seq:id(step.seq,"轮次"),due_at:integer(step.due_at,1,Number.MAX_SAFE_INTEGER,"发送时间"),text:typeof step.text==="string"?step.text:""};
+    }):undefined;
+    let ok=false;
+    try {ok=manageRecontactJob(db,id(request.params.id,"任务编号"),scope,{action,revision,steps});}
+    catch(error) {throw new RecontactRequestError(422,error instanceof Error?error.message:"调整失败");}
+    if(!ok) throw new RecontactRequestError(409,"任务已变化、已开始发送或超出权限，请刷新");
+    return {ok:true};
   });
 }
