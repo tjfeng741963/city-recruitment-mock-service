@@ -3,10 +3,10 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDirectRecipient } from "../messaging/recipient-binding.js";
 
 export const REPLY_QUEUE_FRESH_MS = 60_000;
-const ACTIONS = ["top", "pause", "skip", "resume"] as const;
+const ACTIONS = ["top", "pause", "skip", "resume", "review_opening"] as const;
 type Action = typeof ACTIONS[number];
 type Snapshot = { account_id:string;epoch:string;sequence:number;observed_at:number;received_at:number;total:number;executable:number;items_json:string;retired_epochs_json:string };
-type Item = {conv_id:string;message_id:string;version:string;state:string;order:number;nickname:string;preview:string;queued_at:number;count:number;error:string;reply_preview:string;priority:number};
+type Item = {conv_id:string;message_id:string;version:string;state:string;order:number;nickname:string;preview:string;queued_at:number;count:number;error:string;reply_preview:string;priority:number;can_review_opening?:boolean};
 const STATES = ["pending","generating","sending","paused","held","unknown","failed","waiting"];
 const text = (v:unknown,n=200) => typeof v === "string" ? v.slice(0,n) : "";
 const number = (v:unknown) => typeof v === "number" && Number.isSafeInteger(v) && v>=0 ? v : 0;
@@ -22,7 +22,7 @@ export function readReplyQueue(db:DatabaseSync,device:string,now=Date.now()) {
     const row=db.prepare("SELECT customer_id FROM agent_conversations WHERE device_code=? AND external_conversation_id=? LIMIT 2").all(device,item.conv_id);
     return {...item,customer_id:row.length===1?Number(row[0].customer_id):null};
   });
-  const controls=db.prepare(`SELECT r.id,r.conv_id,r.version,r.action,r.status,r.reason,r.created_at,r.completed_at,
+  const controls=db.prepare(`SELECT r.id,r.conv_id,r.version,r.action,r.status,r.reason,r.created_at,r.completed_at,r.review_note,r.operator_id,
     COALESCE((SELECT nickname FROM agent_conversations c WHERE c.device_code=r.device_code AND c.external_conversation_id=r.conv_id LIMIT 1),'') AS nickname
     FROM client_reply_controls r WHERE r.device_code=? ORDER BY created_at DESC,r.rowid DESC LIMIT 50`).all(device);
   return {supported:valid,stale,account_id:valid?snapshot!.account_id:"",epoch:valid?snapshot!.epoch:"",
@@ -39,13 +39,18 @@ export function requestReplyControl(db:DatabaseSync,device:string,operator:numbe
   if (!ACTIONS.includes(action)) throw new Error("不支持的队列操作");
   const item=snapshot.items.find(row=>row.conv_id===input.conv_id && row.version===input.version);
   if (!item || !isDirectRecipient(snapshot.account_id,item.conv_id)) throw new Error("来信已变化，请刷新");
-  if (action==="resume" ? item.state!=="paused" : !["pending","failed","waiting","generating"].includes(item.state))
+  if (action==="review_opening" ? item.state!=="held" || item.can_review_opening!==true :
+      action==="resume" ? item.state!=="paused" : !["pending","failed","waiting","generating"].includes(item.state))
     throw new Error("该轮已经发送、被拦截或待核对，不能执行此操作");
+  const reviewNote=typeof input.review_note==="string"?input.review_note.trim():"";
+  if (action==="review_opening" && (input.verified_unsent!==true || reviewNote.length<4 || reviewNote.length>500))
+    throw new Error("请核对企微实际聊天，确认本轮没有发出任何开场及回复，并填写4至500字说明");
   const existing=db.prepare("SELECT id FROM client_reply_controls WHERE device_code=? AND conv_id=? AND status='pending'").get(device,item.conv_id);
   if (existing) throw new Error("该客户仍有操作等待客户端确认");
   const id=randomUUID();
-  db.prepare(`INSERT INTO client_reply_controls(id,device_code,account_id,epoch,conv_id,version,action,operator_id,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?)`).run(id,device,snapshot.account_id,snapshot.epoch,item.conv_id,item.version,action,operator,now);
+  db.prepare(`INSERT INTO client_reply_controls(id,device_code,account_id,epoch,conv_id,version,action,operator_id,created_at,review_note,verified_unsent)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id,device,snapshot.account_id,snapshot.epoch,item.conv_id,item.version,action,operator,now,
+      action==="review_opening"?reviewNote:"",action==="review_opening"?1:0);
   return {ok:true,id,status:"pending" as const};
 }
 
@@ -69,7 +74,8 @@ export function syncReplyQueue(db:DatabaseSync,device:string,input:Record<string
     seen.add(conv);
     return {conv_id:conv,message_id:text(row.message_id),version:text(row.version,80),state,
       order:number(row.order),nickname:text(row.nickname,100),preview:text(row.preview,500),queued_at:number(row.queued_at),
-      count:Math.max(1,number(row.count)),error:text(row.error,300),reply_preview:text(row.reply_preview,500),priority:number(row.priority)};
+      count:Math.max(1,number(row.count)),error:text(row.error,300),reply_preview:text(row.reply_preview,500),priority:number(row.priority),
+      can_review_opening:state==="held" && row.can_review_opening===true};
   });
   const total=number(input.total),executable=number(input.executable);
   if (total<items.length || executable>total) throw new Error("队列统计无效");
@@ -90,8 +96,9 @@ export function syncReplyQueue(db:DatabaseSync,device:string,input:Record<string
     }
     db.prepare(`UPDATE client_reply_controls SET status='expired',reason='操作超时，未获客户端确认',completed_at=?
       WHERE device_code=? AND status='pending' AND created_at<?`).run(now,device,now-120_000);
-    const controls=db.prepare(`SELECT id,account_id,epoch,conv_id,version,action,created_at FROM client_reply_controls
-      WHERE device_code=? AND account_id=? AND epoch=? AND status='pending' ORDER BY created_at,rowid LIMIT 50`).all(device,account,epoch);
+    const controls=db.prepare(`SELECT id,account_id,epoch,conv_id,version,action,created_at,operator_id,review_note,verified_unsent FROM client_reply_controls
+      WHERE device_code=? AND account_id=? AND epoch=? AND status='pending' ORDER BY created_at,rowid LIMIT 50`).all(device,account,epoch)
+      .map(row=>({...row,verified_unsent:row.verified_unsent===1}));
     db.exec("RELEASE reply_queue_sync");
     return {ok:true,controls};
   } catch(error) {db.exec("ROLLBACK TO reply_queue_sync; RELEASE reply_queue_sync");throw error;}

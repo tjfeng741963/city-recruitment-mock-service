@@ -195,3 +195,70 @@ def test_opening_or_unverified_delivery_cannot_retire_unanswered_history(scene, 
     add("2", stamp=101); q.mark_sent("2", CID, scene, "文字", verified=verified)
     assert q.queue_snapshot(ACCOUNT)["items"][0]["message_id"] == "1"
     assert q.queue_contact_blocked(CID)
+
+
+def held_opening():
+    add()
+    assert q.begin_reply_attempt("1", CID, "开场")
+    q.mark_held("1", CID, q._OPENING_FAILED_HOLD, "开场")
+
+
+def review_command(**extra):
+    return cmd("review_opening", operator_id=7, verified_unsent=True, review_note="已核对企微记录无出站", **extra)
+
+
+def test_reviewed_opening_retains_audit_and_merged_input_without_replaying_old_rows():
+    held_opening(); add("2", text="工资怎么算", stamp=101)
+    q.mark_held("2", CID, q._OPENING_FAILED_HOLD, "开场")
+    assert q.queue_snapshot(ACCOUNT)["items"][0]["can_review_opening"]
+    operation = review_command()
+    assert q.apply_queue_control(operation, ACCOUNT, EPOCH)["status"] == "applied"
+    assert q.apply_queue_control(operation, ACCOUNT, EPOCH)["status"] == "applied"
+    assert [r["message_id"] for r in q.pending()] == ["2"]
+    assert "你好" in q.pending()[0]["dify_turn"]
+    assert "工资怎么算" in q.pending()[0]["dify_turn"]
+    review = q.opening_review(ACCOUNT, CID, "2")
+    assert review["operator"] == "7" and review["cutoff"] == 100
+    assert len(__import__('json').loads(review["before_json"])) == 2
+    assert q.hold_before(time.time()) == 0
+    q.init()
+    assert q.pending()[0]["last_step"] == "opening-review-queued"
+    q.mark_sent("2", CID, "Agent", "工资说明", verified=True)
+    assert q.queue_snapshot(ACCOUNT)["total"] == 0
+
+
+@pytest.mark.parametrize("blocker", ["unknown", "partial", "sent_opening", "welcome", "card", "other_hold"])
+def test_review_cannot_override_unsafe_or_unrelated_history(blocker):
+    held_opening()
+    if blocker in ("unknown", "partial", "sent_opening", "other_hold"):
+        add("other", stamp=99)
+        if blocker == "unknown": q.mark_unknown("other", CID, "结果未知")
+        elif blocker == "partial": q.mark_unknown("other", CID, "已确认1段", partial=True)
+        elif blocker == "sent_opening": q.mark_sent("other", CID, "开场", "欢迎")
+        else: q.mark_held("other", CID, "知识库失败")
+    else:
+        with q._welcome_conn() as con:
+            if blocker == "welcome":
+                con.execute("INSERT INTO welcome_deliveries(conv_id,trigger_id,state,updated_at) VALUES (?,?,'held',?)", (CID, "1", time.time()))
+            else:
+                q.stage_opening_card(CID, 2, "v", "outbound", time.time(), trigger_id="1")
+    assert not q.queue_snapshot(ACCOUNT)["items"][0]["can_review_opening"]
+    assert q.apply_queue_control(review_command(), ACCOUNT, EPOCH)["status"] == "rejected"
+
+
+def test_review_requires_explicit_attestation_and_new_inbound_invalidates_submission():
+    held_opening()
+    operation=review_command(); operation["verified_unsent"]=False
+    assert q.apply_queue_control(operation, ACCOUNT, EPOCH)["status"] == "rejected"
+    operation=review_command(); operation["review_note"]=""
+    assert q.apply_queue_control(operation, ACCOUNT, EPOCH)["status"] == "rejected"
+    operation=review_command(); add("2", stamp=101)
+    assert q.apply_queue_control(operation, ACCOUNT, EPOCH)["status"] == "expired"
+
+
+def test_new_inbound_after_review_cannot_be_consumed_by_reviewed_send():
+    held_opening()
+    assert q.apply_queue_control(review_command(), ACCOUNT, EPOCH)["status"] == "applied"
+    add("2", stamp=101)
+    assert not q.begin_reply_attempt("1", CID, "开场")
+    assert q.queue_snapshot(ACCOUNT)["items"][0]["message_id"] == "2"

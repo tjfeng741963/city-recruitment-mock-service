@@ -1,5 +1,6 @@
 import {beforeEach,afterEach,describe,it,expect} from "vitest";
 import {DatabaseSync} from "node:sqlite";
+import {readFileSync} from "node:fs";
 import {migrateDatabase} from "../src/db/migrate.js";
 import {DeviceBridgeStore} from "../src/modules/messaging/device-bridge.js";
 import {readReplyQueue,requestReplyControl,syncReplyQueue} from "../src/modules/agent/client-reply-queue.js";
@@ -81,5 +82,34 @@ describe("client reply queue control protocol",()=>{
     expect(()=>syncReplyQueue(db,device,snapshot(2,[item(),item()]),now)).toThrow();
     expect(()=>syncReplyQueue(db,device,snapshot(2,[item("pending","S:other_peer")]),now)).toThrow();
     expect(readReplyQueue(db,device,now).items[0].conv_id).toBe("S:owner_peer");
+  });
+  it("requires updated client capability, explicit review, and audited server actor",()=>{
+    syncReplyQueue(db,device,snapshot(1,[item("held")]),now);
+    expect(()=>control("review_opening",{verified_unsent:true,review_note:"已核对无出站"})).toThrow();
+    syncReplyQueue(db,device,snapshot(2,[{...item("held"),can_review_opening:true}]),now);
+    expect(()=>control("review_opening")).toThrow("请核对");
+    expect(()=>control("review_opening",{verified_unsent:true,review_note:"短"})).toThrow();
+    const request=control("review_opening",{verified_unsent:true,review_note:"已核对无出站",operator_id:999});
+    const dispatched=syncReplyQueue(db,device,snapshot(3,[{...item("held"),can_review_opening:true}]),now).controls[0];
+    expect(dispatched).toMatchObject({id:request.id,operator_id:1,verified_unsent:true,review_note:"已核对无出站"});
+    syncReplyQueue(db,device,snapshot(4,[],{receipts:[{id:request.id,status:"applied",reason:"已登记"}]}),now);
+    expect(readReplyQueue(db,device,now).controls[0]).toMatchObject({status:"applied",review_note:"已核对无出站",operator_id:1});
+  });
+  it.each(["unknown","sending","pending"])("never trusts review capability on %s",state=>{
+    syncReplyQueue(db,device,snapshot(1,[{...item(state),can_review_opening:true}]),now);
+    expect(()=>control("review_opening",{verified_unsent:true,review_note:"已核对无出站"})).toThrow();
+  });
+  it("preserves existing control history, pending operations and uniqueness during upgrade",()=>{
+    const legacy=new DatabaseSync(":memory:");
+    try {
+      legacy.exec(readFileSync("src/db/migrations/084_client_reply_queue.sql","utf8"));
+      legacy.prepare(`INSERT INTO client_reply_controls(id,device_code,account_id,epoch,conv_id,version,action,operator_id,created_at)
+        VALUES ('old','device','owner','epoch','S:owner_peer','v','pause',1,123)`).run();
+      legacy.exec(readFileSync("src/db/migrations/086_opening_review_controls.sql","utf8"));
+      expect(legacy.prepare("SELECT action,status,created_at,review_note FROM client_reply_controls WHERE id='old'").get())
+        .toMatchObject({action:"pause",status:"pending",created_at:123,review_note:""});
+      expect(()=>legacy.prepare(`INSERT INTO client_reply_controls(id,device_code,account_id,epoch,conv_id,version,action,operator_id,created_at)
+        VALUES ('duplicate','device','owner','epoch','S:owner_peer','v','review_opening',1,124)`).run()).toThrow();
+    } finally {legacy.close();}
   });
 });
