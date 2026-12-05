@@ -164,6 +164,11 @@ CREATE TABLE IF NOT EXISTS reply_plans (
   attempted INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
   PRIMARY KEY(account_id,conv_id,message_id)
 );
+CREATE TABLE IF NOT EXISTS opening_reviews (
+  control_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, conv_id TEXT NOT NULL,
+  message_id TEXT NOT NULL, cutoff REAL NOT NULL, operator TEXT NOT NULL,
+  note TEXT NOT NULL, before_json TEXT NOT NULL, created_at REAL NOT NULL
+);
 """
 _queue_account = ""
 _queue_epoch = ""
@@ -252,7 +257,8 @@ def queue_snapshot(account: str, limit: int = 500) -> dict:
                   "nickname": row["conv_name"] or "", "preview": row["in_text"] or "",
                   "queued_at": row["queued_at"], "state": row["state"], "count": row["count"],
                   "error": row["error"] or "", "reply_preview": row["reply_preview"],
-                  "priority": row["priority"], "order": index + 1} for index, row in enumerate(rows[:limit])]
+                  "priority": row["priority"], "order": index + 1,
+                  "can_review_opening": _reviewable_opening(con, row)} for index, row in enumerate(rows[:limit])]
         return {"items": items, "total": len(rows),
                 "executable": sum(row["state"] in ("pending", "failed", "generating", "sending") for row in rows)}
     finally:
@@ -287,9 +293,29 @@ def apply_queue_control(command: dict, account: str, epoch: str) -> dict:
         action = command.get("action")
         if target:
             state = target["state"]
-            allowed = state == "paused" if action == "resume" else state in ("pending", "failed", "generating", "waiting")
-            if action not in ("top", "pause", "skip", "resume") or not allowed:
+            allowed = (_reviewable_opening(con, target) if action == "review_opening" else
+                       state == "paused" if action == "resume" else state in ("pending", "failed", "generating", "waiting"))
+            if action not in ("top", "pause", "skip", "resume", "review_opening") or not allowed:
                 status, reason = "rejected", "已经发送、被拦截或待核对，操作未执行"
+            elif action == "review_opening":
+                note = str(command.get("review_note") or "").strip()
+                operator = str(command.get("operator_id") or "").strip()
+                if command.get("verified_unsent") is not True or not 4 <= len(note) <= 500 or not operator:
+                    status, reason = "rejected", "恢复需要未发送声明、核对说明和操作者"
+                else:
+                    cid, mid = target["conv_id"], target["message_id"]
+                    before = [dict(row) for row in con.execute(
+                        "SELECT * FROM reply_log WHERE conv_id=? AND status IN ('held','pending','failed') ORDER BY id", (cid,))]
+                    cutoff = min(float(row["msg_time"] or 0) for row in before)
+                    con.execute("INSERT INTO opening_reviews VALUES (?,?,?,?,?,?,?,?,?)",
+                                (identifier, account, cid, mid, cutoff, operator, note,
+                                 json.dumps(before, ensure_ascii=False), time.time()))
+                    turn = "\n".join(str(row["dify_turn"] or row["in_text"] or "") for row in before)[-2000:]
+                    con.execute("UPDATE reply_log SET status='pending',error=NULL,last_step='opening-review-queued',replied_at=NULL,dify_turn=? WHERE id=?",
+                                (turn, target["id"]))
+                    con.execute("DELETE FROM reply_plans WHERE account_id=? AND conv_id=?", (account, cid))
+                    con.execute("DELETE FROM reply_queue_overrides WHERE account_id=? AND conv_id=?", (account, cid))
+                    status, reason = "applied", "核对已登记，等待客户端重新检查并处理"
             else:
                 cid, version = target["conv_id"], target["version"]
                 priority = target["priority"]
@@ -313,6 +339,40 @@ def apply_queue_control(command: dict, account: str, epoch: str) -> dict:
         return {"id": identifier, "status": status, "reason": reason}
     finally:
         con.close()
+
+
+_OPENING_FAILED_HOLD = "开场发送失败，暂停本轮，待人工核对"
+
+
+def _reviewable_opening(con, row: dict) -> bool:
+    """A narrow, reviewed restart of a wholly unsent opening; never an unknown replay."""
+    cid = row["conv_id"]
+    if (row["state"] != "held" or row["last_step"] != "held"
+            or row["scene"] != "开场" or row["error"] != _OPENING_FAILED_HOLD
+            or not str(row["in_text"] or "").strip() or not row["msg_time"]):
+        return False
+    # Inspect the whole contact, including rows not selected by the visible queue.
+    if con.execute("""SELECT 1 FROM reply_log WHERE conv_id=? AND
+        (status='unknown' OR last_step IN ('sending','partial') OR
+         (scene LIKE '开场%' AND status='sent') OR
+         (status IN ('held','failed') AND COALESCE(error,'')<>?)) LIMIT 1""",
+                   (cid, _OPENING_FAILED_HOLD)).fetchone():
+        return False
+    if con.execute("SELECT 1 FROM opening_cards WHERE conv_id=? LIMIT 1", (cid,)).fetchone():
+        return False
+    if con.execute("SELECT 1 FROM welcome_deliveries WHERE conv_id=? AND state NOT IN ('sent','cancelled')", (cid,)).fetchone():
+        return False
+    if con.execute("SELECT 1 FROM reply_recoveries WHERE conv_id=? AND finished_at IS NULL", (cid,)).fetchone():
+        return False
+    latest = con.execute("SELECT message_id FROM reply_log WHERE conv_id=? AND message_id NOT LIKE 'opening:%' ORDER BY msg_time DESC,id DESC LIMIT 1", (cid,)).fetchone()
+    return bool(latest and latest["message_id"] == row["message_id"])
+
+
+def opening_review(account: str, cid: str, mid: str) -> dict | None:
+    with _welcome_conn() as con:
+        row = con.execute("SELECT * FROM opening_reviews WHERE account_id=? AND conv_id=? AND message_id=? ORDER BY created_at DESC LIMIT 1",
+                          (account, cid, str(mid))).fetchone()
+        return dict(row) if row else None
 
 
 def _queue_permitted(con, cid: str, mid: str) -> bool:
@@ -444,7 +504,7 @@ REVIEWED_TITLE_SHAPE_HOLD = "旧回复未确认是单条纯文本，待核对"
 _REVIEWED_TITLE_RECOVERY = "reviewed-title-recovery-queued"
 _QUEUED_RECOVERY_STEPS = (
     "recovery-queued", "recipient-recovery-queued", "name-recovery-queued", "title-recovery-queued",
-    _REVIEWED_TITLE_RECOVERY,
+    _REVIEWED_TITLE_RECOVERY, "opening-review-queued",
 )
 _QUEUED_RECOVERY_STEPS_SQL = ",".join(f"'{step}'" for step in _QUEUED_RECOVERY_STEPS)
 _UNCERTAIN_CONVERSATION_SEND = """EXISTS (
@@ -1093,7 +1153,7 @@ def hold_before(cutoff: float) -> int:
             f"""UPDATE reply_log SET status='held',last_step='held',
                error='消息已超过自动恢复时限，请人工核对'
                WHERE status IN ('pending','failed')
-                 AND last_step NOT IN ('recovery-queued','recipient-blocked','{_REVIEWED_TITLE_RECOVERY}')
+                 AND last_step NOT IN ('recovery-queued','recipient-blocked','opening-review-queued','{_REVIEWED_TITLE_RECOVERY}')
                  AND msg_time>0 AND msg_time<?""",
             (cutoff,),
         )

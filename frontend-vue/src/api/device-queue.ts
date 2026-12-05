@@ -71,7 +71,7 @@ export function getPending(code: string) {
   return http.get<PendingSnapshot>(`${path(code)}/pending`)
 }
 
-export type ReplyQueueAction = 'top' | 'pause' | 'skip' | 'resume'
+export type ReplyQueueAction = 'top' | 'pause' | 'skip' | 'resume' | 'review_opening'
 export interface ClientReplyItem {
   conv_id: string
   message_id: string
@@ -86,6 +86,7 @@ export interface ClientReplyItem {
   order: number
   priority: number
   error: string
+  can_review_opening?: boolean
 }
 export interface ReplyControl {
   id: string
@@ -95,6 +96,8 @@ export interface ReplyControl {
   action: ReplyQueueAction
   status: string
   reason: string
+  review_note?: string
+  operator_id?: number
 }
 export interface ClientReplyQueue {
   supported: boolean
@@ -114,6 +117,7 @@ export function getClientReplyQueue(code: string) {
 }
 export function controlClientReplyQueue(code: string, data: {
   account_id: string; epoch: string; conv_id: string; version: string; action: ReplyQueueAction
+  verified_unsent?: boolean; review_note?: string
 }) {
   return http.post<{ok: boolean; id: string; status: 'pending'}>(`${path(code)}/reply-queue/control`, data)
 }

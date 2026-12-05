@@ -3990,6 +3990,44 @@ def _pick_newer_inbound(messages, before_ts: float, self_id: str, before_id: str
     return rlog.pick_newer_inbound(messages, before_ts, self_id, before_id)
 
 
+def _reviewed_opening_ready(store: Store, account: str, cid: str, item: dict, review: dict | None) -> bool:
+    """Read-only revalidation of an operator-reviewed, wholly unsent opening."""
+    try:
+        if not review or not 0 <= time.time() - float(review["created_at"]) < 900:
+            return False
+        refresh_store(store)
+        if str(store.self_id() or "") != account:
+            return False
+        messages = list(store.messages(cid, limit=5000))
+        # A truncated history cannot prove that this whole reviewed round is unsent.
+        if not messages or len(messages) >= 5000:
+            return False
+        cutoff = float(review["cutoff"])
+        found = False
+        for message in messages:
+            if int(message.get("type") or 0) == 1011:
+                continue
+            sender = str(message.get("sender_id") or "")
+            stamp = float(message.get("time") or 0)
+            mid = str(message.get("id") or "")
+            if not sender or not stamp or not mid:
+                return False
+            if sender == account:
+                if stamp >= cutoff:
+                    return False
+                continue
+            if mid == str(item["message_id"]):
+                found = str(message.get("text") or "")[:500] == str(item["in_text"] or "")
+            elif (stamp > float(item["msg_time"]) or
+                  (stamp == float(item["msg_time"]) and mid.isdigit() and str(item["message_id"]).isdigit()
+                   and int(mid) > int(item["message_id"]))):
+                return False
+        return found
+    except Exception as exc:  # Source unavailable is never permission to replay.
+        log("opening_review_check_failed", level="warning", scope="queue", exception_type=type(exc).__name__)
+        return False
+
+
 def _conversation_had_reply(store: Store, cid: str, before_ts: float) -> bool:
     """企微会话里在「这条消息」之前是否已经有人回过话。
 
@@ -4154,6 +4192,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         trace = it.get("trace_id") or ""
         batch = by_session[cid]
         recovery_step = it.get("last_step")
+        reviewed_opening = recovery_step == "opening-review-queued"
+        opening_review = rlog.opening_review(account, cid, mid) if reviewed_opening else None
         reviewed_title_recovery = recovery_step == "reviewed-title-recovery-queued"
         title_recovery = recovery_step == "title-recovery-queued" or reviewed_title_recovery
         recovering = reviewed_title_recovery or recovery_step in ("recovery-queued", "recipient-recovery-queued") or (
@@ -4322,8 +4362,12 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             stats["merged"] += len(batch) - 1
         flow_state = _flow_store() if not dry else None
         flow_row = flow_state.get(cid) if flow_state is not None else None
-        if recovering and flow_row is not None and flow_row.get("phase") not in ("expired", "followup_sent", "replied"):
+        if (recovering or reviewed_opening) and flow_row is not None and flow_row.get("phase") not in ("expired", "followup_sent", "replied"):
             rlog.mark_held(mid, cid, "此会话有未完成的节点流程，请核对节点后人工处理")
+            stats["blocked"] += 1
+            continue
+        if reviewed_opening and not _reviewed_opening_ready(store, account, cid, it, opening_review):
+            rlog.mark_held(mid, cid, "核对恢复时来信、出站或桌面数据已变化，请重新核对", "开场")
             stats["blocked"] += 1
             continue
         try:
@@ -4540,6 +4584,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                     message_id=mid, trace_id=trace,
                                     capture_recipient=bool(opening_version and any(
                                         after.get("kind") == "location" for after in ores["items"][index + 1:])),
+                                    dispatch_guard=(lambda: _reviewed_opening_ready(store, account, cid, it, opening_review))
+                                    if reviewed_opening and not sent_items else None,
                                 )
                                 if status == "sent":
                                     opening_target_verified = True
@@ -4566,7 +4612,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                         stats["unknown"] += 1
                                         log("wecom_send_hold", level="warning", scope="send", route="opening",
                                             message_id=mid, trace_id=trace, part=seq, completed_items=sent_items)
-                                    elif status == "blocked":
+                                    elif status == "blocked" and not reviewed_opening:
                                         if detail == _RECIPIENT_BLOCKED:
                                             rlog.mark_held(mid, cid, detail, "开场")
                                         else:
@@ -4707,7 +4753,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         # 补发而不是欢迎语，必须继续走 Agent 回答，否则客户问的
                         # 「明天带行李过去吗」会被直接标成 skipped。
                         try:
-                            reissued = bool(rlog.has_history(cid, mid))
+                            reissued = reviewed_opening or bool(rlog.has_history(cid, mid))
                         except Exception as exc:  # noqa: BLE001 查库失败按首次接触处理
                             reissued = False
                             log("opening_history_check_failed", level="warning", scope="flow",

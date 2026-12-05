@@ -159,3 +159,61 @@ def test_long_queue_yields_only_between_complete_rounds(runtime,monkeypatch):
     agent.core_send.send.side_effect=delivered
     assert agent.drain(store,CFG)["sent"]==1
     assert agent.rlog.pending()[0]["conv_id"]=="S:self_other"
+
+
+def prepare_opening_review(runtime, monkeypatch):
+    agent, store = runtime
+    agent.rlog.mark_held("1", CID, agent.rlog._OPENING_FAILED_HOLD, "开场")
+    command = operation(agent, "review_opening")
+    command.update(operator_id=1, verified_unsent=True, review_note="已核对本轮无出站")
+    assert agent.rlog.apply_queue_control(command, "self", "run")["status"] == "applied"
+    store.messages.return_value = [{"id":"1","time":100,"sender_id":"peer","type":2,"text":"工作怎么样"}]
+    monkeypatch.setattr(agent, "_is_first_contact", lambda *args: True)
+    monkeypatch.setattr(agent, "_flow_store", lambda: None)
+    monkeypatch.setattr(agent, "_load_flow", lambda: None)
+    monkeypatch.setattr(agent, "_save_greeted", lambda *args: None)
+    monkeypatch.setattr(agent.time, "sleep", lambda *args: None)
+    agent._brain.opening_state.return_value = {"ok":True,"sent":False}
+    agent._brain.opening.return_value = {"ok":True,"items":[{"seq":1,"kind":"text","content":"招聘开场","delay_ms":0}]}
+    return agent, store
+
+
+def test_reviewed_hold_runs_original_opening_then_answers_current_question(runtime,monkeypatch):
+    agent, store = prepare_opening_review(runtime, monkeypatch)
+    assert agent.drain(store, CFG)["sent"] == 1
+    assert [call.args[2] for call in agent.core_send.send.call_args_list] == ["招聘开场", "回复"]
+    assert agent.rlog.queue_snapshot("self")["total"] == 0
+
+
+@pytest.mark.parametrize("change", ["outbound", "new_inbound", "unreadable", "wrong_account", "expired", "changed_body"])
+def test_reviewed_opening_never_sends_when_source_changed(runtime,monkeypatch,change):
+    agent, store = prepare_opening_review(runtime, monkeypatch)
+    if change == "outbound":
+        store.messages.return_value.append({"id":"2","time":101,"sender_id":"self","type":2,"text":"人工已答复"})
+    elif change == "new_inbound":
+        store.messages.return_value.append({"id":"2","time":100,"sender_id":"peer","type":2,"text":"新问题"})
+    elif change == "unreadable": store.messages.side_effect = OSError("unavailable")
+    elif change == "wrong_account": store.self_id.return_value = "different"
+    elif change == "changed_body": store.messages.return_value[0]["text"] = "已变化"
+    else:
+        now=agent.time.time();monkeypatch.setattr(agent.time,"time",lambda:now+901)
+    agent.drain(store, CFG)
+    agent.core_send.send.assert_not_called()
+
+
+def test_manual_takeover_still_blocks_reviewed_opening(runtime,monkeypatch):
+    agent, store = prepare_opening_review(runtime, monkeypatch)
+    monkeypatch.setattr(agent.remote_cfg,"takeover_sessions",lambda:{CID})
+    agent.drain(store, CFG)
+    agent.core_send.send.assert_not_called()
+
+
+def test_inbound_arriving_at_opening_dispatch_vetoes_before_enter(runtime,monkeypatch):
+    agent, store = prepare_opening_review(runtime, monkeypatch)
+    def send(*args, **kwargs):
+        store.messages.return_value.append({"id":"2","time":101,"sender_id":"peer","type":2,"text":"等等"})
+        kwargs["log"]("步骤0 前台就位、窗口可见")
+        raise AssertionError("dispatch must be vetoed")
+    agent.core_send.send.side_effect = send
+    assert agent.drain(store,CFG)["sent"] == 0
+    assert agent.rlog.queue_snapshot("self")["items"][0]["state"] == "held"

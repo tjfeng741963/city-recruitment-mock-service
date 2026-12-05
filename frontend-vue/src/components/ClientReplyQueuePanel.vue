@@ -35,6 +35,7 @@
             <el-button link size="small" :disabled="blocked(row)" @click="act(row,'skip')">本轮不回复</el-button>
           </template>
           <el-button v-if="row.state === 'paused'" link size="small" :disabled="blocked(row)" @click="act(row,'resume')">恢复本轮</el-button>
+          <el-button v-if="row.can_review_opening" link type="warning" size="small" :disabled="blocked(row)" @click="openReview(row)">核对后恢复</el-button>
           <el-button v-if="row.customer_id" link type="primary" size="small" @click="emit('open-conversation',row.customer_id)">去会话</el-button>
         </template>
       </el-table-column>
@@ -45,8 +46,22 @@
       <li v-for="control in queue.controls.slice(0,8)" :key="control.id">
         {{ control.nickname || control.conv_id }} · {{ actionLabels[control.action] }} · {{ controlLabels[control.status] || control.status }}
         <span v-if="control.reason && control.reason !== '客户端已应用'">{{ control.reason }}</span>
+        <span v-if="control.review_note">核对说明：{{ control.review_note }}</span>
       </li>
     </ul>
+    <el-dialog v-model="reviewOpen" title="核对后恢复开场" width="min(520px, 94vw)" :close-on-click-modal="false">
+      <template v-if="reviewDraft">
+        <p>{{ reviewDraft.row.nickname || reviewDraft.row.conv_id }} · {{ reviewDraft.row.count }} 条待处理来信</p>
+        <p class="reply-content">{{ reviewDraft.row.preview }}</p>
+        <el-alert title="请先到企微实际聊天核对。恢复后将重新检查并发送开场，再按当前规则处理咨询。" type="warning" :closable="false" />
+        <el-checkbox v-model="reviewConfirmed" class="opening-review-confirm">已核对，本轮没有发出任何开场、图片、位置或回复</el-checkbox>
+        <el-input v-model="reviewNote" type="textarea" :rows="3" :maxlength="500" show-word-limit placeholder="填写核对依据（4至500字）" aria-label="核对说明" />
+      </template>
+      <template #footer>
+        <el-button @click="reviewOpen=false">取消</el-button>
+        <el-button type="primary" :loading="Boolean(submitting)" :disabled="!reviewConfirmed || reviewNote.trim().length<4 || !reviewDraft || blocked(reviewDraft.row)" @click="submitReview">确认未发送，重新排队</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 <script setup lang="ts">
@@ -58,7 +73,9 @@ const props=defineProps<{code:string}>()
 const emit=defineEmits<{'open-conversation':[number]}>()
 const queue=ref<ClientReplyQueue|null>(null),loading=ref(false),error=ref(''),submitting=ref('')
 let serial=0,disposed=false,timer:ReturnType<typeof setTimeout>|undefined
-const actionLabels:Record<ReplyQueueAction,string>={top:'置顶',pause:'暂停本轮',skip:'本轮不回复',resume:'恢复本轮'}
+const actionLabels:Record<ReplyQueueAction,string>={top:'置顶',pause:'暂停本轮',skip:'本轮不回复',resume:'恢复本轮',review_opening:'核对后恢复开场'}
+const reviewOpen=ref(false),reviewConfirmed=ref(false),reviewNote=ref('')
+const reviewDraft=ref<{row:ClientReplyItem;code:string;epoch:string;account:string}|null>(null)
 const controlLabels:Record<string,string>={pending:'待客户端确认',applied:'客户端已应用',expired:'已失效',rejected:'未执行'}
 function stateLabel(state:string) {
   return ({pending:'等待回复',failed:'发送失败',generating:'生成中',sending:'发送中',paused:'本轮已暂停',held:'待人工核对',unknown:'结果未知',waiting:'等待恢复'} as Record<string,string>)[state] || state
@@ -77,7 +94,21 @@ async function load() {
     if (!disposed && request===serial) {error.value=detail(cause,'队列读取失败');if(queue.value) queue.value.stale=true}
   } finally {if(!disposed && request===serial) loading.value=false}
 }
-async function act(row:ClientReplyItem,action:ReplyQueueAction) {
+function openReview(row:ClientReplyItem) {
+  if(blocked(row) || !queue.value) return
+  reviewDraft.value={row:{...row},code:props.code,epoch:queue.value.epoch,account:queue.value.account_id}
+  reviewConfirmed.value=false;reviewNote.value='';reviewOpen.value=true
+}
+async function submitReview() {
+  const draft=reviewDraft.value
+  if(!draft || !reviewConfirmed.value || reviewNote.value.trim().length<4) return
+  if(draft.code!==props.code || draft.epoch!==queue.value?.epoch || draft.account!==queue.value?.account_id ||
+    !queue.value.items.some(row=>row.conv_id===draft.row.conv_id && row.version===draft.row.version && row.can_review_opening)) {
+    ElMessage.warning('来信或账号已变化，请刷新后重新核对');reviewOpen.value=false;return
+  }
+  if(await act(draft.row,'review_opening',{verified_unsent:true,review_note:reviewNote.value.trim()})) reviewOpen.value=false
+}
+async function act(row:ClientReplyItem,action:ReplyQueueAction,review?:{verified_unsent:boolean;review_note:string}) {
   if(blocked(row) || !queue.value) return
   const code=props.code,account_id=queue.value.account_id,epoch=queue.value.epoch,version=row.version,conv_id=row.conv_id
   if(action==='skip') {
@@ -86,9 +117,10 @@ async function act(row:ClientReplyItem,action:ReplyQueueAction) {
   if(code!==props.code || epoch!==queue.value?.epoch) return
   submitting.value=conv_id
   try {
-    await controlClientReplyQueue(code,{account_id,epoch,version,conv_id,action})
+    await controlClientReplyQueue(code,{account_id,epoch,version,conv_id,action,...review})
     ElMessage.info('已提交，等待客户端确认')
     if(code===props.code) await load()
+    return true
   } catch(cause) {ElMessage.error(detail(cause,'操作未提交'));if(code===props.code) await load()}
   finally {submitting.value=''}
 }
@@ -97,7 +129,7 @@ async function poll() {
   if(!document.hidden && !loading.value) await load()
   if(!disposed) timer=setTimeout(poll,5000)
 }
-watch(()=>props.code,()=>{serial++;queue.value=null;error.value='';void load()},{immediate:true})
+watch(()=>props.code,()=>{serial++;queue.value=null;error.value='';reviewOpen.value=false;reviewDraft.value=null;void load()},{immediate:true})
 timer=setTimeout(poll,5000)
 onBeforeUnmount(()=>{disposed=true;serial++;if(timer)clearTimeout(timer)})
 </script>
@@ -108,4 +140,6 @@ onBeforeUnmount(()=>{disposed=true;serial++;if(timer)clearTimeout(timer)})
 .reply-content,.reply-preview,.reply-reason{white-space:pre-wrap;overflow-wrap:anywhere}
 .reply-preview{margin-top:5px;border-left:2px solid var(--el-border-color);padding-left:6px}
 .control-history{padding-left:18px}.control-history span{margin-left:8px}
+.opening-review-confirm{height:auto;margin:16px 0;align-items:flex-start}
+.opening-review-confirm :deep(.el-checkbox__label){white-space:normal;line-height:1.6}
 </style>
