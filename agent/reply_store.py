@@ -167,6 +167,12 @@ CREATE TABLE IF NOT EXISTS reply_plans (
 """
 _queue_account = ""
 _queue_epoch = ""
+_QUEUE_UNRESOLVED = """(selected.status='unknown' OR NOT EXISTS (
+    SELECT 1 FROM reply_log AS answered WHERE answered.conv_id=selected.conv_id
+      AND answered.id>selected.id AND answered.msg_time>=selected.msg_time
+      AND answered.status='sent' AND answered.last_step='sent-confirmed'
+      AND COALESCE(answered.scene,'') NOT LIKE '开场%'
+))"""
 
 
 def queue_context(account: str, epoch: str) -> None:
@@ -189,8 +195,9 @@ def _queue_version(row: dict) -> str:
 
 
 def _queue_rounds(con, account: str) -> list[dict]:
-    rows = con.execute("""SELECT * FROM reply_log WHERE status IN ('pending','failed','held','unknown')
-                          ORDER BY msg_time,id""").fetchall()
+    rows = con.execute(f"""SELECT selected.* FROM reply_log AS selected
+                          WHERE selected.status IN ('pending','failed','held','unknown')
+                            AND {_QUEUE_UNRESOLVED} ORDER BY selected.msg_time,selected.id""").fetchall()
     grouped: dict[str, list] = {}
     for row in rows:
         if _queue_direct(account, row["conv_id"]):
@@ -232,6 +239,7 @@ def _queue_rounds(con, account: str) -> list[dict]:
         result.append({**target, "version": version, "state": state,
                        "priority": int(override.get("priority") or 0), "count": len(batch),
                        "batch_end": max(row["id"] for row in batch), "reply_preview": preview,
+                       "active_ids": {row["id"] for row in batch},
                        "queued_at": min(int(row["created_at"] or 0) for row in batch)})
     return sorted(result, key=lambda row: (-row["priority"], row["msg_time"] or 0, row["id"]))
 
@@ -289,9 +297,9 @@ def apply_queue_control(command: dict, account: str, epoch: str) -> dict:
                     # Repeated clicks cannot push other already-prioritized clients backwards.
                     priority = priority or int(time.time() * 1000)
                 if action == "skip":
-                    con.execute("""UPDATE reply_log SET status='skipped',last_step='operator-skipped',
+                    con.execute(f"""UPDATE reply_log AS selected SET status='skipped',last_step='operator-skipped',
                         error='运营本轮不回复' WHERE conv_id=? AND status IN ('pending','failed') AND id<=?
-                        AND last_step NOT IN ('sending','recipient-blocked')""", (cid, target["batch_end"]))
+                        AND last_step NOT IN ('sending','recipient-blocked') AND {_QUEUE_UNRESOLVED}""", (cid, target["batch_end"]))
                 else:
                     con.execute("""INSERT INTO reply_queue_overrides(account_id,conv_id,version,paused,priority)
                         VALUES (?,?,?,?,?) ON CONFLICT(account_id,conv_id) DO UPDATE SET
@@ -819,7 +827,9 @@ def pending(include_failed: bool = True, limit: int = 200) -> list[dict]:
                       or _queue_direct(_queue_account, row["conv_id"])]
         if _queue_account:
             rounds = {row["conv_id"]: row for row in _queue_rounds(con, _queue_account)}
-            result = [row for row in result if rounds.get(row["conv_id"], {}).get("state") not in ("paused", "waiting")]
+            result = [row for row in result if not _queue_direct(_queue_account, row["conv_id"]) or (
+                row["id"] in rounds.get(row["conv_id"], {}).get("active_ids", set())
+                and rounds[row["conv_id"]]["state"] in ("pending", "failed", "generating"))]
             result.sort(key=lambda row: (-rounds.get(row["conv_id"], {}).get("priority", 0), row["msg_time"] or 0, row["id"]))
         return result[:limit]
     finally:

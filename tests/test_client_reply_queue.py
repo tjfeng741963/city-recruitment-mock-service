@@ -167,3 +167,31 @@ def test_missing_or_changed_account_cannot_bypass_a_persisted_pause():
     assert not q.pending()
     q.queue_context(ACCOUNT,"new-run")
     assert q.queue_snapshot(ACCOUNT)["items"][0]["state"]=="paused"
+
+
+@pytest.mark.parametrize("old_state", ["held", "failed", "pending"])
+def test_confirmed_later_reply_retires_older_unsent_queue_rows(old_state):
+    add()
+    if old_state == "held":
+        q.mark_held("1", CID, "旧客户曾暂停")
+    elif old_state == "failed":
+        q.mark_failed("1", CID, "明确未发送")
+    add("2", stamp=101)
+    q.mark_sent("2", CID, "Agent", "已回复最新问题", verified=True)
+    assert q.queue_snapshot(ACCOUNT)["total"] == 0
+    assert not q.pending()
+    assert not q.queue_contact_blocked(CID)
+
+
+def test_a_later_confirmed_reply_does_not_silently_resolve_an_unknown_result():
+    add(); q.mark_unknown("1", CID, "待核对")
+    add("2", stamp=101); q.mark_sent("2", CID, "Agent", "新一轮回复", verified=True)
+    assert q.queue_snapshot(ACCOUNT)["items"][0]["state"] == "unknown"
+
+
+@pytest.mark.parametrize("scene,verified", [("开场", True), ("Agent", False)])
+def test_opening_or_unverified_delivery_cannot_retire_unanswered_history(scene, verified):
+    add(); q.mark_held("1", CID, "待核对")
+    add("2", stamp=101); q.mark_sent("2", CID, scene, "文字", verified=verified)
+    assert q.queue_snapshot(ACCOUNT)["items"][0]["message_id"] == "1"
+    assert q.queue_contact_blocked(CID)
