@@ -45,6 +45,8 @@ export interface AgentDeviceItem extends AgentDevice {
   appointment_notice_template?: string
   appointment_group_template?: string
   queue_depth?: number
+  client_queue_depth?: number
+  client_queue_stale?: boolean
   queue_stale?: string
   last_online?: string
   last_offline?: string

@@ -70,3 +70,50 @@ export function retryCommand(code: string, id: string) {
 export function getPending(code: string) {
   return http.get<PendingSnapshot>(`${path(code)}/pending`)
 }
+
+export type ReplyQueueAction = 'top' | 'pause' | 'skip' | 'resume'
+export interface ClientReplyItem {
+  conv_id: string
+  message_id: string
+  version: string
+  customer_id: number | null
+  nickname: string
+  preview: string
+  reply_preview: string
+  queued_at: number
+  count: number
+  state: string
+  order: number
+  priority: number
+  error: string
+}
+export interface ReplyControl {
+  id: string
+  nickname: string
+  conv_id: string
+  version: string
+  action: ReplyQueueAction
+  status: string
+  reason: string
+}
+export interface ClientReplyQueue {
+  supported: boolean
+  stale: boolean
+  account_id: string
+  epoch: string
+  captured_at: number
+  received_at: number
+  total: number
+  executable: number
+  truncated: boolean
+  items: ClientReplyItem[]
+  controls: ReplyControl[]
+}
+export function getClientReplyQueue(code: string) {
+  return http.get<ClientReplyQueue>(`${path(code)}/reply-queue`)
+}
+export function controlClientReplyQueue(code: string, data: {
+  account_id: string; epoch: string; conv_id: string; version: string; action: ReplyQueueAction
+}) {
+  return http.post<{ok: boolean; id: string; status: 'pending'}>(`${path(code)}/reply-queue/control`, data)
+}

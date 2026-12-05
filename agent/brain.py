@@ -589,5 +589,13 @@ class Brain:
             "location_card": data.get("location_card") or None,
         }
 
+    def plan_identity(self) -> dict[str, Any]:
+        """Only configuration versions, never refresh timestamps or credentials."""
+        with self._state_lock:
+            return {"server": self.base_url, "device": self.device_code,
+                    "provider": self.reply_provider, "generation": self.reply_mode_generation,
+                    "flow": {key: self._sync["flow"].get(key) for key in ("position_id", "version", "status")},
+                    "opening": {key: self._sync["opening"].get(key) for key in ("position_id", "version")}}
+
     def close(self) -> None:
         self._client.close()

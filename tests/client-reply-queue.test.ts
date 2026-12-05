@@ -1,0 +1,85 @@
+import {beforeEach,afterEach,describe,it,expect} from "vitest";
+import {DatabaseSync} from "node:sqlite";
+import {migrateDatabase} from "../src/db/migrate.js";
+import {DeviceBridgeStore} from "../src/modules/messaging/device-bridge.js";
+import {readReplyQueue,requestReplyControl,syncReplyQueue} from "../src/modules/agent/client-reply-queue.js";
+import {mainReplyBusy} from "../src/modules/recontact/recontact.js";
+
+describe("client reply queue control protocol",()=>{
+  let db:DatabaseSync;
+  const now=Date.parse("2026-12-05T10:00:00Z"),device="queue",account="owner",epoch="run-1";
+  const item=(state="pending",conv_id="S:owner_peer")=>({conv_id,message_id:"10",version:"v1",state,order:1,
+    nickname:"客户",preview:"你好",queued_at:Math.floor(now/1000),count:2,error:"",reply_preview:"",priority:0});
+  const snapshot=(sequence=1,items=[item()],extra={})=>({account_id:account,epoch,sequence,observed_at:now,items,
+    total:items.length,executable:items.filter(i=>["pending","generating","sending","failed"].includes(i.state)).length,...extra});
+  const control=(action="pause",extra={})=>requestReplyControl(db,device,1,{
+    account_id:account,epoch,conv_id:"S:owner_peer",version:"v1",action,...extra},now);
+  beforeEach(()=>{
+    db=new DatabaseSync(":memory:");migrateDatabase(db);
+    db.prepare("INSERT INTO agent_devices(device_name,data_json) VALUES ('queue',?)").run(JSON.stringify({device_code:device}));
+    const bridge=new DeviceBridgeStore(db);bridge.pair(device);bridge.heartbeat(device,"online",account);
+  });
+  afterEach(()=>db.close());
+  it("distinguishes unsupported from a freshly observed empty queue",()=>{
+    expect(readReplyQueue(db,device,now)).toMatchObject({supported:false,stale:true});
+    syncReplyQueue(db,device,snapshot(1,[]),now);
+    expect(readReplyQueue(db,device,now)).toMatchObject({supported:true,stale:false,total:0,items:[],captured_at:now});
+  });
+  it("requires a client receipt before reporting an operation applied",()=>{
+    syncReplyQueue(db,device,snapshot(),now);
+    const request=control();
+    expect(readReplyQueue(db,device,now).controls[0].status).toBe("pending");
+    expect(syncReplyQueue(db,device,snapshot(2),now).controls[0].id).toBe(request.id);
+    syncReplyQueue(db,device,snapshot(3,[item("paused")],{receipts:[{id:request.id,status:"applied",reason:"客户端已应用"}]}),now);
+    expect(readReplyQueue(db,device,now).controls[0].status).toBe("applied");
+  });
+  it("rejects stale data, mismatched account/version, and conflicting operations",()=>{
+    syncReplyQueue(db,device,snapshot(),now);
+    expect(()=>control("pause",{account_id:"someone"})).toThrow();
+    expect(()=>control("pause",{version:"old"})).toThrow();
+    expect(()=>requestReplyControl(db,device,1,{account_id:account,epoch},now+91_000)).toThrow();
+    control();expect(()=>control("skip")).toThrow("等待客户端确认");
+  });
+  it.each(["sending","unknown","held","paused"])("cannot operate on %s as pending",state=>{
+    syncReplyQueue(db,device,snapshot(1,[item(state)]),now);
+    expect(()=>control("skip")).toThrow();
+    if(state==="paused") expect(control("resume").status).toBe("pending");
+    else expect(()=>control("resume")).toThrow();
+  });
+  it("only resumes an operator pause and rejects unsupported actions",()=>{
+    syncReplyQueue(db,device,snapshot(),now);
+    expect(()=>control("resume")).toThrow();
+    expect(()=>control("retry")).toThrow();
+  });
+  it("retires old runtime epochs and rejects out of order snapshots",()=>{
+    syncReplyQueue(db,device,snapshot(3),now);const request=control();
+    expect(()=>syncReplyQueue(db,device,snapshot(2),now)).toThrow();
+    syncReplyQueue(db,device,snapshot(1,[],{epoch:"run-2"}),now);
+    expect(readReplyQueue(db,device,now).controls.find(c=>c.id===request.id)?.status).toBe("expired");
+    expect(()=>syncReplyQueue(db,device,snapshot(4),now)).toThrow();
+  });
+  it("cannot acknowledge another account's or runtime's controls",()=>{
+    syncReplyQueue(db,device,snapshot(),now);const request=control();
+    expect(()=>syncReplyQueue(db,device,snapshot(2,[],{account_id:"other",receipts:[{id:request.id,status:"applied"}]}),now)).toThrow();
+    expect(readReplyQueue(db,device,now).controls[0].status).toBe("pending");
+  });
+  it("does not present a live heartbeat with a stalled observation as current",()=>{
+    syncReplyQueue(db,device,snapshot(1,[],{observed_at:now-100_000}),now);
+    expect(readReplyQueue(db,device,now).stale).toBe(true);
+  });
+  it("reports a visible truncation and preserves client execution order",()=>{
+    syncReplyQueue(db,device,snapshot(1,[item("pending","S:owner_b"),item("pending","S:owner_a")],{total:501,executable:500}),now);
+    const view=readReplyQueue(db,device,now);
+    expect(view.truncated).toBe(true);expect(view.items.map(i=>i.conv_id)).toEqual(["S:owner_b","S:owner_a"]);
+  });
+  it("paused clients do not block other clients' follow-ups",()=>{
+    syncReplyQueue(db,device,snapshot(1,[item("paused")]),now);expect(mainReplyBusy(db,device,now)).toBe(false);
+    syncReplyQueue(db,device,snapshot(2,[item("generating")]),now);expect(mainReplyBusy(db,device,now)).toBe(true);
+  });
+  it("rejects malformed and duplicate targets without replacing the prior snapshot",()=>{
+    syncReplyQueue(db,device,snapshot(),now);
+    expect(()=>syncReplyQueue(db,device,snapshot(2,[item(),item()]),now)).toThrow();
+    expect(()=>syncReplyQueue(db,device,snapshot(2,[item("pending","S:other_peer")]),now)).toThrow();
+    expect(readReplyQueue(db,device,now).items[0].conv_id).toBe("S:owner_peer");
+  });
+});

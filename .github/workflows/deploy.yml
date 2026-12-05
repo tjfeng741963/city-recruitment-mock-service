@@ -37,6 +37,7 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             frontend/package-lock.json
+            frontend-vue/package-lock.json
 
       - name: Install backend deps
         run: npm ci
@@ -47,6 +48,14 @@ jobs:
 
       - name: Build React frontend
         working-directory: frontend
+        run: npm run build
+
+      - name: Install Vue frontend deps
+        working-directory: frontend-vue
+        run: npm ci
+
+      - name: Build Vue frontend
+        working-directory: frontend-vue
         run: npm run build
 
       - name: Check migration numbers
@@ -85,7 +94,7 @@ jobs:
           import sys
 
           proc = subprocess.run(
-              [sys.executable, "-m", "pytest", "backend/tests/", "-q", "--tb=line"],
+              [sys.executable, "-m", "pytest", "backend/tests/", "tests/test_client_reply_queue.py", "tests/test_reply_queue_merge.py", "-q", "--tb=line"],
               capture_output=True, text=True, encoding="utf-8", errors="replace",
           )
           output = (proc.stdout or "") + (proc.stderr or "")

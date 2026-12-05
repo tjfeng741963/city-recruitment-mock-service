@@ -45,6 +45,26 @@ describe("pending interview follow-up",()=>{
     expect(authorizeRecontactCommand(db,code,command.id,command.lease_token,now)).toEqual({ok:true});
     bridge.receipt(code,command.id,command.lease_token,"succeeded",cid+":sent-"+turn+"-"+now);
   }
+  it.each([0,1])("only allowed old customers can follow a new delivered invitation: allowed=%s",allowed=>{
+    db.prepare("INSERT INTO old_customer_baselines(tenant_id,account_id,received_at) VALUES (1,'self',?)").run(now);
+    db.prepare("INSERT INTO old_customer_members(tenant_id,account_id,conversation_id,nickname,allowed) VALUES (1,'self',?,'测试联系人',?)").run(cid,allowed);
+    incoming();mark();delivered();
+    const command=claim(HOUR);
+    if(allowed) {expect(command).not.toBeNull();sent(command!);}
+    else expect(command).toBeNull();
+  });
+  it("never backfills old invitations when allowed customers are enabled later",()=>{
+    incoming();mark();
+    db.prepare("UPDATE recontact_rules SET enabled_at=?").run(now+1);
+    delivered();expect(claim(HOUR)).toBeNull();
+  });
+  it("a paused local round blocks its own follow-up without stopping another client's queue",()=>{
+    incoming();mark();delivered();
+    now+=HOUR;
+    db.prepare("INSERT INTO client_reply_queue(device_code,account_id,epoch,sequence,observed_at,received_at,total,executable,items_json) VALUES (?,?, 'run',1,?,?,1,0,?)")
+      .run(code,"self",now,now,JSON.stringify([{conv_id:cid,state:"paused"}]));
+    expect(claim()).toBeNull();
+  });
   it.each(["agent","dify"] as const)("starts %s only after delivery, with absolute round deadlines",provider=>{
     if(provider==="dify") db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.reply_provider','dify','$.position_id',9)").run();
     incoming();expect(mark(provider)).toBe(true);expect(claim(2*HOUR)).toBeNull();

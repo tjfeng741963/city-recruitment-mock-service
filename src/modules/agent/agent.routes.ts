@@ -179,6 +179,12 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
             "SELECT COUNT(*) AS n FROM bridge_commands WHERE device_code=? AND status IN ('queued','claimed')",
           ).get(deviceCode) as { n: number };
           serialized.queue_depth = Number(queueDepth.n);
+          const clientQueue=db.prepare(`SELECT q.total,q.received_at,q.observed_at FROM client_reply_queue q
+            JOIN bridge_devices b ON b.device_code=q.device_code AND b.account_id=q.account_id WHERE q.device_code=?`).get(deviceCode);
+          if (clientQueue) {
+            serialized.client_queue_depth=Number(clientQueue.total);
+            serialized.client_queue_stale=Date.now()-Number(clientQueue.received_at)>60_000 || Date.now()-Number(clientQueue.observed_at)>90_000;
+          }
           const mode = replyModeRow(db, String(serialized.device_code ?? ""));
           if (mode) serialized.reply_provider = mode.effective;
           const factoryIds = receptionFactoryIds(db, data, serialized.reply_provider);
