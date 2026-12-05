@@ -59,6 +59,7 @@ const DEVICE_TOKEN_ROUTES = new Set(["heartbeat", "claim", "receipts", "inbound"
     "POST /api/v1/bridge/devices/:code/reply-mode",
     "POST /api/v1/bridge/devices/:code/recipient-binding",
     "POST /api/v1/bridge/devices/:code/recontact-check",
+    "POST /api/v1/bridge/devices/:code/reply-queue/sync",
     "POST /api/v1/bridge/devices/:code/appointment-check",
     "POST /api/v1/bridge/devices/:code/cloud-assignment",
     // 登录二维码：设备用自己的桥接令牌上传/清除，路由内 authenticate() 校验，

@@ -211,6 +211,10 @@ export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Da
       AND (${noContactPhrases.map(() => "instr(m.content,?)>0").join(" OR ")}) ORDER BY m.id DESC LIMIT 1`)
     .get(tenant_id, `S:${account_id}_${peer}`, `S:${peer}_${account_id}`, account_id, ...noContactPhrases);
   const latestText = latest?.content.trim() ?? "";
+  const queue=db.prepare("SELECT items_json FROM client_reply_queue WHERE device_code=? AND account_id=? AND received_at>=? AND observed_at>=?")
+    .get(device_code,account_id,now-60_000,now-90_000);
+  const localHold=queue && (JSON.parse(String(queue.items_json)) as Array<{conv_id:string;state:string}>)
+    .some(item=>item.conv_id===contact_id && ["paused","held","unknown","sending","waiting"].includes(item.state));
   const low = lowIntent.test(latestText);
   const tentative = appointmentConsentSignal(latestText) === "tentative";
   const intent = optOut ? "do_not_contact" : low || invitation?.stage === "declined" ? "low" : "unclassified";
@@ -222,10 +226,12 @@ export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Da
   else if (replyModePending(db,device_code)) reason = "回复模式正在切换";
   else if (!allowed.includes(position_id) || !selectedPosition(db,position_id,tenant_id)) reason = "岗位已变更或停用";
   else if (row.takeover) reason = "人工已接管";
+  else if (localHold) reason = "该客户本轮已暂停或待核对";
   else if (optOut) reason = "候选人要求不再联系";
   else if (row.recruit_status === "disqualified" || row.state === "abandoned") reason = "候选人已拒绝或结束";
   else if (source === "auto" && intent === "low" && !(allowTentative && tentative)) reason = "候选人意愿较低，仅可人工选择复聊";
-  else if (source === "auto" && oldCustomerPolicy(db, device_code, contact_id)) reason = "老客户仅可人工选择复聊";
+  else if (source === "auto" && (oldCustomerPolicy(db, device_code, contact_id) === "paused"
+    || (!allowTentative && oldCustomerPolicy(db, device_code, contact_id) === "allowed"))) reason = "老客户仅可人工选择复聊";
   else if (["invited","checked_in","registered"].includes(row.recruit_status) || db.prepare(`SELECT 1 FROM agent_archive WHERE interview_confirmed=1 AND
     ((dify_device_code=? AND dify_conversation_row_id=? AND dify_account_id=?) OR (dify_device_code='' AND session_key=?)) LIMIT 1`)
     .get(device_code,id,account_id,contact_id)) reason = "候选人已报名";
@@ -788,6 +794,9 @@ export function reconcileRecontact(db:DatabaseSync,device?:string,now=Date.now()
 }
 
 export function mainReplyBusy(db:DatabaseSync,device:string,now:number) {
+  const queue=db.prepare("SELECT q.executable,q.received_at,q.observed_at FROM client_reply_queue q JOIN bridge_devices b ON b.device_code=q.device_code AND b.account_id=q.account_id WHERE q.device_code=?").get(device);
+  if (queue && now-Number(queue.received_at)<=60_000 && now-Number(queue.observed_at)<=90_000)
+    return Number(queue.executable)>0;
   return Boolean(db.prepare("SELECT 1 FROM device_pending_snapshot WHERE device_code=? AND captured_at>=? LIMIT 1").get(device,now-60_000));
 }
 
@@ -921,7 +930,7 @@ function applyReview(db:DatabaseSync,id:number,scope:UserScope,resolution:"sent"
   if (!["unknown","failed"].includes(job.status) || resolution==="cancel") return false;
   const step=jobSteps(db,id).find(s=>s.status==="unknown"||s.status==="failed");
   if (!step || (resolution==="sent" && step.status!=="unknown")) return false;
-  const target=recontactTarget(db,job.conversation_id,0,now,job.source);
+  const target=recontactTarget(db,job.conversation_id,0,now,job.source,Boolean(job.schedule_json));
   if (target && activeJob(db,target,job.id)) return false;
   const reason=currentReason(db,job,now);
   if (resolution==="sent") {

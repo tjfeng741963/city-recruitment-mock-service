@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { canAccessDevice, getUserScope } from "../../auth/user-scopes.js";
 import { appointmentCommandValid } from "../agent/appointment-dispatch.js";
+import { readReplyQueue, requestReplyControl } from "./client-reply-queue.js";
 
 /**
  * 设备队列可见（Phase 2）。
@@ -70,6 +71,16 @@ export function registerQueueRoutes(app: FastifyInstance, db: DatabaseSync) {
     if (!row.device_exists) return false;
     return row.tenant_id !== undefined && row.tenant_id !== null && row.tenant_id === tenant;
   };
+
+  app.get<ListRoute>("/api/v1/agent/devices/:code/reply-queue", async (request, reply) => {
+    if (!canManage(request) || !sameTenant(request)) return reply.code(403).send({ detail: "无权管理该企微账号" });
+    return readReplyQueue(db,request.params.code);
+  });
+  app.post<RetryRoute>("/api/v1/agent/devices/:code/reply-queue/control", async (request, reply) => {
+    if (!canManage(request) || !sameTenant(request)) return reply.code(403).send({ detail: "无权管理该企微账号" });
+    try {return requestReplyControl(db,request.params.code,request.auth!.id,request.body??{});}
+    catch(error) {return reply.code(409).send({detail:error instanceof Error?error.message:"队列操作未提交"});}
+  });
 
   app.get<ListRoute>("/api/v1/agent/devices/:code/queue", async (request, reply) => {
     if (!canManage(request)) return reply.code(403).send({ detail: "无权管理该企微账号" });

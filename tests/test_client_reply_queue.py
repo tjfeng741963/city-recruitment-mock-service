@@ -1,0 +1,156 @@
+"""Persisted operator controls without loading Windows or producing desktop input."""
+import sys
+import time
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+import pytest
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent"))
+import reply_store as q
+
+ACCOUNT, EPOCH, CID = "self", "run-1", "S:self_peer"
+
+
+@pytest.fixture(autouse=True)
+def queue_db(tmp_path, monkeypatch):
+    monkeypatch.setattr(q, "DB_PATH", tmp_path / "queue.db")
+    q.init()
+    q.queue_context(ACCOUNT, EPOCH)
+    yield
+    q.queue_context("", "")
+
+
+def add(mid="1", cid=CID, text="你好", stamp=100):
+    q.record_incoming({"id":mid,"conv_id":cid,"conv_name":"测试客户","text":text,"type":2,"time":stamp})
+
+
+def cmd(action="pause", **extra):
+    row=q.queue_snapshot(ACCOUNT)["items"][0]
+    return {"id":str(time.time_ns()),"account_id":ACCOUNT,"epoch":EPOCH,"conv_id":row["conv_id"],
+            "version":row["version"],"action":action,"created_at":time.time()*1000,**extra}
+
+
+def test_pause_during_generation_prevents_send_and_resume_survives_db_reopen():
+    add();assert q.queue_generating(CID,"1")
+    assert q.queue_snapshot(ACCOUNT)["items"][0]["state"]=="generating"
+    operation=cmd()
+    assert q.apply_queue_control(operation,ACCOUNT,EPOCH)["status"]=="applied"
+    assert not q.begin_reply_attempt("1",CID,"Agent","回复")
+    assert not q.pending()
+    q.init()
+    assert q.queue_snapshot(ACCOUNT)["items"][0]["state"]=="paused"
+    assert q.apply_queue_control(cmd("resume"),ACCOUNT,EPOCH)["status"]=="applied"
+    assert q.begin_reply_attempt("1",CID,"Agent","回复")
+
+
+def test_old_control_cannot_skip_a_new_inbound_even_in_the_same_second():
+    add();operation=cmd("skip")
+    add("2",text="1")
+    assert q.apply_queue_control(operation,ACCOUNT,EPOCH)["status"]=="expired"
+    assert len(q.pending())==2
+
+
+def test_skip_consumes_this_batch_only_and_does_not_blacklist_contact():
+    add();add("2",stamp=101)
+    assert q.apply_queue_control(cmd("skip"),ACCOUNT,EPOCH)["status"]=="applied"
+    assert not q.pending()
+    add("3",stamp=102)
+    assert q.queue_permitted(CID,"3")
+    assert q.queue_snapshot(ACCOUNT)["items"][0]["count"]==1
+
+
+@pytest.mark.parametrize("state",["unknown","held","sending"])
+def test_unknown_held_and_sending_cannot_be_resumed_or_skipped(state):
+    add();operation=cmd("skip")
+    if state=="held":q.mark_held("1",CID,"核对")
+    elif state=="unknown":q.mark_unknown("1",CID,"结果未知")
+    else:assert q.begin_reply_attempt("1",CID,"Agent","回复")
+    assert q.apply_queue_control(operation,ACCOUNT,EPOCH)["status"]=="rejected"
+    assert q.apply_queue_control(cmd("resume"),ACCOUNT,EPOCH)["status"]=="rejected"
+
+
+def test_receipts_are_idempotent_after_restarting_runtime():
+    add();operation=cmd()
+    first=q.apply_queue_control(operation,ACCOUNT,EPOCH)
+    assert q.apply_queue_control(operation,ACCOUNT,EPOCH)==first
+    assert q.queue_receipts(ACCOUNT,EPOCH)==[first]
+    q.queue_context(ACCOUNT,"new-run")
+    operation=cmd("resume",epoch=EPOCH)
+    assert q.apply_queue_control(operation,ACCOUNT,"new-run")["status"]=="expired"
+
+
+def test_account_isolation_and_control_expiration():
+    add();add("other",cid="S:other_peer")
+    assert q.queue_snapshot(ACCOUNT)["total"]==1
+    operation=cmd(account_id="other")
+    assert q.apply_queue_control(operation,ACCOUNT,EPOCH)["status"]=="expired"
+    assert q.apply_queue_control(cmd(created_at=(time.time()-121)*1000),ACCOUNT,EPOCH)["status"]=="expired"
+
+
+def test_priority_applies_to_actual_pending_order_and_repeated_top_is_stable():
+    add();add("2",cid="S:self_second",stamp=101)
+    row=q.queue_snapshot(ACCOUNT)["items"][1]
+    operation=cmd("top",conv_id=row["conv_id"],version=row["version"])
+    assert q.apply_queue_control(operation,ACCOUNT,EPOCH)["status"]=="applied"
+    assert q.pending()[0]["conv_id"]==row["conv_id"]
+    priority=q.queue_snapshot(ACCOUNT)["items"][0]["priority"]
+    q.apply_queue_control(cmd("top"),ACCOUNT,EPOCH)
+    assert q.queue_snapshot(ACCOUNT)["items"][0]["priority"]==priority
+
+
+def test_pause_cannot_win_after_send_claim_wins_atomic_competition():
+    add();operation=cmd()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        send=pool.submit(q.begin_reply_attempt,"1",CID,"Agent","回复")
+        control=pool.submit(q.apply_queue_control,operation,ACCOUNT,EPOCH)
+    sending=send.result();applied=control.result()["status"]=="applied"
+    assert sending != applied
+
+
+def test_paused_rows_do_not_hide_other_pending_rows_behind_limit():
+    add();q.apply_queue_control(cmd(),ACCOUNT,EPOCH)
+    add("2",cid="S:self_second",stamp=101)
+    assert q.pending(limit=1)[0]["message_id"]=="2"
+    assert q.queue_snapshot(ACCOUNT)["executable"]==1
+    assert q.queue_contact_blocked(CID)
+
+
+def test_new_inbound_invalidates_only_the_old_round_pause():
+    add();q.apply_queue_control(cmd(),ACCOUNT,EPOCH)
+    add("2",stamp=101)
+    assert q.queue_permitted(CID,"2")
+    assert not q.queue_permitted(CID,"1")
+
+
+def test_sending_remains_visible_when_a_new_message_arrives():
+    add();assert q.begin_reply_attempt("1",CID,"Agent","回复")
+    add("2",stamp=101)
+    assert q.queue_snapshot(ACCOUNT)["items"][0]["state"]=="sending"
+    q.mark_sent("1",CID,"Agent","回复",verified=True)
+    assert q.queue_snapshot(ACCOUNT)["items"][0]["message_id"]=="2"
+
+
+def test_complete_plan_keeps_trace_parts_media_card_and_is_never_replayed_after_attempt():
+    add()
+    plan={"ok":True,"trace_id":"trace","reply":"一","parts":["一","二"],"medias":[["image","a.png"]],
+          "plan":[{"type":"text","content":"一","delay_ms":0},{"type":"image","name":"a.png","delay_ms":1000}],
+          "location_card":{"lat":23.1,"lng":113.1,"name":"面试点"}}
+    q.save_reply_plan(CID,"1","config",plan)
+    assert q.load_reply_plan(CID,"1","config")==plan
+    assert q.begin_reply_attempt("1",CID,"Agent","一")
+    with pytest.raises(ValueError,match="发送尝试"):q.load_reply_plan(CID,"1","config")
+    q.mark_unknown("1",CID,"请核对")
+    q.retry_unsent_plan(CID,"1")
+    with pytest.raises(ValueError):q.load_reply_plan(CID,"1","config")
+
+
+def test_saved_plan_expires_or_is_invalidated_by_configuration(monkeypatch):
+    add();q.save_reply_plan(CID,"1","config",{"ok":True,"reply":"回复","parts":["回复"]})
+    with pytest.raises(ValueError,match="配置"):q.load_reply_plan(CID,"1","new-config")
+    now=time.time();monkeypatch.setattr(q.time,"time",lambda:now+601)
+    with pytest.raises(ValueError,match="有效期"):q.load_reply_plan(CID,"1","config")
+
+
+def test_same_second_wecom_message_ids_veto_stale_output():
+    messages=[{"id":"2","time":100,"sender_id":"peer","text":"手机号"}]
+    assert q.pick_newer_inbound(messages,100,"self","1")["message_id"]=="2"
+    assert q.pick_newer_inbound(messages,100,"self","2") is None

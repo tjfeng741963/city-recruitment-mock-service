@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import sqlite3
 import time
@@ -141,6 +142,265 @@ CREATE TABLE IF NOT EXISTS observed_contacts (
 );
 """
 )
+
+# Operator controls are a separate ledger. They never rewrite sent/unknown rows.
+QUEUE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS reply_queue_overrides (
+  account_id TEXT NOT NULL, conv_id TEXT NOT NULL, version TEXT NOT NULL,
+  paused INTEGER NOT NULL DEFAULT 0, priority INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(account_id,conv_id)
+);
+CREATE TABLE IF NOT EXISTS reply_queue_controls (
+  id TEXT PRIMARY KEY, account_id TEXT NOT NULL, epoch TEXT NOT NULL,
+  status TEXT NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reply_queue_activity (
+  account_id TEXT NOT NULL, conv_id TEXT NOT NULL, message_id TEXT NOT NULL,
+  phase TEXT NOT NULL, PRIMARY KEY(account_id,conv_id)
+);
+CREATE TABLE IF NOT EXISTS reply_plans (
+  account_id TEXT NOT NULL, conv_id TEXT NOT NULL, message_id TEXT NOT NULL,
+  identity TEXT NOT NULL, response_json TEXT NOT NULL, created_at REAL NOT NULL,
+  attempted INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY(account_id,conv_id,message_id)
+);
+"""
+_queue_account = ""
+_queue_epoch = ""
+
+
+def queue_context(account: str, epoch: str) -> None:
+    global _queue_account, _queue_epoch
+    changed = epoch != _queue_epoch or account != _queue_account
+    _queue_account, _queue_epoch = str(account or ""), str(epoch or "")
+    if changed and account:
+        with _welcome_conn() as con:
+            con.execute("DELETE FROM reply_queue_activity WHERE account_id=?", (str(account),))
+
+
+def _queue_direct(account: str, conv: str) -> bool:
+    return bool(account and conv.startswith("S:") and (
+        conv.startswith("S:" + account + "_") or conv.endswith("_" + account)))
+
+
+def _queue_version(row: dict) -> str:
+    return hashlib.sha256(json.dumps([row["id"], row["message_id"], row["msg_time"], row["in_text"]],
+                                    ensure_ascii=False).encode("utf-8")).hexdigest()[:32]
+
+
+def _queue_rounds(con, account: str) -> list[dict]:
+    rows = con.execute("""SELECT * FROM reply_log WHERE status IN ('pending','failed','held','unknown')
+                          ORDER BY msg_time,id""").fetchall()
+    grouped: dict[str, list] = {}
+    for row in rows:
+        if _queue_direct(account, row["conv_id"]):
+            grouped.setdefault(row["conv_id"], []).append(dict(row))
+    overrides = {row["conv_id"]: dict(row) for row in con.execute(
+        "SELECT * FROM reply_queue_overrides WHERE account_id=?", (account,))}
+    activities = {row["conv_id"]: dict(row) for row in con.execute(
+        "SELECT * FROM reply_queue_activity WHERE account_id=?", (account,))}
+    plans = {(row["conv_id"], row["message_id"]): dict(row) for row in con.execute(
+        "SELECT conv_id,message_id,response_json,retry_at FROM reply_plans WHERE account_id=?", (account,))}
+    result = []
+    for cid, batch in grouped.items():
+        sending = [row for row in batch if row["last_step"] == "sending"]
+        target = (sending[0] if sending else max(batch, key=lambda row: (
+            bool((row["in_text"] or "").strip()), row["msg_time"] or 0, row["id"])))
+        version = _queue_version(target)
+        override = overrides.get(cid) or {}
+        if override.get("version") != version:
+            override = {}
+        state = target["status"]
+        plan = plans.get((cid, target["message_id"])) or {}
+        if target["last_step"] == "sending":
+            state = "sending"
+        elif state in ("pending", "failed"):
+            if target["last_step"] == "recipient-blocked":
+                state = "held"
+            elif override.get("paused"):
+                state = "paused"
+            elif activities.get(cid, {}).get("message_id") == target["message_id"]:
+                state = activities[cid]["phase"]
+            elif float(plan.get("retry_at") or 0) > time.time():
+                state = "waiting"
+        preview = target["reply_text"] or ""
+        if not preview and plan.get("response_json"):
+            try:
+                preview = str(json.loads(plan["response_json"]).get("reply") or "")
+            except (ValueError, TypeError):
+                pass
+        result.append({**target, "version": version, "state": state,
+                       "priority": int(override.get("priority") or 0), "count": len(batch),
+                       "batch_end": max(row["id"] for row in batch), "reply_preview": preview,
+                       "queued_at": min(int(row["created_at"] or 0) for row in batch)})
+    return sorted(result, key=lambda row: (-row["priority"], row["msg_time"] or 0, row["id"]))
+
+
+def queue_snapshot(account: str, limit: int = 500) -> dict:
+    con = _conn()
+    try:
+        rows = _queue_rounds(con, account)
+        items = [{"conv_id": row["conv_id"], "message_id": row["message_id"], "version": row["version"],
+                  "nickname": row["conv_name"] or "", "preview": row["in_text"] or "",
+                  "queued_at": row["queued_at"], "state": row["state"], "count": row["count"],
+                  "error": row["error"] or "", "reply_preview": row["reply_preview"],
+                  "priority": row["priority"], "order": index + 1} for index, row in enumerate(rows[:limit])]
+        return {"items": items, "total": len(rows),
+                "executable": sum(row["state"] in ("pending", "failed", "generating", "sending") for row in rows)}
+    finally:
+        con.close()
+
+
+def queue_receipts(account: str, epoch: str) -> list[dict]:
+    con = _conn()
+    try:
+        return [dict(row) for row in con.execute(
+            "SELECT id,status,reason FROM reply_queue_controls WHERE account_id=? AND epoch=? ORDER BY created_at DESC LIMIT 100",
+            (account, epoch))]
+    finally:
+        con.close()
+
+
+def apply_queue_control(command: dict, account: str, epoch: str) -> dict:
+    identifier = str(command.get("id") or "")
+    con = _conn()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        prior = con.execute("SELECT id,status,reason FROM reply_queue_controls WHERE id=?", (identifier,)).fetchone()
+        if prior:
+            return dict(prior)
+        status, reason = "expired", "账号、运行代次或来信已变化"
+        target = None
+        if (identifier and command.get("account_id") == account and command.get("epoch") == epoch
+                and _queue_account == account and _queue_epoch == epoch
+                and 0 <= time.time() * 1000 - float(command.get("created_at") or 0) < 120_000):
+            target = next((row for row in _queue_rounds(con, account)
+                           if row["conv_id"] == command.get("conv_id") and row["version"] == command.get("version")), None)
+        action = command.get("action")
+        if target:
+            state = target["state"]
+            allowed = state == "paused" if action == "resume" else state in ("pending", "failed", "generating", "waiting")
+            if action not in ("top", "pause", "skip", "resume") or not allowed:
+                status, reason = "rejected", "已经发送、被拦截或待核对，操作未执行"
+            else:
+                cid, version = target["conv_id"], target["version"]
+                priority = target["priority"]
+                if action == "top":
+                    # Repeated clicks cannot push other already-prioritized clients backwards.
+                    priority = priority or int(time.time() * 1000)
+                if action == "skip":
+                    con.execute("""UPDATE reply_log SET status='skipped',last_step='operator-skipped',
+                        error='运营本轮不回复' WHERE conv_id=? AND status IN ('pending','failed') AND id<=?
+                        AND last_step NOT IN ('sending','recipient-blocked')""", (cid, target["batch_end"]))
+                else:
+                    con.execute("""INSERT INTO reply_queue_overrides(account_id,conv_id,version,paused,priority)
+                        VALUES (?,?,?,?,?) ON CONFLICT(account_id,conv_id) DO UPDATE SET
+                        version=excluded.version,paused=excluded.paused,priority=excluded.priority""",
+                        (account, cid, version, int(action == "pause"), priority))
+                con.execute("DELETE FROM reply_queue_activity WHERE account_id=? AND conv_id=?", (account, cid))
+                status, reason = "applied", "客户端已应用"
+        con.execute("INSERT INTO reply_queue_controls VALUES (?,?,?,?,?,?)",
+                    (identifier, account, epoch, status, reason, time.time()))
+        con.commit()
+        return {"id": identifier, "status": status, "reason": reason}
+    finally:
+        con.close()
+
+
+def _queue_permitted(con, cid: str, mid: str) -> bool:
+    if not _queue_direct(_queue_account, cid):
+        return True
+    target = next((row for row in _queue_rounds(con, _queue_account) if row["conv_id"] == cid), None)
+    return bool(target and target["message_id"] == str(mid) and target["state"] in ("pending", "failed", "generating"))
+
+
+def queue_permitted(cid: str, mid: str) -> bool:
+    con = _conn()
+    try:
+        return _queue_permitted(con, cid, mid)
+    finally:
+        con.close()
+
+
+def queue_generating(cid: str, mid: str) -> bool:
+    con = _conn()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        if not _queue_permitted(con, cid, mid):
+            return False
+        con.execute("""INSERT OR REPLACE INTO reply_queue_activity(account_id,conv_id,message_id,phase)
+                       VALUES (?,?,?,'generating')""", (_queue_account, cid, str(mid)))
+        con.commit()
+        return True
+    finally:
+        con.close()
+
+
+def queue_claim_flow(cid: str, mid: str) -> bool:
+    con = _conn()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        if not _queue_permitted(con, cid, mid):
+            return False
+        con.execute("INSERT OR REPLACE INTO reply_queue_activity VALUES (?,?,?,'sending')",
+                    (_queue_account, cid, str(mid)))
+        con.commit()
+        return True
+    finally:
+        con.close()
+
+
+def queue_contact_blocked(cid: str) -> bool:
+    con = _conn()
+    try:
+        return any(row["conv_id"] == cid and row["state"] in ("paused", "held", "unknown", "sending", "waiting")
+                   for row in _queue_rounds(con, _queue_account))
+    finally:
+        con.close()
+
+
+def queue_generated(cid: str) -> None:
+    with _welcome_conn() as con:
+        con.execute("DELETE FROM reply_queue_activity WHERE account_id=? AND conv_id=?", (_queue_account, cid))
+
+
+def save_reply_plan(cid: str, mid: str, identity: str, response: dict) -> None:
+    if not response.get("ok") or response.get("skip"):
+        return
+    encoded = json.dumps(response, ensure_ascii=False)
+    if len(encoded) > 200_000:
+        raise ValueError("待发计划过大，未发送")
+    with _welcome_conn() as con:
+        con.execute("""INSERT INTO reply_plans(account_id,conv_id,message_id,identity,response_json,created_at)
+            VALUES (?,?,?,?,?,?) ON CONFLICT(account_id,conv_id,message_id) DO NOTHING""",
+            (_queue_account, cid, str(mid), identity, encoded, time.time()))
+
+
+def load_reply_plan(cid: str, mid: str, identity: str) -> dict | None:
+    con = _conn()
+    try:
+        row = con.execute("SELECT * FROM reply_plans WHERE account_id=? AND conv_id=? AND message_id=?",
+                          (_queue_account, cid, str(mid))).fetchone()
+        if row is None:
+            return None
+        if row["identity"] != identity or time.time() - row["created_at"] > 600:
+            raise ValueError("待发计划的配置、来信或有效期已变化，请核对后处理")
+        if row["attempted"]:
+            raise ValueError("旧待发计划已有发送尝试，请核对实际落点")
+        result = json.loads(row["response_json"])
+        if not isinstance(result, dict) or not result.get("ok"):
+            raise ValueError("待发计划不完整，请核对")
+        return result
+    finally:
+        con.close()
+
+
+def retry_unsent_plan(cid: str, mid: str) -> None:
+    """Called only with positive pre-Enter evidence and zero confirmed parts."""
+    with _welcome_conn() as con:
+        con.execute("""UPDATE reply_plans SET attempted=0,retry_at=? WHERE account_id=? AND conv_id=? AND message_id=?
+                       AND EXISTS (SELECT 1 FROM reply_log WHERE conv_id=? AND message_id=? AND status='failed')""",
+                    (time.time() + 30, _queue_account, cid, str(mid), cid, str(mid)))
 
 _RECOVERY_TRIGGER = """
 CREATE TRIGGER IF NOT EXISTS record_reply_recovery_result
@@ -322,6 +582,7 @@ def init() -> None:
     con = _conn()
     try:
         con.executescript(SCHEMA)
+        con.executescript(QUEUE_SCHEMA)
         manual_columns = {row["name"] for row in con.execute("PRAGMA table_info(manual_commands)")}
         if "purpose" not in manual_columns:
             con.execute("ALTER TABLE manual_commands ADD COLUMN purpose TEXT NOT NULL DEFAULT ''")
@@ -547,10 +808,15 @@ def pending(include_failed: bool = True, limit: int = 200) -> list[dict]:
                       AND recovery.finished_at IS NULL
                 ) END AS reviewed_title_requested_at
                 FROM reply_log AS selected WHERE status IN ({marks})
-                AND last_step<>'recipient-blocked' ORDER BY msg_time ASC, id ASC LIMIT ?""",
-            (*statuses, limit),
+                AND last_step<>'recipient-blocked' ORDER BY msg_time ASC, id ASC""",
+            statuses,
         ).fetchall()
-        return [dict(r) for r in rows]
+        result = [dict(r) for r in rows]
+        if _queue_account:
+            rounds = {row["conv_id"]: row for row in _queue_rounds(con, _queue_account)}
+            result = [row for row in result if rounds.get(row["conv_id"], {}).get("state") not in ("paused", "waiting")]
+            result.sort(key=lambda row: (-rounds.get(row["conv_id"], {}).get("priority", 0), row["msg_time"] or 0, row["id"]))
+        return result[:limit]
     finally:
         con.close()
 
@@ -580,7 +846,7 @@ def newer_pending(conv_id: str, message_id: str, msg_time: float) -> dict | None
         con.close()
 
 
-def pick_newer_inbound(messages, before_ts: float, self_id: str) -> dict | None:
+def pick_newer_inbound(messages, before_ts: float, self_id: str, before_id: str = "") -> dict | None:
     """从企微最近消息里挑出「比这条更新、还没入队」的客户文本消息。
 
     2026-11-29：队列只能看到扫描那一刻的快照。客户在 20 秒扫描间隔里又发
@@ -594,7 +860,9 @@ def pick_newer_inbound(messages, before_ts: float, self_id: str) -> dict | None:
     """
     for m in reversed(list(messages or [])):
         stamp = float(m.get("time") or 0)
-        if not stamp or stamp <= before_ts:
+        same_second_newer = (stamp == before_ts and str(before_id).isdigit()
+                             and str(m.get("id") or "").isdigit() and int(m["id"]) > int(before_id))
+        if not stamp or (stamp <= before_ts and not same_second_newer):
             continue
         if self_id and str(m.get("sender_id") or "") == str(self_id):
             continue
@@ -635,6 +903,9 @@ def begin_reply_attempt(message_id: str, conv_id: str, scene: str, reply_text: s
     """Commit an uncertain outcome before desktop input so a restart cannot replay it."""
     con = _conn()
     try:
+        con.execute("BEGIN IMMEDIATE")
+        if not _queue_permitted(con, conv_id, message_id):
+            return False
         result = con.execute(
             f"""UPDATE reply_log AS selected SET status='unknown', error=?, scene=?, reply_text=?,
                 last_step='sending', replied_at=? WHERE conv_id=? AND message_id=?
@@ -646,6 +917,9 @@ def begin_reply_attempt(message_id: str, conv_id: str, scene: str, reply_text: s
         if result.rowcount == 0:
             con.execute(_SKIP_SUPERSEDED_RECOVERY + " AND selected.conv_id=? AND selected.message_id=?",
                         (time.time(), str(conv_id), str(message_id)))
+        else:
+            con.execute("UPDATE reply_plans SET attempted=1 WHERE account_id=? AND conv_id=? AND message_id=?",
+                        (_queue_account, conv_id, str(message_id)))
         con.commit()
         return result.rowcount == 1
     finally:

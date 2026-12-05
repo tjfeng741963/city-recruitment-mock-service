@@ -2,22 +2,25 @@
   <el-drawer
     :model-value="modelValue"
     direction="rtl"
-    size="720px"
+    size="min(960px, 100vw)"
+    destroy-on-close
     :title="`设备队列 · ${name || code}`"
     @update:model-value="emit('update:modelValue', $event)"
   >
     <section class="device-queue">
       <p class="queue-note">
-        AI 自动回复不在服务端队列里，走客户端本地发送；这里显示的是人工指令和系统指令。
+        查看客户端待回复、人工指令和暂停期间的积压。
       </p>
 
       <el-tabs v-model="tab" class="queue-tabs" @tab-change="onTabChange">
+        <el-tab-pane label="客户端待回复" name="client" />
         <el-tab-pane label="服务端队列" name="queue" />
-        <el-tab-pane label="待回复" name="catchup" />
+        <el-tab-pane label="暂停积压" name="catchup" />
         <el-tab-pane label="今天失败" name="failed" />
       </el-tabs>
 
-      <template v-if="tab === 'catchup'">
+      <ClientReplyQueuePanel v-if="tab === 'client'" :code="code" @open-conversation="emit('open-conversation',$event)" />
+      <template v-else-if="tab === 'catchup'">
         <p class="queue-hint">
           这里只显示「账号暂停期间客户发来、还没人回」的会话。人工回复后会自动消失。
         </p>
@@ -226,6 +229,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { TableInstance } from 'element-plus'
 import { isAxiosError } from 'axios'
+import ClientReplyQueuePanel from './ClientReplyQueuePanel.vue'
 import {
   getQueue,
   retryCommand,
@@ -235,7 +239,7 @@ import {
 } from '../api/device-queue'
 import { dismissCatchup, getCatchup, restoreCatchup, type CatchupItem } from '../api/ai-control'
 
-type DrawerTab = 'queue' | 'catchup' | 'failed'
+type DrawerTab = 'client' | 'queue' | 'catchup' | 'failed'
 
 const props = defineProps<{
   modelValue: boolean
@@ -267,7 +271,7 @@ const STATUS_LABELS: Record<QueueStatus, string> = {
   unknown: '结果未知',
 }
 
-const tab = ref<DrawerTab>('queue')
+const tab = ref<DrawerTab>('client')
 const loading = ref(false)
 const error = ref('')
 const rows = ref<QueueItem[]>([])
@@ -499,6 +503,7 @@ async function restoreOne(item: CatchupItem) {
 }
 
 function reload() {
+  if (tab.value === 'client') return Promise.resolve()
   if (tab.value === 'catchup') return loadCatchup()
   return loadQueue()
 }
@@ -568,7 +573,7 @@ watch(
     loading.value = false
     catchupLoading.value = false
     retryingId.value = ''
-    tab.value = props.initialTab || 'queue'
+    tab.value = props.initialTab || 'client'
     statusFilter.value = ''
     kindFilter.value = ''
     resetCatchupState()

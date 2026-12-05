@@ -507,6 +507,12 @@ Windows 使用设备令牌。已有 `POST /api/v1/bridge/devices/:code/claim` �
 | GET | `/queue` | 队列明细。接受 `status`（`queued`/`claimed`/`failed`/`unknown`）、`kind`、`page`、`page_size`（1–100，默认 50）、`since`（毫秒时间戳，按 `created_at` **入队时间**过滤，不是失败时间；「今天失败」页签即用本地零点）。返回 `total`、四类状态计数 `counts` 和分页 `items`。`items`/`total` 固定只含 `queued`/`claimed`/`failed`/`unknown`，`succeeded` 不会返回；`counts` 为全量统计，不受 `status/kind/since` 影响，故与 `total` 不要求相加。排序按 `claimed > queued > unknown > failed`，同状态按 `created_at` 倒序。`content_preview` 只给前 60 字，超出补 `…`；`created_at`、`lease_until` 为毫秒时间戳；`error` 为空串表示客户端未回传原因。 |
 | POST | `/queue/:id/retry` | 重试一条失败指令，返回 `{ok,id}`。仅 `status=failed` 允许，其他状态（含 `unknown`）返回 409；预约类指令需先通过 `appointmentCommandValid()`，不通过同样 409 且不改状态。**若该指令的 `error` 含「未回读到」「请核对」「已贴」「结果未知」等疑似已发出的文案，返回 409「该指令可能已经发出，请先到会话里核对实际落点，不要重试」，状态保持 `failed`**——客户端把「已发但没回读到唯一新消息」也报成 `failed`，直接重试会造成客户收到重复消息。重试后重置租约与失败原因，保留原 `created_at` 以维持顺序。 |
 | GET | `/pending` | 客户端最近一次心跳上报的待发快照，返回 `{items:[{conv_id,nickname,preview,queued_at,error}],captured_at}`，最多 20 条，按入队时间倒序。客户端未上报过时 `items` 为空、`captured_at` 为 0。 |
+| GET | `/reply-queue` | 完整客户端队列协议。返回 `supported/stale/account_id/epoch/captured_at/received_at/total/executable/truncated/items/controls`。items 按客户端实际优先级排序，最多500个会话，包含目标 message_id、version、最新来信、合并数量、当前状态、已生成回复摘要、原因和 customer_id。空快照仍有采集时间；接收超过60秒或主循环观察超过90秒标记过期。旧客户端显示未接通，不伪装成空队列。 |
+| POST | `/reply-queue/control` | 操作正文 `{account_id,epoch,conv_id,version,action}`，action 为 top/pause/skip/resume。只操作匹配版本的未发送轮次；resume 仅限运营暂停。返回 `{ok,id,status:"pending"}` 仅表示提交，客户端应用回执后才显示 applied。过期、重复待确认、账号/版本不符、发送中、未知或安全拦截返回409。权限与设备队列相同。 |
+
+设备通过 `POST /api/v1/bridge/devices/:code/reply-queue/sync` 独立同步，使用设备 Bearer token；云电脑设备仍需可信HTTPS。正文为 `{account_id,epoch,sequence,observed_at,total,executable,items,receipts}`；observed_at 为客户端主循环实际观察的毫秒时间，queued_at 为秒。响应返回待执行 controls，不产生发送动作。sequence 必须递增，旧运行代次不可覆盖新快照；账号切换清理快照并作废旧操作。客户端回执支持 applied/expired/rejected，按ID幂等；操作超过120秒失效。实际发送与控制在本地事务中竞争，发送已开始时拒绝控制，不能远程撤回已经发送的内容。
+
+设备列表在有匹配当前企微账号的完整快照时返回 `client_queue_depth/client_queue_stale`，与服务端 `queue_depth` 分开统计；对话管理的队列入口展示两者合计，过期加星号并提示核对。账号暂停期间仍允许打开队列查看和整理，不恢复账号发送权限。
 
 待发快照由 `POST /api/v1/bridge/devices/:code/heartbeat` 的可选 `pending_items` 字段整表替换；不带该字段时保留上一次快照。字段非法或超过 20 条只截断跳过，不影响心跳结果。
 

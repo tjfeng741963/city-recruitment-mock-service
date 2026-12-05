@@ -188,4 +188,23 @@ describe("device queue visibility", () => {
     expect(response.statusCode).toBe(200);
     expect((await pending()).json().items).toHaveLength(20);
   });
+  it("protects the real queue and keeps submission distinct from the client receipt",async()=>{
+    const syncUrl=`/api/v1/bridge/devices/${code}/reply-queue/sync`;
+    const snapshot={account_id:"owner",epoch:"run",sequence:1,observed_at:Date.now(),total:1,executable:1,
+      items:[{conv_id:"S:owner_123",message_id:"42",version:"version",state:"pending",order:1,count:1}]};
+    expect((await app.inject({method:"POST",url:syncUrl,payload:snapshot})).statusCode).toBe(401);
+    expect((await app.inject({method:"POST",url:syncUrl,headers:device,payload:snapshot})).statusCode).toBe(200);
+    const view=await app.inject({url:`${base}/reply-queue`,headers:admin});
+    expect(view.statusCode).toBe(200);expect(view.json().supported).toBe(true);
+    const operation=await app.inject({method:"POST",url:`${base}/reply-queue/control`,headers:admin,
+      payload:{account_id:"owner",epoch:"run",conv_id:"S:owner_123",version:"version",action:"pause"}});
+    expect(operation.statusCode).toBe(200);expect(operation.json().status).toBe("pending");
+    const polled=await app.inject({method:"POST",url:syncUrl,headers:device,payload:{...snapshot,sequence:2}});
+    expect(polled.json().controls[0].id).toBe(operation.json().id);
+    const outsider=await app.inject({method:"POST",url:"/api/v1/auth/login",payload:{username:"local-recruiter",password:"local-demo-only"}});
+    const headers={authorization:`Bearer ${outsider.json().access_token}`};
+    expect((await app.inject({url:`${base}/reply-queue`,headers})).statusCode).toBe(403);
+    expect((await app.inject({method:"POST",url:`${base}/reply-queue/control`,headers,payload:{}})).statusCode).toBe(403);
+    expect((await app.inject({url:"/api/v1/agent/devices/deleted/reply-queue",headers:admin})).statusCode).toBe(403);
+  });
 });

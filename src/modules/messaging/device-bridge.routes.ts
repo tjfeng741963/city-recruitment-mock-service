@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { authorizeProfileRequest } from "../agent/profile.routes.js";
+import { syncReplyQueue } from "../agent/client-reply-queue.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { canAccessDevice, getUserScope } from "../../auth/user-scopes.js";
@@ -486,6 +487,16 @@ export function registerDeviceBridgeRoutes(
     if (!store.authenticate(code, token)) return reply.code(401).send({ detail: "Invalid device token" });
     if (!store.enabled(code)) return { ok: false };
     return authorizeAppointment(db, code, field(req.body ?? {}, "command_id"), field(req.body ?? {}, "lease_token"));
+  });
+  app.post<DeviceRequest>("/api/v1/bridge/devices/:code/reply-queue/sync", async (req, reply) => {
+    const code=req.params.code;
+    const token=(req.headers.authorization??"").replace(/^Bearer /,"");
+    if (!store.authenticate(code,token)) return reply.code(401).send({detail:"Invalid device token"});
+    if (!store.enabled(code)) return reply.code(403).send({detail:"Device disabled"});
+    if (isAssignedCloudAgent(db,code) && !protectedMachineConnection(req))
+      return reply.code(403).send({detail:"云电脑队列需要可信 HTTPS"});
+    try {return syncReplyQueue(db,code,req.body??{});}
+    catch(error) {return reply.code(409).send({detail:error instanceof Error?error.message:"队列同步失败"});}
   });
   for (const action of ["heartbeat", "claim", "receipts", "inbound", "outbound"] as const) {
     app.post<DeviceRequest>(`/api/v1/bridge/devices/:code/${action}`, async (req, reply) => {

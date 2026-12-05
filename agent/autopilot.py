@@ -687,6 +687,9 @@ class RuntimeHeartbeat:
         self.bridge = bridge
         self.sample = ("unknown", "", "starting", time.monotonic(), None)
         self.last_error = ""
+        self.queue_epoch = uuid4().hex
+        self.queue_sequence = 0
+        self.queue_supported = True
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="bridge-heartbeat")
 
@@ -698,6 +701,30 @@ class RuntimeHeartbeat:
 
     def observe(self, wecom, account="", reason="starting", reporter=None):
         self.sample = (wecom, account, reason, time.monotonic(), reporter)
+        rlog.queue_context(account, self.queue_epoch)
+
+    def sync_queue(self):
+        _, account, _, observed, _ = self.sample
+        if not account or not self.queue_supported:
+            return
+        try:
+            self.queue_sequence += 1
+            payload = {**rlog.queue_snapshot(account), "account_id": account, "epoch": self.queue_epoch,
+                       "sequence": self.queue_sequence,
+                       "observed_at": int((time.time() - max(0, time.monotonic() - observed)) * 1000),
+                       "receipts": rlog.queue_receipts(account, self.queue_epoch)}
+            path = f"/api/v1/bridge/devices/{quote(self.bridge.device_code, safe='')}/reply-queue/sync"
+            response = self.bridge._request("POST", path, payload)
+            for command in response.get("controls") or []:
+                if isinstance(command, dict):
+                    rlog.apply_queue_control(command, account, self.queue_epoch)
+        except HTTPError as exc:
+            if exc.code == 404:  # Older server: normal replies and heartbeat keep working.
+                self.queue_supported = False
+            else:
+                log(f"[队列同步] HTTP {exc.code}，保留本地状态", level="warning")
+        except Exception as exc:
+            log(f"[队列同步] {type(exc).__name__}，保留本地状态", level="warning")
 
     def payload(self) -> dict:
         wecom, account, reason, observed, reporter = self.sample
@@ -722,17 +749,21 @@ class RuntimeHeartbeat:
 
     def _loop(self):
         path = f"/api/v1/bridge/devices/{quote(self.bridge.device_code, safe='')}/heartbeat"
+        next_heartbeat = 0.0
         while not self._stop.is_set():
-            try:
-                self.bridge._request("POST", path, self.payload())
-                self.last_error = ""
-            except HTTPError as exc:
-                self.last_error = "authorization" if exc.code in (401, 403) else "network"
-                log(f"[客户端状态] 心跳 HTTP {exc.code}", level="warning")
-            except Exception as exc:  # Network loss must not stop the worker.
-                self.last_error = "network"
-                log(f"[客户端状态] 心跳失败：{type(exc).__name__}", level="warning")
-            self._stop.wait(15)
+            if time.monotonic() >= next_heartbeat:
+                next_heartbeat = time.monotonic() + 15
+                try:
+                    self.bridge._request("POST", path, self.payload())
+                    self.last_error = ""
+                except HTTPError as exc:
+                    self.last_error = "authorization" if exc.code in (401, 403) else "network"
+                    log(f"[客户端状态] 心跳 HTTP {exc.code}", level="warning")
+                except Exception as exc:  # Network loss must not stop the worker.
+                    self.last_error = "network"
+                    log(f"[客户端状态] 心跳失败：{type(exc).__name__}", level="warning")
+            self.sync_queue()
+            self._stop.wait(5)
 
 
 class Reporter:
@@ -2149,6 +2180,10 @@ _recipient_proof: tuple[str, _RecipientHeading] | None = None
 _RECIPIENT_BLOCKED = "发送前无法核对企微当前会话，已保留待回复记录"
 
 
+class _ReplyRoundChanged(Exception):
+    """A read-only orchestration veto before the existing sender presses Enter."""
+
+
 class _RecipientUnverified(Exception):
     pass
 
@@ -2614,10 +2649,13 @@ def _needs_exact_recipient_heading(store: Store, peer: str, name: str) -> bool:
 def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                log_fn, readback_before: dict[str, str] | None = None,
                require_recipient: bool = False, authorize=None, authorize_before_paste=None, open_only: bool = False,
-               capture_recipient: bool = False,
+               capture_recipient: bool = False, evidence=None, dispatch_guard=None,
                **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
     global _recipient_proof, _recipient_send_blocked
+    if evidence is not None:
+        evidence.clear()
+    core_step = -1
     _recipient_proof = None
     require_recipient = require_recipient or open_only
     account = _recipient_account(store)
@@ -2702,12 +2740,16 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         )
 
     def on_step(message: str) -> None:
-        nonlocal heading, search_before, search_pid, phase, send_enter_dispatched
+        nonlocal heading, search_before, search_pid, phase, send_enter_dispatched, core_step
         # The core's start message contains the entire body. Keep only the
         # structured start event and avoid the clipboard hint in step 3.
         if message.startswith("开始发送 ->"):
             return
         step, _, _ = message.partition(" ")
+        if step in ("步骤0", "步骤1", "步骤2", "步骤3", "步骤4", "步骤5"):
+            core_step = max(core_step, int(step[-1]))
+        if step in ("步骤0", "步骤3") and dispatch_guard is not None and not dispatch_guard():
+            raise _ReplyRoundChanged()
         if guard and step == "步骤0":
             heading = None
             phase = "search"
@@ -2770,6 +2812,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     event("start")
     ready, detail = desktop_send_ready(route)
     if not ready:
+        if evidence is not None:
+            evidence["unsent"] = True
         event("result", level="warning", outcome="blocked", reason_code="send_window_unavailable",
               duration_ms=int((monotonic() - started) * 1000))
         return "blocked", detail, ""
@@ -2782,6 +2826,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             else:
                 result = core_send.send(store, name, body, expect_id=cid if cid.startswith(("S:", "R:")) else "",
                                         verify_db=True, log=on_step)
+    except _ReplyRoundChanged:
+        if evidence is not None:
+            evidence["unsent"] = True
+        return "blocked", "来信、账号或回复配置已变化，停止旧回复", ""
     except _RecipientUnverified as exc:
         if not open_only and route in {"auto", "opening"}:
             _recipient_send_blocked = True
@@ -2845,6 +2893,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             reason = ("snapshot_unavailable" if readback_before is None or after is None
                       else "target_message_ambiguous" if candidates else "target_message_missing")
             detail = "未回读到目标会话中唯一的新消息，请核对实际落点"
+    if evidence is not None and status == "failed" and core_step < 3 and not send_enter_dispatched:
+        evidence["unsent"] = reason in ("foreground_unavailable", "input_validation_failed", "window_hidden")
     if guard and status == "sent" and heading:
         _recipient_proof = (cid, heading)
         if route in {"auto", "opening"}:
@@ -2979,6 +3029,15 @@ def _reply_source_identity() -> tuple:
     return getattr(_brain, "reply_provider", None), getattr(_brain, "reply_mode_generation", None)
 
 
+def _reply_plan_identity(cfg: dict, hint: str, account: str) -> str:
+    describe = getattr(_brain, "plan_identity", None)
+    identity = describe() if callable(describe) else None
+    if not isinstance(identity, dict):
+        return ""
+    return sha256(json.dumps([account, hint, cfg, identity], ensure_ascii=False,
+                             sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 def _same_name_ids(store: Store, table: str, id_col: str, normalized: str) -> set[str] | None:
     """某张联系人表里显示名等于 normalized 的 id 集合；表读不到返回 None。
 
@@ -3104,7 +3163,7 @@ def _sequence_block_reason(cid: str, cfg: dict, source: tuple, store: Store, nam
     return ""
 
 
-def _send_dify_plan(store: Store, name: str, cid: str, plan: list[dict], log_fn) -> tuple[str, str, int]:
+def _send_dify_plan(store: Store, name: str, cid: str, plan: list[dict], log_fn, *, evidence=None, dispatch_guard=None) -> tuple[str, str, int]:
     """Execute each server-supplied step after its delay, stopping on uncertain delivery."""
     global _last_reply_at
     status, detail, confirmed = "failed", "未发送", 0
@@ -3115,7 +3174,8 @@ def _send_dify_plan(store: Store, name: str, cid: str, plan: list[dict], log_fn)
             return "failed", "会话已接管或结束", confirmed
         _last_reply_at = time.time()
         if step["type"] == "text":
-            status, detail, _ = _send_text(store, name, cid, step["content"], route="dify", log_fn=log_fn)
+            status, detail, _ = _send_text(store, name, cid, step["content"], route="dify", log_fn=log_fn,
+                                         evidence=evidence, dispatch_guard=dispatch_guard)
         else:
             status, detail = _send_dify_media(store, cid, step, log_fn)
         if status != "sent":
@@ -3125,7 +3185,7 @@ def _send_dify_plan(store: Store, name: str, cid: str, plan: list[dict], log_fn)
 
 
 def _send_faq_plan(store: Store, cfg: dict, name: str, cid: str, plan: list[dict], log_fn, *,
-                   authorize_asset, source: tuple | None = None) -> tuple[str, str, int]:
+                   authorize_asset, source: tuple | None = None, evidence=None, dispatch_guard=None) -> tuple[str, str, int]:
     """Execute the saved FAQ sequence against the same verified direct conversation."""
     global _last_reply_at
     if source is None:
@@ -3139,6 +3199,7 @@ def _send_faq_plan(store: Store, cfg: dict, name: str, cid: str, plan: list[dict
     require_recipient = cid.startswith("S:")
     status, detail, _ = _send_text(
         store, name, cid, plan[0]["content"], route="auto", log_fn=log_fn, require_recipient=require_recipient,
+        evidence=evidence, dispatch_guard=dispatch_guard,
     )
     if status != "sent":
         return status, detail, 0
@@ -3467,6 +3528,17 @@ def _send_flow_part(store: Store, name: str, cid: str, part: dict, log_fn, *,
     return "failed", "流程节点内容为空"
 
 
+def _run_queued_flow(store, cfg, cid, name, flow, mid, *, prepare=None, **kwargs):
+    if not rlog.queue_claim_flow(cid, mid):
+        return "queue-paused"
+    try:
+        if prepare is not None:
+            prepare()
+        return _run_flow(store, cfg, cid, name, flow, **kwargs)
+    finally:
+        rlog.queue_generated(cid)
+
+
 def _run_flow(store: Store, cfg: dict, cid: str, name: str, flow: dict, *, node_key: str, step_index: int = 0, hint: str = "") -> str:
     """Run from a node until the next await gate; no chat call is made here."""
     global _last_reply_at, _last_error, _consecutive_send_failures
@@ -3630,7 +3702,7 @@ def _flow_tick(store: Store, cfg: dict, wecom_state: str) -> None:
     # node. Only rows whose local outbox was reconciled can reach running here.
     for row in state.list(limit=10000):
         cid, name = str(row["session_key"]), str(row.get("conv_name") or "")
-        if row["phase"] != "running" or cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions():
+        if row["phase"] != "running" or cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions() or rlog.queue_contact_blocked(cid):
             continue
         if not name or name == cid or is_system_conv(cid, name):
             state.set_phase(cid, "held", error="流程续发缺少会话名")
@@ -3653,7 +3725,7 @@ def _flow_tick(store: Store, cfg: dict, wecom_state: str) -> None:
     for row in state.due_followups(now):
         cid = str(row["session_key"])
         name = str(row.get("conv_name") or "")
-        if cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions():
+        if cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions() or rlog.queue_contact_blocked(cid):
             continue
         if not name or name == cid or is_system_conv(cid, name):
             state.set_phase(cid, "held", error="复聊目标没有可验证的会话名")
@@ -3904,9 +3976,9 @@ def _opening_needed(cid: str, greeted: set[str]) -> bool:
     return True
 
 
-def _pick_newer_inbound(messages, before_ts: float, self_id: str) -> dict | None:
+def _pick_newer_inbound(messages, before_ts: float, self_id: str, before_id: str = "") -> dict | None:
     """兼容旧调用点：真正的实现放在 reply_store，便于离线单测。"""
-    return rlog.pick_newer_inbound(messages, before_ts, self_id)
+    return rlog.pick_newer_inbound(messages, before_ts, self_id, before_id)
 
 
 def _conversation_had_reply(store: Store, cid: str, before_ts: float) -> bool:
@@ -4053,7 +4125,11 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         log(f"[队列] 待回复 {len(items)} 条 / {len(newest)} 个会话，"
             f"merge_delay={merge_delay:.0f}s，上限={merge_max_defer:.0f}s", scope="queue")
 
-    for it in sorted(newest.values(), key=lambda x: int(x["msg_time"] or 0)):
+    remaining = list(newest.values())
+    while remaining:
+        priorities = {row["conv_id"]: row["priority"] for row in rlog.queue_snapshot(account)["items"]} if account else {}
+        it = min(remaining, key=lambda x: (-priorities.get(x["conv_id"], 0), int(x["msg_time"] or 0)))
+        remaining.remove(it)
         if not dry and cfg.get("_reply_mode_enabled") and not _check_reply_mode(wecom_state):
             break
         mid = it["message_id"]
@@ -4089,6 +4165,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         store.messages(cid, limit=8),
                         float(it.get("msg_time") or 0),
                         str(store.self_id() or ""),
+                        str(mid),
                     )
                     if newer:
                         log("merge_superseded_wecom", scope="queue", conv_id=cid,
@@ -4131,12 +4208,17 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         dify_plan: list[dict] = []
         faq_media_plan = False
         chat_source = None
+        plan_identity = ""
 
         if is_system_conv(cid, name):
             if not dry:
                 rlog.mark_skipped(mid, cid, "系统/官方会话")
             stats["skipped"] += 1
             log(f"跳过 {name or cid}：系统/官方会话")
+            continue
+
+        if not dry and not rlog.queue_permitted(cid, mid):
+            stats["blocked"] += 1
             continue
 
         # 人工接管：网页点「接管」后，服务器把它写进 agent_conversations.takeover，
@@ -4274,11 +4356,16 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         rlog.mark_held(mid, cid, "入站或出站记录发生变化，等待核对")
                         stats["blocked"] += 1
                         continue
-                    flow_state.upsert(cid, device_code=resolve_device_code(cfg), position_id=int(flow.get("position_id") or 0),
-                                      flow_version=int(flow.get("version") or 0), node_key=str(entry.get("node_key")),
-                                      phase="running", conv_name=name, snapshot_json=json.dumps(flow, ensure_ascii=False))
-                    flow_state.update(cid, last_inbound_at=float(it["msg_time"] or 0), last_inbound_id=str(mid))
-                    result = _run_flow(store, cfg, cid, name, flow, node_key=str(entry.get("node_key")), step_index=0, hint=hint)
+                    def prepare_entry():
+                        flow_state.upsert(cid, device_code=resolve_device_code(cfg), position_id=int(flow.get("position_id") or 0),
+                                          flow_version=int(flow.get("version") or 0), node_key=str(entry.get("node_key")),
+                                          phase="running", conv_name=name, snapshot_json=json.dumps(flow, ensure_ascii=False))
+                        flow_state.update(cid, last_inbound_at=float(it["msg_time"] or 0), last_inbound_id=str(mid))
+                    result = _run_queued_flow(store, cfg, cid, name, flow, mid, prepare=prepare_entry,
+                                              node_key=str(entry.get("node_key")), step_index=0, hint=hint)
+                    if result == "queue-paused":
+                        stats["blocked"] += 1
+                        continue
                     rlog.mark_skipped(mid, cid, "节点流程启动，首次消息不再同轮调用 chat")
                     stats["skipped"] += 1
                     if result == "held":
@@ -4290,7 +4377,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     rlog.mark_held(mid, cid, "旧流程需要人工核对")
                     stats["blocked"] += 1
                     continue
-                result = _run_flow(store, cfg, cid, name, flow, node_key=str(flow_row.get("node_key")), step_index=int(flow_row.get("step_index") or 0), hint=hint)
+                result = _run_queued_flow(store, cfg, cid, name, flow, mid, node_key=str(flow_row.get("node_key")), step_index=int(flow_row.get("step_index") or 0), hint=hint)
+                if result == "queue-paused":
+                    stats["blocked"] += 1
+                    continue
                 # Keep the new inbound pending; only the interrupted output ran.
                 if str(mid) == flow_row.get("last_inbound_id"):
                     rlog.mark_skipped(mid, cid, "恢复已消费入站触发的流程，不重复推进")
@@ -4305,10 +4395,15 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 current = _flow_node(flow, str(flow_row.get("node_key")))
                 nxt = _flow_next(flow, str(flow_row.get("node_key")), "reply", hint)
                 if current is not None and nxt is not None:
-                    flow_state.update(cid, last_inbound_at=float(it["msg_time"] or 0), last_inbound_id=str(mid))
-                    flow_state.set_phase(cid, "replied")
-                    flow_state.set_step(cid, str(nxt.get("node_key")), 0)
-                    result = _run_flow(store, cfg, cid, name, flow, node_key=str(nxt.get("node_key")), step_index=0, hint=hint)
+                    def prepare_next():
+                        flow_state.update(cid, last_inbound_at=float(it["msg_time"] or 0), last_inbound_id=str(mid))
+                        flow_state.set_phase(cid, "replied")
+                        flow_state.set_step(cid, str(nxt.get("node_key")), 0)
+                    result = _run_queued_flow(store, cfg, cid, name, flow, mid, prepare=prepare_next,
+                                              node_key=str(nxt.get("node_key")), step_index=0, hint=hint)
+                    if result == "queue-paused":
+                        stats["blocked"] += 1
+                        continue
                     rlog.mark_skipped(mid, cid, "客户回复推进节点，跳过 chat")
                     stats["skipped"] += 1
                     if result == "held":
@@ -4644,7 +4739,16 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         silent_s=round(now_ts - float(span.get("newest") or 0), 1))
                     chat_kwargs = {"turn_id": str(mid)}
                     chat_source = _reply_source_identity()
-                    res = _brain.chat(hint, cid, sent_summary=_flow_summary(cid) if flow is not None else None, **chat_kwargs)
+                    plan_identity = _reply_plan_identity(cfg, hint, account)
+                    if not dry and not rlog.queue_generating(cid, mid):
+                        stats["blocked"] += 1
+                        continue
+                    try:
+                        res = rlog.load_reply_plan(cid, mid, plan_identity) if plan_identity and not dry else None
+                        if res is None:
+                            res = _brain.chat(hint, cid, sent_summary=_flow_summary(cid) if flow is not None else None, **chat_kwargs)
+                    finally:
+                        rlog.queue_generated(cid)
                     agent_trace_id = str(res.get("trace_id") or "")
                     agent_medias = res.get("medias") or []
                     agent_card = res.get("location_card") or None
@@ -4674,6 +4778,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 parts = [str(p).strip() for p in raw_parts if str(p).strip()]
                 if len(parts) < 2:
                     parts = [text]
+                if plan_identity and not dry:
+                    rlog.save_reply_plan(cid, mid, plan_identity, res)
                 log(f"    [brain] {res.get('detail', '')}",
                     scope="flow", message_id=mid, trace_id=trace)
             except Exception as exc:  # noqa: BLE001
@@ -4772,6 +4878,23 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             rlog.mark_held(mid, cid, "入站或出站记录发生变化，等待核对")
             stats["blocked"] += 1
             continue
+        if not rlog.queue_permitted(cid, mid) or cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions():
+            stats["blocked"] += 1
+            continue
+        if chat_source is not None and _reply_source_identity() != chat_source:
+            stats["blocked"] += 1
+            continue
+        if not recovering:
+            try:
+                # A newer message may not have reached the polling queue yet.
+                refresh_store(store)
+                if _pick_newer_inbound(store.messages(cid, limit=8), float(it.get("msg_time") or 0),
+                                       str(store.self_id() or ""), str(mid)):
+                    stats["superseded"] += 1
+                    continue
+            except Exception:
+                stats["blocked"] += 1
+                continue
         send_started = time.time()
         if not rlog.begin_reply_attempt(mid, cid, scene, text):
             stats["blocked"] += 1
@@ -4785,6 +4908,27 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             reviewed_send_options = {"authorize": authorize_reviewed_send, "authorize_before_paste": authorize_reviewed_send}
         confirmed_parts = 0
         text_recorded = False
+        send_evidence = {}
+
+        def dispatch_current() -> bool:
+            if cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions():
+                return False
+            if account and _recipient_account(store) != account:
+                return False
+            if chat_source is not None and _reply_source_identity() != chat_source:
+                return False
+            if plan_identity and _reply_plan_identity(cfg, hint, account) != plan_identity:
+                return False
+            try:
+                if not recovering:
+                    refresh_store(store)
+                    return not (_pick_newer_inbound(store.messages(cid, limit=8),
+                        float(it.get("msg_time") or 0), str(store.self_id() or ""), str(mid))
+                        or rlog.newer_pending(cid, mid, float(it.get("msg_time") or 0)))
+                return True
+            except Exception:
+                return False
+
         try:
             # 打开回读：verify_db=False 时只要按了回车就记 sent，发没发出去不知道
             # （2026-11-07 实测：reply_log 记 sent，企微库里根本没有这条消息）。
@@ -4801,10 +4945,12 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     store, cfg, name, cid, dify_plan, lambda msg: log(f"    {msg}", scope="send", message_id=mid, trace_id=trace),
                     authorize_asset=lambda filename: _brain.authorize_faq_media(agent_trace_id, cid, filename),
                     source=chat_source,
+                    evidence=send_evidence, dispatch_guard=dispatch_current,
                 )
             elif dify_plan:
                 status, detail, confirmed_parts = _send_dify_plan(
                     store, name, cid, dify_plan, lambda msg: log(f"    {msg}", scope="send", message_id=mid, trace_id=trace),
+                    evidence=send_evidence, dispatch_guard=dispatch_current,
                 )
             for idx, raw_part in enumerate([] if dify_plan else parts):
                 try:
@@ -4816,6 +4962,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         store, name, cid, body, route="auto",
                         log_fn=lambda s: log(f"    {s}", scope="send", message_id=mid, trace_id=trace),
                         message_id=mid, trace_id=trace, part=idx + 1, parts=len(parts), **reviewed_send_options,
+                        evidence=send_evidence, dispatch_guard=dispatch_current,
                     )
                     if status != "sent":
                         break
@@ -4921,6 +5068,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     rlog.mark_held(mid, cid, detail, scene)
                 else:
                     rlog.mark_failed(mid, cid, detail, scene, text)
+                    if send_evidence.get("unsent") and not confirmed_parts:
+                        rlog.retry_unsent_plan(cid, mid)
                 if _brain is not None:
                     _brain.log_delivery(agent_trace_id, "failed", session_key=cid, detail=detail)
                 _last_error = detail[:200]
@@ -5167,6 +5316,8 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
             denial = "复聊指令已过期"
         elif _recontact_main_busy():
             denial = "优先处理正常回复"
+        elif rlog.queue_contact_blocked(cid):
+            denial = "该客户本轮已暂停或待核对"
         elif not active_account_matches():
             denial = "本机企微登录账号已切换或无法核对"
         elif cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions():

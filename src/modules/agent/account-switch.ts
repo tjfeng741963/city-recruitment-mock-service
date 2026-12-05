@@ -112,6 +112,8 @@ export function handleAccountSwitch(db: DatabaseSync, deviceCode: string, accoun
 
     // ② 旧账号语境的队列全部清空。
     db.prepare("DELETE FROM device_pending_snapshot WHERE device_code=?").run(deviceCode);
+    db.prepare("DELETE FROM client_reply_queue WHERE device_code=?").run(deviceCode);
+    db.prepare("UPDATE client_reply_controls SET status='expired',reason='企微账号已切换',completed_at=? WHERE device_code=? AND status='pending'").run(now,deviceCode);
     db.prepare("DELETE FROM agent_catchup_dismissed WHERE device_code=?").run(deviceCode);
 
     // ③ 换号那一刻库里已有的会话 = 接手前的历史客户。

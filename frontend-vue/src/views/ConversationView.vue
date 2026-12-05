@@ -21,16 +21,15 @@
               <button
                 type="button"
                 class="queue-indicator"
-                :class="{ warn: (device.queue_depth || 0) > 0, paused: isDevicePaused(device) }"
-                :disabled="isDevicePaused(device)"
+                :class="{ warn: (device.queue_depth || 0) + (device.client_queue_depth || 0) > 0, paused: isDevicePaused(device) }"
                 :title="
                   isDevicePaused(device)
-                    ? '账号已暂停自动发送，恢复后再处理队列'
-                    : `查看 ${device.name || device.device_code} 的设备队列`
+                    ? '账号已暂停自动发送，仍可查看和整理队列'
+                    : device.client_queue_stale ? '客户端队列同步已过期，请打开核对' : `查看 ${device.name || device.device_code} 的设备队列`
                 "
                 @click.stop="openQueue(device)"
               >
-                队列 {{ device.queue_depth || 0 }} ▸
+                队列 {{ (device.queue_depth || 0) + (device.client_queue_depth || 0) }}{{ device.client_queue_stale ? '*' : '' }} ▸
               </button>
               <el-badge
                 v-if="deviceUnread[device.id]"
@@ -375,7 +374,7 @@ const takeoverSaving = ref(false)
 const leftCollapsed = ref(false)
 const queueOpen = ref(false)
 const queueDevice = ref<AgentDeviceItem | null>(null)
-const queueTab = ref<'queue' | 'catchup' | 'failed'>('queue')
+const queueTab = ref<'client' | 'queue' | 'catchup' | 'failed'>('client')
 /** 暂停账号的待回复数量，按 device_code 存，用于设备行徽标 */
 const catchupCounts = ref<Record<string, number>>({})
 
@@ -665,9 +664,8 @@ async function selectDevice(device: AgentDeviceItem): Promise<void> {
 }
 
 function openQueue(device: AgentDeviceItem): void {
-  if (isDevicePaused(device)) return
   queueDevice.value = device
-  queueTab.value = 'queue'
+  queueTab.value = 'client'
   queueOpen.value = true
 }
 
