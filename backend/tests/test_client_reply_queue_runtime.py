@@ -135,3 +135,27 @@ def test_flow_marks_execution_before_preparing_and_rejects_late_pause(runtime):
         assert agent.rlog.apply_queue_control(command,"self","run")["status"]=="rejected"
     agent._run_flow=MagicMock(return_value="awaiting")
     assert agent._run_queued_flow(store,CFG,CID,"Customer",{},"1",prepare=prepare,node_key="entry")=="awaiting"
+
+
+def test_prioritized_pause_does_not_starve_another_customer(runtime):
+    agent,store=runtime
+    agent.rlog.apply_queue_control(operation(agent,"top"),"self","run")
+    agent.rlog.apply_queue_control(operation(agent,"pause"),"self","run")
+    other="S:self_other"
+    agent.rlog.record_incoming({"id":"2","conv_id":other,"conv_name":"Other","text":"你好","type":2,"time":101})
+    agent.core_send.send.return_value={"ok":True,"conversation_id":other,"detail":"sent"}
+    assert agent.drain(store,CFG)["sent"]==1
+    assert agent.core_send.send.call_args.kwargs["expect_id"]==other
+
+
+def test_long_queue_yields_only_between_complete_rounds(runtime,monkeypatch):
+    agent,store=runtime
+    agent.rlog.record_incoming({"id":"2","conv_id":"S:self_other","conv_name":"Other","text":"你好","type":2,"time":101})
+    clock=agent.time.time()
+    monkeypatch.setattr(agent.time,"time",lambda:clock)
+    def delivered(*args,**kwargs):
+        monkeypatch.setattr(agent.time,"time",lambda:clock+21)
+        return {"ok":True,"conversation_id":CID,"detail":"sent"}
+    agent.core_send.send.side_effect=delivered
+    assert agent.drain(store,CFG)["sent"]==1
+    assert agent.rlog.pending()[0]["conv_id"]=="S:self_other"

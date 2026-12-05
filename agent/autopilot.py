@@ -4127,8 +4127,15 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
 
     remaining = list(newest.values())
     while remaining:
-        priorities = {row["conv_id"]: row["priority"] for row in rlog.queue_snapshot(account)["items"]} if account else {}
+        # Yield between complete rounds, never interrupt a desktop action sequence.
+        if time.time() - started_at >= max(20.0, float(cfg.get("interval") or 20)):
+            break
+        priorities = {row["conv_id"]: row["priority"] for row in rlog.queue_snapshot(account)["items"]
+                      if row["state"] in ("pending", "failed", "generating")} if account else {}
         it = min(remaining, key=lambda x: (-priorities.get(x["conv_id"], 0), int(x["msg_time"] or 0)))
+        if priorities and max(priorities.values()) > priorities.get(it["conv_id"], 0):
+            # A newly prioritized contact outside this batch enters the next scan.
+            break
         remaining.remove(it)
         if not dry and cfg.get("_reply_mode_enabled") and not _check_reply_mode(wecom_state):
             break

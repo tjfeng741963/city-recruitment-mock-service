@@ -308,6 +308,8 @@ def apply_queue_control(command: dict, account: str, epoch: str) -> dict:
 
 
 def _queue_permitted(con, cid: str, mid: str) -> bool:
+    if _queue_epoch and cid.startswith("S:") and not _queue_direct(_queue_account, cid):
+        return False
     if not _queue_direct(_queue_account, cid):
         return True
     target = next((row for row in _queue_rounds(con, _queue_account) if row["conv_id"] == cid), None)
@@ -812,6 +814,9 @@ def pending(include_failed: bool = True, limit: int = 200) -> list[dict]:
             statuses,
         ).fetchall()
         result = [dict(r) for r in rows]
+        if _queue_epoch:
+            result = [row for row in result if not row["conv_id"].startswith("S:")
+                      or _queue_direct(_queue_account, row["conv_id"])]
         if _queue_account:
             rounds = {row["conv_id"]: row for row in _queue_rounds(con, _queue_account)}
             result = [row for row in result if rounds.get(row["conv_id"], {}).get("state") not in ("paused", "waiting")]

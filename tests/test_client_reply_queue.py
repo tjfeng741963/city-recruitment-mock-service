@@ -154,3 +154,16 @@ def test_same_second_wecom_message_ids_veto_stale_output():
     messages=[{"id":"2","time":100,"sender_id":"peer","text":"手机号"}]
     assert q.pick_newer_inbound(messages,100,"self","1")["message_id"]=="2"
     assert q.pick_newer_inbound(messages,100,"self","2") is None
+
+
+def test_missing_or_changed_account_cannot_bypass_a_persisted_pause():
+    add();q.apply_queue_control(cmd(),"self",EPOCH)
+    q.queue_context("",EPOCH)
+    assert not q.queue_permitted(CID,"1")
+    assert not q.begin_reply_attempt("1",CID,"Agent","回复")
+    assert not q.pending()
+    q.queue_context("different","new-run")
+    assert not q.begin_reply_attempt("1",CID,"Agent","回复")
+    assert not q.pending()
+    q.queue_context(ACCOUNT,"new-run")
+    assert q.queue_snapshot(ACCOUNT)["items"][0]["state"]=="paused"
