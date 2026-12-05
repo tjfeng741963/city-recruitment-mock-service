@@ -337,6 +337,7 @@ Dify 有序回复支持 `text`（`content`）、`image` 和 `video`（`name` 为
 - `/agent/flow`、`/agent/state` 的逐会话状态只接受对应 `device_code` 的设备令牌。流程停用时下发空节点阻止新会话，已开始会话保留本地快照。
 - 管理员可只读调用 `GET /agent/state?device_code=:code&summary=1`，必须指定单个设备码。响应 `{device_code,items:[{position_id,flow_version,node_key,phase,count,updated_at}]}` 按岗位、流程版本、节点和阶段汇总，`updated_at` 为组内最新上报时间，统一返回带 `Z` 的 UTC ISO 8601 格式；不返回会话 ID、会话名、错误详情、正文或快照。该镜像汇总不能证明企微消息已经送达。管理员不能通过此接口读取逐会话明细，设备令牌不能使用管理员汇总模式。
 - `POST /agent/state`：`{device_code,items:[{session_key,position_id,flow_version,node_key,step_index,phase,revision,await_since,followup_sent_at,followup_round,snapshot,conv_name,wait_minutes,last_inbound_at,recontact_inbound_id,last_error}]}`，每批最多 200 条。两个等待/复聊时间字段使用 ISO 时间或 null，`last_inbound_at` 为 Unix 秒。游标按 `(device_code,session_key)` 隔离，仅接受更大的 `revision`；返回 `stale` 标识被拒绝的旧镜像。复聊客户端用 `recontact_inbound_id` 携带对应入站消息标识，供服务器核对超时复聊。支持复聊的客户端请求 `GET /agent/flow?recontact=1` 时，本轮下发的对应等待节点交给服务端调度。
+- `recontact_inbound_id` 是可选的 1–24 位 ASCII 数字字符串，缺失或格式不符时存为空串，不拒绝核心状态批次；不把数字类型转换为字符串，也不截断或提取非法标识中的数字。空标识不能用于恢复复聊锚点。核心状态字段仍严格校验，非法字段仍使整批返回 422。
 - `phase` 只接受 `idle/running/awaiting/followup_due/followup_sent/replied/expired/held`。发件箱投递结果在客户端 SQLite 中记录，不用 `phase` 代替。服务端 `agent_flow_outbox` 是预留表，本轮没有投递明细上报接口。
 
 **返回**

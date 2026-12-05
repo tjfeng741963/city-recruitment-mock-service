@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildServer } from "../src/server.js";
+import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
+import { setRecontactDevice } from "../src/modules/recontact/recontact.js";
 
 describe("node workflow and conversation state API", () => {
   let app: FastifyInstance;
@@ -111,6 +113,69 @@ describe("node workflow and conversation state API", () => {
       payload: { device_code: "local-device-001", items: [{ session_key: "S:bad", phase: "failed" }] },
     });
     expect(invalid.statusCode).toBe(422);
+  });
+
+  it("keeps core state batches and revision checks working with invalid optional follow-up IDs", async () => {
+    const ids: unknown[] = [undefined, null, "", "message-1", "42:extra", " 42", "42\n", "４２", "9".repeat(25), 42, {}, "42", "9".repeat(24)];
+    const items = ids.map((id, index) => ({
+      session_key: `S:optional_id_${index}`, position_id: 1, flow_version: 2, node_key: "wage",
+      step_index: 1, phase: "awaiting", followup_round: 0, revision: 3,
+      recontact_inbound_id: id, snapshot: { version: 2 },
+    }));
+    const post = (rows: unknown[]) => app.inject({ method: "POST", url: "/api/v1/agent/state", headers: device,
+      payload: { device_code: "local-device-001", items: rows } });
+    expect((await post(items)).json()).toEqual({ ok: true, items: ids.length, stale: [] });
+    const read = (await app.inject({ method: "GET", url: "/api/v1/agent/state?device_code=local-device-001", headers: device })).json();
+    for (const [index, id] of ids.entries()) {
+      expect(read.items.find((row: { session_key: string }) => row.session_key === items[index].session_key))
+        .toMatchObject({ phase: "awaiting", step_index: 1, revision: 3,
+          recontact_inbound_id: index >= ids.length - 2 ? id : "" });
+    }
+    const stale = await post([{ ...items[ids.length - 2], revision: 2, recontact_inbound_id: "bad" }]);
+    expect(stale.json().stale).toEqual([items[ids.length - 2].session_key]);
+    expect(app.db.prepare("SELECT recontact_inbound_id FROM agent_conversation_state WHERE session_key=?")
+      .get(items[ids.length - 2].session_key)).toMatchObject({ recontact_inbound_id: "42" });
+    const invalid = await post([{ ...items[0], revision: 4, phase: "running" }, { ...items[1], phase: "invalid" }]);
+    expect(invalid.statusCode).toBe(422);
+    expect(app.db.prepare("SELECT phase,revision FROM agent_conversation_state WHERE session_key=?")
+      .get(items[0].session_key)).toMatchObject({ phase: "awaiting", revision: 3 });
+  });
+
+  it("cannot recover a follow-up from an invalid mirrored ID even with a matching inbound event", async () => {
+    const db = app.db, code = "optional-id-device", cid = "S:optional_account_candidate", now = Date.now();
+    const positionId = Number(db.prepare("INSERT INTO service_positions(position_name,status) VALUES ('可选标识隔离','enabled')").run().lastInsertRowid);
+    db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES (?,'enabled',?)")
+      .run(code, JSON.stringify({ device_code: code, agent_position_id: positionId }));
+    const bridge = new DeviceBridgeStore(db, () => now);
+    const headers = { authorization: `Bearer ${bridge.pair(code)}` };
+    bridge.heartbeat(code, "online", "optional_account");
+    const customerId = bridge.contact(code, cid, "测试联系人");
+    expect(bridge.claim(code, "", true)).toBeNull();
+    expect(setRecontactDevice(db, code, true, now - 10_000)).toBe(true);
+    db.prepare(`INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json)
+      VALUES (?,'interview_invite',1,5,0,1440,?)`).run(positionId, JSON.stringify([{kind:"text",value:"测试复聊",delay_ms:0}]));
+    const addInbound = (id: string) => {
+      const event = bridge.inboundEvent(code, `${cid}:${id}`, cid, "想找工作");
+      db.prepare(`INSERT INTO agent_messages(device_code,customer_id,direction,content,status,created_at,source_event_id)
+        VALUES (?,?,'inbound','想找工作','received',?,?)`).run(code, customerId, new Date(now - 2000).toISOString(), event);
+    };
+    const state = {session_key:cid,position_id:positionId,flow_version:1,node_key:"invite",step_index:1,phase:"awaiting",followup_round:0,
+      await_since:new Date(now - 1000).toISOString(),snapshot:{reply_mode_id:"",edges:[],nodes:[{
+        node_key:"invite",await_reply:true,recontact_stage:"interview_invite",parts:[{body:"方便来面试吗？"}]}]}};
+    const post = (id: string, revision: number) => app.inject({method:"POST",url:"/api/v1/agent/state",headers,
+      payload:{device_code:code,items:[{...state,revision,recontact_inbound_id:id}]}});
+    const count = (table: string) => db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE device_code=?`).get(code)?.n;
+    addInbound("message-1");
+    expect((await post("message-1",1)).statusCode).toBe(200);
+    expect(bridge.claim(code,"",true)).toBeNull();
+    expect(count("recontact_anchors")).toBe(0);
+    expect(count("recontact_jobs")).toBe(0);
+    // Positive control: the same pipeline still schedules an actual numeric ID.
+    addInbound("42");
+    expect((await post("42",2)).statusCode).toBe(200);
+    expect(bridge.claim(code,"",true)).toBeNull();
+    expect(count("recontact_anchors")).toBe(1);
+    expect(count("recontact_jobs")).toBe(1);
   });
 
   it("serves an admin flow state summary without exposing conversation details", async () => {

@@ -644,8 +644,11 @@ export async function registerAgentFlowRoutes(app: FastifyInstance, db: Database
         if (Number(item.followup_round)>1) throw new Error("复聊最多一次");
         const snapshot = jsonObject(item.snapshot);
         if (JSON.stringify(snapshot).length > 500_000) throw new Error("流程快照过大");
-        if (item.recontact_inbound_id && !/^\d{1,24}$/.test(str(item.recontact_inbound_id))) throw new Error("复聊入站标识无效");
-        return {...item,await_since:isoOrNull(item.await_since),followup_sent_at:isoOrNull(item.followup_sent_at),snapshot_json:JSON.stringify(snapshot)};
+        // Older clients also mirror synthetic local IDs here. Optional follow-up
+        // metadata must not reject the core state batch or invent an eligible ID.
+        const inboundId = str(item.recontact_inbound_id);
+        const recontactInboundId = /^\d{1,24}$/.test(inboundId) ? inboundId : "";
+        return {...item,recontact_inbound_id:recontactInboundId,await_since:isoOrNull(item.await_since),followup_sent_at:isoOrNull(item.followup_sent_at),snapshot_json:JSON.stringify(snapshot)};
       });
       db.exec("BEGIN");
       const rejected: string[] = [];
