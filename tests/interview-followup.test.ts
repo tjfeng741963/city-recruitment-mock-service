@@ -2,7 +2,8 @@ import { afterEach,beforeEach,describe,expect,it,vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { migrateDatabase } from "../src/db/migrate.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
-import { authorizeRecontactCommand,cancelInvalidRecontacts,finishRecontactAnchor,markDifyRecontactAnchor,markRecontactAnchor,noteInterviewInbound,pauseAutomaticRecontacts,pendingInterviewStage,setRecontactDevice } from "../src/modules/recontact/recontact.js";
+import { authorizeRecontactCommand,cancelInvalidRecontacts,finishRecontactAnchor,manageRecontactJob,markDifyRecontactAnchor,markRecontactAnchor,noteInterviewInbound,pauseAutomaticRecontacts,pendingInterviewStage,setRecontactDevice } from "../src/modules/recontact/recontact.js";
+import type { UserScope } from "../src/auth/user-scopes.js";
 import { interviewRoundTimes,parseInterviewSchedule } from "../src/modules/recontact/interview-schedule.js";
 import { defaultInterviewSchedule,interviewScheduleError,interviewSchedulePreview } from "../frontend-vue/src/components/recontact/recontact-view.js";
 
@@ -45,6 +46,72 @@ describe("pending interview follow-up",()=>{
     expect(authorizeRecontactCommand(db,code,command.id,command.lease_token,now)).toEqual({ok:true});
     bridge.receipt(code,command.id,command.lease_token,"succeeded",cid+":sent-"+turn+"-"+now);
   }
+  function operator():UserScope {
+    db.prepare("INSERT OR IGNORE INTO users(id,username,password_hash,role,tenant_id) VALUES (99,'operator','unused','recruiter',1)").run();
+    return {userId:99,isAdmin:false,deviceCodes:[code],recruiterIds:[],recruiterDbIds:[],cityIds:[]};
+  }
+  it("yields a definitely unsent part, retains wording/deadline and refunds only once",()=>{
+    incoming();mark();delivered();const first=claim(HOUR)!;
+    const due=db.prepare("SELECT due_at FROM recontact_steps WHERE seq=1").get()!.due_at;
+    bridge.receipt(code,first.id,first.lease_token,"failed","",false,"recontact-deferred:normal_reply");
+    bridge.receipt(code,first.id,first.lease_token,"failed","",false,"recontact-deferred:normal_reply");
+    expect(db.prepare("SELECT attempts FROM recontact_interview_cycles").get()!.attempts).toBe(0);
+    expect(db.prepare("SELECT status,due_at FROM recontact_steps WHERE seq=1").get()).toEqual({status:"pending",due_at:due});
+    expect(claim()).toBeNull();
+    const resumed=claim(30_000)!;expect(resumed.id).not.toBe(first.id);expect(resumed.content).toBe(first.content);sent(resumed);
+    expect(db.prepare("SELECT attempts FROM recontact_interview_cycles").get()!.attempts).toBe(1);
+  });
+  it.each(["unknown","failed"] as const)("never requeues uncertain or ordinary failed receipt: %s",status=>{
+    incoming();mark();delivered();const first=claim(HOUR)!;
+    bridge.receipt(code,first.id,first.lease_token,status,"",false,status==="unknown"?"recontact-deferred:normal_reply":"foreground failed");
+    expect(claim(HOUR)).toBeNull();
+    expect(db.prepare("SELECT status FROM recontact_jobs").get()!.status).toBe(status);
+    expect(db.prepare("SELECT attempts FROM recontact_interview_cycles").get()!.attempts).toBe(1);
+  });
+  it("cancels a yielded plan if its recipient replied before the receipt arrived",()=>{
+    incoming();mark();delivered();const first=claim(HOUR)!;
+    incoming("不参加面试");
+    bridge.receipt(code,first.id,first.lease_token,"failed","",false,"recontact-deferred:normal_reply");
+    expect(claim(HOUR)).toBeNull();
+    expect(db.prepare("SELECT status FROM recontact_jobs").get()!.status).toBe("cancelled");
+  });
+  it("checks normal work between parts and does not hold the sender during the interval",()=>{
+    incoming();mark();delivered();sent(claim(HOUR)!);
+    bridge.enqueue({deviceCode:code,customerId:customer,content:"岗位咨询的人工回复",idempotencyKey:"between-parts"});
+    const manual=claim(HOUR,true,true)!;expect(manual.kind).not.toBe("recontact");
+    bridge.receipt(code,manual.id,manual.lease_token,"succeeded",cid+":manual");
+    expect(claim(0,true,true)).toBeNull();expect(claim()!.content).toBe("固定话术2");
+  });
+  it("lets a scoped operator pause, edit and resume idle plans with an audit trail",()=>{
+    incoming();mark();delivered();const scope=operator();
+    const job=db.prepare("SELECT id FROM recontact_jobs").get()!;
+    expect(manageRecontactJob(db,Number(job.id),scope,{action:"pause",revision:1})).toBe(true);
+    expect(claim(HOUR)).toBeNull();expect(mark()).toBe(true);
+    expect(db.prepare("SELECT COUNT(*) n FROM recontact_jobs").get()!.n).toBe(1);
+    const steps=[2,3,4].map((hours,i)=>({seq:i+1,due_at:now+hours*HOUR,text:"运营修改"+(i+1)}));
+    expect(manageRecontactJob(db,Number(job.id),scope,{action:"edit",revision:2,steps})).toBe(true);
+    expect(manageRecontactJob(db,Number(job.id),scope,{action:"resume",revision:2})).toBe(false);
+    expect(manageRecontactJob(db,Number(job.id),scope,{action:"resume",revision:3})).toBe(true);
+    expect(claim()).toBeNull();const first=claim(2*HOUR)!;expect(first.content).toBe("运营修改1");sent(first);
+    expect(db.prepare("SELECT action FROM recontact_task_changes ORDER BY id").all()).toEqual([{action:"pause"},{action:"edit"},{action:"resume"}]);
+  });
+  it("rejects an edit after claim and rolls back an invalid multi-round edit",()=>{
+    incoming();mark();delivered();const scope=operator(),id=Number(db.prepare("SELECT id FROM recontact_jobs").get()!.id);
+    const steps=[1,2,3].map((hours,i)=>({seq:i+1,due_at:now+hours*HOUR,text:"changed"}));
+    expect(manageRecontactJob(db,id,{...scope,deviceCodes:[]},{action:"pause",revision:1})).toBe(false);
+    expect(()=>manageRecontactJob(db,id,scope,{action:"edit",revision:1,steps:steps.map((s,i)=>i===2?{...s,text:""}:s)})).toThrow();
+    expect(db.prepare("SELECT content FROM recontact_steps WHERE seq=1").get()!.content).toBe("固定话术1");
+    expect(db.prepare("SELECT COUNT(*) n FROM recontact_task_changes").get()!.n).toBe(0);
+    claim(HOUR);
+    expect(manageRecontactJob(db,id,scope,{action:"edit",revision:1,steps})).toBe(false);
+  });
+  it("does not revive paused plans after new inbound or rule disable",()=>{
+    incoming();mark();delivered();const scope=operator(),id=Number(db.prepare("SELECT id FROM recontact_jobs").get()!.id);
+    expect(manageRecontactJob(db,id,scope,{action:"pause",revision:1})).toBe(true);
+    incoming("我会去参加面试");
+    expect(manageRecontactJob(db,id,scope,{action:"resume",revision:2})).toBe(false);
+    expect(db.prepare("SELECT status FROM recontact_jobs").get()!.status).toBe("cancelled");
+  });
   it.each([0,1])("only allowed old customers can follow a new delivered invitation: allowed=%s",allowed=>{
     db.prepare("INSERT INTO old_customer_baselines(tenant_id,account_id,received_at) VALUES (1,'self',?)").run(now);
     db.prepare("INSERT INTO old_customer_members(tenant_id,account_id,conversation_id,nickname,allowed) VALUES (1,'self',?,'测试联系人',?)").run(cid,allowed);

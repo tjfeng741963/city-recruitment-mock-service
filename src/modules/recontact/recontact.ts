@@ -31,7 +31,7 @@ type Job = {
   id: number; tenant_id: number; position_id: number; conversation_id: number; customer_id: number;
   device_code: string; account_id: string; contact_id: string; provider: Provider; mode_generation: string;
   source: "auto" | "batch"; stage: RecontactStage | ""; baseline_inbound_id: number;
-  status: string; reason: string; stop_reason: string; due_at: number; created_at: number;
+  status: string; reason: string; stop_reason: string; due_at: number; created_at: number; revision:number;
   schedule_json: string | null; cycle_id: string | null;
 };
 type Step = ResolvedPart & {
@@ -246,7 +246,7 @@ export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Da
 
 function activeJob(db: DatabaseSync, target: RecontactTarget, own = 0): boolean {
   return Boolean(db.prepare(`SELECT 1 FROM recontact_jobs WHERE tenant_id=? AND account_id=? AND contact_id=?
-    AND id<>? AND status IN ('scheduled','sending','unknown')`).get(target.tenant_id,target.account_id,target.contact_id,own));
+    AND id<>? AND status IN ('scheduled','sending','unknown','paused')`).get(target.tenant_id,target.account_id,target.contact_id,own));
 }
 
 function legacyWait(db: DatabaseSync, target: RecontactTarget, includeCompleted = true): boolean {
@@ -710,7 +710,7 @@ function closeStoppedCycle(db:DatabaseSync,job:Job,reason:string) {
 
 export function cancelInvalidRecontacts(db:DatabaseSync,filters:{device?:string;customerId?:number;positionId?:number;stage?:RecontactStage},now=Date.now()) {
   const rows=db.prepare(`SELECT j.* FROM recontact_jobs j WHERE
-    j.status IN ('scheduled','sending','unknown')
+    j.status IN ('scheduled','sending','unknown','paused')
     AND (?='' OR j.device_code=?) AND (?=0 OR j.customer_id=?)
     AND (?=0 OR j.position_id=?) AND (?='' OR (j.source='auto' AND j.stage=?))`)
     .all(filters.device??"",filters.device??"",filters.customerId??0,filters.customerId??0,
@@ -768,6 +768,18 @@ export function reconcileRecontact(db:DatabaseSync,device?:string,now=Date.now()
     .all(device ?? "",device ?? "") as Array<{id:number;seq:number;status:string;simulated:number;message_id:string;error:string;receipt_at:number|null;contact_id:string}>;
   for (const row of rows) {
     const job=getJob(db,row.id)!;
+    if (row.status === "failed" && !row.message_id && !row.simulated
+      && ["recontact-deferred:normal_reply","recontact-deferred:source_unavailable"].includes(row.error)) {
+      // An authenticated client reported a definite pre-send veto. Retire this
+      // command, retain the original deadline/wording, and refund its reservation.
+      if (job.cycle_id) db.prepare("UPDATE recontact_interview_cycles SET attempts=MAX(0,attempts-1) WHERE id=?").run(job.cycle_id);
+      db.prepare("UPDATE recontact_steps SET status='pending',command_id=NULL,reason='' WHERE job_id=? AND seq=?").run(job.id,row.seq);
+      const invalid=currentReason(db,job,now);
+      if (invalid) cancelJob(db,job,invalid);
+      else db.prepare("UPDATE recontact_jobs SET status='scheduled',due_at=?,reason=? WHERE id=?")
+        .run(now+30_000,row.error.endsWith("normal_reply")?"正常回复优先，等待发送":"等待客户端读取最新来信",job.id);
+      continue;
+    }
     const sent = row.status === "succeeded" && !row.simulated && row.message_id.startsWith(row.contact_id+":") && row.message_id.length>row.contact_id.length+1;
     const status = sent ? "sent" : row.status === "failed" ? "failed" : "unknown";
     const reason = sent ? "" : row.error || (status === "failed" ? "客户端报告发送失败" : "发送结果待核对");
@@ -896,6 +908,13 @@ export function authorizeRecontactCommand(db:DatabaseSync,device:string,id:strin
 export function recontactJobs(db:DatabaseSync,scope:UserScope,filters:{positionId?:number;deviceCode?:string;status?:string;q?:string}) {
   reconcileRecontact(db,filters.deviceCode);
   const tenant = recontactTenant(db,scope);
+  const now=Date.now(), waits=new Map<string,string>();
+  const waitingReason=(job:Job) => {
+    if(job.reason || job.status!=="scheduled" || job.due_at>now) return job.reason;
+    if(!waits.has(job.device_code)) waits.set(job.device_code,mainReplyBusy(db,job.device_code,now)
+      ? "正常回复优先，等待发送" : !recontactDeviceStatus(db,job.device_code,now).ready ? "等待客户端就绪" : "");
+    return waits.get(job.device_code)!;
+  };
   const q = filters.q ?? "";
   const positions = scope.isAdmin ? undefined : new Set(recontactPositions(db,scope).map(p=>p.id));
   return (db.prepare(`SELECT j.*,COALESCE(c.nickname,'') AS nickname FROM recontact_jobs j
@@ -905,7 +924,8 @@ export function recontactJobs(db:DatabaseSync,scope:UserScope,filters:{positionI
     ORDER BY j.id DESC`).all(tenant,filters.positionId??0,filters.positionId??0,filters.deviceCode??"",filters.deviceCode??"",filters.status??"",filters.status??"",q,q,q) as unknown as Array<Job & { nickname:string }>)
     .filter(row => canAccessDevice(scope,row.device_code) && (!positions || positions.has(row.position_id))).slice(0,250)
     .map(row => ({id:row.id,position_id:row.position_id,conversation_id:row.conversation_id,customer_id:row.customer_id,nickname:row.nickname,
-      device_code:row.device_code,status:row.status,due_at:row.due_at,reason:row.reason,source:row.source,created_at:row.created_at,
+      device_code:row.device_code,status:row.status,due_at:row.due_at,reason:waitingReason(row),source:row.source,created_at:row.created_at,
+      revision:row.revision,editable:Boolean(row.schedule_json) && ["scheduled","paused"].includes(row.status),
       steps:jobSteps(db,row.id).map(({kind,content,status,reason,due_at,confirmed_at,seq,round,followup_round}) => ({kind,content,status,reason,due_at,confirmed_at,seq,round:followup_round??round}))}));
 }
 
@@ -921,12 +941,61 @@ export function reviewRecontactJob(db:DatabaseSync,id:number,scope:UserScope,res
   }
 }
 
+export type RecontactTaskEdit = { action:"edit"|"pause"|"resume"; revision:number;
+  steps?:Array<{seq:number;due_at:number;text:string}> };
+
+/** Only idle tasks can be edited. SAVEPOINT also protects against claim/edit races. */
+export function manageRecontactJob(db:DatabaseSync,id:number,scope:UserScope,input:RecontactTaskEdit,now=Date.now()):boolean {
+  db.exec("SAVEPOINT recontact_edit");
+  try {
+    const job=getJob(db,id);
+    if (!job || job.tenant_id!==recontactTenant(db,scope) || !canAccessDevice(scope,job.device_code)
+      || !recontactPositions(db,scope).some(p=>p.id===job.position_id) || job.revision!==input.revision
+      || !["scheduled","paused"].includes(job.status)) {
+      db.exec("RELEASE recontact_edit"); return false;
+    }
+    const steps=jobSteps(db,id), before=JSON.stringify({job,steps});
+    if (input.action==="pause") {
+      if(job.status!=="scheduled") {db.exec("RELEASE recontact_edit");return false;}
+      db.prepare("UPDATE recontact_jobs SET status='paused',reason='运营暂停',revision=revision+1 WHERE id=?").run(id);
+    } else {
+      const reason=currentReason(db,job,now);
+      if (reason) {db.exec("RELEASE recontact_edit");return false;}
+      if (input.action==="resume") {
+        if(job.status!=="paused") {db.exec("RELEASE recontact_edit");return false;}
+        db.prepare("UPDATE recontact_jobs SET status='scheduled',reason='',revision=revision+1 WHERE id=?").run(id);
+      } else {
+        if(!job.schedule_json || !input.steps?.length || input.steps.length>3) throw new Error("只能调整未发送的定时文字任务");
+        const pending=steps.filter(s=>s.status==="pending");
+        if(input.steps.length!==pending.length || new Set(input.steps.map(s=>s.seq)).size!==pending.length)
+          throw new Error("待发送轮次已变化，请刷新");
+        const ordered=[...input.steps].sort((a,b)=>a.seq-b.seq);
+        for (const [index,edit] of ordered.entries()) {
+          const step=pending.find(s=>s.seq===edit.seq);
+          if(!step || step.kind!=="text" || !Number.isSafeInteger(edit.due_at) || edit.due_at<now
+            || edit.due_at>now+7*DAY || typeof edit.text!=="string" || !edit.text.trim() || edit.text.length>2000
+            || /【(?:图片|视频|文件)[:：]/.test(edit.text) || (index>0 && edit.due_at<=ordered[index-1].due_at))
+            throw new Error("请填写未来7天内递增的发送时间和有效文字");
+          const window=timing(db,job);
+          if(nextWindow(edit.due_at,window.start,window.end)!==edit.due_at) throw new Error("发送时间须在该任务允许时段内");
+          db.prepare("UPDATE recontact_steps SET content=?,value=?,payload=?,due_at=? WHERE job_id=? AND seq=? AND status='pending'")
+            .run(edit.text.trim(),edit.text.trim(),edit.text.trim(),edit.due_at,id,edit.seq);
+        }
+        db.prepare("UPDATE recontact_jobs SET due_at=?,reason='',revision=revision+1 WHERE id=?").run(ordered[0].due_at,id);
+      }
+    }
+    db.prepare("INSERT INTO recontact_task_changes(job_id,operator_id,action,before_json,after_json,created_at) VALUES (?,?,?,?,?,?)")
+      .run(id,scope.userId,input.action,before,JSON.stringify({job:getJob(db,id),steps:jobSteps(db,id)}),now);
+    db.exec("RELEASE recontact_edit");return true;
+  } catch(error) {db.exec("ROLLBACK TO recontact_edit; RELEASE recontact_edit");throw error;}
+}
+
 function applyReview(db:DatabaseSync,id:number,scope:UserScope,resolution:"sent"|"not_sent"|"cancel"):boolean {
   const job=getJob(db,id);
   if (!job || job.tenant_id!==recontactTenant(db,scope) || !canAccessDevice(scope,job.device_code)) return false;
   if (!scope.isAdmin && !recontactPositions(db,scope).some(position=>position.id===job.position_id)) return false;
   const now=Date.now();
-  if (resolution==="cancel" && ["scheduled","failed","unknown"].includes(job.status)) { cancelJob(db,job,"人工取消"); return true; }
+  if (resolution==="cancel" && ["scheduled","paused","failed","unknown"].includes(job.status)) { cancelJob(db,job,"人工取消"); return true; }
   if (!["unknown","failed"].includes(job.status) || resolution==="cancel") return false;
   const step=jobSteps(db,id).find(s=>s.status==="unknown"||s.status==="failed");
   if (!step || (resolution==="sent" && step.status!=="unknown")) return false;

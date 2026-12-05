@@ -113,6 +113,7 @@
         </el-tab-pane>
 
         <el-tab-pane name="records" label="发送记录" lazy>
+          <p class="form-note">待复聊任务单独排期，正常回复优先。可调整尚未发送的定时话术；所有时间均为北京时间。</p>
           <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" show-icon />
           <div class="list-toolbar">
             <el-select v-model="jobStatus" class="status-filter" placeholder="全部状态" aria-label="发送状态" clearable @change="loadSection">
@@ -160,11 +161,14 @@
                 <div v-if="row.reason" class="job-reason">{{ row.reason }}</div>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="105">
+            <el-table-column label="操作" min-width="200">
               <template #default="{ row }">
+                <el-button v-if="row.editable" type="primary" link @click="editTask(row)">调整时间与内容</el-button>
+                <el-button v-if="row.status === 'scheduled'" link :disabled="saving" @click="controlTask(row, 'pause')">暂停</el-button>
+                <el-button v-if="row.status === 'paused'" link :disabled="saving" @click="controlTask(row, 'resume')">恢复</el-button>
                 <el-button v-if="row.status === 'unknown'" type="primary" link @click="reviewJob = row">核对结果</el-button>
                 <el-button v-else-if="row.status === 'failed'" type="primary" link @click="reviewJob = row">处理失败</el-button>
-                <el-button v-else-if="row.status === 'scheduled'" type="primary" link @click="reviewJob = row">取消任务</el-button>
+                <el-button v-else-if="['scheduled','paused'].includes(row.status)" type="primary" link @click="reviewJob = row">取消任务</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -173,6 +177,7 @@
     </div>
 
     <el-dialog v-model="ruleDialog" title="编辑自动复聊" :width="dialogWidth" destroy-on-close>
+      <p class="form-note">修改默认时间和话术仅影响新任务；已有任务请到发送记录中调整。停用规则会停止已有任务。</p>
       <el-form v-if="ruleDraft" label-position="top" @submit.prevent="saveRule">
         <div class="rule-form">
           <el-form-item label="触发阶段">{{ stageLabels[ruleDraft.stage] }}</el-form-item>
@@ -329,16 +334,30 @@
       </template>
     </el-dialog>
 
-    <el-dialog :model-value="!!reviewJob" :title="reviewJob?.status === 'scheduled' ? '取消复聊任务' : '核对发送结果'"
+    <el-dialog :model-value="!!taskEdit" title="调整待复聊任务" :width="dialogWidth" :show-close="!saving" @close="taskEdit = null">
+      <p>仅调整 {{ taskEdit?.job.nickname }} 的未发送轮次，已发送的内容保持原记录。</p>
+      <el-form label-position="top">
+        <div v-for="step in taskEdit?.steps" :key="step.seq">
+          <el-form-item :label="`第 ${step.round || step.seq} 轮 · 北京时间`">
+            <el-date-picker v-model="step.at" type="datetime" value-format="YYYY-MM-DD HH:mm:ss" format="YYYY-MM-DD HH:mm" :clearable="false" />
+          </el-form-item>
+          <el-form-item label="发送内容"><el-input v-model="step.text" type="textarea" :rows="3" maxlength="2000" show-word-limit /></el-form-item>
+        </div>
+      </el-form>
+      <el-alert v-if="formError" :title="formError" type="error" :closable="false" />
+      <template #footer><el-button :disabled="saving" @click="taskEdit = null">返回</el-button><el-button type="primary" :loading="saving" @click="saveTask">保存本次安排</el-button></template>
+    </el-dialog>
+
+    <el-dialog :model-value="!!reviewJob" :title="['scheduled','paused'].includes(reviewJob?.status || '') ? '取消复聊任务' : '核对发送结果'"
       :width="dialogWidth" :show-close="!saving"
       @close="reviewJob = null">
-      <p v-if="reviewJob?.status === 'scheduled'">取消后，剩余消息将停止发送。</p>
+      <p v-if="['scheduled','paused'].includes(reviewJob?.status || '')">取消后，剩余消息将停止发送。</p>
       <p v-else-if="reviewJob">请先核对企微对话，再选择当前消息的处理方式。</p>
       <el-alert v-if="formError" class="form-note" :title="formError" type="error" :closable="false" show-icon />
       <template #footer>
         <div class="review-actions">
           <el-button :disabled="saving" @click="finishReview('cancel')">取消剩余发送</el-button>
-          <el-button v-if="reviewJob?.status !== 'scheduled'" :disabled="saving" @click="finishReview('not_sent')">确认未发，重新排队</el-button>
+          <el-button v-if="!['scheduled','paused'].includes(reviewJob?.status || '')" :disabled="saving" @click="finishReview('not_sent')">确认未发，重新排队</el-button>
           <el-button v-if="reviewJob?.status === 'unknown'" type="primary" :loading="saving" @click="finishReview('sent')">确认已发，继续后续</el-button>
         </div>
       </template>
@@ -398,7 +417,7 @@ const stageLabels: Record<RecontactStage, string> = {
 }
 const kindLabels: Record<RecontactKind, string> = { text: '文字', image: '图片', video: '视频', location: '地点链接' }
 const jobLabels: Record<string, string> = {
-  scheduled: '待发送', sending: '发送中', sent: '已发出', cancelled: '已取消', failed: '发送失败', unknown: '待核对',
+  scheduled: '待发送', paused: '已暂停', sending: '发送中', sent: '已发出', cancelled: '已取消', failed: '发送失败', unknown: '待核对',
 }
 const stepLabels: Record<string, string> = { ...jobLabels, pending: '待发送', queued: '已排队' }
 const rules = ref<RecontactRule[]>([])
@@ -427,6 +446,7 @@ const templateDraft = ref<RecontactTemplate | null>(null)
 const saving = ref(false)
 const formError = ref('')
 const reviewJob = ref<RecontactJob | null>(null)
+const taskEdit = ref<{job:RecontactJob;steps:{seq:number;round?:number;at:string;text:string}[]} | null>(null)
 const showPreview = ref(false)
 const preview = ref<RecontactPreview | null>(null)
 const previewing = ref(false)
@@ -753,6 +773,36 @@ async function finishReview(resolution: RecontactResolution) {
   } finally {
     saving.value = false
   }
+}
+
+function editTask(job:RecontactJob) {
+  formError.value=''
+  taskEdit.value={job,steps:job.steps.filter(s=>s.status==='pending').map(s=>({
+    seq:s.seq,round:s.round,at:recontactTime(s.due_at)+':00',text:s.content,
+  }))}
+}
+
+async function saveTask() {
+  if(!taskEdit.value || saving.value) return
+  const {job,steps}=taskEdit.value
+  saving.value=true;formError.value=''
+  try {
+    await recontactApi.manage(job.id,{action:'edit',revision:job.revision,steps:steps.map(s=>({
+      seq:s.seq,due_at:Date.parse(s.at.replace(' ','T')+'+08:00'),text:s.text,
+    }))})
+    taskEdit.value=null;ElMessage.success('本次复聊安排已保存');await loadSection()
+  } catch(error) {formError.value=errorMessage(error,'保存失败，请刷新后重试')}
+  finally {saving.value=false}
+}
+
+async function controlTask(job:RecontactJob, action:'pause'|'resume') {
+  if(saving.value) return
+  saving.value=true
+  try {
+    await recontactApi.manage(job.id,{action,revision:job.revision})
+    ElMessage.success(action==='pause'?'任务已暂停':'任务已恢复');await loadSection()
+  } catch(error) {ElMessage.error(errorMessage(error,'任务已变化，请刷新后重试'))}
+  finally {saving.value=false}
 }
 
 watch(deviceCode, () => {

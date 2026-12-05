@@ -87,6 +87,27 @@ describe("recontact management API", () => {
     expect(list.json().items[0]).not.toHaveProperty("account_id");
   });
 
+  it("edits pending task wording/time with scoped access and rejects stale or sending edits",async()=>{
+    const recruiter=await login("local-recruiter");
+    const at=Date.now(),due=new Date(at);due.setUTCHours(2,0,0,0);if(due.getTime()<=at) due.setUTCDate(due.getUTCDate()+1);
+    app.db.prepare(`INSERT INTO recontact_jobs(id,tenant_id,position_id,conversation_id,customer_id,device_code,account_id,contact_id,provider,mode_generation,source,origin_key,baseline_inbound_id,due_at,created_at,schedule_json)
+      VALUES (99,1,101,101,101,?,'100','S:100_101','agent','','auto','task-edit',?,?,?,?)`)
+      .run(device,app.db.prepare("SELECT MAX(id) n FROM agent_messages WHERE customer_id=101").get()!.n,due.getTime(),at,
+        JSON.stringify({rounds:[{enabled:true,mode:"after",wait_minutes:60,text:"old"}],min_gap_minutes:60,expiry_minutes:1440}));
+    app.db.prepare("INSERT INTO recontact_steps(job_id,seq,kind,content,value,payload,delay_ms,due_at) VALUES (99,1,'text','old','old','old',0,?)").run(due.getTime());
+    const url=base+"/jobs/99";
+    const pause=(headers:Record<string,string>,revision=1)=>app.inject({method:"PATCH",url,headers,payload:{action:"pause",revision}});
+    expect((await pause(recruiter)).statusCode).toBe(409);
+    app.db.prepare("INSERT INTO user_scope_assignments(user_id,scope_type,scope_id) SELECT id,'device',? FROM users WHERE username='local-recruiter'").run(device);
+    expect((await pause(recruiter)).statusCode).toBe(200);
+    expect((await pause(recruiter)).statusCode).toBe(409);
+    expect((await app.inject({method:"PATCH",url,headers:recruiter,payload:{action:"edit",revision:2,steps:[]}})).statusCode).toBe(422);
+    const list=await app.inject({method:"GET",url:base+"/jobs",headers:recruiter});
+    expect(list.json().items[0]).toMatchObject({status:"paused",revision:2,editable:true,steps:[{seq:1}]});
+    app.db.prepare("UPDATE recontact_jobs SET status='sending' WHERE id=99").run();
+    expect((await pause(admin,2)).statusCode).toBe(409);
+  });
+
   it("stores opt-in interview schedules, rejects invalid timings, and preserves legacy rules",async()=>{
     const schedule={rounds:[
       {enabled:true,mode:"after",wait_minutes:360,text:"六小时话术"},

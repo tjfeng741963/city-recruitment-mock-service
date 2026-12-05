@@ -2714,7 +2714,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     def authorize_enter() -> bool:
         nonlocal send_enter_verified
         if phase == "send":
-            send_enter_verified = (authorize is None or authorize()) and recipient_still_current()
+            permitted = authorize is None or authorize()
+            if not permitted and route == "recontact" and evidence is not None:
+                # The existing hook vetoes Enter before dispatch. This is proof
+                # of no send, unlike a missing database receipt after Enter.
+                evidence["unsent"] = True
+            send_enter_verified = permitted and recipient_still_current()
             return send_enter_verified
         if phase == "search" and not strict_search:
             return True
@@ -2735,8 +2740,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return _recipient_search_field() == search
 
     def authorize_body_paste() -> bool:
+        if phase == "chat" and authorize_before_paste is not None and not authorize_before_paste():
+            if route == "recontact" and evidence is not None:
+                evidence["unsent"] = True
+            return False
         return phase == "search" or (
-            phase == "chat" and (authorize_before_paste is None or authorize_before_paste()) and recipient_still_current()
+            phase == "chat" and recipient_still_current()
         )
 
     def on_step(message: str) -> None:
@@ -5263,6 +5272,22 @@ def _recontact_main_busy() -> bool:
         return True
 
 
+def _recontact_scan_inbound(store: Store, cfg: dict) -> bool:
+    """Read-only WeCom refresh plus the existing inbound ledger scan; no UI."""
+    try:
+        directory = getattr(store, "data_dir", None)
+        if not isinstance(directory, Path) or not (directory / "message.db").is_file():
+            return False
+        active = find_data_dir()
+        if not active or directory.resolve() != active.resolve() or not _recipient_account(store):
+            return False
+        refresh_store(store)
+        scan(store, cfg)
+        return True
+    except Exception:
+        return False  # Optional follow-up must yield when new inbound cannot be read.
+
+
 def _recontact_latest_inbound(store: Store, account: str, cid: str) -> tuple[float, str] | None:
     peer = _recipient_other(account, cid)
     data_dir = getattr(store, "data_dir", None)
@@ -5308,6 +5333,18 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
     payload = {"command_id": command["id"], "lease_token": command["lease_token"]}
     denial = ""
     last_stamp = last_inbound = None
+    scan_stamp = None
+
+    def normal_reply_reason() -> str:
+        nonlocal scan_stamp
+        directory = getattr(store, "data_dir", None)
+        signature = wal_signature(directory) if isinstance(directory, Path) else None
+        if signature is None or signature != scan_stamp:
+            if not _recontact_scan_inbound(store, cfg):
+                return "recontact-deferred:source_unavailable"
+            # Keep the pre-scan stamp: a write during refresh must be read again.
+            scan_stamp = signature
+        return "recontact-deferred:normal_reply" if _recontact_main_busy() else ""
 
     def active_account_matches() -> bool:
         try:
@@ -5321,8 +5358,8 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
         nonlocal denial, last_stamp, last_inbound
         if deadline <= time.time() * 1000:
             denial = "复聊指令已过期"
-        elif _recontact_main_busy():
-            denial = "优先处理正常回复"
+        elif reason := normal_reply_reason():
+            denial = reason
         elif rlog.queue_contact_blocked(cid):
             denial = "该客户本轮已暂停或待核对"
         elif not active_account_matches():
@@ -5336,6 +5373,8 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
                 response = None
             if not isinstance(response, dict) or response.get("ok") is not True:
                 denial = str(response.get("reason") or "复聊发送授权未确认") if isinstance(response, dict) else "复聊发送授权未确认"
+                if denial == "优先处理正常回复":
+                    denial = "recontact-deferred:normal_reply"
                 return False
             data_dir = getattr(store, "data_dir", None)
             stamp = wal_signature(data_dir) if isinstance(data_dir, Path) else None
@@ -5354,6 +5393,8 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
                 denial = "复聊指令已过期"
             elif not active_account_matches():
                 denial = "本机企微登录账号已切换或无法核对"
+            elif reason := normal_reply_reason():
+                denial = reason
             else:
                 denial = ""
         return not denial
@@ -5369,11 +5410,20 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
     if kind in ("text", "location"):
         if not authorize():
             return "failed", denial, ""
+        previous_reply_at = _last_reply_at
         _last_reply_at = time.time()
+        evidence = {}
         status, detail, message_id = _send_text(
             store, name, cid, content, route="recontact", log_fn=log_fn,
-            require_recipient=True, authorize=authorize, command_id=command["id"],
+            require_recipient=True, authorize=authorize, authorize_before_paste=authorize,
+            dispatch_guard=authorize, evidence=evidence, command_id=command["id"],
         )
+        if status not in ("sent", "unknown") and denial.startswith("recontact-deferred:"):
+            # Never turn a possibly dispatched attempt into an automatic retry.
+            if evidence.get("unsent"):
+                _last_reply_at = previous_reply_at  # No send: do not delay the normal reply's cooldown.
+                return "failed", denial, ""
+            return "unknown", detail, ""
     else:
         alias = re.fullmatch(r"dify-asset-[1-9]\d*-([a-f0-9]{64})\.(jpe?g|png|mp4)", content)
         if not alias or (kind == "video") != (alias[2] == "mp4"):
@@ -5431,6 +5481,9 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
         return "succeeded", "", message_id
     if status in ("sent", "unknown"):
         return "unknown", detail, ""
+    # Media failures do not prove that its paste/send action was never dispatched.
+    if denial.startswith("recontact-deferred:"):
+        return "unknown", "复聊已让路，媒体发送结果需核对", ""
     return "failed", denial or detail, ""
 
 
