@@ -23,11 +23,15 @@ export interface BridgeCommand {
   retry_at: number; retry_count: number;
   /** message（默认，发消息）| refresh_login_qr（让客户端刷新登录二维码） */
   kind: string;
+  attachment_json: string | null;
+  after_command_id: string | null;
+  error: string;
 }
 const commandSource = (command: BridgeCommand) => command.idempotency_key.endsWith(":reply")
   ? command.idempotency_key.slice(0, -6) + ":outbound" : command.idempotency_key + ":outbound";
 const normalizedText = (text: string) => text.replace(/\r\n?/g, "\n").trim();
 const isDifyReminder = (command: BridgeCommand) => command.idempotency_key.startsWith("followup:") && command.idempotency_key.endsWith(":dify");
+const isManualMedia = (command: BridgeCommand) => command.kind === "manual_attachment" && JSON.parse(command.attachment_json ?? "{}").kind !== "text";
 
 /**
  * 面试通知私聊后补发的定位卡坐标（只用于 appointment_notice 的 claim payload）。
@@ -97,9 +101,14 @@ export class DeviceBridgeStore {
     return token;
   }
   expireClaims(code: string): void {
+    const now = this.now();
     const expired = this.db.prepare("SELECT * FROM bridge_commands WHERE device_code=? AND status='claimed' AND lease_until<=?")
-      .all(code, this.now()) as unknown as BridgeCommand[];
-    if (!expired.length) return;
+      .all(code, now) as unknown as BridgeCommand[];
+    const abandoned = this.db.prepare(`SELECT c.* FROM bridge_commands c LEFT JOIN bridge_commands p ON p.id=c.after_command_id
+      LEFT JOIN bridge_devices d ON d.device_code=c.device_code WHERE c.device_code=? AND c.kind='manual_attachment' AND c.status='queued'
+      AND (c.created_at<=? OR json_extract(c.attachment_json,'$.account_id')<>COALESCE(d.account_id,'') OR p.status IN ('failed','unknown') OR p.simulated=1)`)
+      .all(code, now - 10 * 60_000) as unknown as BridgeCommand[];
+    if (!expired.length && !abandoned.length) return;
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const command of expired) {
@@ -107,14 +116,20 @@ export class DeviceBridgeStore {
         this.applyUnconfirmed(command, "unknown");
         command.status = "unknown";
       }
+      for (const command of abandoned) {
+        this.applyReceipt(command, "failed", "", false);
+        command.status = "failed";
+        command.error = "素材已过期、账号已切换或前一条文字未确认发送";
+        this.db.prepare("UPDATE bridge_commands SET error=? WHERE id=?").run(command.error, command.id);
+      }
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
-    for (const command of expired) this.notifyUnconfirmed(command);
+    for (const command of [...expired, ...abandoned]) this.notifyUnconfirmed(command);
   }
   private notifyUnconfirmed(command: BridgeCommand): void {
     this.notifier.commandUpdated(command.device_code, {
       id: command.id, customer_id: command.customer_id, status: command.status,
-      error: command.status === "unknown" ? "Device outcome unknown; manual review required" : "Device reported delivery failure",
+      error: command.error || (command.status === "unknown" ? "Device outcome unknown; manual review required" : "Device reported delivery failure"),
     });
   }
   private applyUnconfirmed(command: BridgeCommand, status: "unknown" | "failed"): void {
@@ -405,7 +420,7 @@ export class DeviceBridgeStore {
       .get(code, eventId) as unknown as BridgeCommand | undefined;
     const recontact = command?.kind === "recontact" ? recontactCommandInfo(this.db,command.id) : undefined;
     const media = recontact?.recontact_kind === "image" || recontact?.recontact_kind === "video";
-    if (command && (command.contact_id !== contactId || (!media && normalizedText(command.content) !== normalizedText(content)))) {
+    if (command && (command.contact_id !== contactId || (!media && !isManualMedia(command) && normalizedText(command.content) !== normalizedText(content)))) {
       throw new BridgeError("Observed message conflicts with command receipt");
     }
     const sourceEventId = command && !recontact ? commandSource(command) : `bridge-outbound:${digest(JSON.stringify([code, eventId]))}`;
@@ -426,18 +441,21 @@ export class DeviceBridgeStore {
       return { customer_id: customerId, source_event_id: sourceEventId, created: Number(inserted.changes) === 1 };
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
-  enqueue(input: OutboundMessageInput, { queueWhileOffline = false } = {}): BridgeCommand {
+  enqueue(input: OutboundMessageInput, { queueWhileOffline = false, attachmentJson = null, afterCommandId = null }: {
+    queueWhileOffline?: boolean; attachmentJson?: string | null; afterCommandId?: string | null;
+  } = {}): BridgeCommand {
     const old = this.db.prepare("SELECT * FROM bridge_commands WHERE device_code=? AND idempotency_key=?").get(input.deviceCode, input.idempotencyKey) as unknown as BridgeCommand | undefined;
     if (old) {
-      if (old.customer_id !== input.customerId || old.content !== input.content) throw new BridgeError("Bridge idempotency conflict");
+      if (old.customer_id !== input.customerId || old.content !== input.content || old.attachment_json !== attachmentJson || old.after_command_id !== afterCommandId) throw new BridgeError("Bridge idempotency conflict");
       return old;
     }
     if (!this.enabled(input.deviceCode) || (!queueWhileOffline && this.status(input.deviceCode)?.state !== "online")) throw new BridgeError("Message device is offline");
     const mapping = this.db.prepare("SELECT contact_id FROM bridge_contacts WHERE device_code=? AND customer_id=?").get(input.deviceCode, input.customerId) as { contact_id: string } | undefined;
     if (!mapping) throw new BridgeError("Contact mapping required");
     const id = randomUUID();
-    this.db.prepare("INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,created_at) VALUES (?,?,?,?,?,?,?)")
-      .run(id, input.deviceCode, input.customerId, mapping.contact_id, input.content, input.idempotencyKey, this.now());
+    this.db.prepare("INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,created_at,kind,attachment_json,after_command_id) VALUES (?,?,?,?,?,?,?,?,?,?)")
+      .run(id, input.deviceCode, input.customerId, mapping.contact_id, input.content, input.idempotencyKey, this.now(),
+        attachmentJson ? "manual_attachment" : "message", attachmentJson, afterCommandId);
     return this.command(id)!;
   }
   /**
@@ -591,7 +609,7 @@ export class DeviceBridgeStore {
    * 也发不出去；客户端只要 `refresh_login_qr`，不能去碰消息队列（碰了会把
    * 真实待发消息白占 60 秒租约）。
    */
-  claim(code: string, onlyKind = "", supportsRecontact = false, supportsAppointment = false, deferRecontact = false, supportsInterviewFollowup = false):
+  claim(code: string, onlyKind = "", supportsRecontact = false, supportsAppointment = false, deferRecontact = false, supportsInterviewFollowup = false, supportsManualAttachment = false):
     (BridgeCommand & { nickname: string } & Partial<NonNullable<ReturnType<typeof recontactCommandInfo>>>) | null {
     this.expireClaims(code);
     const device = this.status(code);
@@ -619,7 +637,7 @@ export class DeviceBridgeStore {
     }
     const pending = onlyKind
       ? this.db.prepare(`SELECT c.*, NULL AS reminder_expires_at FROM bridge_commands c
-          WHERE c.device_code=? AND c.status='queued' AND c.kind=? AND c.kind NOT IN ('appointment_remark','appointment_notice')
+          WHERE c.device_code=? AND c.status='queued' AND c.kind=? AND c.kind NOT IN ('appointment_remark','appointment_notice','manual_attachment')
           AND (c.retry_at IS NULL OR c.retry_at<=?) ORDER BY c.created_at,c.rowid LIMIT 1`)
       : this.db.prepare(`SELECT c.*,r.expires_at AS reminder_expires_at FROM bridge_commands c
           LEFT JOIN dify_interview_reminders r ON r.command_id=c.id
@@ -627,10 +645,12 @@ export class DeviceBridgeStore {
           AND (c.kind<>'recontact' OR ?=1)
           AND (?=1 OR NOT EXISTS (SELECT 1 FROM recontact_steps s JOIN recontact_jobs j ON j.id=s.job_id WHERE s.command_id=c.id AND j.schedule_json IS NOT NULL))
           AND (c.kind NOT IN ('appointment_remark','appointment_notice') OR ?=1)
+          AND (c.kind<>'manual_attachment' OR (?=1 AND (c.after_command_id IS NULL OR EXISTS (
+            SELECT 1 FROM bridge_commands p WHERE p.id=c.after_command_id AND p.status='succeeded' AND p.simulated=0))))
           AND (c.retry_at IS NULL OR c.retry_at<=?) ORDER BY c.created_at,c.rowid LIMIT 1`);
     type PendingCommand = BridgeCommand & {reminder_expires_at: number | null};
     const nextQueued = () =>
-      (onlyKind ? pending.get(code, onlyKind, now) : pending.get(code, now,Number(supportsRecontact && !deferRecontact),Number(supportsInterviewFollowup),Number(supportsAppointment),now)) as unknown as PendingCommand | undefined;
+      (onlyKind ? pending.get(code, onlyKind, now) : pending.get(code, now,Number(supportsRecontact && !deferRecontact),Number(supportsInterviewFollowup),Number(supportsAppointment),Number(supportsManualAttachment),now)) as unknown as PendingCommand | undefined;
     let next = nextQueued();
     while (next) {
       if (next.kind === "appointment_remark" || next.kind === "appointment_notice") {
@@ -714,6 +734,7 @@ export class DeviceBridgeStore {
     const conversation = this.db.prepare("SELECT nickname FROM agent_conversations WHERE device_code=? AND customer_id=?")
       .get(code, command.customer_id) as { nickname?: string } | undefined;
     return { ...command, nickname: conversation?.nickname ?? "",
+      ...(command.attachment_json ? { attachment: JSON.parse(command.attachment_json) } : {}),
       ...(command.kind === "appointment_notice" ? (() => {
         const task = this.db.prepare("SELECT account_id,conversation_id,remark,archive_key,source_json FROM appointment_dispatch WHERE notice_command_id=?")
           .get(command.id) as { account_id?: string; conversation_id?: string; remark?: string; archive_key?: string; source_json?: string } | undefined;
@@ -767,7 +788,8 @@ export class DeviceBridgeStore {
     const groupNotice = command.idempotency_key.startsWith(DIFY_GROUP_NOTIFICATION_PREFIX)
       || command.kind === "appointment_notice"
       || (command.idempotency_key.startsWith("group-notify:") && command.contact_id.startsWith("R:"));
-    if (status === "succeeded" && !simulated && !noMessageKind && (groupNotice || isDifyReminder(command) || command.kind === "recontact")) {
+    if (command.kind === "manual_attachment" && simulated) throw new BridgeError("素材发送需要真实会话回执", 422);
+    if (status === "succeeded" && !simulated && !noMessageKind && (groupNotice || isDifyReminder(command) || command.kind === "recontact" || command.kind === "manual_attachment")) {
       const prefix = command.contact_id + ":";
       if (!messageId.startsWith(prefix) || !messageId.slice(prefix.length).trim()) {
         throw new BridgeError("Receipt does not match the target conversation", 422);
@@ -807,7 +829,7 @@ export class DeviceBridgeStore {
     const observed = status === "succeeded" && !simulated ? this.db.prepare(`SELECT o.source_event_id,o.contact_id,m.content
       FROM bridge_outbound o JOIN agent_messages m ON m.source_event_id=o.source_event_id
       WHERE o.device_code=? AND o.event_id=?`).get(code, messageId) as { source_event_id: string; contact_id: string; content: string } | undefined : undefined;
-    if (observed && (observed.contact_id !== command.contact_id || normalizedText(observed.content) !== normalizedText(command.content))) throw new BridgeError("Receipt conflicts with observed message");
+    if (observed && (observed.contact_id !== command.contact_id || (!isManualMedia(command) && normalizedText(observed.content) !== normalizedText(command.content)))) throw new BridgeError("Receipt conflicts with observed message");
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.applyReceipt(command, status, messageId, simulated, observed?.source_event_id);
@@ -820,6 +842,7 @@ export class DeviceBridgeStore {
         this.db.prepare("UPDATE bridge_commands SET error=? WHERE id=?").run(error.slice(0, 500), id);
       }
       if (command.kind === "appointment_notice") this.db.prepare("UPDATE bridge_commands SET error=? WHERE id=?").run(error.slice(0,500), id);
+      if (command.kind === "manual_attachment") this.db.prepare("UPDATE bridge_commands SET error=? WHERE id=?").run(error.slice(0,500), id);
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
@@ -843,7 +866,7 @@ export class DeviceBridgeStore {
       const queuedTime = this.db.prepare("SELECT created_at FROM agent_messages WHERE source_event_id=?").get(sourceEvent) as { created_at: string } | undefined;
       // A delayed HTTP receipt gives no send time. Keep the queued timestamp
       // until observation supplies it, so the receipt cannot promote old text.
-      const stamp = observedTime?.created_at ?? queuedTime?.created_at ?? new Date(this.now()).toISOString();
+      const stamp = observedTime?.created_at ?? (command.kind === "manual_attachment" ? undefined : queuedTime?.created_at) ?? new Date(this.now()).toISOString();
       this.db.prepare("INSERT OR IGNORE INTO agent_messages(device_code,customer_id,direction,content,status,created_at,source_event_id) VALUES (?,?,'outbound',?,?,?,?)")
         .run(code, command.customer_id, command.content, simulated ? "simulated" : "sent", stamp, sourceEvent);
       this.db.prepare("UPDATE agent_messages SET status=?,created_at=? WHERE source_event_id=?").run(simulated ? "simulated" : "sent", stamp, sourceEvent);
@@ -855,6 +878,7 @@ export class DeviceBridgeStore {
         if (observed.id > canonical.id) {
           this.db.prepare("DELETE FROM agent_messages WHERE id=?").run(canonical.id);
           this.db.prepare("UPDATE agent_messages SET source_event_id=? WHERE id=?").run(sourceEvent, observed.id);
+          if (isManualMedia(command)) this.db.prepare("UPDATE agent_messages SET content=? WHERE id=?").run(command.content, observed.id);
         } else {
           this.db.prepare("DELETE FROM agent_messages WHERE id=?").run(observed.id);
         }

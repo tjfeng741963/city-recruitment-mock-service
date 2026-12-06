@@ -31,7 +31,7 @@
 | GET | `/api/v1/service-positions?page=1&page_size=1000` | 用户 | 岗位列表，前端用它拿岗位 id 与名称 |
 | GET | `/api/v1/service-positions/:id` | 用户 | 岗位详情。显式保存的 `interview_address` 即使没有 `work_address` 也会返回。仅为列表展示从工作地点推导 `address` 时，未设置的 `interview_address` 返回空字符串。 |
 | POST / PUT | `/api/v1/service-positions` / `/api/v1/service-positions/:id` | 用户 | 新增或更新岗位。显式面试地址 `interview_address` 优先于兼容字段 `address` 和 `store_address`。 |
-| GET | `/api/v1/position-map/search?q=地点&city=城市` | 管理员或可编辑城市岗位的用户 | 地点搜索，最多返回 6 项 `{name,address,lng,lat}`。以 `lat`、`lng` 替代 `q` 时返回标记附近的参考地址。结果是 WGS84，表单选定后转换为岗位使用的 GCJ-02。地图服务繁忙或不可用时返回 429 或 503。 |
+| GET | `/api/v1/position-map/search?q=地点&city=城市` | 管理员或可编辑城市岗位的用户 | 地点搜索，最多返回 6 项 `{name,address,lng,lat}`。以 `lat`、`lng` 替代 `q` 时返回标记附近的参考地址。配置 `REA_AMAP_WEB_KEY` 时搜索高德 Web 服务，未配置时使用 Photon。接口和选点底图使用 WGS84，表单保存时转成岗位和位置卡使用的 GCJ-02。地图服务繁忙或不可用时返回 429 或 503。 |
 
 岗位列表和详情的 `is_active` 反映已保存的岗位启用状态，旧数据同样适用。
 
@@ -157,6 +157,15 @@ Agent 的下发配置带当前单岗 `position_id`（已绑定时），岗位话
 | POST | `/api/v1/agent/conversations/:id/recipient-binding?device_code=…` | 有设备权限的坐席为该会话领取唯一备注。首次或旧备注失效时生成，等核验期间重复领取返回原备注。 |
 | GET | `/api/v1/bridge/devices/:code/config` | 设备令牌读取已知登录账号的 `recipient_bindings_account_id` 和 `recipient_bindings: [{conversation_id,status,remark}]`。账号或名单变化与配置版本无关，客户端需读取每次响应。 |
 | POST | `/api/v1/bridge/devices/:code/recipient-binding` | 设备令牌上报 `{account_id,conversation_id,status,remark?}`。账号须与当前设备登录账号一致，会话须已同步。 |
+
+## 对话管理发送素材
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/api/v1/agent/conversations/:id/send-options?device_code=…` | 有设备权限的用户读取可发素材。返回 `{items:[{kind,id,name,address?,position_name?}]}`。位置卡取自该账号接待岗位已启用的开场卡，图片取自通用素材及对应岗位。 |
+| POST | `/api/v1/agent/conversations/:id/send` | 原文字发送兼容。传 `{device_code,content?,attachment:{kind:"location"\|"image",id}}` 可发一张已保存的素材。绑定到当前企微私聊。文字可选，有文字时先确认文字发出再领素材。返回 `commands[]` 中每条消息的 `command_id`、`message_id` 和状态。重试相同请求应重用 `Idempotency-Key`。202 表示请求已入队。 |
+
+支持素材的 Windows 通过桥接 `claim?manual_attachment=1` 领取。未确认收件人或发送结果时，网页展示失败或待核对。旧客户端不领取素材任务。位置卡沿用选点保存的 GCJ-02 和企微原生格式。图片沿用带哈希的素材下载路径与发送回读。
 | POST | `/api/v1/agent/devices/:code/remark` | 让客户端把备注写进企微。提交 `{name,remark,conversation_id?,user_id?}`，入队 `kind=set_remark` 并返回 `{queued,command_id}`。备注最多 32 字；设备心跳超过 60 秒返回 `409`。 |
 
 状态依次为 `conflict`（发现同名，尚无备注）、`awaiting`（已生成备注，等 Win 回读）、`verified`（Win 已核验这位联系人名下的备注）、`needs_confirmation`（已核验的备注失效）。设备可上报 `conflict`、`verified` 或 `needs_confirmation`。后两项必须带准确的备注，过期结果返回 `409`。

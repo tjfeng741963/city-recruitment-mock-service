@@ -8,6 +8,7 @@ test_bridge_heartbeat 的做法，用桩替代 wecom_io_core / compat，
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 import types
 from unittest.mock import MagicMock
 
@@ -100,6 +101,66 @@ def _cfg(**over):
     cfg = {"cooldown": 0.0, "dry_run": False}
     cfg.update(over)
     return cfg
+
+
+@pytest.mark.parametrize("recipient_ok", [True, False])
+def test_manual_location_opens_verified_conversation_and_receipts_only_native_card(monkeypatch, recipient_ok):
+    autopilot = _load_autopilot()
+    point = {"name": "内环东路", "address": "广州大学城", "lat": 23.055726, "lng": 113.391448}
+    command = {**COMMAND, "kind": "manual_attachment", "attachment": {"kind": "location", "location": point, "account_id": ACCOUNT_ID}}
+    store = _mock_store()
+    bridge = FakeBridge(command)
+    cid = COMMAND["contact_id"]
+    monkeypatch.setattr(autopilot, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(autopilot, "_recipient_unchanged", lambda *_: True)
+    monkeypatch.setattr(autopilot, "_location_outbound", lambda *_: {})
+
+    def navigate(*args, **kwargs):
+        assert args[3] == "" and kwargs["open_only"] and kwargs["prepare_draft"]
+        assert kwargs["route"] == "manual_attachment"
+        autopilot._recipient_proof = (cid if recipient_ok else "S:wrong", object())
+        return "ready", "", ""
+
+    send_card = MagicMock(return_value=("sent", "", f"{cid}:321"))
+    monkeypatch.setattr(autopilot, "_send_text", navigate)
+    monkeypatch.setattr(autopilot, "_send_opening_card", send_card)
+    autopilot.pump_commands(store, _cfg(), bridge=bridge)
+    assert bridge.receipts[-1][2:] == (("succeeded", f"{cid}:321") if recipient_ok else ("failed", ""))
+    assert send_card.call_count == int(recipient_ok)
+    if recipient_ok:
+        assert send_card.call_args.args[2] == point
+
+
+def test_manual_image_loads_versioned_server_file_before_opening_chat(monkeypatch, tmp_path):
+    autopilot = _load_autopilot()
+    file = tmp_path / "image.png"
+    file.write_bytes(b"png fixture")
+    alias = f"dify-asset-21-{sha256(file.read_bytes()).hexdigest()}.png"
+    command = {**COMMAND, "kind": "manual_attachment", "attachment": {"kind": "image", "media": alias, "account_id": ACCOUNT_ID}}
+    bridge = FakeBridge(command)
+    bridge.token = "test-token"
+    store = _mock_store()
+    cid = COMMAND["contact_id"]
+    monkeypatch.setattr(autopilot, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(autopilot, "_recipient_unchanged", lambda *_: True)
+    download = MagicMock(return_value=(True, ""))
+    monkeypatch.setattr(autopilot.media_fetch, "ensure_media", download)
+    monkeypatch.setattr(autopilot.media_fetch, "local_file", lambda _: file)
+
+    def navigate(*args, **kwargs):
+        download.assert_called_once()
+        assert kwargs["prepare_draft"]
+        autopilot._recipient_proof = (cid, object())
+        return "ready", "", ""
+
+    send_media = MagicMock(return_value=("sent", "", f"{cid}:321"))
+    monkeypatch.setattr(autopilot, "_send_text", navigate)
+    monkeypatch.setattr(autopilot, "_send_agent_media_readback", send_media)
+    autopilot.pump_commands(store, _cfg(), bridge=bridge)
+    assert download.call_args.args == (alias, "图片")
+    assert download.call_args.kwargs["base_url"] == bridge.base_url
+    assert send_media.call_args.args[1:4] == (cid, alias, "manual_image")
+    assert bridge.receipts[-1][2:] == ("succeeded", f"{cid}:321")
 
 
 @pytest.mark.parametrize("new_ids,confirmed,status,expected", [

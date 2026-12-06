@@ -34,9 +34,9 @@
           </template>
           <template v-else>
             <div class="msg-text">{{ message.content }}</div>
-            <div v-if="message.status === 'failed'" class="msg-unsent">未发送（发送失败）</div>
             <div v-if="message.dedup_original" class="msg-original">原文：{{ message.dedup_original }}</div>
           </template>
+          <small v-if="sendState(message)" :class="message.status === 'failed' ? 'msg-unsent' : 'msg-original'">{{ sendState(message) }}</small>
         </div>
         <div class="msg-time">{{ shortTime(message.created_at) }}</div>
       </div>
@@ -64,6 +64,13 @@ const props = withDefaults(
 const emit = defineEmits<{ (event: 'loadMore'): void }>()
 
 const container = ref<HTMLElement | null>(null)
+function sendState(message: AgentMessage): string {
+  if (message.direction !== 'outbound') return ''
+  if (message.status === 'queued') return '等待客户端发送'
+  if (message.status === 'failed') return message.send_error || '发送失败'
+  if (message.status === 'unknown') return message.send_error || '发送结果待核对'
+  return ''
+}
 let holdScroll = false
 
 function isNearBottom(): boolean {

@@ -2239,6 +2239,10 @@ class _RecipientUnverified(Exception):
     pass
 
 
+class _ExistingComposerPrepared(Exception):
+    """The existing sender reached its draft-cleanup stage without pasting."""
+
+
 _RECIPIENT_WIDTH = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)}
 
 
@@ -2700,7 +2704,7 @@ def _needs_exact_recipient_heading(store: Store, peer: str, name: str) -> bool:
 def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                log_fn, readback_before: dict[str, str] | None = None,
                require_recipient: bool = False, authorize=None, authorize_before_paste=None, open_only: bool = False,
-               capture_recipient: bool = False, evidence=None, dispatch_guard=None,
+               capture_recipient: bool = False, prepare_draft: bool = False, evidence=None, dispatch_guard=None,
                **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
     global _recipient_proof
@@ -2714,7 +2718,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     special_name = cid.startswith("S:") and _needs_exact_recipient_heading(store, peer, name if name != cid else "")
     if (special_name or require_recipient) and not peer:
         return "blocked", _RECIPIENT_BLOCKED, ""
-    strict_search = _recipient_binding_enabled or open_only or special_name
+    strict_search = _recipient_binding_enabled or open_only or special_name or route == "manual_attachment"
     managed = _recipient_binding_enabled and remote_cfg.recipient_binding_account_active(account)
     binding = remote_cfg.recipient_bindings(account).get(cid) if managed else None
     guard = _recipient_guard_enabled(cid) or require_recipient or special_name
@@ -2792,6 +2796,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return _recipient_search_field() == search
 
     def authorize_body_paste() -> bool:
+        if prepare_draft and phase != "search":
+            return False
         if phase == "chat" and authorize_before_paste is not None and not authorize_before_paste():
             if route == "recontact" and evidence is not None:
                 evidence["unsent"] = True
@@ -2841,7 +2847,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             if not heading:
                 raise _RecipientUnverified("heading_capture")
             # A stable frame alone does not identify the search result.
-            if picker_open or special_name or route == "opening_card_recovery":
+            if picker_open or special_name or route in ("opening_card_recovery", "manual_attachment"):
                 if not _verified_recipient_heading(heading, name, store, account, cid):
                     raise _RecipientUnverified("heading_identity_unverified")
             elif _recipient_ocr_enabled:
@@ -2853,6 +2859,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                         verdict=verdict, conv_id=cid, message_id=str(context.get("message_id") or ""))
             if not recipient_still_current():
                 raise _RecipientUnverified("changed_after_heading")
+        if prepare_draft and step == "步骤2":
+            if (authorize is not None and not authorize()) or not recipient_still_current():
+                raise _RecipientUnverified("changed_after_preparation")
+            raise _ExistingComposerPrepared()
         if guard and step == "步骤3":
             phase = "send"
             if not heading or _recipient_heading() != heading:
@@ -2881,12 +2891,15 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     try:
         with _check_recipient_at_enter(guard, authorize_enter, before_paste=authorize_body_paste):
             if open_only:
-                # Frozen dry mode stops immediately after opening the search result.
-                result = core_send.send(store, search_name, search_name, expect_id=cid, dry=True,
+                # Attachment sends reuse the standard composer cleanup, stopping before any text paste.
+                result = core_send.send(store, search_name, search_name, expect_id=cid, dry=not prepare_draft,
                                         verify_db=False, log=on_step)
             else:
                 result = core_send.send(store, search_name, body, expect_id=cid if cid.startswith(("S:", "R:")) else "",
                                         verify_db=True, log=on_step)
+    except _ExistingComposerPrepared:
+        _recipient_proof = (cid, heading)
+        return "ready", "已核对企微会话和输入框", ""
     except _ReplyRoundChanged:
         if evidence is not None:
             evidence["unsent"] = True
@@ -2901,7 +2914,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return "unknown", f"发送过程异常（{type(exc).__name__}），请核对实际落点", ""
 
     if open_only:
-        if result.get("ok") and recipient_still_current():
+        if not prepare_draft and result.get("ok") and recipient_still_current():
             _recipient_proof = (cid, heading)
             return "ready", "已核对企微会话", ""
         return "failed", _RECIPIENT_BLOCKED, ""
@@ -3039,8 +3052,8 @@ def _media_outbound_snapshot(store: Store, cid: str, kind: str) -> set[str] | No
         # 2026-11-25 实测修正：本版企微把「粘贴发送的视频」落成 content_type=23
         # （内容里直接带 `/安检.mp4` 文件名），图片落成 14。原来只查 43/49，
         # 于是视频其实已经到达、回读却永远读不到，开场被硬生生截断在视频那一步。
-        # 老的 3/13（图片）、43/49（视频）保留，兼容别的企微版本。
-        kinds = (3, 13, 14) if kind == "image" else (23, 43, 49)
+        # 保留开场历史口径。手动图片按采集器的类型表核对，排除引用回复 14。
+        kinds = (3, 13, 29, 41, 104) if kind == "manual_image" else (3, 13, 14) if kind == "image" else (23, 43, 49)
         placeholders = ",".join("?" * len(kinds))
         with closing(con):
             return {str(row[0]) for row in con.execute(
@@ -3341,13 +3354,17 @@ def _location_navigation_text(point: dict) -> str:
 def _location_outbound(store: Store, cid: str, text_id: str) -> dict[str, bytes] | None:
     account = _recipient_account(store)
     prefix = cid + ":"
-    if not account or not text_id.startswith(prefix) or not text_id[len(prefix):]:
+    if not account or (text_id and (not text_id.startswith(prefix) or not text_id[len(prefix):])):
         return None
     try:
         con = store._conn("message.db")
         if con is None:
             return None
         with closing(con):
+            if not text_id:
+                rows = con.execute("""SELECT message_id,content FROM message_table WHERE conversation_id=? AND sender_id=?
+                    AND content_type IN (6,48) ORDER BY send_time DESC,message_id DESC LIMIT 100""", (cid, account)).fetchall()
+                return {str(mid): body for mid, body in rows}
             text = con.execute("""SELECT send_time,message_id FROM message_table WHERE conversation_id=? AND sender_id=?
                  AND message_id=? AND content_type IN (0,2,573)""", (cid, account, text_id[len(prefix):])).fetchone()
             if text is None:
@@ -5595,6 +5612,70 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
     return "failed", denial or detail, ""
 
 
+def _execute_manual_attachment(store: Store, cfg: dict, bridge, command: dict, log_fn) -> tuple[str, str, str]:
+    global _last_reply_at
+    attachment = command.get("attachment")
+    if not isinstance(attachment, dict):
+        return "failed", "缺少素材内容", ""
+    card = _location_value(attachment.get("location")) if attachment.get("kind") == "location" else None
+    text = command.get("content", "") if attachment.get("kind") == "text" else ""
+    media = attachment.get("media") if attachment.get("kind") == "image" else None
+    digest = re.fullmatch(r"dify-asset-[1-9]\d*-([a-f0-9]{64})\.(?:jpe?g|png)", media) if isinstance(media, str) else None
+    if card is None and digest is None and not (isinstance(text, str) and text.strip()):
+        return "failed", "位置卡内容或图片引用无效", ""
+    account = str(attachment.get("account_id") or "")
+    cid = str(command.get("contact_id") or "")
+    name = str(command.get("nickname") or "").strip()
+
+    def permitted() -> bool:
+        return (command["lease_until"] > time.time() * 1000 and _opening_account_matches(store, account)
+                and desktop_send_ready("health")[0])
+
+    if not name or is_system_conv(cid, name) or not _recipient_other(account, cid) or not permitted():
+        return "failed", "企微账号、收件人或发送时效无法确认", ""
+    if digest:
+        ready, detail = media_fetch.ensure_media(media, "图片", base_url=bridge.base_url, token=bridge.token, log=log_fn)
+        if not ready:
+            return "failed", f"服务器图片未就绪：{detail}", ""
+        file = media_fetch.local_file(media)
+        if file is None or sha256(file.read_bytes()).hexdigest() != digest[1]:
+            return "failed", "服务器图片校验失败", ""
+    wait = cfg["cooldown"] - (time.time() - _last_reply_at)
+    if wait > 0:
+        time.sleep(wait)
+    if not permitted() or not compat.wait_clipboard_writable(timeout=15) or not permitted():
+        return "failed", "企微窗口或剪贴板未就绪，素材未发送", ""
+    _last_reply_at = time.time()
+    if text:
+        status, detail, mid = _send_text(store, name, cid, text, route="manual_attachment", log_fn=log_fn,
+                                         require_recipient=True, authorize=permitted, authorize_before_paste=permitted,
+                                         dispatch_guard=permitted, command_id=command["id"])
+        if status == "sent" and mid.startswith(cid + ":") and mid[len(cid) + 1:]:
+            return "succeeded", "", mid
+        return ("failed" if status in ("failed", "blocked") else "unknown"), detail, ""
+    opened, detail, _ = _send_text(store, name, cid, "", route="manual_attachment", log_fn=log_fn,
+                                   authorize=permitted, open_only=True, prepare_draft=True, command_id=command["id"])
+    proof = _recipient_proof
+    if opened != "ready" or not proof or proof[0] != cid:
+        return "failed", detail or "素材发送前无法核对收件人", ""
+
+    def same_session() -> bool:
+        return permitted() and _recipient_proof == proof and _recipient_unchanged(store, cid)
+
+    if not same_session():
+        return "failed", "发送前会话已变化，素材未发送", ""
+    if card:
+        before = _location_outbound(store, cid, "")
+        if before is None:
+            return "failed", "位置卡发送前无法读取目标会话记录", ""
+        status, detail, mid = _send_opening_card(store, cid, card, before, "", same_session, same_session)
+    else:
+        status, detail, mid = _send_agent_media_readback(store, cid, media, "manual_image", log_fn, route="manual", authorize=same_session)
+    if status == "sent" and mid.startswith(cid + ":") and mid[len(cid) + 1:]:
+        return "succeeded", "", mid
+    return ("failed" if status in ("failed", "blocked", "deferred") else "unknown"), detail, ""
+
+
 def _execute_appointment_remark(store, cfg, bridge, command, log_fn):
     """Non-action orchestration around the existing remark action. Never retry UI."""
     global _last_reply_at
@@ -5713,7 +5794,7 @@ def pump_commands(
         if not only_kind and isinstance(bridge, agent_client.BridgeClient):
             code = quote(bridge.device_code, safe="")
             defer = "&interview_followup=1" + ("&defer_recontact=1" if _recontact_main_busy() else "")
-            response = bridge._request("POST", f"/api/v1/bridge/devices/{code}/claim?recontact=1&appointment=1{defer}", {})
+            response = bridge._request("POST", f"/api/v1/bridge/devices/{code}/claim?recontact=1&appointment=1{defer}&manual_attachment=1", {})
             command = response.get("command")
         else:
             command = bridge.claim(only=only_kind)
@@ -5890,6 +5971,15 @@ def pump_commands(
             status, detail, mid = "unknown", f"复聊执行异常（{type(exc).__name__}），请核对实际发送", ""
         if detail:
             mlog(f"复聊发送结果：{detail}", level="warning")
+        receipt(status, mid, error=detail)
+        stats["sent" if status == "succeeded" else "failed"] += 1
+        return stats
+
+    if command.get("kind") == "manual_attachment":
+        try:
+            status, detail, mid = _execute_manual_attachment(store, cfg, bridge, command, mlog)
+        except Exception as exc:
+            status, detail, mid = "unknown", f"素材执行异常（{type(exc).__name__}），请核对实际发送", ""
         receipt(status, mid, error=detail)
         stats["sent" if status == "succeeded" else "failed"] += 1
         return stats

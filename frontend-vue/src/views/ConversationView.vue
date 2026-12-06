@@ -308,7 +308,15 @@
               @keydown.meta.enter.prevent="send"
             />
             <div class="input-foot">
-              <el-button type="primary" :loading="sending" :disabled="!draft.trim() || recipientBlocked" @click="send">
+              <el-select v-model="attachmentKey" class="message-material" clearable filterable placeholder="选择图片或位置卡"
+                aria-label="选择图片或位置卡" :loading="optionsLoading" :disabled="sending || recipientBlocked"
+                :no-data-text="optionsError || '当前账号没有可发送的图片或位置卡'" @visible-change="openSendOptions">
+                <el-option v-for="item in sendOptions" :key="sendOptionKey(item)" :value="sendOptionKey(item)" :label="sendOptionLabel(item)">
+                  <span>{{ sendOptionLabel(item) }}</span>
+                  <small v-if="item.address" class="material-address">{{ item.address }}</small>
+                </el-option>
+              </el-select>
+              <el-button type="primary" :loading="sending" :disabled="(!draft.trim() && !attachmentKey) || recipientBlocked" @click="send">
                 发送
               </el-button>
             </div>
@@ -331,7 +339,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -348,6 +356,7 @@ import {
   type AgentConversation,
   type AgentDeviceItem,
   type AgentMessage,
+  type SendOption,
 } from '../api/agent'
 import { getAiControl, getCatchup, setAiControl, type AiControlState } from '../api/ai-control'
 import { oldCustomersApi } from '../api/old-customers'
@@ -378,6 +387,20 @@ const msgError = ref('')
 const visibleCount = ref(50)
 const draft = ref('')
 const sending = ref(false)
+const attachmentKey = ref('')
+const sendOptions = ref<SendOption[]>([])
+const optionsLoading = ref(false)
+const optionsError = ref('')
+let optionsRequest = 0
+let sendAttempt: { fingerprint: string; key: string } | undefined
+watch(() => [activeDevice.value?.device_code, activeConversation.value?.customer_id].join(':'), () => {
+  optionsRequest += 1
+  attachmentKey.value = ''
+  sendOptions.value = []
+  optionsError.value = ''
+  optionsLoading.value = false
+  sendAttempt = undefined
+}, { flush: 'sync' })
 const issuingRecipient = ref(false)
 const applyingRemark = ref(false)
 const recipientBinding = computed(() => activeConversation.value?.recipient_binding)
@@ -813,7 +836,7 @@ async function selectConversation(conversation: AgentConversation): Promise<void
 // 请求序号：切换会话后旧请求的响应必须作废，否则会把上个会话的消息覆盖进来
 let msgSeq = 0
 
-async function loadMessages(reset = false): Promise<void> {
+async function loadMessages(reset = false, refreshReceipts = false): Promise<void> {
   const device = activeDevice.value
   const conversation = activeConversation.value
   if (!device || !conversation) return
@@ -823,7 +846,9 @@ async function loadMessages(reset = false): Promise<void> {
     msgLoading.value = true
   }
   msgError.value = ''
-  const afterId = reset || !messages.value.length ? 0 : messages.value[messages.value.length - 1].id
+  const awaitingReceipt = messages.value.some(message => message.status === 'queued' ||
+    (message.status === 'unknown' && Date.now() - Date.parse(message.created_at) < 15 * 60_000))
+  const afterId = reset || refreshReceipts || awaitingReceipt ? 0 : messages.value.reduce((max, message) => Math.max(max, message.id), 0)
   try {
     const { data } = await conversationsApi.messages({
       device_code: device.device_code,
@@ -831,12 +856,14 @@ async function loadMessages(reset = false): Promise<void> {
       after_id: afterId,
     })
     if (seq !== msgSeq) return
-    const incoming = [...(data.items || [])].sort((left, right) => left.id - right.id)
+    const chronological = (left: AgentMessage, right: AgentMessage) =>
+      Date.parse(left.created_at) - Date.parse(right.created_at) || left.id - right.id
+    const incoming = [...(data.items || [])].sort(chronological)
     if (afterId === 0) {
       messages.value = incoming
     } else if (incoming.length) {
       const known = new Set(messages.value.map((message) => message.id))
-      messages.value = [...messages.value, ...incoming.filter((message) => !known.has(message.id))]
+      messages.value = [...messages.value, ...incoming.filter((message) => !known.has(message.id))].sort(chronological)
     }
     if (reset) conversation.unread = 0
   } catch (err: any) {
@@ -1049,17 +1076,53 @@ async function applyRecipientRemark(): Promise<void> {
 }
 
 /* ---------- 发送 ---------- */
+function sendOptionKey(item: SendOption): string { return `${item.kind}:${item.id}` }
+function sendOptionLabel(item: SendOption): string {
+  return `${item.kind === 'location' ? '位置卡' : '图片'} · ${item.name}${item.position_name ? ` · ${item.position_name}` : ''}`
+}
+
+async function openSendOptions(open: boolean): Promise<void> {
+  const code = activeDevice.value?.device_code
+  const customer = activeConversation.value?.customer_id
+  if (!open || !code || !customer) return
+  const request = ++optionsRequest
+  optionsError.value = ''
+  optionsLoading.value = true
+  try {
+    const { data } = await conversationsApi.sendOptions(code, customer)
+    if (request !== optionsRequest) return
+    sendOptions.value = data.items
+    if (!data.items.some(item => sendOptionKey(item) === attachmentKey.value)) attachmentKey.value = ''
+  } catch {
+    if (request === optionsRequest) optionsError.value = '素材加载失败，请重新打开选择框'
+  } finally {
+    if (request === optionsRequest) optionsLoading.value = false
+  }
+}
+
 async function send(): Promise<void> {
   const device = activeDevice.value
   const conversation = activeConversation.value
   const content = draft.value.trim()
-  if (!device || !conversation || !content || sending.value || recipientBlocked.value) return
+  const item = sendOptions.value.find(option => sendOptionKey(option) === attachmentKey.value)
+  if (!device || !conversation || (!content && !item) || sending.value || recipientBlocked.value) return
+  const attachment = item && { id: item.id, kind: item.kind }
+  const fingerprint = JSON.stringify([device.device_code, conversation.customer_id, content, attachment])
+  if (sendAttempt?.fingerprint !== fingerprint) sendAttempt = { fingerprint, key: crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}` }
+  const attempt = sendAttempt
   sending.value = true
   try {
-    await conversationsApi.sendMessage(device.device_code, conversation.customer_id, content)
-    draft.value = ''
-    ElMessage.success('已发送')
-    await loadMessages(true)
+    const result = await conversationsApi.sendMessage(device.device_code, conversation.customer_id, content, attempt.key, attachment)
+    if (sendAttempt === attempt) {
+      sendAttempt = undefined
+      if (draft.value.trim() === content) draft.value = ''
+      if (item && attachmentKey.value === sendOptionKey(item)) attachmentKey.value = ''
+    }
+    const states = result.commands?.map(command => command.status) ?? [result.status]
+    if (states.every(status => status === 'succeeded')) ElMessage.success('客户端已确认发送')
+    else if (states.some(status => status === 'failed' || status === 'unknown')) ElMessage.warning('请查看各条消息的发送状态')
+    else ElMessage.info('已提交，等待客户端发送')
+    if (activeDevice.value?.device_code === device.device_code && activeConversation.value?.customer_id === conversation.customer_id) await loadMessages(true)
   } catch (err: any) {
     ElMessage.error(err?.response?.data?.detail || '发送失败')
   } finally {
@@ -1123,8 +1186,9 @@ const stream = createAgentStream({
     throttledConvRefresh()
   },
   onCommandUpdated: (payload) => {
-    if (payload && payload.status === 'failed') {
-      ElMessage.error(`发送失败：${String(payload.error || '设备未确认送达')}`)
+    if (activeConversation.value && Number(payload?.customer_id) === Number(activeConversation.value.customer_id)) {
+      if (payload?.status === 'failed') ElMessage.error(`发送失败：${String(payload.error || '设备未确认送达')}`)
+      void loadMessages(false, true)
     }
     throttledConvRefresh()
   },
@@ -1738,6 +1802,9 @@ onBeforeUnmount(() => {
   gap: 10px;
   margin-top: 6px;
 }
+
+.message-material { width: min(330px, 76%); margin-right: auto; }
+.material-address { color: var(--el-text-color-secondary); margin-left: 8px; }
 
 @media (max-width: 1180px) {
   .left-panel {

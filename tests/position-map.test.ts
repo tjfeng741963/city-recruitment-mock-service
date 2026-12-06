@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildServer } from "../src/server.js";
-import { toMapCoordinate, toPositionCoordinate } from "../frontend-vue/src/components/basic/position-map-coordinates.js";
+import { toMapCoordinate, toPositionCoordinate } from "../src/shared/position-map-coordinates.js";
 
 describe("position map picker", () => {
   let app: ReturnType<typeof buildServer>;
@@ -12,7 +12,7 @@ describe("position map picker", () => {
       payload: { username: "local-admin", password: "local-demo-only" } });
     admin = { authorization: `Bearer ${login.json().access_token}` };
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
   afterAll(async () => app?.close());
 
   it("only returns verified search results within the selected city and reuses cached results", async () => {
@@ -55,5 +55,28 @@ describe("position map picker", () => {
       expect(response.json().items).toEqual([{ name: "东门", address: "广州市 东门", lng: 113.5, lat: 23.2 }]);
       expect(network).toHaveBeenCalledOnce();
     } finally { clock.mockRestore(); }
+  });
+
+  it("uses a configured AMap key for city-restricted China place search and keeps map coordinates WGS84", async () => {
+    vi.stubEnv("REA_AMAP_WEB_KEY", "test-map-key");
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
+    const raw = { lng: 113.391448, lat: 23.055726 };
+    const network = vi.fn(async (_url: URL) => new Response(JSON.stringify({ status: "1", pois: [
+      { name: "广州大学城内环东路", pname: "广东省", cityname: "广州市", adname: "番禺区", address: "内环东路", location: `${raw.lng},${raw.lat}` },
+      { name: "异地同名道路", cityname: "深圳市", location: "114.1,22.2" },
+    ] })));
+    vi.stubGlobal("fetch", network);
+    const url = `/api/v1/position-map/search?${new URLSearchParams({ q: "广州大学城内环东路", city: "广州" })}`;
+    const response = await app.inject({ url, headers: admin });
+    expect(response.statusCode, response.body).toBe(200);
+    const requested = network.mock.calls[0][0];
+    expect(requested.hostname).toBe("restapi.amap.com");
+    expect(requested.searchParams.get("citylimit")).toBe("true");
+    const items = response.json().items;
+    expect(items).toHaveLength(1);
+    expect(items[0].name).toBe("广州大学城内环东路");
+    const saved = toPositionCoordinate(items[0]);
+    expect(saved.lng).toBeCloseTo(raw.lng, 6);
+    expect(saved.lat).toBeCloseTo(raw.lat, 6);
   });
 });

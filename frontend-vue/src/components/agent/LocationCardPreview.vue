@@ -27,7 +27,7 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { toMapCoordinate } from '../basic/position-map-coordinates'
+import { toMapCoordinate } from '../../../../src/shared/position-map-coordinates'
 
 /**
  * 位置卡预览（面试点/开场位置卡共用）。

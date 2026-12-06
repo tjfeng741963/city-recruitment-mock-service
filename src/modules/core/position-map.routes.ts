@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { getUserScope } from "../../auth/user-scopes.js";
+import { toMapCoordinate, toPositionCoordinate } from "../../shared/position-map-coordinates.js";
 
 type Place = { name: string; address: string; lat: number; lng: number };
 const PHOTON = "https://photon.komoot.io";
@@ -24,7 +25,8 @@ export function registerPositionMapRoutes(app: FastifyInstance, db: DatabaseSync
     }
     const localCity = city.replace(/市$/u, "");
     const query = localCity && !q.includes(localCity) ? `${q} ${localCity}` : q;
-    const cacheKey = JSON.stringify(reverse ? [lat.toFixed(5), lng.toFixed(5), localCity] : [query, localCity]);
+    const amapKey = (process.env.REA_AMAP_WEB_KEY ?? "").trim();
+    const cacheKey = JSON.stringify([Boolean(amapKey), ...(reverse ? [lat.toFixed(5), lng.toFixed(5), localCity] : [query, localCity])]);
     const cached = cache.get(cacheKey);
     const now = Date.now();
     if (cached && cached.until > now) return { items: cached.items };
@@ -32,6 +34,12 @@ export function registerPositionMapRoutes(app: FastifyInstance, db: DatabaseSync
     nextSearchAt = now + 1100;
     active = true;
     try {
+      if (amapKey) {
+        const items = await amapPlaces(amapKey, q, localCity, reverse ? { lat, lng } : undefined);
+        if (cache.size >= 300) cache.delete(cache.keys().next().value!);
+        cache.set(cacheKey, { until: now + HOUR, items });
+        return { items };
+      }
       const url = reverse ? new URL("/reverse", PHOTON) : new URL("/api/", PHOTON);
       url.search = new URLSearchParams(reverse
         ? { lat: String(lat), lon: String(lng), radius: "0.25", limit: "3" }
@@ -67,6 +75,42 @@ export function registerPositionMapRoutes(app: FastifyInstance, db: DatabaseSync
       active = false;
     }
   });
+}
+
+const mapText = (value: unknown) => typeof value === "string" ? value.trim() : "";
+
+async function amapPlaces(key: string, q: string, city: string, pin?: { lat: number; lng: number }): Promise<Place[]> {
+  const url = new URL(pin ? "/v3/geocode/regeo" : "/v3/place/text", "https://restapi.amap.com");
+  const params = new URLSearchParams({ key });
+  if (pin) {
+    const point = toPositionCoordinate(pin);
+    params.set("location", `${point.lng.toFixed(6)},${point.lat.toFixed(6)}`);
+    params.set("extensions", "base");
+  } else {
+    params.set("keywords", q);
+    params.set("offset", "10");
+    if (city) { params.set("city", city); params.set("citylimit", "true"); }
+  }
+  url.search = params.toString();
+  const response = await fetch(url, { signal: AbortSignal.timeout(6000), redirect: "error" });
+  if (!response.ok) throw new Error("Map search unavailable");
+  const data = await response.json() as { status?: string; pois?: Array<Record<string, unknown>>;
+    regeocode?: { formatted_address?: string; addressComponent?: Record<string, unknown> } };
+  if (data.status !== "1") throw new Error("Map search unavailable");
+  if (pin) {
+    const address = mapText(data.regeocode?.formatted_address).slice(0, 200);
+    const region = data.regeocode?.addressComponent;
+    if (!address || (city && ![region?.city, region?.province].some(value => mapText(value).includes(city)))) return [];
+    return [{ ...pin, name: (mapText(region?.township) || address).slice(0, 100), address }];
+  }
+  return (Array.isArray(data.pois) ? data.pois : []).flatMap((place): Place[] => {
+    if (city && ![place?.cityname, place?.pname].some(value => mapText(value).includes(city))) return [];
+    const [lng, lat] = mapText(place?.location).split(",").map(Number);
+    const name = mapText(place?.name).slice(0, 100);
+    if (!name || !validPoint(lng, lat)) return [];
+    const address = [...new Set([place.pname, place.cityname, place.adname, place.address, name].map(mapText).filter(Boolean))].join(" ").slice(0, 200);
+    return [{ ...toMapCoordinate({ lng, lat }), name, address }];
+  }).slice(0, 6);
 }
 
 function validPoint(lng: unknown, lat: unknown): boolean {
