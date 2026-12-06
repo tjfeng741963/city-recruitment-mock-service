@@ -1,0 +1,9 @@
+# 本文件自身保持 LF：CRLF 会让后面的规则解析失效。
+.gitattributes text eol=lf
+
+# Windows 批处理必须是 CRLF：LF 会让 cmd.exe 错行解析，
+# 带参数的命令行会被截断（client-startup.cmd 因此起不来 supervisor）。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.vbs text eol=crlf
+*.ps1 text eol=crlf

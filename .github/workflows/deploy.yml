@@ -94,7 +94,7 @@ jobs:
           import sys
 
           proc = subprocess.run(
-              [sys.executable, "-m", "pytest", "backend/tests/", "tests/test_client_reply_queue.py", "tests/test_reply_queue_merge.py", "-q", "--tb=line"],
+              [sys.executable, "-m", "pytest", "backend/tests/", "tests/test_client_reply_queue.py", "tests/test_reply_queue_merge.py", "tests/test_package_windows_client.py", "-q", "--tb=line"],
               capture_output=True, text=True, encoding="utf-8", errors="replace",
           )
           output = (proc.stdout or "") + (proc.stderr or "")

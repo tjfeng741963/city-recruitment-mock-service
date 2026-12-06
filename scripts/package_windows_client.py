@@ -71,6 +71,18 @@ def _normalized_hash(content: bytes) -> str:
     return hashlib.sha256(content.replace(b"\r\n", b"\n").replace(b"\r", b"\n")).hexdigest()
 
 
+def windows_script_bytes(path: str, content: bytes) -> bytes:
+    """批处理脚本统一成 CRLF。
+
+    git 索引里存的是 LF，`git show` 取出来也是 LF；cmd.exe 解析 LF 结尾的
+    .cmd/.bat 会错行，`"%PYTHON%" C:\\agent\\client_updater.py --supervise`
+    这种带参数的行会被截断成只剩解释器路径，supervisor 于是永远起不来。
+    """
+    if not path.lower().endswith((".cmd", ".bat")):
+        return content
+    return content.replace(b"\r\n", b"\n").replace(b"\r", b"\n").replace(b"\n", b"\r\n")
+
+
 def _tracked_client_files(repo: Path, commit: str) -> list[str]:
     tree = _git(repo, "ls-tree", "-r", "--name-only", "-z", commit)
     names = [name.decode("utf-8") for name in tree.split(b"\0") if name]
@@ -155,6 +167,7 @@ def build_package(repo: Path, *, commit: str, base: str, output: Path) -> dict:
         content = _blob(repo, commit, source)
         if content is None:
             raise PackageError(f"tracked client file is missing at commit: {source}")
+        content = windows_script_bytes(target, content)
         if target.endswith(".py"):
             try:
                 compile(content, target, "exec")

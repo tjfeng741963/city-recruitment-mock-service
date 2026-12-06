@@ -416,7 +416,9 @@ class ManagerService:
             state = self.status()
             startup_status = state.get("startup_status")
             if startup_status in {"waiting_wecom", "waiting_login", "initializing", "ready"} and state["running"] == 1:
-                updater._log_event(self.root, f"manual client start state={startup_status}")
+                # 这个入口同时被手动启动、登录自启和 supervisor 恢复调用，
+                # 不要写成 "manual"，否则日志里分不清是人重启的还是崩了被拉起。
+                updater._log_event(self.root, f"client start state={startup_status}")
                 return state["running"]
             if state["running"] > 1:
                 raise updater.UpdateError("发现多个回复进程，请先核对并停止重复实例。")
