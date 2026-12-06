@@ -1,4 +1,4 @@
-import Fastify, { type FastifyError } from "fastify";
+import Fastify, { type FastifyError, type FastifyServerOptions } from "fastify";
 import fastifyStatic from "@fastify/static";
 import { createServer } from "node:http";
 import { mkdirSync, readFileSync } from "node:fs";
@@ -133,8 +133,29 @@ function toRegex(routeUrl: string): RegExp {
   return new RegExp(`^${body}/?$`);
 }
 
-export function buildServer() {
-  const app = Fastify({ logger: false });
+/**
+ * 查询串里的凭据不能进日志：SSE 用 ?token= 传 JWT，调试台可能带 api_key。
+ * 只保留参数名，值统一替换成 ***。
+ */
+export function redactUrl(url: string): string {
+  return url.replace(/([?&](?:token|access_token|api_key|key)=)[^&]*/gi, "$1***");
+}
+
+/**
+ * 请求日志只留高信号的两类：失败（>=400）和慢请求（>=2s）。
+ * 设备心跳每 15 秒一次、扫描每 20 秒一次，全量打印会把有用信息淹掉，
+ * 也会让 30MB 的日志轮转在几小时内翻好几轮。
+ */
+export function shouldLogRequest(statusCode: number, elapsedMs: number): boolean {
+  return statusCode >= 400 || elapsedMs >= 2000;
+}
+
+export function buildServer(options: { logger?: FastifyServerOptions["logger"] } = {}) {
+  const app = Fastify({
+    logger: options.logger ?? false,
+    // 关掉逐条请求日志，改由 onResponse 只记录失败与慢请求。
+    disableRequestLogging: true,
+  });
   const db = openDatabase(process.env.REA_DATABASE_PATH ?? config.databasePath);
   migrateDatabase(db);
   seedDatabase(db);
@@ -169,9 +190,32 @@ export function buildServer() {
 
   // Fastify validates route schemas with Ajv and reports 400. The target reports
   // 422 with Pydantic's {type, loc, msg} list, so remap validation failures here.
-  app.setErrorHandler((error: FastifyError, _request, reply) => {
+  app.setErrorHandler((error: FastifyError, request, reply) => {
     if (error.validation) return reply.code(422).send({ detail: pydanticErrors(error) });
-    return reply.code(error.statusCode ?? 500).send({ detail: error.message });
+    const statusCode = error.statusCode ?? 500;
+    // 500 曾经完全无痕：容器日志只有 4 行启动信息。这里把堆栈落到 stderr，
+    // 4xx 是正常业务（未登录/校验失败），不记。
+    if (statusCode >= 500) {
+      request.log.error({ err: error, url: redactUrl(request.url) }, "request failed");
+    }
+    return reply.code(statusCode).send({ detail: error.message });
+  });
+
+  // 只记录失败与慢请求；正常 200 不落日志，避免把 30MB 的轮转挤爆。
+  app.addHook("onResponse", (request, reply, done) => {
+    const elapsed = reply.elapsedTime;
+    if (shouldLogRequest(reply.statusCode, elapsed)) {
+      request.log.warn(
+        {
+          method: request.method,
+          url: redactUrl(request.url),
+          status: reply.statusCode,
+          ms: Math.round(elapsed),
+        },
+        "request slow or failed",
+      );
+    }
+    done();
   });
 
   app.register(fastifyStatic, { root: config.frontendDir(), wildcard: false });
@@ -379,11 +423,27 @@ function pydanticErrors(error: FastifyError) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const app = buildServer();
+  // 只有真正起服务时才开日志：131 个测试文件会反复 buildServer()，
+  // 测试里开 pino 会把输出淹没，也会拖慢用例。
+  const app = buildServer({
+    logger: {
+      level: process.env.REA_LOG_LEVEL ?? "info",
+      // 万一以后打开逐条请求日志，也不能把 Bearer / Cookie 打出去。
+      redact: {
+        paths: ["req.headers.authorization", "req.headers.cookie", "*.token"],
+        censor: "***",
+      },
+    },
+  });
   app.listen({ host: config.host, port: config.port }).then(() => {
-    console.log(`local site listening on http://${config.host}:${config.port}`);
-    // 通道模式一目了然：manual-reply 走 bridge（设备键鼠）还是 mock（simulated）
-    // 取决于 REA_MESSAGE_CHANNEL_PROVIDER——线上排查「指令不动」先看这行。
-    console.log(`[channel] REA_MESSAGE_CHANNEL_PROVIDER=${process.env.REA_MESSAGE_CHANNEL_PROVIDER ?? "mock（未设置）"}`);
+    app.log.info(
+      {
+        port: config.port,
+        host: config.host,
+        frontendDir: config.frontendDir(),
+        channel: process.env.REA_MESSAGE_CHANNEL_PROVIDER ?? "mock",
+      },
+      "local site listening",
+    );
   });
 }
