@@ -23,7 +23,7 @@ $assets = @(
     @{ Source = Join-Path $sourceRoot 'client-startup.cmd'; Name = 'client-startup.cmd'; Sha256 = '4057d85559265c872f32e75d0c5b582618a9280b3e01974c34d53f6e9155a1db' },
     @{ Source = Join-Path $sourceRoot 'frozen-core-sha256.json'; Name = 'frozen-core-sha256.json'; Sha256 = '61082634b8843eeb7c51db974b803bb0cf650ac21ed6df7e9fed9aacb51dbc6e' },
     @{ Source = Join-Path $sourceRoot 'client_manager.py'; Name = 'client_manager.py'; Sha256 = '00452e3b008dc882b72866f12677b608dcc1ae3c1eb626a48bf3a22aaeca2180' },
-    @{ Source = Join-Path $sourceRoot 'client_manager_service.py'; Name = 'client_manager_service.py'; Sha256 = '9c808163d489ad5d0970eb4404a91d648f35c9104e7361b78ec1dd44a5a0f9d1' },
+    @{ Source = Join-Path $sourceRoot 'client_manager_service.py'; Name = 'client_manager_service.py'; Sha256 = 'e9a21a38b9db28703b5acfca21de13121dd2b4776ba714c06319250cfa7363a7' },
     @{ Source = Join-Path $sourceRoot 'client-manager.vbs'; Name = 'client-manager.vbs'; Sha256 = '37da1603a7749499a394b3b9c6e2d1144ff426c295d1f1f18d324fd6ed8e558b' }
 )
 $shortcutName = -join ([char[]](0x57CE,0x5E02,0x62DB,0x8058,0x5BA2,0x6237,0x7AEF,0x7BA1,0x7406))
