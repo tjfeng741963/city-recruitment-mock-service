@@ -71,6 +71,9 @@
         <strong>{{ device.device_code }}</strong>
         <el-tag size="small" :title="syncView(device.device_code).detail" :type="syncView(device.device_code).state === 'synced' ? 'success' : syncView(device.device_code).state === 'blocked' ? 'danger' : 'info'">{{ syncView(device.device_code).label }}</el-tag>
         <span>安装版本 {{ clientSync[device.device_code]?.client_commit?.slice(0, 8) || '未上报' }} · 拉取时间 {{ formatTime(syncView(device.device_code).time) }}</span>
+        <el-tooltip v-if="versionOutdated(device.device_code)" :content="`服务器部署版本 ${serverCommit.slice(0, 8)}，这台客户端还没更新`">
+          <el-tag size="small" type="warning" effect="plain">需更新</el-tag>
+        </el-tooltip>
       </div>
     </div>
 
@@ -447,6 +450,7 @@ import PositionAgentDrawer from '../components/basic/PositionAgentDrawer.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { workflowPositionSelection } from '../components/agent/device-workflow-entry'
+import { versionOutdated as isVersionOutdated } from '../components/agent/version-drift'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowDown, ArrowLeft, Check, CircleClose, Clock, Connection, Delete, FullScreen, Plus, Refresh, Share, Upload } from '@element-plus/icons-vue'
 import AgentFlowCanvas from '../components/agent/AgentFlowCanvas.vue'
@@ -523,6 +527,11 @@ function useOpeningText(part: AgentFlowPart, id: number): void {
 }
 const openingVersion = ref<string | null>(null)
 const clientSync = ref<Record<string, ConfigSyncEvidence | null>>({})
+/** 服务端部署版本；与设备上报的 client_commit 不一致时提示"需更新"。 */
+const serverCommit = ref('')
+function versionOutdated(code: string): boolean {
+  return isVersionOutdated(serverCommit.value, clientSync.value[code]?.client_commit)
+}
 const evidenceNow = ref(Date.now())
 const agentDrawerVisible = ref(false)
 const agentDrawerTab = ref<'persona' | 'opening'>('opening')
@@ -647,6 +656,7 @@ async function loadFlow(id: number): Promise<void> {
     aiContextAvailable.value = contextResult !== null
     devicesAvailable.value = devicesResult !== null
     devices.value = toArray<AgentDeviceItem>(devicesResult?.data)
+    serverCommit.value = String((devicesResult?.data as { server_commit?: string } | undefined)?.server_commit || '')
     mirrors.value = []
     clientSync.value = {}
     mirrorErrors.value = []

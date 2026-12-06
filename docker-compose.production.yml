@@ -4,6 +4,8 @@ services:
       context: .
       args:
         DEBIAN_MIRROR: http://mirrors.cloud.tencent.com
+        # 部署提交号，CI 在 build 前导出；设备页用它判断客户端是否落后。
+        REA_COMMIT: ${REA_COMMIT:-}
     image: city-recruitment-mock-service:latest
     container_name: city-recruitment-app
     restart: unless-stopped

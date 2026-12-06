@@ -26,6 +26,11 @@ FROM node:22.21.1-bookworm-slim AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 
+# 部署的提交号：CI 用 --build-arg 传进来，设备页拿它和客户端 client_commit 比对。
+# 不传时为空串，前端不做版本判断（本地构建/测试）。
+ARG REA_COMMIT=""
+ENV REA_SERVER_COMMIT=$REA_COMMIT
+
 ARG DEBIAN_MIRROR=http://deb.debian.org
 RUN sed -i "s|http://deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources \
     && printf 'Acquire::Retries "2";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\n' > /etc/apt/apt.conf.d/80-network-timeout \

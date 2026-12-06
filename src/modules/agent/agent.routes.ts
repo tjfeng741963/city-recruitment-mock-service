@@ -22,6 +22,14 @@ import { replyOwner } from "./reply-owner.js";
 
 const ADMIN_REQUIRED = { detail: "Admin access required" } as const;
 
+/**
+ * 服务端自身部署的提交号。镜像构建时由 CI 以 build-arg 传入（Dockerfile →
+ * compose → workflow），前端拿它和设备的 client_commit 比对，提示"客户端该更新了"。
+ * 本地开发/测试没有这个变量，返回空串，前端不做判断。
+ * 每次请求时读取而不是模块加载时固化，测试才能用环境变量覆盖。
+ */
+const serverCommit = () => (process.env.REA_SERVER_COMMIT ?? "").trim();
+
 const MERGE_DELAY_DEFAULT = 8;
 const MERGE_DELAY_MAX = 30;
 
@@ -213,6 +221,9 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
           const code = String((row as Record<string, unknown>).device_code ?? "");
           return !isCloudAgentPoolMachine(code) && canAccessDevice(scope, code);
         }),
+      // 设备页据此判断"客户端版本与服务器不一致"，避免运营把"功能没生效"
+      // 误当成后端问题。空串表示当前镜像没有注入提交号（本地/测试）。
+      server_commit: serverCommit(),
     };
   });
   app.post<{ Body: Record<string, unknown> }>("/api/v1/agent/devices", async (request, reply) => {

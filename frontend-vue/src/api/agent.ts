@@ -91,7 +91,7 @@ export interface WorkflowResult {
 }
 
 export const devicesApi = {
-  list: (params: PageQuery = {}) => http.get<{ items: AgentDeviceItem[] }>('/api/v1/agent/devices', { params }),
+  list: (params: PageQuery = {}) => http.get<{ items: AgentDeviceItem[]; server_commit?: string }>('/api/v1/agent/devices', { params }),
   requestCloudAgent: (code: string) =>
     http.post<CloudAgentAssignment>(`/api/v1/agent/cloud-agent/${encodeURIComponent(code)}`),
   cloudAgentMachines: () => http.get<{ items: CloudAgentMachine[] }>('/api/v1/agent/cloud-agent/machines'),

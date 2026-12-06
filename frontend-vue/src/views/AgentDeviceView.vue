@@ -139,7 +139,13 @@
         <el-table-column label="最近心跳" width="180">
           <template #default="{ row }">
             <span class="muted">{{ row.last_heartbeat_at ? formatDateTime(row.last_heartbeat_at) : row.last_online ? formatDateTime(row.last_online) : '-' }}</span>
-            <div v-if="row.client_commit" class="queue-note">版本 {{ row.client_commit.slice(0, 7) }}</div>
+            <div v-if="row.client_commit" class="queue-note">
+              版本 {{ row.client_commit.slice(0, 7) }}
+              <el-tooltip v-if="versionOutdated(row)"
+                :content="`服务器部署版本 ${serverCommit.slice(0, 7)}，这台客户端还没更新`">
+                <el-tag type="warning" size="small" effect="plain">需更新</el-tag>
+              </el-tooltip>
+            </div>
             <div v-else-if="isOnline(row)" class="queue-note">版本未上报</div>
           </template>
         </el-table-column>
@@ -434,6 +440,7 @@ import { useAuthStore } from '../stores/auth'
 import ReplyModeSwitch from '../components/agent/ReplyModeSwitch.vue'
 import OldCustomerDrawer from '../components/OldCustomerDrawer.vue'
 import { deviceWorkflowEntry, isWebTestDevice, deviceOnline } from '../components/agent/device-workflow-entry'
+import { versionOutdated as isVersionOutdated } from '../components/agent/version-drift'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import NotificationGroupSelect from '../components/agent/NotificationGroupSelect.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -523,6 +530,15 @@ const runtimeReasons: Record<string, string> = {
   starting: '等待客户端初始化', reply_paused: '自动回复暂停', auto_send_failed: '自动回复失败，待核对',
 }
 const devices = ref<AgentDeviceItem[]>([])
+/** 服务端部署的提交号；空串表示当前镜像没注入（本地/测试），此时不做版本判断。 */
+const serverCommit = ref('')
+/**
+ * 客户端上报的提交号与服务器部署版本不一致时提示"需更新"。
+ * 判断逻辑在 version-drift.ts，两个页面共用，便于单测。
+ */
+function versionOutdated(row: AgentDeviceItem): boolean {
+  return isVersionOutdated(serverCommit.value, row.client_commit)
+}
 const loading = ref(false)
 const error = ref('')
 const keyword = ref('')
@@ -594,6 +610,7 @@ async function load(silent = false): Promise<void> {
     const { data } = await devicesApi.list({ page: 1, page_size: 1000 })
     if (request !== latestDeviceRequest) return
     const next = data.items || []
+    serverCommit.value = String(data.server_commit || '')
     const previouslyReady = new Set(devices.value.filter(device => device.windows_runtime?.reply_ready).map(device => device.device_code))
     for (const device of next) {
       if (previouslyReady.has(device.device_code) && device.windows_runtime && !device.windows_runtime.reply_ready) {
