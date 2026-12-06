@@ -266,6 +266,15 @@ jobs:
                    [ -e "$1" ] || { echo "backup file not found for $0" >&2; exit 1; }
                    chown --reference=/data/app.sqlite "$1"
                    echo "backup owner aligned: $(stat -c %U:%G "$1")"'
+          # 备份保留：每次部署都新增一份（约 6MB），一天部署几次、几个月下来就是
+          # 几百份几百 MB（2026-12-06 实测 321 份 / 625MB，磁盘被打到 85%）。
+          # 规则是「最近 20 份全留 + 更早的按 ISO 周各留一份」，刚生成的这份必然
+          # 落在最近 20 内，不会被自己删掉。清理失败不算部署失败——旧备份留着只是
+          # 占空间，不该因此挡住上线。
+          docker run --rm -v "$PWD/data:/data" -v "$PWD/scripts:/scripts:ro" \
+            node:22.21.1-bookworm-slim \
+            node /scripts/prune-sqlite-backups.mjs /data --keep 20 --apply \
+            || echo "[prune-backups] skipped (non-fatal)" >&2
           # 把部署提交号烧进镜像（REA_SERVER_COMMIT），设备页据此提示客户端落后。
           REA_COMMIT="$revision" docker compose -f docker-compose.production.yml build
           # 容器名固定（container_name），但历史上有人手工 docker run 起过同名容器、
