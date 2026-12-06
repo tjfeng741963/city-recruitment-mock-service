@@ -15,7 +15,7 @@
 
 ## 项目是什么
 
-城市招聘配置系统的 1:1 还原服务：Fastify + TypeScript 后端（`src/`），SQLite 存储，托管 Vue 前端（`public/`，含换皮主题 `public/theme/`）。前端**只用 `public/` 的 Vue 版本**（曾经的 React 管理台 `frontend/` 已删除）。生产环境跑在腾讯云 `119.91.113.100`，Docker Compose 部署，端口 `4222`。
+城市招聘配置系统的 1:1 还原服务：Fastify + TypeScript 后端（`src/`），SQLite 存储，托管 Vue 前端。生产环境服务的是 `frontend-vue/` 的 Vue3 源码构建产物（`REA_FRONTEND_DIR=/app/frontend-vue/dist`）；`public/`（含换皮主题 `public/theme/`）是旧编译版，仍随镜像保留但不再服务，本地不设 `REA_FRONTEND_DIR` 时才作为默认目录。React 管理台 `frontend/` 已于 2026-12-06 删除，构建链（Dockerfile、CI、`build:all`）同步移除。生产环境跑在腾讯云 `119.91.113.100`，Docker Compose 部署，端口 `4222`。
 
 ## 发布方式：推到 main 即自动上线
 

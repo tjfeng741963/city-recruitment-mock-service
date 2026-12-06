@@ -36,19 +36,10 @@ jobs:
           cache: npm
           cache-dependency-path: |
             package-lock.json
-            frontend/package-lock.json
             frontend-vue/package-lock.json
 
       - name: Install backend deps
         run: npm ci
-
-      - name: Install frontend deps
-        working-directory: frontend
-        run: npm ci
-
-      - name: Build React frontend
-        working-directory: frontend
-        run: npm run build
 
       - name: Install Vue frontend deps
         working-directory: frontend-vue
