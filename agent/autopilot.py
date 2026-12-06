@@ -4619,7 +4619,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                             rlog.mark_failed(mid, cid, detail, "开场")
                                         stats["blocked"] += 1
                                     else:
-                                        rlog.mark_held(mid, cid, "开场发送失败，暂停本轮，待人工核对")
+                                        rlog.mark_held(mid, cid, "开场发送失败，暂停本轮，待人工核对", "开场")
                                         stats["blocked"] += 1
                                     # A single recipient failure is not an account-wide stop.
                                     _brain.log_receipt(cid, seq, kind, "failed", _last_error)

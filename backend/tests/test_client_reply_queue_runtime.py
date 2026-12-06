@@ -161,12 +161,8 @@ def test_long_queue_yields_only_between_complete_rounds(runtime,monkeypatch):
     assert agent.rlog.pending()[0]["conv_id"]=="S:self_other"
 
 
-def prepare_opening_review(runtime, monkeypatch):
+def configure_opening_runtime(runtime, monkeypatch):
     agent, store = runtime
-    agent.rlog.mark_held("1", CID, agent.rlog._OPENING_FAILED_HOLD, "开场")
-    command = operation(agent, "review_opening")
-    command.update(operator_id=1, verified_unsent=True, review_note="已核对本轮无出站")
-    assert agent.rlog.apply_queue_control(command, "self", "run")["status"] == "applied"
     store.messages.return_value = [{"id":"1","time":100,"sender_id":"peer","type":2,"text":"工作怎么样"}]
     monkeypatch.setattr(agent, "_is_first_contact", lambda *args: True)
     monkeypatch.setattr(agent, "_flow_store", lambda: None)
@@ -176,6 +172,33 @@ def prepare_opening_review(runtime, monkeypatch):
     agent._brain.opening_state.return_value = {"ok":True,"sent":False}
     agent._brain.opening.return_value = {"ok":True,"items":[{"seq":1,"kind":"text","content":"招聘开场","delay_ms":0}]}
     return agent, store
+
+
+def prepare_opening_review(runtime, monkeypatch):
+    agent, store = configure_opening_runtime(runtime, monkeypatch)
+    agent.rlog.mark_held("1", CID, agent.rlog._OPENING_FAILED_HOLD, "开场")
+    command = operation(agent, "review_opening")
+    command.update(operator_id=1, verified_unsent=True, review_note="已核对本轮无出站")
+    assert agent.rlog.apply_queue_control(command, "self", "run")["status"] == "applied"
+    return agent, store
+
+
+def test_real_opening_failure_exposes_review_then_recovers_through_original_sender(runtime, monkeypatch):
+    agent, store = configure_opening_runtime(runtime, monkeypatch)
+    agent.core_send.send.return_value = {"ok":False,"conversation_id":"","detail":"抢不到前台"}
+    assert agent.drain(store, CFG)["sent"] == 0
+    with agent.rlog._welcome_conn() as con:
+        row = con.execute("SELECT scene,status FROM reply_log WHERE conv_id=? AND message_id='1'", (CID,)).fetchone()
+        assert row["scene"] == "开场" and row["status"] == "held"
+    assert agent.rlog.queue_snapshot("self")["items"][0]["can_review_opening"]
+    command = operation(agent, "review_opening")
+    command.update(operator_id=1, verified_unsent=True, review_note="已核对失败发生在输入前，本轮无出站")
+    assert agent.rlog.apply_queue_control(command, "self", "run")["status"] == "applied"
+    agent.core_send.send.reset_mock()
+    agent.core_send.send.return_value = {"ok":True,"conversation_id":CID,"detail":"sent"}
+    assert agent.drain(store, CFG)["sent"] == 1
+    assert [call.args[2] for call in agent.core_send.send.call_args_list] == ["招聘开场", "回复"]
+    assert agent.rlog.queue_snapshot("self")["total"] == 0
 
 
 def test_reviewed_hold_runs_original_opening_then_answers_current_question(runtime,monkeypatch):

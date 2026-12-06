@@ -348,7 +348,9 @@ def _reviewable_opening(con, row: dict) -> bool:
     """A narrow, reviewed restart of a wholly unsent opening; never an unknown replay."""
     cid = row["conv_id"]
     if (row["state"] != "held" or row["last_step"] != "held"
-            or row["scene"] != "开场" or row["error"] != _OPENING_FAILED_HOLD
+            # Older opening failure callers omitted scene, defaulting to 知识库.
+            # Only this exact opening-only error qualifies; history stays intact.
+            or row["scene"] not in ("开场", "知识库") or row["error"] != _OPENING_FAILED_HOLD
             or not str(row["in_text"] or "").strip() or not row["msg_time"]):
         return False
     # Inspect the whole contact, including rows not selected by the visible queue.

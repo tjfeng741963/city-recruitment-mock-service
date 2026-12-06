@@ -197,19 +197,21 @@ def test_opening_or_unverified_delivery_cannot_retire_unanswered_history(scene, 
     assert q.queue_contact_blocked(CID)
 
 
-def held_opening():
+def held_opening(scene="开场"):
     add()
     assert q.begin_reply_attempt("1", CID, "开场")
-    q.mark_held("1", CID, q._OPENING_FAILED_HOLD, "开场")
+    q.mark_held("1", CID, q._OPENING_FAILED_HOLD, scene)
 
 
 def review_command(**extra):
     return cmd("review_opening", operator_id=7, verified_unsent=True, review_note="已核对企微记录无出站", **extra)
 
 
-def test_reviewed_opening_retains_audit_and_merged_input_without_replaying_old_rows():
-    held_opening(); add("2", text="工资怎么算", stamp=101)
-    q.mark_held("2", CID, q._OPENING_FAILED_HOLD, "开场")
+@pytest.mark.parametrize("scene", ["开场", None])
+def test_reviewed_opening_retains_audit_and_merged_input_without_replaying_old_rows(scene):
+    # None reproduces the old opening failure caller's omitted scene argument.
+    held_opening(scene); add("2", text="工资怎么算", stamp=101)
+    q.mark_held("2", CID, q._OPENING_FAILED_HOLD, scene)
     assert q.queue_snapshot(ACCOUNT)["items"][0]["can_review_opening"]
     operation = review_command()
     assert q.apply_queue_control(operation, ACCOUNT, EPOCH)["status"] == "applied"
@@ -227,9 +229,10 @@ def test_reviewed_opening_retains_audit_and_merged_input_without_replaying_old_r
     assert q.queue_snapshot(ACCOUNT)["total"] == 0
 
 
+@pytest.mark.parametrize("scene", ["开场", None])
 @pytest.mark.parametrize("blocker", ["unknown", "partial", "sent_opening", "welcome", "card", "other_hold"])
-def test_review_cannot_override_unsafe_or_unrelated_history(blocker):
-    held_opening()
+def test_review_cannot_override_unsafe_or_unrelated_history(blocker, scene):
+    held_opening(scene)
     if blocker in ("unknown", "partial", "sent_opening", "other_hold"):
         add("other", stamp=99)
         if blocker == "unknown": q.mark_unknown("other", CID, "结果未知")
@@ -242,6 +245,16 @@ def test_review_cannot_override_unsafe_or_unrelated_history(blocker):
                 con.execute("INSERT INTO welcome_deliveries(conv_id,trigger_id,state,updated_at) VALUES (?,?,'held',?)", (CID, "1", time.time()))
             else:
                 q.stage_opening_card(CID, 2, "v", "outbound", time.time(), trigger_id="1")
+    assert not q.queue_snapshot(ACCOUNT)["items"][0]["can_review_opening"]
+    assert q.apply_queue_control(review_command(), ACCOUNT, EPOCH)["status"] == "rejected"
+
+
+@pytest.mark.parametrize("scene,reason", [
+    ("知识库", "知识库查询失败"), ("知识库", q._OPENING_FAILED_HOLD + "，其他原因"),
+    ("Agent", q._OPENING_FAILED_HOLD),
+])
+def test_legacy_opening_compatibility_requires_exact_reason_and_known_scene(scene, reason):
+    add(); q.mark_held("1", CID, reason, scene)
     assert not q.queue_snapshot(ACCOUNT)["items"][0]["can_review_opening"]
     assert q.apply_queue_control(review_command(), ACCOUNT, EPOCH)["status"] == "rejected"
 
