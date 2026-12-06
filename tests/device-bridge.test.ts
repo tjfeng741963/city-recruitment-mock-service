@@ -49,6 +49,8 @@ describe("independent device bridge", () => {
     ["recipient_blocked", true, true, false],
     ["recipient_blocked", false, false, false],
     ["desktop_unavailable", true, false, false],
+    ["recipient_picker_open", true, false, false],
+    ["recipient_picker_open", true, true, false],
     ["reply_paused", true, false, false],
   ])("isolates a recipient failure from the device claim gate: %s / WeCom available %s / cloud assigned %s", async (reason, available, assigned, permitted) => {
     const code = "local-device-001";
@@ -56,6 +58,7 @@ describe("independent device bridge", () => {
       reason, wecom_available: available, reply_ready: false,
     } });
     const store = new DeviceBridgeStore(app.db);
+    expect(store.runtimeHealth(code)?.reason).toBe(reason);
     const customerId = store.contact(code, "S:test-account_other", "另一位客户");
     const command = store.enqueue({ deviceCode: code, customerId, content: "测试", idempotencyKey: "other-contact" });
     if (assigned) app.db.prepare(`INSERT INTO cloud_agent_assignments(account_id,device_code,requested_by,requested_at,machine_code)

@@ -221,7 +221,9 @@ def test_window_change_after_verified_opening_text_stops_remaining_parts(agent, 
         {"seq": 2, "kind": kind, "media_name": "asset", "delay_ms": 0},
         {"seq": 3, "kind": "text", "content": "请问想去哪个城市？", "delay_ms": 0},
     ]}
-    agent.desktop_send_ready.side_effect = [(True, ""), (True, ""), (False, "企微窗口不可用")]
+    agent.desktop_send_ready.side_effect = lambda _: (
+        (False, "企微窗口不可用") if agent.core_send.send.called else (True, "")
+    )
 
     incoming(agent)
     assert agent.drain(MagicMock(), CFG)["skipped"] == 1
