@@ -47,6 +47,10 @@ def _recipient_verification_blocked(mode: dict | None) -> bool:
     return bool(mode and mode.get("send_issue") == "recipient_verification")
 
 
+def _recipient_picker_open(mode: dict | None) -> bool:
+    return bool(mode and mode.get("send_issue") == "recipient_picker_open" and time.time() - (mode.get("local_at") or 0) <= 20)
+
+
 def reply_mode_text(state: dict | None, now: float | None = None) -> str:
     if not state or not state.get("running"):
         return ""
@@ -210,6 +214,8 @@ class ManagerWindow:
             return "启动回复", "start"
         startup = self.state.get("startup_status")
         mode = self.state.get("reply_mode")
+        if startup == "ready" and _recipient_picker_open(mode):
+            return "等待关闭选人窗口", None
         if startup == "ready" and _reply_mode_ready(mode) and not _recipient_verification_blocked(mode):
             return "回复已启动", None
         if startup in {"ready", "failed"}:
@@ -272,7 +278,9 @@ class ManagerWindow:
         mode = state.get("reply_mode")
         healthy = False
         if startup_status == "ready" and count == 1:
-            if _recipient_verification_blocked(mode):
+            if _recipient_picker_open(mode):
+                self.runtime_text.set("企微选人窗口未关闭，待回复已保留")
+            elif _recipient_verification_blocked(mode):
                 self.runtime_text.set("发送受阻：未通过企微收件人核验")
             elif _reply_mode_ready(mode):
                 healthy = True

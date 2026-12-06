@@ -32,6 +32,53 @@ def agent(tmp_path, monkeypatch):
 CFG = {"cooldown": 0, "reply_first": "1", "reply_next": "233", "brain": {"mode": "agent"}}
 
 
+@pytest.mark.parametrize("picker_open", [True, False])
+def test_recipient_failure_only_pauses_following_replies_while_picker_is_open(agent, picker_open):
+    agent.rlog.record_incoming({"id": 11, "conv_id": "S:next", "conv_name": "Next", "text": "hours?", "type": 2, "time": 101})
+    picker = False
+    agent.desktop_send_ready.side_effect = lambda _: (False, "企微停在选人窗口，待回复已保留") if picker else (True, "")
+
+    def send(_store, _name, cid, *_args, **_kwargs):
+        nonlocal picker
+        if cid == "S:customer":
+            picker = picker_open
+            return "blocked", agent._RECIPIENT_BLOCKED, ""
+        return "sent", "已发送并回读确认", "22"
+
+    agent._send_text = MagicMock(side_effect=send)
+    first = agent.drain(MagicMock(), CFG)
+    assert first["sent"] == (0 if picker_open else 1)
+    states = {row["conv_id"]: row["status"] for row in agent.rlog.recent()}
+    assert states == {"S:customer": "held", "S:next": "pending" if picker_open else "sent"}
+    if picker_open:
+        agent._brain.chat.assert_called_once()
+        agent._send_text.assert_called_once()
+        assert agent._reply_send_window_reason() == "recipient_picker_open"
+        picker = False
+        assert agent._reply_send_window_reason() == "ready"
+        assert agent.drain(MagicMock(), CFG)["sent"] == 1
+
+
+def test_picker_opening_during_generation_preserves_the_unsent_round(agent):
+    reply = agent._brain.chat.return_value
+    picker = False
+
+    def generate(*_args, **_kwargs):
+        nonlocal picker
+        picker = True
+        return reply
+
+    agent._brain.chat.side_effect = generate
+    agent.desktop_send_ready.side_effect = lambda _: (False, agent._RECIPIENT_PICKER_BLOCKED) if picker else (True, "")
+    assert agent.drain(MagicMock(), CFG)["blocked"] == 1
+    agent.core_send.send.assert_not_called()
+    assert agent.rlog.recent()[0]["status"] == "pending"
+
+    picker = False
+    agent._brain.chat.side_effect = None
+    assert agent.drain(MagicMock(), CFG)["sent"] == 1
+
+
 def test_dify_passes_consecutive_messages_in_order_in_one_call(agent):
     agent._brain.reply_provider = "dify"
     agent.rlog.record_incoming({"id": 11, "conv_id": "S:customer", "conv_name": "Customer", "text": "only one shift?", "type": 2, "time": 101})

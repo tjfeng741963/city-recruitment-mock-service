@@ -280,7 +280,7 @@ def _llm_balance_exhausted() -> bool:
     return "402" in text and ("Insufficient" in text or "insufficient_balance" in text)
 
 
-_recipient_send_blocked = False
+_RECIPIENT_PICKER_BLOCKED = "企微停在选人窗口，待回复已保留"
 # 上一次"因掉线暂停发送"的日志时间，避免每轮刷屏
 _last_block_log = 0.0
 _last_contact_scan_error_at = 0.0
@@ -1819,6 +1819,28 @@ def _foreground_sample() -> dict:
     return {}
 
 
+def _is_recipient_picker(foreground: dict) -> bool:
+    return foreground.get("window_class", "").casefold() == "weworkselectuser"
+
+
+def _has_background_recipient_picker(pid: int) -> bool:
+    gui = win.win32gui
+    found = False
+
+    def inspect(hwnd, _):
+        nonlocal found
+        try:
+            if (gui.GetClassName(hwnd).casefold() == "weworkselectuser" and gui.IsWindowVisible(hwnd)
+                    and win.win32process.GetWindowThreadProcessId(hwnd)[1] == pid):
+                found = True
+        except Exception:  # The window may have closed during enumeration.
+            pass
+        return True
+
+    gui.EnumWindows(inspect, None)
+    return found
+
+
 def _is_wecom_window_owner(pid: int) -> bool:
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
@@ -1851,7 +1873,7 @@ def desktop_send_ready(route: str) -> tuple[bool, str]:
                 reason = "desktop_unavailable"
                 break
             foreground = _foreground_sample()
-            if foreground.get("window_class", "").casefold() == "weworkselectuser":
+            if _is_recipient_picker(foreground):
                 reason = "recipient_picker_open"
                 break
             target = win.find_window()
@@ -1871,6 +1893,9 @@ def desktop_send_ready(route: str) -> tuple[bool, str]:
             if not target["visible"] or not visible:
                 reason = "window_hidden"
                 break
+            if _has_background_recipient_picker(pid):
+                reason = "recipient_picker_open"
+                break
             cloaked = wt.DWORD()
             dwm = ctypes.WinDLL("dwmapi")
             dwm.DwmGetWindowAttribute.argtypes = (wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD)
@@ -1885,7 +1910,7 @@ def desktop_send_ready(route: str) -> tuple[bool, str]:
                 break
             minimized = route != "health" and win.user32.IsIconic(hwnd)
             foreground = _foreground_sample()
-            if foreground.get("window_class", "").casefold() == "weworkselectuser":
+            if _is_recipient_picker(foreground):
                 reason = "recipient_picker_open"
                 break
             if not minimized:
@@ -1904,8 +1929,15 @@ def desktop_send_ready(route: str) -> tuple[bool, str]:
         log("wecom_send_window_blocked", level="warning", scope="send", route=route,
             reason_code=reason, hwnd=hwnd, window_pid=pid, visible=visible, **foreground)
     if reason == "recipient_picker_open":
-        return False, "企微停在选人窗口，待回复已保留"
+        return False, _RECIPIENT_PICKER_BLOCKED
     return False, "企微发送窗口不可用，本次未执行发送"
+
+
+def _reply_send_window_reason() -> str:
+    ready, detail = desktop_send_ready("health")
+    if ready:
+        return "ready"
+    return "recipient_picker_open" if detail == _RECIPIENT_PICKER_BLOCKED else "desktop_unavailable"
 
 
 _recipient_reports: dict[tuple[str, str], tuple[str, str]] = {}
@@ -1986,6 +2018,25 @@ def _local_recipient_term(store: Store, cid: str, names=None) -> str:
     if names is None:
         names = _recipient_names(store, allow_missing_remarks=True)
     return _resolve_recipient(store, cid, None, names)[0] if names is not None else ""
+
+
+def _recipient_search_term(store: Store, peer: str, name: str) -> str:
+    """Use a unique inner word for search; the full name remains the send guard."""
+    word = re.fullmatch(r"[\W_]*([^\W_]{4,})[\W_]*", name)
+    if not word or word[1] == name or not any(char.isalpha() for char in word[1]):
+        return name
+    key = _recipient_key(word[1])
+    if not key or key == _recipient_key(name):
+        return name
+    names = _recipient_names(store, allow_missing_remarks=True)
+    if not names:
+        return name
+    contacts, remarks, owners = names
+    if contacts.get(peer, "").strip() != name or any(remarks.get(peer, ())):
+        return name
+    if any(key in alias and peers - {peer} for alias, peers in owners.items()):
+        return name
+    return word[1]
 
 
 def _queue_recipient_report(account: str, cid: str, status: str, remark: str = "") -> None:
@@ -2652,7 +2703,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                capture_recipient: bool = False, evidence=None, dispatch_guard=None,
                **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
-    global _recipient_proof, _recipient_send_blocked
+    global _recipient_proof
     if evidence is not None:
         evidence.clear()
     core_step = -1
@@ -2685,6 +2736,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             log("wecom_send", level="warning", scope="send", route=route, phase="result",
                 reason_code="recipient_alias_unverified", outcome="blocked", sender_pid=os.getpid(), **context)
             return "blocked", _RECIPIENT_BLOCKED, ""
+    search_name = _recipient_search_term(store, peer, name) if special_name and not binding else name
     heading = None
     search_before = None
     search_pid = None
@@ -2767,7 +2819,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if guard and step == "步骤1":
             phase = "chat"
             foreground = _foreground_sample()
-            picker_open = foreground.get("window_class", "").casefold() == "weworkselectuser"
+            picker_open = _is_recipient_picker(foreground)
             if picker_open:
                 # A transient picker may close by itself. Never select a row
                 # or send another key while the picker owns focus.
@@ -2830,18 +2882,16 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         with _check_recipient_at_enter(guard, authorize_enter, before_paste=authorize_body_paste):
             if open_only:
                 # Frozen dry mode stops immediately after opening the search result.
-                result = core_send.send(store, name, name, expect_id=cid, dry=True,
+                result = core_send.send(store, search_name, search_name, expect_id=cid, dry=True,
                                         verify_db=False, log=on_step)
             else:
-                result = core_send.send(store, name, body, expect_id=cid if cid.startswith(("S:", "R:")) else "",
+                result = core_send.send(store, search_name, body, expect_id=cid if cid.startswith(("S:", "R:")) else "",
                                         verify_db=True, log=on_step)
     except _ReplyRoundChanged:
         if evidence is not None:
             evidence["unsent"] = True
         return "blocked", "来信、账号或回复配置已变化，停止旧回复", ""
     except _RecipientUnverified as exc:
-        if not open_only and route in {"auto", "opening"}:
-            _recipient_send_blocked = True
         event("result", level="warning", outcome="blocked", reason_code="recipient_unverified",
               verification_stage=str(exc) or phase, duration_ms=int((monotonic() - started) * 1000))
         return "blocked", _RECIPIENT_BLOCKED, ""
@@ -2906,8 +2956,6 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         evidence["unsent"] = reason in ("foreground_unavailable", "input_validation_failed", "window_hidden")
     if guard and status == "sent" and heading:
         _recipient_proof = (cid, heading)
-        if route in {"auto", "opening"}:
-            _recipient_send_blocked = False
     elif capture_recipient and status == "sent" and heading and _recipient_heading() == heading:
         _recipient_proof = (cid, heading)
     event("result", level="info" if status == "sent" else "warning", outcome=status, reason_code=reason,
@@ -3813,8 +3861,9 @@ def _check_reply_mode(wecom_state: str, reporter=None) -> bool:
             receipts_ready = False
     desktop = _reply_desktop_active()
     ready = _brain.sync_reply_mode(wecom_state == "online", can_prepare=receipts_ready, desktop=desktop)
+    picker = desktop and wecom_state == "online" and _reply_send_window_reason() == "recipient_picker_open"
     status = {**_brain.reply_mode_status, "pid": os.getpid(), "ready": ready, "local_at": time.time(),
-              "send_issue": "recipient_verification" if _recipient_send_blocked else ""}
+              "send_issue": "recipient_picker_open" if picker else ""}
     try:
         target = CLIENT_STATE_PATH.with_name("reply-mode-state.json")
         temporary = target.with_suffix(".tmp")
@@ -4131,9 +4180,6 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
     elif not dry and not _recipient_binding_enabled and _guard_recipient:
         _recover_missing_direct_names(store, cfg, account)
     items = rlog.pending(include_failed=True)
-    if items and not dry and not desktop_send_ready("auto")[0]:
-        stats["blocked"] += len(items)
-        return stats
     # 每个会话选一条作为回复目标：优先「有文本」的最新一条。
     # 企业微信在加好友、撤回、系统提示时会插入 type=1011 之类的空文本记录，
     # 它们时间更晚；若只按时间取最新，真正要回的文本就被挤掉，知识库拿到
@@ -4176,6 +4222,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
     while remaining:
         # Yield between complete rounds, never interrupt a desktop action sequence.
         if time.time() - started_at >= max(20.0, float(cfg.get("interval") or 20)):
+            break
+        if not dry and not desktop_send_ready("health")[0]:
+            stats["blocked"] += len(remaining)
             break
         priorities = {row["conv_id"]: row["priority"] for row in rlog.queue_snapshot(account)["items"]
                       if row["state"] in ("pending", "failed", "generating")} if account else {}
@@ -4569,6 +4618,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                             fake_id = f"opening:{cid}:{seq}"
                             if kind == "text" and (item["content"] or "").strip():
                                 if not opening_claimed:
+                                    if not desktop_send_ready("health")[0]:
+                                        stats["blocked"] += 1 + len(remaining)
+                                        return stats
                                     if recovered_name and not _recovered_name_still_safe(store, account, cid, it, name):
                                         rlog.mark_held(mid, cid, "入站或出站记录发生变化，等待核对")
                                         stats["blocked"] += 1
@@ -4925,6 +4977,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         elif not dify_plan:
             _prefetch_media(parts, cfg)
 
+        if not desktop_send_ready("health")[0]:
+            stats["blocked"] += 1 + len(remaining)
+            break
+
         # 按键之前先确认剪贴板可写，避免 Ctrl+F 打开搜索框后才卡住
         if not compat.wait_clipboard_writable(timeout=15):
             rlog.mark_failed(mid, cid, "剪贴板被占用超过 15 秒", scene, text)
@@ -4957,6 +5013,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             except Exception:
                 stats["blocked"] += 1
                 continue
+        if not desktop_send_ready("health")[0]:
+            stats["blocked"] += 1 + len(remaining)
+            break
         send_started = time.time()
         if not rlog.begin_reply_attempt(mid, cid, scene, text):
             stats["blocked"] += 1
@@ -5277,17 +5336,20 @@ def flush_manual_receipts(bridge, *, force: bool = False) -> bool:
         _last_receipt_retry_at = time.time()
         pending.sort(key=lambda item: item.get("purpose") == "recontact")
         for item in pending:
+            deferred = (item.get("purpose") == "appointment_remark" and item["status"] == "failed"
+                        and item.get("error") == "recipient_picker_open")
             try:
-                args = (item["command_id"], item["lease_token"], item["status"], item["message_id"])
+                status = "deferred" if deferred else item["status"]
+                args = (item["command_id"], item["lease_token"], status, item["message_id"])
                 error = item.get("error", "")
                 response = bridge.receipt(*args, error) if error else bridge.receipt(*args)
                 if response.get("ok") is not True:
                     raise ValueError("Receipt response did not acknowledge success")
                 rlog.mark_manual_receipt(server, device, item["command_id"], item["lease_token"], "acked")
-                log(f"[回执] #{item['command_id'][:8]} {item['status']} 已确认",
+                log(f"[回执] #{item['command_id'][:8]} {status} 已确认",
                     scope="manual", command_id=item["command_id"])
             except HTTPError as exc:
-                if exc.code in (409, 422):
+                if exc.code in (409, 422) or (deferred and exc.code == 403):
                     rlog.mark_manual_receipt(server, device, item["command_id"], item["lease_token"], "rejected", f"HTTP {exc.code}; manual review required")
                     _last_error = f"回执冲突待核对：#{item['command_id'][:8]} HTTP {exc.code}"
                     log(f"[回执] {_last_error}", level="warning",
@@ -5582,6 +5644,8 @@ def _execute_appointment_remark(store, cfg, bridge, command, log_fn):
     if current_remark() != desired:
         if not authorized():
             return "failed", "预约任务已失效，未执行修改", ""
+        if _reply_send_window_reason() == "recipient_picker_open":
+            return "deferred", "recipient_picker_open", ""
         _last_reply_at = time.time()
         # The action file and its input sequence are unchanged.
         ok, _ = remark_ui.set_remark(term, desired, log=lambda _text: None, user_id=peer)
@@ -5638,7 +5702,10 @@ def pump_commands(
     #    用「发送就绪」当门槛会让备注永久卡在队列里，网页上点了没反应。
     # 3. 正常 → 领消息，和原来一致。
     login_blocked = wecom_state != "online"
-    send_blocked = False if login_blocked else not desktop_send_ready("health")[0]
+    window_reason = "ready" if login_blocked else _reply_send_window_reason()
+    if window_reason == "recipient_picker_open":
+        return stats
+    send_blocked = window_reason != "ready"
     refresh_only = login_blocked or send_blocked
     only_kind = "refresh_login_qr" if login_blocked else ("set_remark" if send_blocked else "")
 
@@ -5725,6 +5792,12 @@ def pump_commands(
         if not user_id and conv_id.startswith("S:"):
             members = conv_id[2:]
             user_id = members.split("_")[-1] if "_" in members else ""
+        if _reply_send_window_reason() == "recipient_picker_open":
+            try:
+                bridge.receipt(cmd_id, lease, "deferred", "", "recipient_picker_open")
+            except Exception as exc:
+                mlog(f"[指令] 备注延期回执失败：{agent_client.describe_error(exc)}", level="warning")
+            return stats
         ok, detail = remark_ui.set_remark(
             str(payload.get("name") or name or ""),
             str(payload.get("remark") or ""),
@@ -5803,8 +5876,11 @@ def pump_commands(
             outcome, detail, proof = _execute_appointment_remark(store, cfg, bridge, command, mlog)
         except Exception as exc:
             outcome, detail, proof = "unknown", f"备注执行异常（{type(exc).__name__}），请核对", ""
-        receipt(outcome, proof, error=detail)
-        stats["sent" if outcome == "succeeded" else "failed"] += 1
+        # The local journal records the unstarted operation using its existing
+        # retryable status, then flush_manual_receipts sends the defer receipt.
+        receipt("failed" if outcome == "deferred" else outcome, proof, error=detail)
+        if outcome != "deferred":
+            stats["sent" if outcome == "succeeded" else "failed"] += 1
         return stats
 
     if recontact:
@@ -6521,6 +6597,7 @@ def main() -> int:
         if runtime_heartbeat is not None:
             mode = getattr(_brain, "reply_mode_status", {})
             issue = mode.get("local_issue", "") if isinstance(mode, dict) else ""
+            window_reason = _reply_send_window_reason() if state == "online" and not cfg.get("dry_run") else "ready"
             if state == "login_required":
                 reason = "wechat_login"
             elif state != "online":
@@ -6529,20 +6606,15 @@ def main() -> int:
                 reason = "authorization"
             elif not _reply_desktop_active():
                 reason = "desktop_unavailable"
+            elif window_reason == "recipient_picker_open":
+                reason = window_reason
             elif _llm_balance_exhausted():
                 # 模型欠费：发送链路是好的，卡在生成这一步，单独报出来
                 reason = "llm_balance"
             elif allowed and not cfg.get("dry_run"):
-                if not desktop_send_ready("health")[0]:
-                    reason = "desktop_unavailable"
-                elif _recipient_send_blocked:
-                    # 收件人核验拦下的：键鼠链路是好的，是「不敢发」而不是「发不出去」。
-                    # 和 auto_send_failed 分开报，服务端才能决定该不该继续下发。
-                    reason = "recipient_blocked"
-                elif _consecutive_send_failures:
+                reason = window_reason
+                if reason == "ready" and _consecutive_send_failures:
                     reason = "auto_send_failed"
-                else:
-                    reason = "ready"
             else:
                 reason = "reply_paused"
             runtime_heartbeat.observe(state, str(store.self_id() or ""), reason, reporter)

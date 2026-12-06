@@ -177,7 +177,7 @@ export class DeviceBridgeStore {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     const data = value as Record<string, unknown>;
     const reasons = ["ready", "starting", "loop_stalled", "authorization", "wechat_login",
-      "wechat_unavailable", "desktop_unavailable", "reply_paused", "auto_send_failed",
+      "wechat_unavailable", "desktop_unavailable", "recipient_picker_open", "reply_paused", "auto_send_failed",
       // 运营在网页按了账号级急停：客户端仍能扫描入库，只是不生成/发送回复。
       // 单独成一个值，看板才能把「主动暂停」和「故障停摆」区分开。
       "account_paused",
@@ -696,8 +696,9 @@ export class DeviceBridgeStore {
     // 回复就绪检查只针对「发消息」。登录二维码刷新恰恰发生在未登录、不可能
     // reply_ready 的时候；设置备注也只是点通讯录改备注，不需要发送就绪。
     // 用同一条 health 门槛会把这两类指令永久卡在队列里。
+    const health = this.runtimeHealth(code);
+    if (next.kind === "set_remark" && health?.reason === "recipient_picker_open") return null;
     if (next.kind !== "refresh_login_qr" && next.kind !== "set_remark") {
-      const health = this.runtimeHealth(code);
       const recipientOnly = health?.reason === "recipient_blocked" && health.wecom_available
         && !isAssignedCloudAgent(this.db, code);
       if (health && !health.reply_ready && health.reason !== "auto_send_failed" && !recipientOnly) return null;
@@ -727,9 +728,18 @@ export class DeviceBridgeStore {
       })() : {}),
       ...(command.kind === "recontact" ? recontactCommandInfo(this.db,command.id) : {}) };
   }
-  receipt(code: string, id: string, lease: string, status: "succeeded" | "failed" | "unknown", messageId = "", simulated = false, error = ""): void {
+  receipt(code: string, id: string, lease: string, status: "succeeded" | "failed" | "unknown" | "deferred", messageId = "", simulated = false, error = ""): void {
     const command = this.command(id);
     if (!command || command.device_code !== code || !lease || command.lease_token !== lease) throw new BridgeError("Invalid command receipt", 403);
+    if (status === "deferred") {
+      if (!["set_remark", "appointment_remark"].includes(command.kind) || messageId || simulated || error !== "recipient_picker_open") {
+        throw new BridgeError("Invalid defer receipt", 422);
+      }
+      const changed = this.db.prepare(`UPDATE bridge_commands SET status='queued',lease_token='',lease_until=0
+        WHERE id=? AND status='claimed' AND lease_until>?`).run(id, this.now()).changes;
+      if (!changed) throw new BridgeError("Remark no longer has an active lease");
+      return;
+    }
     if (command.kind === "appointment_remark") {
       if (["succeeded", "failed"].includes(command.status)) {
         if (command.status !== status || command.message_id !== messageId) throw new BridgeError("Conflicting receipt");

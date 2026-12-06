@@ -400,12 +400,55 @@ def test_live_mode_reports_title_failure_without_pausing_the_resident_sender(rec
     assert status == "blocked"
     assert agent._check_reply_mode("online") is True
     state = json.loads((tmp_path / "reply-mode-state.json").read_text(encoding="utf-8"))
-    assert state["send_issue"] == "recipient_verification"
+    assert state["send_issue"] == ""
     assert state["ready"] is True
     # 标题读出「Wrong chat」与目标完全无关，属于 conflict：必须拦下。
     # （读不出/认错字不再阻断，交给发送后回读 message.db。）
     assert any(call.kwargs.get("verification_stage") == "heading_conflict"
                for call in events.call_args_list)
+
+
+@pytest.mark.parametrize(("other_nickname", "visible_heading", "term", "status"), [
+    ("其他人", "😔 梦醒时分 °", "梦醒时分", "sent"),
+    ("其他人", "梦醒时分", "梦醒时分", "blocked"),
+    ("小梦醒时分", "梦醒时分", "😔 梦醒时分 °", "blocked"),
+])
+def test_short_special_search_term_never_replaces_full_recipient_proof(
+    recipient, monkeypatch, other_nickname, visible_heading, term, status,
+):
+    agent, store, path = recipient
+    cid, name = "S:self_one", "😔 梦醒时分 °"
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE external_user_relation_v3 SET real_remarks='' WHERE user_id='one'")
+    store.contacts.return_value = {"one": name, "two": other_nickname}
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
+    monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: visible_heading)
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
+    presses = MagicMock()
+    monkeypatch.setattr(agent.win, "tap", presses, raising=False)
+
+    def sender(_store, _term, _body, *, expect_id, verify_db, log):
+        log("步骤0 前台就位")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": expect_id}
+
+    agent.core_send.send.side_effect = sender
+    assert agent._send_text(store, name, cid, "response", route="auto", log_fn=MagicMock())[0] == status
+    assert agent.core_send.send.call_args.args[1] == term
+    assert presses.call_count == (2 if status == "sent" else 1)
+
+
+def test_short_search_does_not_drop_underscores_ignored_by_the_title_guard(recipient):
+    agent, store, path = recipient
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE external_user_relation_v3 SET real_remarks='' WHERE user_id='one'")
+    store.contacts.return_value = {"one": "__Cheryl__"}
+    assert agent._recipient_search_term(store, "one", "__Cheryl__") == "__Cheryl__"
 
 def test_heading_change_before_send_blocks(recipient, monkeypatch):
     """粘贴正文前标题图变了，说明会话被切走，必须拦下。

@@ -13,6 +13,8 @@ describe("设备暂停原因的展示", () => {
     expect(runtimeTagType({ reply_ready: true, reason: "ready" })).toBe("success");
     expect(runtimeTagType({ reply_ready: false, reason: "llm_balance" })).toBe("danger");
     expect(runtimeTagType({ reply_ready: false, reason: "recipient_blocked" })).toBe("danger");
+    expect(runtimeReasonText("recipient_picker_open")).toContain("选人窗口");
+    expect(runtimeTagType({ reply_ready: false, reason: "recipient_picker_open" })).toBe("danger");
     expect(runtimeTagType({ reply_ready: false, reason: "wechat_login" })).toBe("warning");
     expect(runtimeTagType({ reply_ready: false, reason: "auto_send_failed" })).toBe("warning");
   });
