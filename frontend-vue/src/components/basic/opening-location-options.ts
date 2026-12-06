@@ -35,5 +35,9 @@ export function openingLocationOptions(position: Record<string, unknown> | null)
   }
   const storeAddress = text(position.store_address)
   if (storeAddress) result.push(fromAddress(text(position.store_name) || '门店', storeAddress, position.store_coordinates))
+  if (workAddress) {
+    const work = fromAddress(text(position.work_location_name) || '岗位工作地点', workAddress, position.work_coordinates)
+    if (work.lng && work.lat) result.push(work)
+  }
   return result
 }

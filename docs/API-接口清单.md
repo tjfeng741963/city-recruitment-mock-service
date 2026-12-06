@@ -173,7 +173,7 @@ Agent 的下发配置带当前单岗 `position_id`（已绑定时），岗位话
 | GET | `/api/v1/agent-persona?position_id=:id` | admin | 读取人设、开场、列表的 `opening_revision` 及是否与画布共享的 `shared_opening` |
 | GET | `/api/v1/agent-persona` | admin | 全量摘要，列表页显示「已配几条」用 |
 | PUT | `/api/v1/agent-persona` | admin | 保存人设，body `{position_id,content,status?}` |
-| POST | `/api/v1/agent-opening` | admin | 追加一条开场。图片或视频可带 `caption`，事务内保存为素材前的独立文字。共享开场必填 `revision` |
+| POST | `/api/v1/agent-opening` | admin | 追加一条开场。图片、视频、位置卡可带 `caption`，事务内保存为该条前的独立文字。共享开场必填 `revision` |
 | PUT | `/api/v1/agent-opening/:id` | admin | 编辑类型、正文、素材、间隔、状态或配文。共享开场必填 `revision` |
 | DELETE | `/api/v1/agent-opening/:id` | admin | 删除一条。共享开场必填查询参数 `revision`，缺失或过期时返回 409 |
 | POST | `/api/v1/agent-opening/batch-delete` | admin | 一次删除本岗位选中的条目。提交 `position_id`、`ids` 及读取开场时返回的 `opening_revision`（请求参数名 `revision`）。列表变更时返回 409。 |
@@ -185,8 +185,8 @@ Agent 的下发配置带当前单岗 `position_id`（已绑定时），岗位话
 
 | 字段 | 类型 | 约束 |
 |---|---|---|
-| `kind` | string | `text` / `image` / `video` |
-| `content` | string | `text` 必填，最多 2000 字 |
+| `kind` | string | `text` / `image` / `video` / `location` |
+| `content` | string | `text` 必填，最多 2000 字。`location` 是含 `name`、`address`、`lng`、`lat` 的 JSON 字符串，地址和有效坐标必填。 |
 | `media_name` | string | `image` / `video` 必填，不能带路径分隔符 |
 | `delay_ms` | number | 发完这条等多久，服务端夹到 `[2000, 60000]` |
 | `status` | string | `enabled` / `disabled` |

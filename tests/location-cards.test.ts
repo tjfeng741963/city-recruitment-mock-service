@@ -253,7 +253,7 @@ describe("opening location card reaches the client", () => {
       .run(JSON.stringify({ device_code: "local-device-001", position_id: positionId }));
     await app.inject({
       method: "POST", url: "/api/v1/agent-opening", headers: admin,
-      payload: { position_id: positionId, kind: "location", content: JSON.stringify(card), delay_ms: 2000 },
+      payload: { position_id: positionId, kind: "location", content: JSON.stringify(card), caption: "到了东门请联系我。", delay_ms: 3000 },
     });
   });
 
@@ -267,6 +267,10 @@ describe("opening location card reaches the client", () => {
     });
     expect(res.statusCode).toBe(200);
     const items = res.json().items as Array<Record<string, unknown>>;
+    expect(items).toEqual([
+      expect.objectContaining({ kind: "text", content: "到了东门请联系我。", seq: 1, delay_ms: 3000 }),
+      expect.objectContaining({ kind: "location", location: card, seq: 2, delay_ms: 3000 }),
+    ]);
     const loc = items.find((item) => item.kind === "location");
     expect(loc).toBeTruthy();
     // 客户端靠这四个值生成卡片；缺一个就会「缺坐标」跳过

@@ -46,7 +46,7 @@
         <el-dialog
           v-model="editorVisible"
           :title="draft ? `${KIND_LABEL[draft.kind]} · ${draft.id ? '编辑开场' : '新增开场'}` : '开场'"
-          width="680px"
+          width="min(680px, calc(100vw - 24px))"
           append-to-body
           destroy-on-close
           class="opening-editor-dialog"
@@ -66,9 +66,9 @@
           />
           <div v-else-if="draft.kind === 'location'" class="location-edit">
             <div class="media-row">
-              <el-select v-model="pointIndex" class="media-select" placeholder="选择岗位地点"
-                :loading="pointsLoading" :no-data-text="pointsError || '该岗位暂无保存的地点，可在下方手填'"
-                @visible-change="refreshPoints">
+              <el-select v-model="pointIndex" class="media-select" filterable placeholder="选择岗位地点" aria-label="选择岗位地点"
+                :loading="pointsLoading" :no-data-text="pointsError || '该岗位暂无保存的地点，可直接地图选点'"
+                @visible-change="refreshPoints" @change="applyPoint">
                 <el-option
                   v-for="(point, index) in interviewPoints"
                   :key="index"
@@ -77,14 +77,14 @@
                   :value="index"
                 />
               </el-select>
-              <el-button :disabled="pointIndex === undefined || pointsLoading || Boolean(pointsError)" @click="applyPoint(pointIndex)">套用</el-button>
+              <el-button type="primary" plain @click="mapVisible = true">地图选点</el-button>
             </div>
             <p v-if="pointsError" class="opening-hint" role="status">{{ pointsError }}</p>
             <div class="media-row">
-              <el-input v-model="draft.location.name" placeholder="卡片标题，如：冠宇商务中心" />
+              <el-input v-model="draft.location.name" maxlength="100" aria-label="卡片标题" placeholder="卡片标题，如：冠宇商务中心" />
             </div>
             <div class="media-row">
-              <el-input v-model="draft.location.address" placeholder="卡片地址，客户点开地图看到的就是它" />
+              <el-input v-model="draft.location.address" maxlength="200" aria-label="卡片地址" placeholder="卡片地址" />
             </div>
             <div class="media-row">
               <el-input v-model="draft.location.lng" placeholder="经度，如 113.39114" />
@@ -96,6 +96,11 @@
               :address="draft.location.address"
               :name="draft.location.name"
             />
+            <label v-if="!draft.id" class="location-caption">
+              <span>{{ needsLocationCaption ? '先发送一条文字' : '随卡文字（可选）' }}</span>
+              <el-input v-model="draft.content" type="textarea" :rows="2" maxlength="2000"
+                placeholder="如：到了东门请联系我。文字会排在位置卡前面。" />
+            </label>
           </div>
           <template v-else>
             <div class="media-row">
@@ -121,6 +126,8 @@
             <el-button type="primary" :loading="savingOpening" @click="saveDraft">保存</el-button>
           </template>
         </el-dialog>
+        <PositionMapPicker v-if="modelValue && editorVisible && mapVisible && draft?.kind === 'location'" v-model="mapVisible"
+          :city="mapCity" :initial="mapInitial" @select="applyMapLocation" />
 
         <div v-if="!loading && openings.length" class="opening-selection">
           <el-checkbox
@@ -209,7 +216,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { ElDrawer, ElMessage, ElMessageBox } from 'element-plus'
 import { agentApi } from '../../api/agent'
 import { mediaApi, positionsApi } from '../../api/core'
@@ -218,6 +225,8 @@ import { drawerTabForLoad, type AgentDrawerTab } from '../agent/flow-edit-entry'
 import LocationCardPreview from '../agent/LocationCardPreview.vue'
 import { openingLocationOptions } from './opening-location-options'
 import { validFlowCoordinates } from '../../../../src/shared/flow-location'
+
+const PositionMapPicker = defineAsyncComponent(() => import('./PositionMapPicker.vue'))
 
 interface OpeningLocation {
   lng: number | string
@@ -233,6 +242,7 @@ interface PersonaOpening {
   media_name?: string
   delay_ms: number
   seq?: number
+  status?: 'enabled' | 'disabled'
   /** 后端按 content 里的 JSON 解析好再给，前端不用再解一次 */
   location?: OpeningLocation
 }
@@ -362,12 +372,22 @@ const interviewPoints = computed(() => openingLocationOptions(
   pointsPosition.value?.id === props.position?.id ? pointsPosition.value : props.position,
 ))
 const pointIndex = ref<number>()
+const mapVisible = ref(false)
+const mapCity = computed(() => String(pointsPosition.value?.city_name || props.position?.city_name || '').trim())
+const needsLocationCaption = computed(() => !openings.value.some(item => item.kind === 'text' && item.status !== 'disabled' && item.content.trim()))
+const mapInitial = computed(() => {
+  const point = draft.value?.location
+  if (!point) return undefined
+  const [lat, lng] = [Number(point.lat), Number(point.lng)]
+  return { name: point.name, address: point.address, ...(validFlowCoordinates(lng, lat) && { lat, lng }) }
+})
 let pointLoadSequence = 0
 
 watch(() => props.position?.id, () => {
   pointLoadSequence += 1
   pointsPosition.value = null
   pointIndex.value = undefined
+  mapVisible.value = false
   pointsLoading.value = false
   pointsError.value = ''
 }, { flush: 'sync' })
@@ -398,6 +418,12 @@ function applyPoint(index: number | undefined): void {
     address: point.address,
     name: point.name,
   }
+}
+
+function applyMapLocation(point: OpeningLocation): void {
+  if (draft.value?.kind !== 'location') return
+  draft.value.location = point
+  pointIndex.value = undefined
 }
 
 function startAdd(kind: 'text' | 'image' | 'video' | 'location'): void {
@@ -432,6 +458,7 @@ function startEdit(entry: PersonaOpening): void {
 }
 
 function onEditorClosed(): void {
+  mapVisible.value = false
   draft.value = null
 }
 
@@ -542,11 +569,15 @@ async function saveDraft(): Promise<void> {
   if (entry.kind === 'location') {
     const card = entry.location
     if (!card || !validFlowCoordinates(Number(card.lng), Number(card.lat))) {
-      ElMessage.warning('位置卡需要经纬度，先在面试点里填坐标或手填')
+      ElMessage.warning('请先地图选点，或选择带坐标的岗位地点。')
       return
     }
     if (!String(card.address || '').trim()) {
-      ElMessage.warning('位置卡需要地址，客户点开地图看到的就是它')
+      ElMessage.warning('请填写位置卡地址。')
+      return
+    }
+    if (!entry.id && needsLocationCaption.value && !entry.content.trim()) {
+      ElMessage.warning('请填写一条先于位置卡发送的开场文字。')
       return
     }
   } else if (entry.kind !== 'text' && !entry.media_name) {
@@ -555,10 +586,8 @@ async function saveDraft(): Promise<void> {
   }
   savingOpening.value = true
   const positionId = props.position.id
-  // 媒体项不再自带配文：配文拆成独立文本项，排在媒体前面。
-  // 这样发送顺序是「文本 → 图片/视频」，客户先看到说明再看到素材；
-  // 也避免客户端媒体分支只发素材、把配文整段丢掉（2026-11-25 实测）。
-  const caption = entry.kind !== 'text' && entry.kind !== 'location' ? entry.content.trim() : ''
+  // 配文作为独立开场文字保存在卡片或素材之前。
+  const caption = entry.kind !== 'text' && (entry.kind !== 'location' || !entry.id) ? entry.content.trim() : ''
   const locationContent = entry.kind === 'location' && entry.location
     ? JSON.stringify({
         lng: Number(entry.location.lng),
@@ -873,6 +902,13 @@ defineExpose({ hasPendingChanges: () => personaDirty.value || draft.value !== nu
 
 .media-select {
   flex: 1;
+  min-width: 0;
+}
+
+.location-caption {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
 }
 
 .media-caption {

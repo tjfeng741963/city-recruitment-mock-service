@@ -27,6 +27,7 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { toMapCoordinate } from '../basic/position-map-coordinates'
 
 /**
  * 位置卡预览（面试点/开场位置卡共用）。
@@ -51,7 +52,7 @@ const coords = computed(() => {
   const lng = Number(props.lng)
   const lat = Number(props.lat)
   if (!Number.isFinite(lng) || !Number.isFinite(lat) || !lng || !lat) return null
-  return { lng, lat }
+  return toMapCoordinate({ lng, lat })
 })
 const hasCoord = computed(() => coords.value !== null)
 
@@ -73,7 +74,7 @@ const tiles = computed(() => {
       if (x < 0 || y < 0 || x >= scale || y >= scale) continue
       out.push({
         key: `${ZOOM}/${x}/${y}`,
-        url: `https://tile.openstreetmap.org/${ZOOM}/${x}/${y}.png`,
+        url: `https://tile.openstreetmap.de/${ZOOM}/${x}/${y}.png`,
         left: Math.round(x * 256 - xf * 256 + WIDTH / 2),
         top: Math.round(y * 256 - yf * 256 + HEIGHT / 2),
       })

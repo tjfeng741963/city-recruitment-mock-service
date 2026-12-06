@@ -32,6 +32,11 @@ describe("开场位置卡的岗位地点", () => {
     expect(openingLocationOptions({ work_address: "工作地点", interview_address: "", address: "工作地点" })).toEqual([]);
   });
 
+  it("可以直接选用在岗位表单里从地图保存的工作地点", () => {
+    expect(openingLocationOptions({ work_address: "产业园东门", work_location_name: "工作入口", work_coordinates: "23.2,113.3", interview_address: "" }))
+      .toEqual([{ name: "工作入口", address: "产业园东门", lng: 113.3, lat: 23.2 }]);
+  });
+
   it("保留旧事实卡的专用面试地址，忽略从工作地点推导出的地址", () => {
     const facts = { job_title: "安保", place: "岗位工作地点", coordinates: "23,113" };
     const saved = serializeServicePosition({ id: 1, data_json: JSON.stringify({ ...facts, interview_address: "岗位面试地点" }) });

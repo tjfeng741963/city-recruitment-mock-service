@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { openingVersion } from "../../shared/opening-version.js";
 import { parseOpeningLocation, type OpeningLocation } from "../../shared/opening-location.js";
+import { validFlowCoordinates } from "../../shared/flow-location.js";
 import { openingUsesSharedParts, sharedOpeningParts, validatePositionOpeningUpdate } from "./shared-opening.js";
 
 /**
@@ -106,9 +107,10 @@ function validateOpening(db: DatabaseSync, body: Record<string, unknown>, kind: 
   if (kind === "location") {
     const card = parseOpeningLocation(body.content);
     if (!card) return "位置卡需要合法的坐标与地址";
-    if (!Number.isFinite(card.lng) || !Number.isFinite(card.lat) || !card.lng || !card.lat) {
-      return "位置卡缺少坐标，请先在面试点里填经纬度";
+    if (!validFlowCoordinates(card.lng, card.lat)) {
+      return "请先地图选点，或选择带坐标的岗位地点";
     }
+    if (!card.address) return "请填写位置卡地址";
     if (card.address.length > 200) return "位置卡地址不能超过 200 字";
     return null;
   }
@@ -290,7 +292,7 @@ export async function registerAgentPersonaRoutes(app: FastifyInstance, db: Datab
     }
     const invalid = validateOpening(db, body, kind);
     if (invalid) return reply.code(422).send({ detail: invalid });
-    const caption = (kind === "image" || kind === "video") ? text(body.caption).trim() : "";
+    const caption = kind !== "text" ? text(body.caption).trim() : "";
     if (caption && (caption.length > MAX_TEXT_CHARS || count + 2 > MAX_OPENINGS)) {
       return reply.code(422).send({ detail: "配文不能超过 2000 字，添加后开场不能超过 30 条" });
     }
