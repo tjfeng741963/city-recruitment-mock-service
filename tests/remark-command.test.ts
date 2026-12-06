@@ -95,6 +95,31 @@ describe("remark command claim", () => {
     expect(plain.json().command).toBeNull();
   });
 
+  it("leaves desktop commands queued while the recipient picker is open", async () => {
+    expect((await enqueueRemark()).statusCode).toBe(200);
+    await reportHealth(false, "recipient_picker_open");
+    expect((await claim("set_remark")).json().command).toBeNull();
+
+    await reportHealth(true, "ready");
+    expect((await claim("set_remark")).json().command).toMatchObject({ kind: "set_remark" });
+  });
+
+  it("requeues an unstarted remark when the picker opens after claim", async () => {
+    expect((await enqueueRemark()).statusCode).toBe(200);
+    const first = (await claim("set_remark")).json().command;
+    await reportHealth(false, "recipient_picker_open");
+    const defer = (lease: string) => post(`${url}/receipts`, device, {
+      command_id: first.id, lease_token: lease, status: "deferred", error: "recipient_picker_open",
+    });
+    expect((await defer("wrong-lease")).statusCode).toBe(403);
+    expect((await defer(first.lease_token)).statusCode).toBe(200);
+    expect((await claim("set_remark")).json().command).toBeNull();
+    await reportHealth(true, "ready");
+    const resumed = (await claim("set_remark")).json().command;
+    expect(resumed.id).toBe(first.id);
+    expect(resumed.lease_token).not.toBe(first.lease_token);
+  });
+
   it("keeps the remark queued instead of failing it when the desktop is down", async () => {
     expect((await enqueueRemark()).statusCode).toBe(200);
     await reportHealth(false, "desktop_unavailable");

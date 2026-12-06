@@ -109,6 +109,9 @@ def test_brain_failure_still_blocks_input(agent):
     ("disabled", "window_unavailable"),
     ("picker", "recipient_picker_open"),
     ("picker_during_probe", "recipient_picker_open"),
+    ("background_picker", "recipient_picker_open"),
+    ("foreign_picker", None),
+    ("hidden_picker", None),
     ("foreign", "window_owner_unverified"),
     ("missing", "window_missing"),
     ("locked", "desktop_unavailable"),
@@ -124,7 +127,8 @@ def test_send_window_guard_checks_current_core_choice(monkeypatch, case, reason)
     monkeypatch.setattr(agent, "log", MagicMock())
     monkeypatch.setattr(agent, "_reply_desktop_active", lambda: case != "locked")
     monkeypatch.setattr(agent, "_foreground_sample", lambda: {"window_class": "weWorkSelectUser"}
-                        if case == "picker" or (case == "picker_during_probe" and agent.win.find_window.called) else {})
+                        if case == "picker" or (case == "picker_during_probe" and agent.win.find_window.called)
+                        else {"window_class": "Notepad", "foreground_pid": 650})
     monkeypatch.setattr(agent, "_is_wecom_window_owner", lambda pid: pid == 9344 and case not in ("foreign", "minimized_foreign"))
     monkeypatch.setattr(agent.time, "sleep", MagicMock())
     may_restore = case in ("restored", "still_minimized", "restore_switches_window", "restore_changes_owner")
@@ -142,6 +146,13 @@ def test_send_window_guard_checks_current_core_choice(monkeypatch, case, reason)
     agent.win.win32gui.IsWindowEnabled.return_value = case != "disabled"
     agent.win.win32gui.GetClassName.return_value = "WeWorkWindow"
     agent.win.win32process.GetWindowThreadProcessId.return_value = (2, 9344)
+    if case in {"background_picker", "foreign_picker", "hidden_picker"}:
+        agent.win.win32gui.EnumWindows.side_effect = lambda callback, arg: callback(21, arg)
+        agent.win.win32gui.GetClassName.side_effect = lambda hwnd: "WeWorkSelectUser" if hwnd == 21 else "WeWorkWindow"
+        agent.win.win32gui.IsWindowVisible.side_effect = lambda hwnd: hwnd == 20 or case != "hidden_picker"
+        agent.win.win32process.GetWindowThreadProcessId.side_effect = lambda hwnd: (
+            2, 650 if hwnd == 21 and case == "foreign_picker" else 9344
+        )
     if case == "restore_switches_window":
         target = agent.win.find_window.return_value
         agent.win.find_window.side_effect = lambda: (

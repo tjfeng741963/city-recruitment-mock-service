@@ -255,3 +255,18 @@ def test_recipient_verification_block_is_visible_even_with_fresh_reply_mode(wind
     assert app.runtime_text.get() == "发送受阻：未通过企微收件人核验"
     assert app.start_button.cget("text") == "恢复回复"
     assert app.start_button.instate(["!disabled"])
+
+
+def test_recipient_picker_disables_restart_recovery_until_desktop_clears(window):
+    app, service = window
+    settle(app)
+    mode = {"ready": True, "local_at": time.time(), "effective": "agent", "send_issue": "recipient_picker_open"}
+    state = {**service.status(), "running": 1, "startup_status": "ready", "reply_mode": mode}
+    app._apply_state(state)
+    app._buttons()
+    assert "选人窗口" in app.runtime_text.get()
+    assert app.start_button.instate(["disabled"])
+
+    app._apply_state({**state, "reply_mode": {**mode, "send_issue": ""}})
+    app._buttons()
+    assert app.start_button.cget("text") == "回复已启动"

@@ -107,6 +107,24 @@ def test_receipt_network_retry_does_not_repeat_ui(setup):
     assert bridge.receipt.call_args_list[0].args==bridge.receipt.call_args_list[1].args
 
 
+def test_picker_after_appointment_claim_defers_without_changing_remark(setup):
+    agent, store, bridge, command, current, action = setup
+    cfg = {"cooldown": 0, "dry_run": False}
+    agent.desktop_send_ready.side_effect = [(True, ""), (False, agent._RECIPIENT_PICKER_BLOCKED)]
+    bridge.receipt.side_effect = [OSError("network"), {"ok": True}, {"ok": True}]
+    assert agent.pump_commands(store, cfg, bridge=bridge, wecom_state="online") == {"claimed": 1, "sent": 0, "failed": 0}
+    action.assert_not_called()
+    assert current["remark"] == "旧备注"
+    assert agent.flush_manual_receipts(bridge, force=True)
+    assert bridge.receipt.call_args.args == (command["id"], "lease", "deferred", "", "recipient_picker_open")
+
+    agent.desktop_send_ready.side_effect = None
+    agent._last_claim_at = 0
+    bridge.claim.return_value = {**command, "lease_token": "next-lease"}
+    assert agent.pump_commands(store, cfg, bridge=bridge, wecom_state="online")["sent"] == 1
+    action.assert_called_once()
+
+
 def test_booking_receipt_failure_does_not_pause_other_automatic_replies(setup):
     agent,store,bridge,command,_,action=setup
     bridge.receipt.side_effect=OSError("network")
