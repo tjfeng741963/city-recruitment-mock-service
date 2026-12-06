@@ -1,4 +1,4 @@
-import Fastify, { type FastifyError, type FastifyServerOptions } from "fastify";
+import Fastify, { LogController, type FastifyError, type FastifyServerOptions } from "fastify";
 import fastifyStatic from "@fastify/static";
 import { createServer } from "node:http";
 import { mkdirSync, readFileSync } from "node:fs";
@@ -142,19 +142,19 @@ export function redactUrl(url: string): string {
 }
 
 /**
- * 请求日志只留高信号的两类：失败（>=400）和慢请求（>=2s）。
- * 设备心跳每 15 秒一次、扫描每 20 秒一次，全量打印会把有用信息淹掉，
- * 也会让 30MB 的日志轮转在几小时内翻好几轮。
+ * 请求日志只留高信号的两类：服务端错误（>=500）和慢请求（>=2s）。
+ * 4xx 是正常业务（未登录 403、校验 422、设备组的 409），设备心跳每 15 秒
+ * 一次、扫描每 20 秒一次，全记会把有用信息淹掉，也会让 30MB 的轮转翻得飞快。
  */
 export function shouldLogRequest(statusCode: number, elapsedMs: number): boolean {
-  return statusCode >= 400 || elapsedMs >= 2000;
+  return statusCode >= 500 || elapsedMs >= 2000;
 }
 
 export function buildServer(options: { logger?: FastifyServerOptions["logger"] } = {}) {
   const app = Fastify({
     logger: options.logger ?? false,
-    // 关掉逐条请求日志，改由 onResponse 只记录失败与慢请求。
-    disableRequestLogging: true,
+    // 关掉逐条请求日志，改由 onResponse 只记录 5xx 与慢请求。
+    logController: new LogController({ disableRequestLogging: true }),
   });
   const db = openDatabase(process.env.REA_DATABASE_PATH ?? config.databasePath);
   migrateDatabase(db);
@@ -201,7 +201,7 @@ export function buildServer(options: { logger?: FastifyServerOptions["logger"] }
     return reply.code(statusCode).send({ detail: error.message });
   });
 
-  // 只记录失败与慢请求；正常 200 不落日志，避免把 30MB 的轮转挤爆。
+  // 只记录 5xx 与慢请求；4xx 与正常 200 不落日志，避免把 30MB 的轮转挤爆。
   app.addHook("onResponse", (request, reply, done) => {
     const elapsed = reply.elapsedTime;
     if (shouldLogRequest(reply.statusCode, elapsed)) {

@@ -10,11 +10,14 @@ describe("服务端请求日志", () => {
     expect(redactUrl("/api/v1/agent/chat")).toBe("/api/v1/agent/chat");
   });
 
-  it("只记录失败和慢请求", () => {
+  it("只记录 5xx 和慢请求，4xx 不记", () => {
     expect(shouldLogRequest(200, 30)).toBe(false);
     expect(shouldLogRequest(204, 5)).toBe(false);
-    expect(shouldLogRequest(401, 5)).toBe(true);
+    expect(shouldLogRequest(401, 5)).toBe(false);
+    expect(shouldLogRequest(422, 5)).toBe(false);
+    expect(shouldLogRequest(409, 3)).toBe(false);
     expect(shouldLogRequest(500, 12)).toBe(true);
+    expect(shouldLogRequest(502, 3)).toBe(true);
     expect(shouldLogRequest(200, 2500)).toBe(true);
   });
 
