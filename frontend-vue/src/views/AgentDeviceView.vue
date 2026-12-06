@@ -123,8 +123,8 @@
             <template v-else-if="row.windows_runtime && !isWebTestDevice(row)">
               <div class="queue-note">{{ row.windows_runtime.connected ? 'Win 已连接' : 'Win 心跳超时' }} · {{ row.windows_runtime.wecom_available ? '企微可用' : '企微不可用' }}</div>
               <el-tag v-if="row.cloud_assignment?.state === 'connected'" type="info" effect="light">试运行 · 暂停自动发送</el-tag>
-              <el-tag v-else :type="row.windows_runtime.reply_ready ? 'success' : 'warning'" effect="light">
-                {{ row.windows_runtime.reply_ready ? '自动回复就绪' : (runtimeReasons[row.windows_runtime.reason] || '自动回复暂停') }}
+              <el-tag v-else :type="runtimeTagType(row.windows_runtime)" effect="light">
+                {{ row.windows_runtime.reply_ready ? '自动回复就绪' : runtimeReasonText(row.windows_runtime.reason) }}
               </el-tag>
               <div v-if="row.windows_runtime.sync === 'catching_up'" class="queue-note">正在补同步 · 积压 {{ row.windows_runtime.backlog }}</div>
               <div v-else-if="row.windows_runtime.sync === 'error'" class="queue-note">同步异常，等待重试</div>
@@ -441,6 +441,7 @@ import ReplyModeSwitch from '../components/agent/ReplyModeSwitch.vue'
 import OldCustomerDrawer from '../components/OldCustomerDrawer.vue'
 import { deviceWorkflowEntry, isWebTestDevice, deviceOnline } from '../components/agent/device-workflow-entry'
 import { versionOutdated as isVersionOutdated } from '../components/agent/version-drift'
+import { runtimeReasonText, runtimeTagType } from '../components/agent/runtime-status'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import NotificationGroupSelect from '../components/agent/NotificationGroupSelect.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -523,11 +524,6 @@ async function confirmCloudAssignment(): Promise<void> {
   } finally {
     cloudSaving.value = false
   }
-}
-const runtimeReasons: Record<string, string> = {
-  heartbeat_timeout: '自动回复离线', loop_stalled: '回复进程无进展', wechat_login: '等待企微扫码',
-  wechat_unavailable: '等待企微就绪', desktop_unavailable: '等待交互桌面', authorization: '设备鉴权失败',
-  starting: '等待客户端初始化', reply_paused: '自动回复暂停', auto_send_failed: '自动回复失败，待核对',
 }
 const devices = ref<AgentDeviceItem[]>([])
 /** 服务端部署的提交号；空串表示当前镜像没注入（本地/测试），此时不做版本判断。 */
@@ -614,7 +610,7 @@ async function load(silent = false): Promise<void> {
     const previouslyReady = new Set(devices.value.filter(device => device.windows_runtime?.reply_ready).map(device => device.device_code))
     for (const device of next) {
       if (previouslyReady.has(device.device_code) && device.windows_runtime && !device.windows_runtime.reply_ready) {
-        ElMessage.warning((device.name || device.device_code) + '：' + (runtimeReasons[device.windows_runtime.reason] || '自动回复暂停'))
+        ElMessage.warning((device.name || device.device_code) + '：' + runtimeReasonText(device.windows_runtime.reason))
       }
     }
     devices.value = next
