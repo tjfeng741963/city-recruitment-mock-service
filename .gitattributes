@@ -7,3 +7,9 @@
 *.cmd text eol=crlf
 *.vbs text eol=crlf
 *.ps1 text eol=crlf
+
+# Node 脚本强制 LF：windows-latest 的 checkout 默认 autocrlf，脚本会被写成 CRLF，
+# 而带 shebang 的 .mjs 在 CRLF 下会让 vitest/vite 的 transform 直接报
+# "SyntaxError: Invalid or unexpected token"，测试文件整份加载失败（2026-12-06
+# CI 实测：同一份代码本机 LF 通过、CI 检出 CRLF 失败）。
+*.mjs text eol=lf
