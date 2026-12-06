@@ -31,6 +31,20 @@
               >
                 队列 {{ (device.queue_depth || 0) + (device.client_queue_depth || 0) }}{{ device.client_queue_stale ? '*' : '' }} ▸
               </button>
+              <button
+                type="button"
+                class="ai-pause-toggle"
+                :class="{ paused: isDevicePaused(device) }"
+                :disabled="aiControlSaving[device.device_code] === true"
+                :title="
+                  isDevicePaused(device)
+                    ? '恢复本账号自动回复，队列里积压的消息继续处理'
+                    : '暂停本账号自动回复，待回复消息保留，处理完再恢复'
+                "
+                @click.stop="toggleAccountAi(device)"
+              >
+                {{ aiControlSaving[device.device_code] ? '…' : isDevicePaused(device) ? '恢复AI' : '暂停AI' }}
+              </button>
               <el-badge
                 v-if="deviceUnread[device.id]"
                 :value="deviceUnread[device.id]"
@@ -335,7 +349,7 @@ import {
   type AgentDeviceItem,
   type AgentMessage,
 } from '../api/agent'
-import { getAiControl, getCatchup, type AiControlState } from '../api/ai-control'
+import { getAiControl, getCatchup, setAiControl, type AiControlState } from '../api/ai-control'
 import { oldCustomersApi } from '../api/old-customers'
 import { createAgentStream } from '../api/realtime'
 import { formatDateTime } from '../utils/format'
@@ -611,6 +625,37 @@ async function loadAiControls(): Promise<void> {
     if (entry.status === 'fulfilled') next[entry.value[0]] = entry.value[1]
   }
   aiControl.value = next
+}
+
+/** 一键暂停/恢复本账号自动回复，写的就是后台账号级急停那份状态 */
+const aiControlSaving = ref<Record<string, boolean>>({})
+async function toggleAccountAi(device: AgentDeviceItem): Promise<void> {
+  const code = device.device_code
+  if (!code || aiControlSaving.value[code]) return
+  const paused = !isDevicePaused(device)
+  if (paused) {
+    try {
+      await ElMessageBox.confirm(
+        '暂停后本账号不再自动回复，待回复消息会保留在队列里。处理完再点「恢复AI」继续。',
+        '暂停本账号自动回复',
+        { confirmButtonText: '暂停', cancelButtonText: '取消', type: 'warning' },
+      )
+    } catch {
+      return
+    }
+  }
+  aiControlSaving.value = { ...aiControlSaving.value, [code]: true }
+  try {
+    const { data } = await setAiControl(code, paused)
+    aiControl.value = { ...aiControl.value, [code]: data }
+    ElMessage.success(paused ? '已暂停本账号自动回复' : '已恢复本账号自动回复')
+    void loadCatchupCounts()
+    void loadConversations(true)
+  } catch (err: any) {
+    ElMessage.error(err?.response?.data?.detail || '切换失败，请重试')
+  } finally {
+    aiControlSaving.value = { ...aiControlSaving.value, [code]: false }
+  }
 }
 
 /** 只给暂停中的账号拉待回复数量；恢复后清空，设备行徽标跟着消失 */
@@ -1258,6 +1303,38 @@ onBeforeUnmount(() => {
 
 .queue-indicator:hover {
   background: #e4e7ed;
+}
+
+.ai-pause-toggle {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border: 0;
+  border-radius: 10px;
+  background: #fef0f0;
+  color: #f56c6c;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ai-pause-toggle:hover {
+  background: #fde2e2;
+}
+
+.ai-pause-toggle.paused {
+  background: #f0f9eb;
+  color: #67c23a;
+}
+
+.ai-pause-toggle.paused:hover {
+  background: #e1f3d8;
+}
+
+.ai-pause-toggle:disabled {
+  cursor: wait;
+  opacity: 0.6;
 }
 
 .queue-indicator.warn {
