@@ -41,7 +41,7 @@ import { circleMarker, map as createMap, tileLayer, type CircleMarker, type Map 
 import 'leaflet/dist/leaflet.css'
 import { isAxiosError } from 'axios'
 import http from '../../api/http'
-import { toMapCoordinate, toPositionCoordinate } from './position-map-coordinates'
+import { toMapCoordinate, toPositionCoordinate } from '../../../../src/shared/position-map-coordinates'
 
 type Point = { lat: number; lng: number; name: string; address: string }
 const props = defineProps<{ modelValue: boolean; city: string; initial?: Partial<Point> }>()

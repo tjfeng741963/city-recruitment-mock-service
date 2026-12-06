@@ -188,8 +188,12 @@ export interface AgentMessage {
   role: 'customer' | 'agent' | string
   content_type?: string
   dedup_original?: string
+  send_error?: string | null
   [key: string]: unknown
 }
+
+export type SendAttachment = { kind: 'location' | 'image'; id: number }
+export type SendOption = SendAttachment & { name: string; address?: string; position_name?: string }
 
 export interface ConversationListResult {
   items: AgentConversation[]
@@ -219,22 +223,15 @@ export const conversationsApi = {
       `/api/v1/agent/devices/${encodeURIComponent(deviceCode)}/remark`,
       payload,
     ),
-  /** 优先走会话发送口，失败回退人工回复口（两条路径后端都存在） */
-  sendMessage: async (deviceCode: string, customerId: number | string, content: string) => {
-    try {
-      const { data } = await http.post<Record<string, unknown>>(
+  sendOptions: (deviceCode: string, customerId: number | string) =>
+    http.get<{ items: SendOption[] }>(`/api/v1/agent/conversations/${customerId}/send-options`, { params: { device_code: deviceCode } }),
+  sendMessage: async (deviceCode: string, customerId: number | string, content: string, key: string, attachment?: SendAttachment) => {
+      const { data } = await http.post<{ status: string; commands?: { status: string }[] }>(
         `/api/v1/agent/conversations/${customerId}/send`,
-        { device_code: deviceCode, content },
+        { device_code: deviceCode, content, attachment },
+        { headers: { 'Idempotency-Key': key } },
       )
       return data
-    } catch (error) {
-      const { data } = await http.post<Record<string, unknown>>('/api/v1/agent/manual-reply', {
-        device_code: deviceCode,
-        customer_id: Number(customerId),
-        content,
-      })
-      return data
-    }
   },
   takeover: (deviceCode: string, customerId: number | string, takeover: boolean) =>
     http.post<{ success: boolean; takeover: boolean }>('/api/v1/agent/takeover', {

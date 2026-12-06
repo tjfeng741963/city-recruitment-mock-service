@@ -114,6 +114,63 @@ describe("observed device outbound messages", () => {
   };
   const receipt = (command: { id: string; lease_token: string }, messageId = payload.event_id) => post("receipts", { command_id: command.id, lease_token: command.lease_token, status: "succeeded", message_id: messageId });
 
+  it("queues a saved native position card after its text and gates it to supported clients", async () => {
+    const account = "1688858186855249";
+    const target = `S:${account}_7881299918302353`;
+    await post("heartbeat", { state: "online", account_id: account });
+    const incoming = await post("inbound", { event_id: "card-test", contact_id: target, nickname: "Card test", content: "where" });
+    const { customer_id: customer } = incoming.json();
+    const position = Number(app.db.prepare("SELECT id FROM service_positions WHERE status='enabled' LIMIT 1").get()!.id);
+    app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.position_id',?) WHERE json_extract(data_json,'$.device_code')=?").run(position, code);
+    const location = { name: "内环东路", address: "广州大学城", lat: 23.055726, lng: 113.391448 };
+    const opening = Number(app.db.prepare("INSERT INTO position_opening(position_id,seq,kind,content,status) VALUES (?,99,'location',?,'enabled')")
+      .run(position, JSON.stringify(location)).lastInsertRowid);
+    const url = `/api/v1/agent/conversations/${customer}/send`;
+    const claim = () => app.inject({ method: "POST", url: `/api/v1/bridge/devices/${code}/claim?manual_attachment=1`, headers: device, payload: {} });
+    const body = { device_code: code, content: "集合点", attachment: { kind: "location", id: opening } };
+    const send = () => app.inject({ method: "POST", url, headers: { ...admin, "idempotency-key": "native-card" }, payload: body });
+    const submitted = await send();
+    expect(submitted.statusCode, submitted.body).toBe(202);
+    const commands = submitted.json().commands;
+    expect(commands).toHaveLength(2);
+    expect((await send()).json().commands).toEqual(commands);
+    expect((await post("claim", {})).json().command).toBeNull();
+    const text = (await claim()).json().command;
+    expect(text.content).toBe("集合点");
+    expect(text.attachment.kind).toBe("text");
+    expect((await claim()).json().command).toBeNull();
+    expect((await receipt(text, `${target}:321`)).statusCode).toBe(200);
+    expect((await post("claim", {})).json().command).toBeNull();
+    const card = (await claim()).json().command;
+    expect(card).toMatchObject({ kind: "manual_attachment", contact_id: target, attachment: { kind: "location", location } });
+    expect((await receipt(card, "S:wrong:322")).statusCode).toBe(422);
+    expect((await receipt(card, `${target}:322`)).statusCode).toBe(200);
+    app.db.prepare("UPDATE position_opening SET status='disabled' WHERE id=?").run(opening);
+    const replay = await send();
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().commands.map((command: { command_id: string }) => command.command_id)).toEqual(commands.map((command: { command_id: string }) => command.command_id));
+    const messages = await app.inject({ url: `/api/v1/agent/messages?device_code=${code}&customer_id=${customer}`, headers: admin });
+    expect(messages.json().items).toEqual(expect.arrayContaining([expect.objectContaining({ content: "[位置卡] 内环东路", status: "sent" })]));
+  });
+
+  it("fails an unclaimed card when the web page checks it after expiration", async () => {
+    const account = "1688858186855249";
+    await post("heartbeat", { state: "online", account_id: account });
+    const incoming = await post("inbound", { event_id: "expired-card-in", contact_id: `S:${account}_7881299918302353`, nickname: "Card test", content: "where" });
+    const { customer_id: customer } = incoming.json();
+    const position = Number(app.db.prepare("SELECT id FROM service_positions WHERE status='enabled' LIMIT 1").get()!.id);
+    app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.position_id',?) WHERE json_extract(data_json,'$.device_code')=?").run(position, code);
+    const opening = Number(app.db.prepare("INSERT INTO position_opening(position_id,seq,kind,content,status) VALUES (?,99,'location',?,'enabled')")
+      .run(position, JSON.stringify({ name: "东门", address: "集合点", lat: 23.05, lng: 113.39 })).lastInsertRowid);
+    const submitted = await app.inject({ method: "POST", url: `/api/v1/agent/conversations/${customer}/send`, headers: admin,
+      payload: { device_code: code, attachment: { kind: "location", id: opening } } });
+    expect(submitted.statusCode, submitted.body).toBe(202);
+    app.db.prepare("UPDATE bridge_commands SET created_at=0 WHERE id=?").run(submitted.json().command_id);
+    await post("heartbeat", { state: "offline" });
+    const messages = await app.inject({ url: `/api/v1/agent/messages?device_code=${code}&customer_id=${customer}`, headers: admin });
+    expect(messages.json().items).toEqual(expect.arrayContaining([expect.objectContaining({ content: "[位置卡] 东门", status: "failed", send_error: expect.stringContaining("素材已过期") })]));
+  });
+
   it.each([true, false])("reconciles a manual reply with a real id, receipt first=%s", async receiptFirst => {
     const command = await manual();
     if (receiptFirst) expect((await receipt(command)).statusCode).toBe(200);

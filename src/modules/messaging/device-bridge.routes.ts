@@ -548,7 +548,7 @@ export function registerDeviceBridgeRoutes(
         const query = (req.query ?? {}) as Record<string, unknown>;
         const only = typeof query.only === "string" ? query.only : "";
         if (only === "recontact") return {command:null};
-        const command = store.claim(code, only, query.recontact === "1", query.appointment === "1", query.defer_recontact === "1", query.interview_followup === "1");
+        const command = store.claim(code, only, query.recontact === "1", query.appointment === "1", query.defer_recontact === "1", query.interview_followup === "1", query.manual_attachment === "1");
         if (command) notifier.commandUpdated(code, command);
         return { command };
       }
@@ -562,8 +562,8 @@ export function registerDeviceBridgeRoutes(
             id: command.id,
             customer_id: command.customer_id,
             status: command.status,
-            error: command.status === "failed" ? "Device reported delivery failure"
-              : command.status === "unknown" ? "Device did not confirm the send" : null,
+            error: command.error || (command.status === "failed" ? "Device reported delivery failure"
+              : command.status === "unknown" ? "Device did not confirm the send" : null),
           });
         }
         return { ok: true };

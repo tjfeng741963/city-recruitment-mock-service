@@ -309,9 +309,10 @@ async function send(): Promise<void> {
   if (!device || !conversation || !content || sending.value) return
   sending.value = true
   try {
-    await conversationsApi.sendMessage(device.device_code, conversation.customer_id, content)
+    const result = await conversationsApi.sendMessage(device.device_code, conversation.customer_id, content, crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`)
     draft.value = ''
-    ElMessage.success('已发送')
+    if (result.status === 'succeeded') ElMessage.success('客户端已确认发送')
+    else ElMessage.info('已提交，等待客户端发送')
     await loadMessages()
   } catch (err: any) {
     ElMessage.error(err?.response?.data?.detail || '发送失败')

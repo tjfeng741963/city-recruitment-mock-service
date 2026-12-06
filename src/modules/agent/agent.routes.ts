@@ -19,8 +19,11 @@ import { resolveDeviceInviteGroup, selectableDeviceInviteGroups } from "../../sh
 import { validateAppointmentSettings } from "./appointment-dispatch.js";
 import { readStatusDashboard } from "./status-dashboard.js";
 import { replyOwner } from "./reply-owner.js";
+import { conversationAttachments, type AttachmentChoice } from "./conversation-attachments.js";
 
 const ADMIN_REQUIRED = { detail: "Admin access required" } as const;
+const manualEventId = (device: string, customer: number, key: string) =>
+  `manual-reply:${createHash("sha256").update(`${device}\0${customer}\0${key}`).digest("hex")}`;
 
 /**
  * 服务端自身部署的提交号。镜像构建时由 CI 以 build-arg 传入（Dockerfile →
@@ -117,7 +120,8 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
   // 人工作为 Outbound 入队：写 message_events/message_deliveries/bridge_commands，
   // 同时先把 agent_messages(status=queued) 与会话 last_msg 落库，界面立刻可见。
   // 设备回执成功后再由 DeviceBridgeStore.receipt 推进为 sent。
-  const enqueueManualMessage = (deviceCode: string, customerId: number, content: string, suppliedKey: string) => {
+  const enqueueManualMessage = (deviceCode: string, customerId: number, content: string, suppliedKey: string,
+    options: { attachmentJson?: string; afterCommandId?: string; batch?: boolean } = {}) => {
     const account = bridgeStore.status(deviceCode)?.account_id ?? "";
     const contact = db.prepare("SELECT contact_id FROM bridge_contacts WHERE device_code=? AND customer_id=?")
       .get(deviceCode, customerId);
@@ -127,7 +131,7 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
       throw new BridgeError("请先确认企微发送对象", 409);
     }
     const idempotencyKey = suppliedKey.trim() || randomUUID();
-    const eventId = `manual-reply:${createHash("sha256").update(`${deviceCode}\0${customerId}\0${idempotencyKey}`).digest("hex")}`;
+    const eventId = manualEventId(deviceCode, customerId, idempotencyKey);
     const sourceEventId = `${eventId}:outbound`;
     messageEvents.recordEvent({ eventId, eventType: "agent.manual_reply", direction: "outbound", deviceCode, customerId, payload: { device_code: deviceCode, customer_id: customerId, content } });
 
@@ -138,10 +142,10 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
       delivery = db.prepare("SELECT id,status,content FROM message_deliveries WHERE id=?").get(created.delivery_id) as { id: number; status: string; content: string };
     }
 
-    let command = bridgeStore.enqueue({ deviceCode, customerId, content, idempotencyKey: eventId });
+    let command = bridgeStore.enqueue({ deviceCode, customerId, content, idempotencyKey: eventId }, options);
     // 上一次设备回执 failed（没发出去）时，同一个幂等键应允许重新入队，
     // 否则界面重试会永远停在失败状态。unknown 表示可能已经发出，不自动重发。
-    const retrying = command.status === "failed";
+    const retrying = !options.batch && command.status === "failed";
     if (retrying) {
       db.prepare("UPDATE bridge_commands SET status='queued',lease_token='',lease_until=0,message_id='',receipt_at=NULL WHERE id=?").run(command.id);
       command = bridgeStore.command(command.id)!;
@@ -158,9 +162,12 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
     // client's UI) see "sending" immediately instead of on the next poll. A
     // retried idempotency key re-uses the message row, so only a fresh insert
     // produces message.created — no duplicated bubbles on replay.
-    notifier.commandUpdated(deviceCode, { id: command.id, customer_id: customerId, status: command.status, error: null });
-    if (Number(inserted.changes) === 1) notifier.messageCreated(deviceCode, customerId, sourceEventId);
-    return { command, message: message as Record<string, unknown> };
+    const publish = () => {
+      notifier.commandUpdated(deviceCode, { id: command.id, customer_id: customerId, status: command.status, error: command.error || null });
+      if (Number(inserted.changes) === 1) notifier.messageCreated(deviceCode, customerId, sourceEventId);
+    };
+    if (!options.batch) publish();
+    return { command, message: message as Record<string, unknown>, publish };
   };
   const canAccessDeviceForRequest = (request: import("fastify").FastifyRequest, deviceCode: string) =>
     !request.auth || canAccessDevice(getUserScope(db, request.auth), deviceCode);
@@ -694,7 +701,9 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
     if (!canAccessDevice(getUserScope(db, request.auth!), deviceCode)) return reply.code(403).send({ detail: "Device scope required" });
     bridgeStore.expireClaims(deviceCode);
     const customerId = Number(request.query.customer_id ?? 0);
-    const rows = db.prepare("SELECT * FROM agent_messages WHERE device_code=? AND customer_id=? AND id>? ORDER BY created_at, id").all(deviceCode, customerId, Number(request.query.after_id ?? 0)) as Array<Record<string, unknown>>;
+    const rows = db.prepare(`SELECT m.*,c.error AS send_error FROM agent_messages m LEFT JOIN bridge_commands c
+      ON c.device_code=m.device_code AND c.kind='manual_attachment' AND c.idempotency_key=substr(m.source_event_id,1,length(m.source_event_id)-9)
+      WHERE m.device_code=? AND m.customer_id=? AND m.id>? ORDER BY m.created_at,m.id`).all(deviceCode, customerId, Number(request.query.after_id ?? 0)) as Array<Record<string, unknown>>;
     // 会话级已读：能拉到消息就说明运营正看着这个会话，未读必须落库清零。
     //
     // 之前只有整台设备的 clear-unread，没有会话级入口；前端点开会话时只把数组里的
@@ -791,10 +800,19 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
   // 控制台主动发消息（人工回复/接管）：人工指令只入队，不受设备 observe_only
   // 影响——observe_only 仅抑制服务端自动生成的回复，人工发送必须照常下发。
   // :id 是会话的 customer_id（会话由 device_code + customer_id 唯一确定）。
-  app.post<{ Params: { id: string }; Querystring: { device_code?: string }; Body: { device_code?: string; content?: string } }>("/api/v1/agent/conversations/:id/send", async (request, reply) => {
+  app.get<{ Params: { id: string }; Querystring: { device_code?: string } }>("/api/v1/agent/conversations/:id/send-options", async (request, reply) => {
+    const code = String(request.query.device_code ?? "").trim();
+    const customer = Number(request.params.id);
+    if (!code || !Number.isSafeInteger(customer) || customer <= 0) return reply.code(422).send({ detail: "缺少设备或会话" });
+    if (!canAccessDevice(getUserScope(db, request.auth!), code)) return reply.code(403).send({ detail: "Device scope required" });
+    if (!db.prepare("SELECT 1 FROM agent_conversations WHERE device_code=? AND customer_id=?").get(code, customer)) return reply.code(404).send({ detail: "Conversation not found" });
+    return { items: conversationAttachments(db, code).map(({ id, kind, name, address, position_name }) => ({ id, kind, name, address, position_name })) };
+  });
+  app.post<{ Params: { id: string }; Querystring: { device_code?: string }; Body: { device_code?: string; content?: string; attachment?: AttachmentChoice; location_card?: unknown } }>("/api/v1/agent/conversations/:id/send", async (request, reply) => {
     const body = request.body ?? {};
     const content = typeof body.content === "string" ? body.content : "";
-    if (!content.trim()) return reply.code(422).send({ detail: "content is required" });
+    if (body.location_card !== undefined) return reply.code(422).send({ detail: "请选择已保存的位置卡" });
+    if (!content.trim() && body.attachment === undefined) return reply.code(422).send({ detail: "content is required" });
     if (content.length > 20000) return reply.code(422).send({ detail: "content is too long" });
     const customerId = Number(request.params.id);
     if (!Number.isSafeInteger(customerId) || customerId <= 0) return reply.code(422).send({ detail: "Invalid conversation id" });
@@ -810,6 +828,51 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
 
     const suppliedKey = request.headers["idempotency-key"];
     try {
+      if (body.attachment !== undefined) {
+        const choice = body.attachment;
+        if (!choice || !["location", "image"].includes(choice.kind) || !Number.isSafeInteger(choice.id) || choice.id <= 0) {
+          return reply.code(422).send({ detail: "请选择有效的素材或位置卡" });
+        }
+        const key = typeof suppliedKey === "string" && suppliedKey.trim() ? suppliedKey.trim() : randomUUID();
+        const replay = db.prepare(`SELECT c.id AS command_id,c.status,c.attachment_json,c.content,m.id AS message_id
+          FROM bridge_commands c JOIN agent_messages m ON m.source_event_id=c.idempotency_key||':outbound'
+          WHERE c.device_code=? AND c.customer_id=? AND c.idempotency_key IN (?,?) ORDER BY c.rowid`)
+          .all(deviceCode, customerId, manualEventId(deviceCode, customerId, `attachment:${key}:text`), manualEventId(deviceCode, customerId, `attachment:${key}:asset`));
+        if (replay.length) {
+          const previous = JSON.parse(String(replay[replay.length - 1].attachment_json));
+          if (previous.id !== choice.id || previous.kind !== choice.kind || (replay.length === 2 ? replay[0].content : "") !== (content.trim() ? content : "")) {
+            return reply.code(409).send({ detail: "同一个发送请求对应了不同的内容" });
+          }
+          const commands = replay.map(({ command_id, message_id, status }) => ({ command_id, message_id, status }));
+          return reply.code(commands.every(part => part.status === "succeeded") ? 200 : 202).send({ ...commands[0], commands });
+        }
+        const account = bridgeStore.status(deviceCode)?.account_id ?? "";
+        const mapped = db.prepare("SELECT contact_id FROM bridge_contacts WHERE device_code=? AND customer_id=?").get(deviceCode, customerId);
+        if (!isDirectRecipient(account, String(mapped?.contact_id ?? ""))) {
+          return reply.code(409).send({ detail: "当前账号无法核对这位收件人" });
+        }
+        const attachment = conversationAttachments(db, deviceCode).find(item => item.id === choice.id && item.kind === choice.kind);
+        if (!attachment) return reply.code(422).send({ detail: "当前账号不可使用这项素材" });
+        db.exec("BEGIN IMMEDIATE");
+        let parts: ReturnType<typeof enqueueManualMessage>[];
+        try {
+          const text = content.trim() ? enqueueManualMessage(deviceCode, customerId, content, `attachment:${key}:text`, {
+            batch: true, attachmentJson: JSON.stringify({ kind: "text", account_id: account }),
+          }) : undefined;
+          const label = `[${attachment.kind === "location" ? "位置卡" : "图片"}] ${attachment.name}`;
+          const media = enqueueManualMessage(deviceCode, customerId, label, `attachment:${key}:asset`, {
+            batch: true, attachmentJson: JSON.stringify({ ...attachment, account_id: account }), afterCommandId: text?.command.id,
+          });
+          parts = text ? [text, media] : [media];
+          db.exec("COMMIT");
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+        for (const part of parts) part.publish();
+        const commands = parts.map(({ command, message }) => ({ command_id: command.id, status: command.status, message_id: message.id }));
+        return reply.code(commands.every(part => part.status === "succeeded") ? 200 : 202).send({ ...commands[0], commands });
+      }
       const { command, message } = enqueueManualMessage(deviceCode, customerId, content, typeof suppliedKey === "string" ? suppliedKey : "");
       return reply.code(command.status === "succeeded" ? 200 : 202).send({
         command_id: command.id,

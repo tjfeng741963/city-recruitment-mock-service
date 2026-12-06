@@ -1,6 +1,6 @@
 type Coordinate = { lat: number; lng: number }
 
-// OpenStreetMap uses WGS84. Existing mainland navigation and WeCom location data use GCJ-02.
+// The web basemap uses WGS84. AMap and the saved mainland location cards use GCJ-02.
 export function toPositionCoordinate({ lat, lng }: Coordinate): Coordinate {
   if (lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271) return { lat, lng }
   const x = lng - 105
