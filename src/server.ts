@@ -53,7 +53,7 @@ declare module "fastify" {
  * Verified 2026-10-21 against http://47.107.245.246:8080 — these returned 200
  * with real payloads while every other contract returned 403.
  */
-const DEVICE_TOKEN_ROUTES = new Set(["heartbeat", "claim", "receipts", "inbound", "outbound"].map(action => `POST /api/v1/bridge/devices/:code/${action}`)
+const DEVICE_TOKEN_ROUTES = new Set(["heartbeat", "claim", "receipts", "inbound", "outbound", "outbound-display"].map(action => `POST /api/v1/bridge/devices/:code/${action}`)
   .concat([
     "GET /api/v1/bridge/devices/:code/config",
     "POST /api/v1/bridge/devices/:code/reply-mode",

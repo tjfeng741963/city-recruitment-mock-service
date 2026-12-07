@@ -187,6 +187,7 @@ export interface AgentMessage {
   created_at: string
   role: 'customer' | 'agent' | string
   content_type?: string
+  display_content?: string | null
   dedup_original?: string
   send_error?: string | null
   [key: string]: unknown

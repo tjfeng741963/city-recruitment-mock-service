@@ -263,6 +263,7 @@ REVIEWED_TITLE_RETRY_WINDOW = 15 * 60
 MERGE_MAX_DEFER = 90.0
 REPORT_MAX_MESSAGES = 50                     # 单次上报最多条数
 REPORT_FIRST_WINDOW = 24 * 3600              # 首次没有游标时只补最近 24 小时
+REPORT_DISPLAY_HISTORY = 7 * 24 * 3600
 
 # 最近一次发送错误，随心跳上报（契约里截断 200 字）
 _last_error = ""
@@ -739,7 +740,8 @@ class RuntimeHeartbeat:
             reason = "loop_stalled"
         if self.last_error == "authorization" and reason != "loop_stalled":
             reason = "authorization"
-        queued = len(reporter._bridge_pending) if reporter is not None else 0
+        queued = (sum(item.get("direction") != "outbound-display"
+                      for item in tuple(reporter._bridge_pending.values())) if reporter is not None else 0)
         quarantined = reporter._bridge_quarantined if reporter is not None else 0
         remaining = reporter._bridge_remaining if reporter is not None else 0
         sync = "error" if reporter is not None and (reporter._bridge_capture_error or quarantined) else "catching_up" if queued or remaining else "current"
@@ -884,12 +886,15 @@ class Reporter:
                 self._bridge_account = str(self.store.self_id() or "")
                 active = [item for item in self._bridge_pending.values()
                           if item.get("destination") == self._bridge_destination()]
-                current_queued = sum(item.get("account") == self._bridge_account for item in active)
-                self._bridge_quarantined = len(active) - current_queued
+                current = [item for item in active if item.get("account") == self._bridge_account]
+                current_queued = sum(item.get("direction") != "outbound-display" for item in current)
+                self._bridge_quarantined = len(active) - len(current)
                 if current_queued < 500:
                     # Store.refresh replaces the decrypted files in place. Read
                     # them on the sender thread, then hand the page to HTTP.
-                    batch["bridge_page"] = self._collect_bridge_page()
+                    batch["bridge_page"] = self._collect_bridge_page(
+                        allow_display_repair=current_queued == len(current),
+                    )
             except Exception as exc:
                 self._bridge_capture_error = True
                 log(f"[桥接] 读取消息快照失败：{type(exc).__name__}", level="warning")
@@ -1016,7 +1021,7 @@ class Reporter:
         batch["conversations"] = list(convs.values())
         return batch
 
-    def _collect_bridge_page(self) -> dict:
+    def _collect_bridge_page(self, *, allow_display_repair: bool = True) -> dict:
         account = str(self.store.self_id() or "")
         if not account or account == "unknown":
             raise RuntimeError("企微账号未确认")
@@ -1024,6 +1029,8 @@ class Reporter:
         scope = json.dumps([*self._bridge_destination(), account], ensure_ascii=False)
         with self._lock:
             checkpoint = self._bridge_pages.get(scope)
+            repair_scope = json.dumps([*self._bridge_destination(), account, "outbound-display-v1"], ensure_ascii=False)
+            repair_after = self._bridge_pages.get(repair_scope)
         # Legacy report state kept only a recent window and per-conversation
         # high watermarks. Replay from its known baseline once; server event
         # IDs make that replay safe even if the old window had holes.
@@ -1031,6 +1038,7 @@ class Reporter:
         connection = self.store._conn("message.db")
         if connection is None:
             raise RuntimeError("企微消息快照尚不可读")
+        repair = False
         try:
             rows = connection.execute(
                 """SELECT message_id,conversation_id,send_time,sender_id,content_type,content
@@ -1048,6 +1056,19 @@ class Reporter:
             else:
                 tail = after
                 remaining = 0
+                if allow_display_repair and checkpoint is not None and repair_after != [-1, ""]:
+                    repair = True
+                    scope = repair_scope
+                    cutoff = int(time.time()) - REPORT_DISPLAY_HISTORY
+                    rows = connection.execute(
+                        """SELECT message_id,conversation_id,send_time,sender_id,content_type,content
+                           FROM message_table WHERE (message_id,conversation_id)>(?,?)
+                           AND (send_time>=? AND send_time<32503680000 OR send_time>=?)
+                           AND CAST(sender_id AS TEXT)=? AND content_type IN (0,1,2,6,23,43,48,101,573,1011)
+                           ORDER BY message_id,conversation_id LIMIT ?""",
+                        (*(repair_after or (0, "")), cutoff, cutoff * 1000, account, REPORT_MAX_MESSAGES),
+                    ).fetchall()
+                    tail = tuple(rows[-1])[:2] if len(rows) == REPORT_MAX_MESSAGES else (-1, "")
         finally:
             connection.close()
 
@@ -1059,14 +1080,20 @@ class Reporter:
                 continue
             text = _pb_text(content) if kind in (2, 573) else ""
             direction = direction_of(str(sender), account, cid)
+            display = _wecom_message_display(content, kind, text) if direction == "outbound" else ""
+            if repair and not display:
+                continue
             conversations.append({"external_id": cid, "name": names.get(cid, "")})
-            messages.append({
+            message = {
                 "external_conversation_id": cid, "external_msgid": str(message_id),
                 "direction": direction, "content": (text or "")[:20000],
                 "content_type": "text" if text else f"type{kind or 0}", "sent_at": _iso(_to_ts(stamp)),
-            })
+            }
+            if display:
+                message["display_content"] = display[:20000]
+            messages.append(message)
         return {"messages": messages, "conversations": conversations,
-                "bridge_checkpoint": (scope, tail), "bridge_remaining": remaining}
+                "bridge_checkpoint": (scope, tail), "bridge_remaining": remaining, "display_repair": repair}
 
     def _drop_echoes(self, echoes: list[tuple[dict, dict, float]]) -> None:
         """丢弃回声并把游标推过去，避免同一条消息每轮被反复挑出来刷日志。"""
@@ -1228,6 +1255,7 @@ class Reporter:
         }
         destination = self._bridge_destination()
         checkpoint = batch.get("bridge_checkpoint")
+        repair = bool(batch.get("display_repair"))
         if checkpoint:
             with self._lock:
                 previous_queue = dict(self._bridge_pending)
@@ -1255,19 +1283,29 @@ class Reporter:
             key = json.dumps([*destination, *([self._bridge_account] if checkpoint else []), event_id], ensure_ascii=False)
             with self._lock:
                 staged = self._bridge_pending.get(key)
-                if staged is not None and staged.get("direction") != direction:
+                if staged is not None and not repair and staged.get("direction") != direction:
                     # 同一条消息只有一个真实方向；队列里留着旧方向就会在原时间点
                     # 多出一条反向气泡（4222 的唯一索引是 source_event_id+direction）
                     log(f"[桥接] {event_id} 方向 {staged.get('direction')}→{direction}，以本次为准")
                     staged = None
                 if staged is None:
+                    event = {"event_id": event_id, "contact_id": cid, "content": text,
+                             "nickname": name, "sent_at": m.get("sent_at") or ""}
+                    if direction == "outbound" and m.get("display_content"):
+                        event["display_content"] = m["display_content"]
                     self._bridge_pending[key] = {
                         "destination": destination,
                         "account": self._bridge_account if checkpoint else "",
-                        "direction": direction,
-                        "event": {"event_id": event_id, "contact_id": cid, "content": text,
-                                  "nickname": name, "sent_at": m.get("sent_at") or ""},
+                        "direction": "outbound-display" if repair else direction,
+                        "event": event,
                     }
+                elif repair and staged.get("direction") == "outbound":
+                    event = staged["event"]
+                    if (not event.get("display_content") and event.get("content") == text
+                            and event.get("sent_at") == m.get("sent_at")):
+                        self._bridge_pending[key] = {
+                            **staged, "event": {**event, "display_content": m["display_content"]},
+                        }
         if not checkpoint:
             return self._save() if self._bridge_pending else True
         scope, cursor = checkpoint
@@ -1315,7 +1353,7 @@ class Reporter:
             ]
         if not pending:
             return
-        batch = pending[:REPORT_MAX_MESSAGES]
+        batch = sorted(pending, key=lambda item: item[1] == "outbound-display")[:REPORT_MAX_MESSAGES]
         sent = 0
         for key, direction, event in batch:
             try:
@@ -1327,11 +1365,23 @@ class Reporter:
                     # 游标就永远停在旧值：_collect 每轮都挑出同一批「最早」的消息，
                     # 正序截断 50 条后，新消息永远排不进去——网页端于是一直看不到
                     # 新对话（2026-11-19 实测：15:52 之后的消息一条都没到 4222）。
-                    self._advance_cursor_locked(event)
+                    if direction != "outbound-display":
+                        self._advance_cursor_locked(event)
                 self._save()
                 sent += 1
             except Exception as exc:  # noqa: BLE001
                 desc = agent_client.describe_error(exc)
+                status = exc.code if isinstance(exc, HTTPError) else None
+                if direction == "outbound-display":
+                    if status in (400, 422) or (status == 409 and "Device must be online" not in desc):
+                        with self._lock:
+                            self._bridge_pending.pop(key, None)
+                        self._save()
+                        log("[桥接] 历史出站详情核验失败，跳过该记录", level="warning",
+                            event_id=event["event_id"], status=status)
+                        continue
+                    # Keep the single repair page during rollout or transport failures.
+                    break
                 # 服务器返回 502 且 status=processed：消息本身已入库，只是
                 # 自动回复投递失败（指令已终态）。这种重试永远不会成功，
                 # 留在队首还会堵住后面的消息（2026-11-11 实测）→ 直接放弃。
@@ -1352,7 +1402,6 @@ class Reporter:
                     log(f"[桥接] {direction} {event['event_id']} 服务器已处理但自动回复投递失败，放弃重试")
                     continue
                 log(f"[桥接] {direction} {event['event_id']} 失败（忽略）：{desc}; retry next cycle")
-                status = exc.code if isinstance(exc, HTTPError) else None
                 if self._bridge_paged and (isinstance(exc, (TimeoutError, OSError)) and status is None
                         or status in (401, 403, 408, 429) or (status is not None and status >= 500)):
                     break  # Connectivity, authorization or server outage affects the whole batch.
@@ -5637,42 +5686,80 @@ def _normalize_outbound_text(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
-def _fragmented_outbound_text(data: object) -> str | None:
+def _wecom_bytes_field(buf: bytes | bytearray, offset: int, tag: int) -> tuple[bytes, int]:
+    if offset >= len(buf) or buf[offset] != tag:
+        raise ValueError("unexpected field")
+    offset += 1
+    length = 0
+    for shift in range(0, 35, 7):
+        byte = buf[offset]
+        offset += 1
+        length |= (byte & 0x7f) << shift
+        if byte < 0x80:
+            end = offset + length
+            if end > len(buf):
+                raise ValueError("truncated field")
+            return bytes(buf[offset:end]), end
+    raise ValueError("invalid field length")
+
+
+def _fragmented_outbound_text(data: object, *, allow_single: bool = False) -> str | None:
     """Decode only the observed text-only WeCom envelope, including every fragment."""
     if not isinstance(data, (bytes, bytearray)):
         return None
-
-    def field(buf, offset, tag):
-        if offset >= len(buf) or buf[offset] != tag:
-            raise ValueError("unexpected field")
-        offset += 1
-        length = 0
-        for shift in range(0, 35, 7):
-            byte = buf[offset]
-            offset += 1
-            length |= (byte & 0x7f) << shift
-            if byte < 0x80:
-                end = offset + length
-                if end > len(buf):
-                    raise ValueError("truncated field")
-                return buf[offset:end], end
-        raise ValueError("invalid field length")
-
     fragments = []
     offset = 0
     try:
         while offset < len(data):
-            segment, offset = field(data, offset, 0x0a)
+            segment, offset = _wecom_bytes_field(data, offset, 0x0a)
             if not segment.startswith(b"\x08\x00"):
                 return None
-            inner, consumed = field(segment, 2, 0x12)
-            text, end = field(inner, 0, 0x0a)
+            inner, consumed = _wecom_bytes_field(segment, 2, 0x12)
+            text, end = _wecom_bytes_field(inner, 0, 0x0a)
             if consumed != len(segment) or end != len(inner):
                 return None
             fragments.append(text.decode("utf-8"))
     except (IndexError, ValueError):
         return None
-    return "".join(fragments) if len(fragments) > 1 else None
+    return "".join(fragments) if len(fragments) > 1 or (allow_single and fragments) else None
+
+
+def _wecom_message_display(raw: object, kind: int, legacy_text: str) -> str:
+    """Display details supported by the observed message format, without exposing raw payloads."""
+    if kind in (0, 1, 2, 573):
+        text = _fragmented_outbound_text(raw, allow_single=True)
+        if not text and kind in (0, 1) and isinstance(raw, str):
+            text = raw
+        text = (text or "").strip()
+        return text if text != (legacy_text or "").strip() else ""
+    if kind in (6, 48) and isinstance(raw, (bytes, bytearray)):
+        if len(raw) < 20 or raw[0] != 0x09 or raw[9] != 0x11:
+            return ""
+        lng, lat = struct.unpack_from("<d", raw, 1)[0], struct.unpack_from("<d", raw, 10)[0]
+        if not (-180 <= lng <= 180 and -90 <= lat <= 90):
+            return ""
+        try:
+            address, cursor = _wecom_bytes_field(raw, 18, 0x1a)
+            name, _ = _wecom_bytes_field(raw, cursor, 0x22)
+            labels = list(dict.fromkeys(value for part in (name, address) if (value := part.decode("utf-8").strip())))
+        except (ValueError, IndexError):
+            return ""
+        if labels and all(len(label) <= 500 and label.isprintable() for label in labels):
+            return "[位置] " + "\n".join(labels)
+    if kind in (23, 43, 101) and isinstance(raw, (str, bytes, bytearray)):
+        plain = raw if isinstance(raw, str) else raw.decode("utf-8", "replace")
+        matches = set(re.findall(r"[/\\]([\w \-().]{1,150}\.mp4)(?![\w./\\])", plain, flags=re.IGNORECASE))
+        return "[视频] " + next(iter(matches)) if len(matches) == 1 else "[视频]" if kind == 23 else ""
+    if kind == 1011 and isinstance(raw, (str, bytes, bytearray)):
+        try:
+            text = (raw if isinstance(raw, str) else raw.decode("utf-8")).strip()
+        except UnicodeDecodeError:
+            text = ""
+        if not text or not text.isprintable():
+            text = (_pb_text(raw) or "").strip()
+        if 0 < len(text) <= 500 and text.isprintable() and re.search(r"[\u3400-\u9fff]", text):
+            return "[系统] " + text
+    return ""
 
 
 def _outbound_snapshot(store: Store, contact_id: str, *,

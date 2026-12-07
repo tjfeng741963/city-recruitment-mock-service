@@ -61,6 +61,7 @@ describe("device offline alerts", () => {
       const pushes: Array<{ code: string; state: string; reason?: string }> = [];
       const spy: StreamNotifier = {
         messageCreated: () => {},
+        messageDisplayUpdated: () => {},
         commandUpdated: () => {},
         deviceUpdated: (code, state, reason) => pushes.push({ code, state, reason }),
       };

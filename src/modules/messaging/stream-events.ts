@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export type StreamEventType = "ready" | "message.created" | "command.updated" | "device.updated";
+export type StreamEventType = "ready" | "message.created" | "message.display_updated" | "command.updated" | "device.updated";
 
 export interface StreamEvent {
   type: StreamEventType;
@@ -73,6 +73,7 @@ interface MessageRow {
   customer_id: number;
   direction: string;
   content: string;
+  display_content: string | null;
   status: string;
   created_at: string;
 }
@@ -98,6 +99,7 @@ export interface CommandSnapshot {
  */
 export interface StreamNotifier {
   messageCreated(deviceCode: string, customerId: number, sourceEventId: string): void;
+  messageDisplayUpdated(deviceCode: string, customerId: number, messageId: number, displayContent: string): void;
   commandUpdated(deviceCode: string, command: CommandSnapshot): void;
   /** reason 可选：'reported'=设备上报的状态变化，'heartbeat_timeout'=清扫兜底。 */
   deviceUpdated(deviceCode: string, state: string, reason?: string): void;
@@ -128,7 +130,7 @@ function source(sourceEventId: string): string {
 
 export function messageCreatedEvent(db: DatabaseSync, deviceCode: string, customerId: number, sourceEventId: string): { event: StreamEvent } | null {
   const message = db.prepare(
-    "SELECT id,customer_id,direction,content,status,created_at FROM agent_messages WHERE source_event_id=? ORDER BY id LIMIT 1",
+    "SELECT id,customer_id,direction,content,display_content,status,created_at FROM agent_messages WHERE source_event_id=? ORDER BY id LIMIT 1",
   ).get(sourceEventId) as MessageRow | undefined;
   if (!message) return null;
   const conversation = db.prepare(
@@ -143,6 +145,7 @@ export function messageCreatedEvent(db: DatabaseSync, deviceCode: string, custom
           customer_id: message.customer_id,
           direction: message.direction,
           content: message.content,
+          ...(message.display_content && { display_content: message.display_content }),
           status: message.status,
           created_at: message.created_at,
           role: message.direction === "inbound" ? "customer" : "agent",
@@ -166,6 +169,13 @@ export function createStreamNotifier(db: DatabaseSync, bus: EventBus, log: (erro
       try {
         const built = messageCreatedEvent(db, deviceCode, customerId, sourceEventId);
         if (built) bus.publish(deviceCode, built.event);
+      } catch (error) { log(error); }
+    },
+    messageDisplayUpdated(deviceCode, customerId, messageId, displayContent) {
+      try {
+        bus.publish(deviceCode, { type: "message.display_updated", data: {
+          device_code: deviceCode, customer_id: customerId, message_id: messageId, display_content: displayContent,
+        } });
       } catch (error) { log(error); }
     },
     commandUpdated(deviceCode, command) {
@@ -192,4 +202,6 @@ export function createStreamNotifier(db: DatabaseSync, bus: EventBus, log: (erro
   };
 }
 
-export const NOOP_NOTIFIER: StreamNotifier = { messageCreated: noop, commandUpdated: noop, deviceUpdated: noop };
+export const NOOP_NOTIFIER: StreamNotifier = {
+  messageCreated: noop, messageDisplayUpdated: noop, commandUpdated: noop, deviceUpdated: noop,
+};

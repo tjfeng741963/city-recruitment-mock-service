@@ -17,6 +17,14 @@
 鉴权：除特别标注外，都要带 `Authorization: Bearer <access_token>`，
 其中标 **admin** 的接口还要求账号 `role=admin`。token 从登录接口拿。
 
+### 会话里的企微出站详情
+
+`POST /api/v1/bridge/devices/:code/outbound` 接受可选的 `display_content`，用来展示本机记录可辨认的分段文本、位置名称和地址、视频文件名或系统通知。原始 `content` 继续用于事件幂等校验。
+
+`POST /api/v1/bridge/devices/:code/outbound-display` 由在线设备使用原有设备令牌调用，提交 `event_id`、`contact_id`、`content`、`sent_at` 和 `display_content`。仅给同一设备上已存在的匹配出站记录补详情，返回 `{updated: boolean}`。重复上报保持同一条记录，原始证据或展示内容冲突返回 409。
+
+`GET /api/v1/agent/messages` 返回可空字段 `display_content`，供会话窗口优先显示。已打开的网页通过设备会话流的 `message.display_updated` 事件更新同一条消息。缺少详情的消息保留已有内容或类型。
+
 ---
 
 ## 一、登录与岗位列表

@@ -59,7 +59,7 @@ class FakeBridge:
         self.requests.append((method, path, body))
         if path.endswith("/inbound"):
             return self.inbound(**{k: v for k, v in body.items() if k != "sent_at"})
-        assert path.endswith("/outbound")
+        assert path.endswith(("/outbound", "/outbound-display"))
         self.outbounds.append(body)
         if self.exc is not None:
             raise self.exc
@@ -353,6 +353,88 @@ def test_paged_bridge_catches_250_messages_after_lost_ack_and_restart(tmp_path):
         resumed._send_bridge_messages()
     assert [int(x["event_id"].rsplit(":", 1)[1]) for x in received.inbounds] == list(range(1, 251))
     assert not resumed._bridge_pending
+
+
+def test_bridge_sync_preserves_display_details_for_outgoing_wecom_messages(tmp_path):
+    import sqlite3
+    import struct
+    import time
+
+    agent = _load_autopilot()
+    bridge = FakeBridge()
+    reporter = make_reporter(agent, None, bridge, tmp_path)
+    account = reporter.store.self_id()
+    cid = f"S:{account}_peer"
+    path = tmp_path / "messages.db"
+    address, name = "园区一号门".encode(), "面试集合点".encode()
+    location = b"\x09" + struct.pack("<d", 113.3) + b"\x11" + struct.pack("<d", 23.1)
+    location += b"\x1a" + bytes([len(address)]) + address + b"\x22" + bytes([len(name)]) + name
+    with sqlite3.connect(path) as con:
+        con.execute("CREATE TABLE message_table(message_id INTEGER,conversation_id TEXT,sender_id TEXT,send_time INTEGER,content_type INTEGER,content BLOB)")
+        now = int(time.time())
+        con.executemany("INSERT INTO message_table VALUES (?,?,?,?,?,?)", [
+            (1, cid, account, now, 0, b"\x0a\x08\x08\x00\x12\x04\x0a\x02Hi\x0a\x08\x08\x00\x12\x04\x0a\x02!!"),
+            (2, cid, account, now, 6, location),
+            (3, cid, account, now, 1011, "你已添加对方，可以开始聊天了。".encode()),
+            (4, cid, account, now, 6, b"\x09broken"),
+            (5, cid, account, now, 23, "/资料/面试介绍.mp4".encode()),
+            (6, cid, account, now - 8 * 86400, 23, "/资料/旧视频.mp4".encode()),
+        ])
+    reporter.store._conn.side_effect = lambda _: sqlite3.connect(path)
+    reporter.store.sessions.return_value = [{"id": cid, "name": "Customer"}]
+    agent._pb_text = lambda body: body.decode("utf-8", "ignore")
+    agent.direction_of = lambda sender, owner, _: "outbound" if sender == owner else "inbound"
+    assert reporter._queue_bridge_messages(reporter._collect_bridge_page())
+    reporter._send_bridge_messages()
+    assert [(m["content"], m.get("display_content")) for m in bridge.outbounds] == [
+        ("[媒体]", "Hi!!"), ("[位置]", "[位置] 面试集合点\n园区一号门"),
+        ("[系统]", "[系统] 你已添加对方，可以开始聊天了。"), ("[位置]", None),
+        ("[媒体]", "[视频] 面试介绍.mp4"),
+    ]
+    bridge.requests.clear()
+    repair = reporter._collect_bridge_page()
+    assert repair["display_repair"]
+    assert reporter._queue_bridge_messages(repair)
+    resumed = make_reporter(agent, None, bridge, tmp_path)
+    resumed.store._conn.side_effect = reporter.store._conn.side_effect
+    resumed._collect_bridge_page()
+    resumed._send_bridge_messages()
+    assert [body["event_id"] for _, url, body in bridge.requests if url.endswith("/outbound-display")] == [
+        f"{cid}:{i}" for i in (1, 2, 3, 5)
+    ]
+    assert not resumed._collect_bridge_page()["display_repair"]
+
+def test_display_repair_enriches_a_pending_legacy_outbound_without_blocking_live_sync(tmp_path):
+    from urllib.error import HTTPError
+
+    agent = _load_autopilot()
+    bridge = FakeBridge()
+    reporter = make_reporter(agent, None, bridge, tmp_path)
+    reporter._bridge_paged = True
+    reporter._bridge_account = reporter.store.self_id()
+    original = {**BATCH["messages"][1], "content": "[媒体]", "sent_at": "2026-12-06T02:09:58Z"}
+    assert reporter._queue_bridge_messages({"messages": [original], "bridge_checkpoint": ("normal", (102, ""))})
+    repair = {"messages": [{**original, "display_content": "原有待发记录的正文"},
+                           {**original, "external_msgid": "98", "display_content": "旧消息正文"}],
+              "bridge_checkpoint": ("repair", (-1, "")), "display_repair": True}
+    assert reporter._queue_bridge_messages(repair)
+
+    resumed = make_reporter(agent, None, bridge, tmp_path)
+    resumed._bridge_paged = True
+    resumed._bridge_account = resumed.store.self_id()
+    assert resumed._queue_bridge_messages({"messages": [BATCH["messages"][0]], "bridge_checkpoint": ("normal", (103, ""))})
+    request = bridge._request
+
+    def old_server(method, url, event):
+        if url.endswith("/outbound-display"):
+            raise HTTPError(url, 404, "not installed yet", {}, None)
+        return request(method, url, event)
+
+    bridge._request = old_server
+    resumed._send_bridge_messages()
+    assert [item["display_content"] for item in bridge.outbounds] == ["原有待发记录的正文"]
+    assert len(bridge.inbounds) == 1
+    assert [item["direction"] for item in resumed._bridge_pending.values()] == ["outbound-display"]
 
 
 def test_expired_inbound_is_held_before_generating_a_reply(tmp_path, monkeypatch):

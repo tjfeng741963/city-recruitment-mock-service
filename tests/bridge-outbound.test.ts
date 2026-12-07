@@ -78,6 +78,35 @@ describe("observed device outbound messages", () => {
     expect(count("agent_conversations")).toBe(1);
   });
 
+  it("fills a placeholder in place using the original outbound identity", async () => {
+    const legacy = { ...payload, content: "[媒体]" };
+    const first = (await observe(legacy)).json();
+    const endpoint = `/api/v1/agent/messages?device_code=${code}&customer_id=${first.customer_id}`;
+    const getMessage = async () => (await app.inject({ url: endpoint, headers: admin })).json().items[0];
+    const before = await getMessage();
+    const detail = { ...legacy, display_content: "本周可以来面试。\n集合点在一号门。" };
+    expect((await post("outbound-display", detail, admin)).statusCode).toBe(401);
+    expect((await post("outbound-display", { ...detail, event_id: "missing" })).json()).toMatchObject({ updated: false });
+    expect((await post("outbound-display", detail)).json()).toMatchObject({ updated: true });
+    expect((await post("outbound-display", detail)).json()).toMatchObject({ updated: false });
+    expect((await post("outbound-display", { ...detail, sent_at: "2026-11-06T03:00:00Z" })).statusCode).toBe(409);
+    expect((await post("outbound-display", { ...detail, contact_id: "S:other" })).statusCode).toBe(409);
+    expect((await post("outbound-display", { ...detail, display_content: "conflict" })).statusCode).toBe(409);
+    expect(await getMessage()).toMatchObject({ id: before.id, created_at: before.created_at,
+      content: "[媒体]", display_content: detail.display_content });
+    expect(count("agent_messages")).toBe(1);
+    expect(count("bridge_commands")).toBe(0);
+  });
+
+  it("persists display details on the first observation and keeps them on old-client replay", async () => {
+    const legacy = { ...payload, content: "[位置]" };
+    const detail = { ...legacy, display_content: "[位置] 面试集合点\n园区一号门" };
+    const result = (await observe(detail)).json();
+    expect((await observe(legacy)).statusCode).toBe(200);
+    const messages = await app.inject({ url: `/api/v1/agent/messages?device_code=${code}&customer_id=${result.customer_id}`, headers: admin });
+    expect(messages.json().items).toMatchObject([{ content: "[位置]", display_content: detail.display_content }]);
+  });
+
   it("does not overwrite a newer conversation preview with delayed observations", async () => {
     await observe({ ...payload, event_id: "new", sent_at: "2026-11-06T04:00:00Z", content: "newest" });
     await observe();

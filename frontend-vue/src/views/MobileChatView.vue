@@ -69,7 +69,7 @@
               <img v-if="mediaSrc(message)" :src="mediaSrc(message) || undefined" class="mob-image" alt="图片消息" />
               <span v-else class="mob-image-loading">图片加载中…</span>
             </span>
-            <span v-else class="mob-text">{{ message.content }}</span>
+            <span v-else class="mob-text">{{ message.display_content || message.content }}</span>
           </div>
           <div class="mob-time">{{ formatDateTime(message.created_at).slice(11, 16) }}</div>
         </div>

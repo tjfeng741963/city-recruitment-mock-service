@@ -1177,7 +1177,10 @@ function throttledConvRefresh(): void {
 }
 
 const stream = createAgentStream({
-  onReady: () => throttledConvRefresh(),
+  onReady: () => {
+    throttledConvRefresh()
+    if (activeConversation.value) void loadMessages(false, true)
+  },
   onMessageCreated: (payload) => {
     const message = payload?.message as { direction?: string } | undefined
     if (message?.direction === 'inbound' && activeConversation.value) {
@@ -1191,6 +1194,12 @@ const stream = createAgentStream({
       void loadMessages(false, true)
     }
     throttledConvRefresh()
+  },
+  onMessageDisplayUpdated: (payload) => {
+    if (!payload || !activeConversation.value || payload.device_code !== activeDevice.value?.device_code ||
+        Number(payload.customer_id) !== activeConversation.value.customer_id || typeof payload.display_content !== 'string') return
+    const message = messages.value.find(item => item.id === payload.message_id && item.direction === 'outbound')
+    if (message) message.display_content = payload.display_content
   },
   onDeviceUpdated: () => void loadDevices(),
 })

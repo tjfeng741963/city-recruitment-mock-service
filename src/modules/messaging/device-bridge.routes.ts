@@ -498,7 +498,7 @@ export function registerDeviceBridgeRoutes(
     try {return syncReplyQueue(db,code,req.body??{});}
     catch(error) {return reply.code(409).send({detail:error instanceof Error?error.message:"队列同步失败"});}
   });
-  for (const action of ["heartbeat", "claim", "receipts", "inbound", "outbound"] as const) {
+  for (const action of ["heartbeat", "claim", "receipts", "inbound", "outbound", "outbound-display"] as const) {
     app.post<DeviceRequest>(`/api/v1/bridge/devices/:code/${action}`, async (req, reply) => {
       const code = req.params.code;
       const token = (req.headers.authorization ?? "").replace(/^Bearer /, "");
@@ -580,8 +580,13 @@ export function registerDeviceBridgeRoutes(
         }
         sentAt = new Date(body.sent_at).toISOString();
       }
-      if (action === "outbound") {
-        const result = store.observeOutbound(code, eventId, contactId, content, field(body, "nickname"), sentAt);
+      if (action === "outbound" || action === "outbound-display") {
+        const display = field(body, "display_content", 20000).trim();
+        if (action === "outbound-display") {
+          if (!display || !sentAt) return reply.code(422).send({ detail: "display_content and sent_at required" });
+          return store.repairOutboundDisplay(code, eventId, contactId, content, display, sentAt);
+        }
+        const result = store.observeOutbound(code, eventId, contactId, content, field(body, "nickname"), sentAt, display);
         if (result.created) notifier.messageCreated(code, result.customer_id, result.source_event_id);
         return { status: result.created ? "processed" : "duplicate", ...result };
       }

@@ -4,7 +4,7 @@ import { TOKEN_KEY } from './http'
  * Agent SSE 实时流（对齐 theme/realtime.js 的注入行为）。
  *
  * 后端 GET /api/v1/agent/stream?token=<jwt>&device_code=<code>
- * 事件：ready / message.created / command.updated / device.updated
+ * 事件：ready / message.created / message.display_updated / command.updated / device.updated
  *
  * 设计原则与注入层一致：
  * - SSE 只做「提前触发刷新」，轮询兜底保留；
@@ -15,6 +15,7 @@ import { TOKEN_KEY } from './http'
 export interface StreamHandlers {
   onReady?: () => void
   onMessageCreated?: (payload: Record<string, unknown> | null) => void
+  onMessageDisplayUpdated?: (payload: Record<string, unknown> | null) => void
   onCommandUpdated?: (payload: Record<string, unknown> | null) => void
   onDeviceUpdated?: (payload: Record<string, unknown> | null) => void
 }
@@ -63,6 +64,9 @@ export function createAgentStream(handlers: StreamHandlers): { start: () => void
     })
     source.addEventListener('message.created', (event) => {
       handlers.onMessageCreated?.(parsePayload(event as MessageEvent))
+    })
+    source.addEventListener('message.display_updated', (event) => {
+      handlers.onMessageDisplayUpdated?.(parsePayload(event as MessageEvent))
     })
     source.addEventListener('command.updated', (event) => {
       handlers.onCommandUpdated?.(parsePayload(event as MessageEvent))

@@ -408,19 +408,48 @@ export class DeviceBridgeStore {
     this.db.prepare("INSERT OR IGNORE INTO bridge_inbound(device_code,event_id,content_hash) VALUES (?,?,?)").run(code, eventId, hash);
     return `bridge-inbound:${digest(JSON.stringify([code, eventId]))}`;
   }
-  observeOutbound(code: string, eventId: string, contactId: string, content: string, nickname: string, sentAt?: string) {
+  private updateOutboundDisplay(code: string, sourceEventId: string, display: string): boolean {
+    if (!sourceEventId.startsWith("bridge-outbound:")) return false;
+    const message = this.db.prepare(`SELECT id,customer_id,display_content FROM agent_messages
+      WHERE device_code=? AND source_event_id=? AND direction='outbound' AND status='sent'`)
+      .get(code, sourceEventId) as { id: number; customer_id: number; display_content: string | null } | undefined;
+    if (!message) return false;
+    if (message.display_content && message.display_content !== display) throw new BridgeError("Outbound display content conflicts with existing evidence");
+    const updated = !message.display_content && this.db.prepare(`UPDATE agent_messages SET display_content=?
+      WHERE device_code=? AND source_event_id=? AND direction='outbound' AND display_content IS NULL`)
+      .run(display, code, sourceEventId).changes === 1;
+    if (updated) this.notifier.messageDisplayUpdated(code, message.customer_id, message.id, display);
+    return updated;
+  }
+
+  repairOutboundDisplay(code: string, eventId: string, contactId: string, content: string, display: string, sentAt: string) {
+    const known = this.db.prepare("SELECT content_hash,source_event_id FROM bridge_outbound WHERE device_code=? AND event_id=?")
+      .get(code, eventId) as { content_hash: string; source_event_id: string } | undefined;
+    if (!known) return { updated: false };
+    if (known.content_hash !== digest(JSON.stringify([contactId, content, sentAt]))) {
+      throw new BridgeError("Outbound event id was reused with different content");
+    }
+    return { updated: this.updateOutboundDisplay(code, known.source_event_id, display) };
+  }
+
+  observeOutbound(code: string, eventId: string, contactId: string, content: string, nickname: string, sentAt?: string,
+                  display?: string) {
     const hash = digest(JSON.stringify([contactId, content, sentAt ?? null]));
     const old = this.db.prepare("SELECT content_hash,source_event_id FROM bridge_outbound WHERE device_code=? AND event_id=?")
       .get(code, eventId) as { content_hash: string; source_event_id: string } | undefined;
     if (old && old.content_hash !== hash) throw new BridgeError("Outbound event id was reused with different content");
     const customerId = this.contact(code, contactId, nickname);
-    if (old) return { customer_id: customerId, source_event_id: old.source_event_id, created: false };
+    if (old) {
+      if (display) this.updateOutboundDisplay(code, old.source_event_id, display);
+      return { customer_id: customerId, source_event_id: old.source_event_id, created: false };
+    }
 
     const command = this.db.prepare("SELECT * FROM bridge_commands WHERE device_code=? AND message_id=? AND status='succeeded' AND simulated=0")
       .get(code, eventId) as unknown as BridgeCommand | undefined;
     const recontact = command?.kind === "recontact" ? recontactCommandInfo(this.db,command.id) : undefined;
     const media = recontact?.recontact_kind === "image" || recontact?.recontact_kind === "video";
-    if (command && (command.contact_id !== contactId || (!media && !isManualMedia(command) && normalizedText(command.content) !== normalizedText(content)))) {
+    if (command && (command.contact_id !== contactId || (!media && !isManualMedia(command)
+        && normalizedText(command.content) !== normalizedText(content)))) {
       throw new BridgeError("Observed message conflicts with command receipt");
     }
     const sourceEventId = command && !recontact ? commandSource(command) : `bridge-outbound:${digest(JSON.stringify([code, eventId]))}`;
@@ -430,8 +459,10 @@ export class DeviceBridgeStore {
       this.db.prepare("INSERT INTO bridge_outbound(device_code,event_id,contact_id,content_hash,source_event_id) VALUES (?,?,?,?,?)")
         .run(code, eventId, contactId, hash, sourceEventId);
       const tenant = this.db.prepare("SELECT tenant_id FROM agent_conversations WHERE device_code=? AND customer_id=?").get(code,customerId)?.tenant_id ?? 1;
-      const inserted = this.db.prepare("INSERT OR IGNORE INTO agent_messages(device_code,customer_id,direction,content,status,created_at,source_event_id,tenant_id) VALUES (?,?,'outbound',?,'sent',?,?,?)")
-        .run(code, customerId, content, stamp, sourceEventId,tenant);
+      const inserted = this.db.prepare(`INSERT OR IGNORE INTO agent_messages
+        (device_code,customer_id,direction,content,status,created_at,source_event_id,tenant_id,display_content)
+        VALUES (?,?,'outbound',?,'sent',?,?,?,?)`)
+        .run(code, customerId, content, stamp, sourceEventId, tenant, !command && display ? display : null);
       if (command && sentAt) {
         this.db.prepare("UPDATE agent_messages SET created_at=? WHERE source_event_id=? AND direction='outbound'").run(stamp, sourceEventId);
         this.refreshConversationPreview(code, customerId);
@@ -829,7 +860,10 @@ export class DeviceBridgeStore {
     const observed = status === "succeeded" && !simulated ? this.db.prepare(`SELECT o.source_event_id,o.contact_id,m.content
       FROM bridge_outbound o JOIN agent_messages m ON m.source_event_id=o.source_event_id
       WHERE o.device_code=? AND o.event_id=?`).get(code, messageId) as { source_event_id: string; contact_id: string; content: string } | undefined : undefined;
-    if (observed && (observed.contact_id !== command.contact_id || (!isManualMedia(command) && normalizedText(observed.content) !== normalizedText(command.content)))) throw new BridgeError("Receipt conflicts with observed message");
+    if (observed && (observed.contact_id !== command.contact_id || (!isManualMedia(command)
+        && normalizedText(observed.content) !== normalizedText(command.content)))) {
+      throw new BridgeError("Receipt conflicts with observed message");
+    }
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.applyReceipt(command, status, messageId, simulated, observed?.source_event_id);
@@ -874,11 +908,13 @@ export class DeviceBridgeStore {
         // Preserve the larger id: agent_messages uses INTEGER PRIMARY KEY
         // without AUTOINCREMENT, and clients use after_id as their cursor.
         const canonical = this.db.prepare("SELECT id FROM agent_messages WHERE source_event_id=?").get(sourceEvent) as { id: number };
-        const observed = this.db.prepare("SELECT id FROM agent_messages WHERE source_event_id=?").get(observedSource) as { id: number };
+        const observed = this.db.prepare("SELECT id,display_content FROM agent_messages WHERE source_event_id=?")
+          .get(observedSource) as { id: number; display_content: string | null };
         if (observed.id > canonical.id) {
           this.db.prepare("DELETE FROM agent_messages WHERE id=?").run(canonical.id);
           this.db.prepare("UPDATE agent_messages SET source_event_id=? WHERE id=?").run(sourceEvent, observed.id);
           if (isManualMedia(command)) this.db.prepare("UPDATE agent_messages SET content=? WHERE id=?").run(command.content, observed.id);
+          if (observed.display_content) this.db.prepare("UPDATE agent_messages SET display_content=NULL WHERE id=?").run(observed.id);
         } else {
           this.db.prepare("DELETE FROM agent_messages WHERE id=?").run(observed.id);
         }

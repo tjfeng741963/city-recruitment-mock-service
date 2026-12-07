@@ -147,6 +147,26 @@ describe("agent SSE stream", () => {
     expect(frames[0].data.conversation.unread).toBe(0);
   });
 
+  it("updates an existing bubble without announcing a new message", async () => {
+    await heartbeat();
+    const stream = await openStream(`token=${token}&device_code=pc-office-01`);
+    const payload = { event_id: "S:wxid_test:display-1", contact_id: "S:wxid_test", content: "[媒体]", sent_at: "2026-12-06T02:09:58Z" };
+    const post = (suffix: string, body: object) => app.inject({
+      method: "POST", url: `/api/v1/bridge/devices/pc-office-01/${suffix}`, headers: device, payload: body,
+    });
+    expect((await post("outbound", payload)).statusCode).toBe(200);
+    const detail = { ...payload, display_content: "已收到，明天见。" };
+    expect((await post("outbound-display", detail)).json().updated).toBe(true);
+    expect((await post("outbound-display", detail)).json().updated).toBe(false);
+    await waitFor(() => parseFrames(stream.state.text).some(frame => frame.type === "message.display_updated"), () => "no display update");
+    const frames = parseFrames(stream.state.text);
+    const original = frames.filter(frame => frame.type === "message.created");
+    const updates = frames.filter(frame => frame.type === "message.display_updated");
+    expect(original).toHaveLength(1);
+    expect(updates).toHaveLength(1);
+    expect(updates[0].data).toMatchObject({ message_id: original[0].data.message.id, device_code: "pc-office-01", display_content: detail.display_content });
+  });
+
   it("pushes command.updated for queued, claimed and succeeded receipts", async () => {
     await heartbeat();
     await inbound("stream-inbound-2", "在吗");

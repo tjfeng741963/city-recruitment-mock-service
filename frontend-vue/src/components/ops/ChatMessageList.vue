@@ -33,7 +33,7 @@
             <div v-else class="msg-media-loading">附件加载中…</div>
           </template>
           <template v-else>
-            <div class="msg-text">{{ message.content }}</div>
+            <div class="msg-text">{{ message.display_content || message.content }}</div>
             <div v-if="message.dedup_original" class="msg-original">原文：{{ message.dedup_original }}</div>
           </template>
           <small v-if="sendState(message)" :class="message.status === 'failed' ? 'msg-unsent' : 'msg-original'">{{ sendState(message) }}</small>
