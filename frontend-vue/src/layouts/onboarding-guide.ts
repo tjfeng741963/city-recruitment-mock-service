@@ -36,7 +36,7 @@ export function guideSteps(navigation: NavigationGroup[], role: string): GuideSt
     { path: '/recruitment-flow', anchor: 'reception-test', title: '配置话术流程',
       detail: '先选招聘岗位，再查看开场和话术流程。「接待测试」用于试跑该岗位的回复。' },
     { path: '/conversations', anchor: 'conversation-devices', title: '查看对话与队列',
-      detail: '设备下可查看真实收发记录。「队列」显示待回复消息，人工接手在具体会话里。' },
+      detail: '选中设备后，可以查看真实收发记录。「查看队列」在选中设备的状态旁，人工接手在具体会话里。' },
     { path: '/archive', anchor: 'interview-list', title: '核对面试登记',
       detail: '选一条登记，核对候选人的姓名、手机号和面试时间。' },
   ].filter(step => available.has(step.path))
