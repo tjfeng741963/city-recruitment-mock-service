@@ -26,7 +26,7 @@
       </div>
     </div>
 
-    <div class="filter-bar">
+    <div class="filter-bar" data-onboarding="position-list">
       <el-select v-model="featuredFilter" class="filter-select" placeholder="全部">
         <el-option label="全部" value="" />
         <el-option label="仅看主推" value="featured" />

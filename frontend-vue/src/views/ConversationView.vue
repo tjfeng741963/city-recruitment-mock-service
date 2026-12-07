@@ -2,7 +2,7 @@
   <section class="conv-page">
     <div class="conv-container" :class="{ 'left-collapsed': leftCollapsed }">
       <aside class="left-panel">
-        <div class="panel-title">
+        <div class="panel-title" :data-onboarding="leftCollapsed ? undefined : 'conversation-devices'">
           <span>设备列表</span>
           <el-button link size="small" aria-label="收起设备列表" @click="leftCollapsed = true">收起</el-button>
         </div>
@@ -72,7 +72,7 @@
 
       <div class="mid-panel">
         <div class="panel-title panel-title-wrap">
-          <div class="mid-title-row">
+          <div class="mid-title-row" :data-onboarding="leftCollapsed ? 'conversation-devices' : undefined">
             <span>客户列表</span>
             <span class="mid-actions">
               <el-button v-if="returnToRecontact" link size="small" @click="router.push(returnToRecontact)">返回发送记录</el-button>
