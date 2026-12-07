@@ -572,14 +572,17 @@ def _wxwork_pids() -> set[int]:
     return pids
 
 
-def _wecom_windows(pids: set[int]) -> list[tuple[str, bool]]:
-    """枚举这些 pid 下的企微窗口：[(类名, 是否可见)]。
+_last_wecom_windows: tuple = ()
+
+
+def _wecom_windows(pids: set[int]) -> list[tuple[int, int, str, bool]]:
+    """枚举这些 pid 下的企微窗口：[(PID, HWND, 类名, 是否可见)]。
 
     **只调用只读 API**：EnumWindows / GetWindowThreadProcessId / GetClassNameW /
     IsWindowVisible。不用 SetForegroundWindow、不用 ShowWindow——任何会让窗口
     状态变化的调用都不许出现在这里。
     """
-    found: list[tuple[str, bool]] = []
+    found: list[tuple[int, int, str, bool]] = []
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     def callback(hwnd, _lparam):
@@ -592,7 +595,7 @@ def _wecom_windows(pids: set[int]) -> list[tuple[str, bool]]:
         name = buf.value
         if name not in ("WeWorkWindow", "WeChatLogin"):
             return True
-        found.append((name, bool(_user32.IsWindowVisible(hwnd))))
+        found.append((pid.value, int(hwnd), name, bool(_user32.IsWindowVisible(hwnd))))
         return True
 
     try:
@@ -607,17 +610,21 @@ def detect_wecom_state() -> str:
 
     判定表见 docs/_contract/设备心跳与看板契约.md，不要自行加减分支。
     """
+    global _last_wecom_windows
     try:
         pids = _wxwork_pids()
+        windows = tuple(sorted(_wecom_windows(pids))) if pids else ()
+        if windows != _last_wecom_windows:
+            log("wecom_windows_changed", scope="runtime", previous=_last_wecom_windows, current=windows)
+            _last_wecom_windows = windows
         if not pids:
             return "not_running"
-        windows = _wecom_windows(pids)
         # 登录窗口优先级最高：主窗口还残留在后台但已退回登录页，也是掉线
-        if any(cls == "WeChatLogin" for cls, _visible in windows):
+        if any(cls == "WeChatLogin" for _, _, cls, _ in windows):
             return "login_required"
-        if any(cls == "WeWorkWindow" and visible for cls, visible in windows):
+        if any(cls == "WeWorkWindow" and visible for _, _, cls, visible in windows):
             return "online"
-        if any(cls == "WeWorkWindow" for cls, _visible in windows):
+        if any(cls == "WeWorkWindow" for _, _, cls, _ in windows):
             return "hidden"
         return "unknown"
     except Exception:  # noqa: BLE001
@@ -1860,6 +1867,150 @@ def _is_wecom_window_owner(pid: int) -> bool:
         kernel.CloseHandle(process)
 
 
+_active_wecom_window: tuple[int, int, int] | None = None
+_active_wecom_account = ""
+_wecom_interrupted_at = 0.0
+_wecom_interrupted_window = None
+_WECOM_WINDOW_CHANGED = "企微发送窗口已变化，已暂停本次发送"
+
+
+def _wecom_window_identity(hwnd: int) -> tuple[int, int, int] | None:
+    """Bind the window to a specific process lifetime, including PID reuse."""
+    try:
+        gui = win.win32gui
+        if gui.GetClassName(hwnd) != "WeWorkWindow" or not gui.IsWindowVisible(hwnd):
+            return None
+        _, pid = win.win32process.GetWindowThreadProcessId(hwnd)
+        if not _is_wecom_window_owner(pid):
+            return None
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
+        kernel.OpenProcess.restype = wt.HANDLE
+        filetime = ctypes.POINTER(wt.FILETIME)
+        kernel.GetProcessTimes.argtypes = (wt.HANDLE, filetime, filetime, filetime, filetime)
+        kernel.CloseHandle.argtypes = (wt.HANDLE,)
+        process = kernel.OpenProcess(0x1000, False, pid)
+        if not process:
+            return None
+        try:
+            creation, exited, kernel_time, user_time = (wt.FILETIME() for _ in range(4))
+            if not kernel.GetProcessTimes(process, ctypes.byref(creation), ctypes.byref(exited),
+                                         ctypes.byref(kernel_time), ctypes.byref(user_time)):
+                return None
+            started = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+            if (started and not (exited.dwHighDateTime or exited.dwLowDateTime)
+                    and win.win32process.GetWindowThreadProcessId(hwnd)[1] == pid):
+                return hwnd, pid, started
+        finally:
+            kernel.CloseHandle(process)
+    except Exception:  # A disappearing desktop window cannot authorize input.
+        return None
+    return None
+
+
+def _wecom_selected_identity() -> tuple[int, int, int] | None:
+    try:
+        target = win.find_window()
+        return _wecom_window_identity(target["hwnd"]) if target else None
+    except Exception:
+        return None
+
+
+def _wecom_foreground_identity() -> tuple[int, int, int] | None:
+    try:
+        hwnd = win.win32gui.GetForegroundWindow()
+        identity = _wecom_window_identity(hwnd)
+        return identity if win.win32gui.GetForegroundWindow() == hwnd else None
+    except Exception:
+        return None
+
+
+def _wecom_database_owners(path: Path) -> set[int] | None:
+    """Read the PIDs holding this local file through Windows file information."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    query = ctypes.WinDLL("ntdll").NtQueryInformationFile
+    kernel.CreateFileW.argtypes = (wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.c_void_p,
+                                  wt.DWORD, wt.DWORD, wt.HANDLE)
+    kernel.CreateFileW.restype = wt.HANDLE
+    kernel.CloseHandle.argtypes = (wt.HANDLE,)
+    query.argtypes = (wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, wt.ULONG, wt.INT)
+    query.restype = wt.LONG
+    handle = kernel.CreateFileW(str(path), 0x80, 7, None, 3, 0, None)
+    if not handle or handle == wt.HANDLE(-1).value:
+        return None
+    try:
+        io_status = (ctypes.c_size_t * 2)()
+        for size in (64, 1024):
+            entries = (ctypes.c_size_t * size)()
+            status = query(handle, io_status, entries, ctypes.sizeof(entries), 47)  # FileProcessIdsUsingFileInformation
+            if status == 0 and entries[0] < size:
+                return set(entries[1:1 + entries[0]])
+        return None
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _wecom_owns_account_data(store: Store, pid: int) -> bool:
+    try:
+        own = store.data_dir.resolve()
+        root = Path(os.environ["USERPROFILE"]) / "Documents" / "WXWork"
+        candidates = {own, *(path.resolve() for path in root.glob("*/Data"))}
+        owned = set()
+        for directory in candidates:
+            db = directory / "message.db"
+            if not db.is_file():
+                continue
+            owners = _wecom_database_owners(db)
+            if owners is None:
+                return False
+            if pid in owners:
+                owned.add(directory)
+        return owned == {own}
+    except (AttributeError, KeyError, OSError, TypeError):
+        return False
+
+
+def _note_wecom_interruption(window) -> None:
+    global _wecom_interrupted_at, _wecom_interrupted_window
+    if window and window != _wecom_interrupted_window:
+        _wecom_interrupted_at = int(time.time())
+        _wecom_interrupted_window = window
+
+
+def _prepare_wecom_reception(store: Store, state: str) -> bool:
+    global _active_wecom_account, _active_wecom_window, _recipient_proof, _wecom_interrupted_window
+    selected = _wecom_selected_identity() if state == "online" else None
+    if selected and selected == _active_wecom_window:
+        return True
+    if _active_wecom_window:
+        _note_wecom_interruption(_active_wecom_window)
+        log("wecom_send_window_invalidated", scope="runtime", previous=_active_wecom_window, current=selected)
+    _active_wecom_window = None
+    _recipient_proof = None
+    if not selected:
+        return False
+    if not _wecom_owns_account_data(store, selected[1]):
+        return False
+    if _active_wecom_account:
+        try:
+            refresh_store(store)
+        except (OSError, RuntimeError, sqlite3.Error):
+            return False
+        if _recipient_account(store) != _active_wecom_account or not _wecom_owns_account_data(store, selected[1]):
+            return False
+    else:
+        _active_wecom_account = _recipient_account(store)
+        if not _active_wecom_account:
+            return False
+    if _wecom_selected_identity() != selected:
+        return False
+    _wecom_interrupted_window = None
+    _active_wecom_window = selected
+    log("wecom_send_window_bound", scope="runtime", hwnd=selected[0], wecom_pid=selected[1],
+        wecom_started=selected[2])
+    return True
+
+
 def desktop_send_ready(route: str) -> tuple[bool, str]:
     """Check the sender's target before and after any send-time restoration."""
     hwnd = pid = 0
@@ -1908,6 +2059,10 @@ def desktop_send_ready(route: str) -> tuple[bool, str]:
             if gui.GetClassName(hwnd) != "WeWorkWindow" or not _is_wecom_window_owner(pid):
                 reason = "window_owner_unverified"
                 break
+            if _active_wecom_account and (not _active_wecom_window or
+                    _wecom_window_identity(hwnd) != _active_wecom_window):
+                reason = "wecom_window_changed"
+                break
             minimized = route != "health" and win.user32.IsIconic(hwnd)
             foreground = _foreground_sample()
             if _is_recipient_picker(foreground):
@@ -1930,6 +2085,8 @@ def desktop_send_ready(route: str) -> tuple[bool, str]:
             reason_code=reason, hwnd=hwnd, window_pid=pid, visible=visible, **foreground)
     if reason == "recipient_picker_open":
         return False, _RECIPIENT_PICKER_BLOCKED
+    if reason == "wecom_window_changed":
+        return False, _WECOM_WINDOW_CHANGED
     return False, "企微发送窗口不可用，本次未执行发送"
 
 
@@ -1957,6 +2114,12 @@ def _recipient_other(account: str, cid: str) -> str:
     other = (members[len(prefix):] if members.startswith(prefix) else
              members[:-len(suffix)] if members.endswith(suffix) else "")
     return other if other != account else ""
+
+
+def _private_send_account_matches(store: Store, cid: str) -> bool:
+    return not _active_wecom_account or (
+        _recipient_account(store) == _active_wecom_account and bool(_recipient_other(_active_wecom_account, cid))
+    )
 
 
 def _recipient_names(store: Store, *, allow_missing_remarks: bool = False) -> tuple[dict, dict, dict[str, set[str]]] | None:
@@ -2238,6 +2401,11 @@ class _ReplyRoundChanged(Exception):
 
 class _RecipientUnverified(Exception):
     pass
+
+
+class _WecomWindowChanged(_RecipientUnverified):
+    def __init__(self, observed):
+        self.observed = observed
 
 
 class _ExistingComposerPrepared(Exception):
@@ -2639,33 +2807,117 @@ def _recipient_heading_verdict(heading: _RecipientHeading | None, name: str,
 
 
 @contextmanager
-def _check_recipient_at_enter(enabled, check, *, before_paste=None):
+def _check_recipient_at_enter(enabled, check, *, before_paste=None, before_input=None, on_enter=None, on_paste=None):
     """Gate existing input events on the current recipient."""
-    if not enabled:
+    if not enabled and before_input is None and on_paste is None:
         yield
         return
     tap = win.tap
     hotkey = win.hotkey
+    click = win.click
+    key_event = win._key if before_input else None
 
     def checked_tap(key: str) -> None:
-        if key == "enter" and not check():
+        if before_input:
+            before_input()
+        if key == "enter" and enabled and not check():
             raise _RecipientUnverified
+        if before_input and key == "enter":
+            before_input()
+        if key == "enter" and on_enter:
+            on_enter()
         tap(key)
 
     def checked_hotkey(*keys: str) -> None:
-        if keys == ("ctrl", "v") and not before_paste():
+        if before_input:
+            before_input()
+        if keys == ("ctrl", "v") and before_paste and not before_paste():
             raise _RecipientUnverified
+        if before_input and keys == ("ctrl", "v"):
+            before_input()
+        if on_paste and keys == ("ctrl", "v"):
+            on_paste()
         hotkey(*keys)
 
+    def checked_click(*args, **kwargs):
+        before_input()
+        mouse_event = win.user32.mouse_event
+
+        def checked_mouse(flags, *event_args):
+            if flags & 0x0002:  # MOUSEEVENTF_LEFTDOWN
+                before_input()
+            return mouse_event(flags, *event_args)
+
+        win.user32.mouse_event = checked_mouse
+        try:
+            return click(*args, **kwargs)
+        finally:
+            win.user32.mouse_event = mouse_event
+
+    def checked_key(vk, up=False):
+        if not up:
+            before_input()
+        return key_event(vk, up=up)
+
     win.tap = checked_tap
-    if before_paste:
+    if before_paste or before_input or on_paste:
         win.hotkey = checked_hotkey
+    if before_input:
+        win.click = checked_click
+        win._key = checked_key
     try:
         yield
     finally:
         win.tap = tap
-        if before_paste:
+        if before_paste or before_input or on_paste:
             win.hotkey = hotkey
+        if before_input:
+            win.click = click
+            win._key = key_event
+
+
+def _require_wecom_input_window(expected) -> None:
+    current = _wecom_foreground_identity()
+    if current != expected:
+        raise _WecomWindowChanged(current)
+
+
+@contextmanager
+def _check_attachment_input(route: str, cid: str, guarded, check, before_paste):
+    window = _active_wecom_window
+    interruption = {"changed": False, "entered": False, "pasted": False}
+
+    def changed(observed):
+        interruption["changed"] = True
+        _note_wecom_interruption(window)
+        log("wecom_attachment_window_changed", level="warning", scope="send", route=route, conv_id=cid,
+            expected=window, observed=observed, enter_dispatched=interruption["entered"])
+
+    def check_window():
+        try:
+            _require_wecom_input_window(window)
+        except _WecomWindowChanged as exc:
+            changed(exc.observed)
+            raise
+
+    def mark_enter():
+        interruption["entered"] = True
+
+    def mark_paste():
+        interruption["pasted"] = True
+
+    with _check_recipient_at_enter(
+        guarded, check, before_paste=before_paste,
+        before_input=check_window if window else None, on_enter=mark_enter, on_paste=mark_paste,
+    ):
+        try:
+            yield interruption
+        except _WecomWindowChanged:
+            pass
+        if window and not interruption["changed"]:
+            observed = _wecom_selected_identity()
+            if observed != window:
+                changed(observed)
 
 
 def _recipient_guard_enabled(cid: str) -> bool:
@@ -2714,6 +2966,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     _recipient_proof = None
     if not cid.startswith("S:") and route not in ("manual", "manual_attachment"):
         return "blocked", _AUTO_REPLY_PRIVATE_ONLY, ""
+    if cid.startswith("S:") and not _private_send_account_matches(store, cid):
+        return "blocked", _RECIPIENT_BLOCKED, ""
     core_step = -1
     require_recipient = require_recipient or open_only
     account = _recipient_account(store)
@@ -2750,6 +3004,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     phase = "start"
     send_enter_verified = False
     send_enter_dispatched = False
+    send_enter_at = 0.0
+    enter_before_ids = None
+    input_window = _active_wecom_window
     started = monotonic()
     attempt_id = uuid4().hex
     if route != "manual" and not open_only:
@@ -2758,6 +3015,34 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     def event(phase: str, **fields: object) -> None:
         log("wecom_send", scope="send", route=route, phase=phase, attempt_id=attempt_id,
             sender_pid=os.getpid(), **context, **_foreground_sample(), **fields)
+
+    def window_changed(observed):
+        _note_wecom_interruption(input_window)
+        status = "unknown" if send_enter_dispatched else "blocked"
+        if evidence is not None and not send_enter_dispatched:
+            evidence["unsent"] = True
+        elif evidence is not None and send_enter_at and enter_before_ids is not None:
+            evidence["wecom_enter_at"] = send_enter_at
+            evidence["wecom_before_ids"] = enter_before_ids
+        event("result", level="warning", outcome=status, reason_code="wecom_window_changed",
+              expected_wecom_pid=input_window[1] if input_window else 0,
+              expected_wecom_started=input_window[2] if input_window else 0,
+              observed_wecom_pid=observed[1] if observed else 0,
+              observed_wecom_started=observed[2] if observed else 0, core_step=core_step,
+              enter_dispatched=send_enter_dispatched)
+        return status, (_WECOM_WINDOW_CHANGED if status == "blocked"
+                        else "企微发送窗口在回车后变化，待核对实际出站"), ""
+
+    def mark_enter() -> None:
+        nonlocal send_enter_dispatched, send_enter_at, enter_before_ids
+        if phase == "send":
+            if input_window and route == "auto" and evidence is not None:
+                snapshot = _outbound_snapshot(store, cid)
+                if snapshot is not None:
+                    enter_before_ids = list(snapshot)
+                _require_wecom_input_window(input_window)
+            send_enter_dispatched = True
+            send_enter_at = time.time()
 
     def recipient_still_current() -> bool:
         return bool(
@@ -2820,13 +3105,15 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             core_step = max(core_step, int(step[-1]))
         if step in ("步骤0", "步骤3") and dispatch_guard is not None and not dispatch_guard():
             raise _ReplyRoundChanged()
+        if step == "步骤0":
+            phase = "search"
         if guard and step == "步骤0":
             heading = None
-            phase = "search"
             search_pid = _foreground_sample().get("foreground_pid")
             search_before = _recipient_search_field() if strict_search else None
-        if guard and step == "步骤1":
+        if step == "步骤1":
             phase = "chat"
+        if guard and step == "步骤1":
             foreground = _foreground_sample()
             picker_open = _is_recipient_picker(foreground)
             if picker_open:
@@ -2866,14 +3153,15 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             if (authorize is not None and not authorize()) or not recipient_still_current():
                 raise _RecipientUnverified("changed_after_preparation")
             raise _ExistingComposerPrepared()
-        if guard and step == "步骤3":
+        if step == "步骤3":
             phase = "send"
+        if guard and step == "步骤3":
             if not heading or _recipient_heading() != heading:
                 raise _RecipientUnverified("heading_changed_before_send")
         elif capture_recipient and step == "步骤3":
             heading = _recipient_heading()
         if step == "步骤4":
-            send_enter_dispatched = send_enter_verified
+            send_enter_dispatched = send_enter_dispatched or send_enter_verified
         if step in ("步骤0", "步骤3", "步骤4"):
             event(f"core_{step[-1]}")
         if step == "步骤3":
@@ -2886,13 +3174,19 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     event("start")
     ready, detail = desktop_send_ready(route)
     if not ready:
+        if detail == _WECOM_WINDOW_CHANGED:
+            return window_changed(_wecom_selected_identity())
         if evidence is not None:
             evidence["unsent"] = True
         event("result", level="warning", outcome="blocked", reason_code="send_window_unavailable",
               duration_ms=int((monotonic() - started) * 1000))
         return "blocked", detail, ""
     try:
-        with _check_recipient_at_enter(guard, authorize_enter, before_paste=authorize_body_paste):
+        with _check_recipient_at_enter(
+            guard, authorize_enter, before_paste=authorize_body_paste if guard else None,
+            before_input=(lambda: _require_wecom_input_window(input_window)) if input_window else None,
+            on_enter=mark_enter,
+        ):
             if open_only:
                 # Attachment sends reuse the standard composer cleanup, stopping before any text paste.
                 result = core_send.send(store, search_name, search_name, expect_id=cid, dry=not prepare_draft,
@@ -2907,7 +3201,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if evidence is not None:
             evidence["unsent"] = True
         return "blocked", "来信、账号或回复配置已变化，停止旧回复", ""
+    except _WecomWindowChanged as exc:
+        return window_changed(exc.observed)
     except _RecipientUnverified as exc:
+        if input_window and _wecom_selected_identity() != input_window:
+            return window_changed(_wecom_selected_identity())
         event("result", level="warning", outcome="blocked", reason_code="recipient_unverified",
               verification_stage=str(exc) or phase, duration_ms=int((monotonic() - started) * 1000))
         return "blocked", _RECIPIENT_BLOCKED, ""
@@ -2917,6 +3215,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return "unknown", f"发送过程异常（{type(exc).__name__}），请核对实际落点", ""
 
     if open_only:
+        if input_window and _wecom_foreground_identity() != input_window:
+            return window_changed(_wecom_foreground_identity())
         if not prepare_draft and result.get("ok") and recipient_still_current():
             _recipient_proof = (cid, heading)
             return "ready", "已核对企微会话", ""
@@ -2970,6 +3270,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             detail = "未回读到目标会话中唯一的新消息，请核对实际落点"
     if evidence is not None and status == "failed" and core_step < 3 and not send_enter_dispatched:
         evidence["unsent"] = reason in ("foreground_unavailable", "input_validation_failed", "window_hidden")
+    if status in ("failed", "unknown") and not observed_cid and input_window:
+        selected = _wecom_selected_identity()
+        if selected != input_window:
+            return window_changed(selected)
     if guard and status == "sent" and heading:
         _recipient_proof = (cid, heading)
     elif capture_recipient and status == "sent" and heading and _recipient_heading() == heading:
@@ -2983,6 +3287,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
 def _send_media(store: Store, cid: str, name: str, log_fn, *, route: str, authorize=None) -> tuple[str, str]:
     if not cid.startswith("S:") and route != "manual":
         return "blocked", _AUTO_REPLY_PRIVATE_ONLY
+    if cid.startswith("S:") and not _private_send_account_matches(store, cid):
+        return "blocked", _RECIPIENT_BLOCKED
     if not _recipient_unchanged(store, cid):
         return "blocked", _RECIPIENT_BLOCKED
     ready, detail = desktop_send_ready(route)
@@ -2998,8 +3304,11 @@ def _send_media(store: Store, cid: str, name: str, log_fn, *, route: str, author
     if authorize is not None and not permitted():
         return "blocked", _RECIPIENT_BLOCKED
     guarded = _recipient_guard_enabled(cid) or _recipient_proof is not None or authorize is not None
-    with _check_recipient_at_enter(guarded, permitted, before_paste=permitted if guarded else None):
+    ok, detail = False, _WECOM_WINDOW_CHANGED
+    with _check_attachment_input(route, cid, guarded, permitted, permitted if guarded else None) as interruption:
         ok, detail = core_send.paste_media(name, log=log_fn)
+    if interruption["changed"]:
+        return ("unknown" if interruption["pasted"] else "blocked"), _WECOM_WINDOW_CHANGED
     if vetoed:
         return "blocked", _RECIPIENT_BLOCKED
     return ("sent" if ok else "unknown"), str(detail)
@@ -3008,6 +3317,8 @@ def _send_media(store: Store, cid: str, name: str, log_fn, *, route: str, author
 def _send_location_to_recipient(store: Store, cid: str, *args, authorize=None, authorize_enter=None, **kwargs):
     if not cid.startswith("S:"):
         return False, _AUTO_REPLY_PRIVATE_ONLY
+    if not _private_send_account_matches(store, cid):
+        return False, _RECIPIENT_BLOCKED
     ready, detail = desktop_send_ready("health")
     if not ready:
         return False, detail
@@ -3022,9 +3333,13 @@ def _send_location_to_recipient(store: Store, cid: str, *args, authorize=None, a
         return False, _RECIPIENT_BLOCKED
     guarded = _recipient_guard_enabled(cid) or _recipient_proof is not None or authorize is not None
 
-    with _check_recipient_at_enter(guarded, lambda: permitted(authorize_enter or authorize),
-                                   before_paste=lambda: permitted(authorize)):
+    ok, detail = False, _WECOM_WINDOW_CHANGED
+    with _check_attachment_input("location", cid, guarded, lambda: permitted(authorize_enter or authorize),
+                                 (lambda: permitted(authorize)) if guarded else None) as interruption:
         ok, detail = location_card.send_card(*args, **kwargs)
+    if interruption["changed"]:
+        detail = "企微位置卡可能留在输入框或已发送，待核对实际出站" if interruption["pasted"] else _WECOM_WINDOW_CHANGED
+        return False, detail
     return (False, _RECIPIENT_BLOCKED) if vetoed else (ok, detail)
 
 
@@ -3448,6 +3763,8 @@ def _send_opening_card(store: Store, cid: str, card: dict, before: dict[str, byt
     except Exception as exc:
         return "unknown", f"位置卡发送异常（{type(exc).__name__}），需核对落点", ""
     if not ok:
+        if detail == _WECOM_WINDOW_CHANGED:
+            return "deferred", detail, ""
         if pasted or detail == "企微窗口持续隐藏，位置卡发送中止":
             return "unknown", "位置卡可能留在输入框或已发送，需核对落点", ""
         if detail == _RECIPIENT_BLOCKED:
@@ -3532,30 +3849,31 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
             hold_reason = "超过位置卡恢复时限"
         elif opening.get("version") != version or not card:
             hold_reason = "岗位位置卡配置已变化"
-        if row["state"] == "unknown":
-            if hold_reason:
-                rlog.reconcile_opening_card(cid, seq, version, "held", hold_reason)
-                continue
-            if not _opening_account_matches(store, account):
-                return
-            try:
-                refresh_store(store)
-                outbound = _location_outbound(store, cid, row["text_id"])
-            except (OSError, RuntimeError, sqlite3.Error):
-                outbound = None
-            matches = _opening_card_matches(cid, card, outbound or {})
-            if len(matches) == 1:
-                detail = "从企微出站补核到该位置卡"
-                rlog.reconcile_opening_card(cid, seq, version, "sent", detail, matches[0])
-                _report_opening_card(cid, seq, "sent", detail, matches[0])
-            else:
-                rlog.reconcile_opening_card(cid, seq, version, "unknown", row["error"])
-            continue
         if hold_reason:
-            rlog.defer_opening_card(cid, seq, version, hold=True, detail=hold_reason)
+            if row["state"] == "unknown":
+                rlog.reconcile_opening_card(cid, seq, version, "held", hold_reason)
+            else:
+                rlog.defer_opening_card(cid, seq, version, hold=True, detail=hold_reason)
             continue
         if not _opening_account_matches(store, account):
             return
+        try:
+            refresh_store(store)
+            outbound = _location_outbound(store, cid, row["text_id"])
+        except (OSError, RuntimeError, sqlite3.Error):
+            outbound = None
+        matches = _opening_card_matches(cid, card, outbound or {})
+        if len(matches) == 1:
+            detail = "从企微出站补核到该位置卡"
+            if rlog.reconcile_opening_card(cid, seq, version, "sent", detail, matches[0]):
+                _report_opening_card(cid, seq, "sent", detail, matches[0])
+            continue
+        if row["state"] == "unknown":
+            rlog.reconcile_opening_card(cid, seq, version, "unknown", row["error"])
+            continue
+        if matches:
+            rlog.defer_opening_card(cid, seq, version, hold=True, detail="目标会话已有多条匹配位置卡，需核对落点")
+            continue
         name = str(store.contacts().get(peer) or "")
         if not name or not match_target({"conv_id": cid, "conv_name": name}, cfg["target"]):
             rlog.defer_opening_card(cid, seq, version, hold=False, detail="等待可核对的联系人")
@@ -3567,7 +3885,7 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
         if permission != "allow":
             rlog.defer_opening_card(cid, seq, version, hold=permission == "hold", detail="服务端未批准该位置卡续发")
             continue
-        if _location_outbound(store, cid, row["text_id"]) is None:
+        if outbound is None:
             rlog.defer_opening_card(cid, seq, version, hold=False, detail="等待原招聘文字回读")
             continue
         wait = float(cfg.get("cooldown", 0)) - (time.time() - _last_reply_at)
@@ -4202,15 +4520,16 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             if expired:
                 log("reply_recovery_age_hold", level="warning", scope="send", count=expired)
     account = _recipient_account(store) if not dry else ""
-    if account:
-        _resume_opening_cards(store, cfg, account)
+    if account and _active_wecom_window and desktop_send_ready("health")[0]:
+        _reconcile_wecom_sends(store, account)
     managed = bool(_recipient_binding_enabled and account and remote_cfg.recipient_binding_account_active(account))
     bindings = remote_cfg.recipient_bindings(account) if managed else {}
     if managed:
         _refresh_recipient_recoveries(store)
     elif not dry and not _recipient_binding_enabled and _guard_recipient:
         _recover_missing_direct_names(store, cfg, account)
-    items = rlog.pending(include_failed=True)
+    items = rlog.pending(include_failed=True, prefer_since=_wecom_interrupted_at,
+                         private_account=_active_wecom_account if not dry else "")
     # 每个会话选一条作为回复目标：优先「有文本」的最新一条。
     # 企业微信在加好友、撤回、系统提示时会插入 type=1011 之类的空文本记录，
     # 它们时间更晚；若只按时间取最新，真正要回的文本就被挤掉，知识库拿到
@@ -4262,7 +4581,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             break
         priorities = {row["conv_id"]: row["priority"] for row in rlog.queue_snapshot(account)["items"]
                       if row["state"] in ("pending", "failed", "generating")} if account else {}
-        it = min(remaining, key=lambda x: (-priorities.get(x["conv_id"], 0), int(x["msg_time"] or 0)))
+        it = min(remaining, key=lambda x: (-priorities.get(x["conv_id"], 0),
+                                           float(x["msg_time"] or 0) < _wecom_interrupted_at,
+                                           int(x["msg_time"] or 0)))
         if priorities and max(priorities.values()) > priorities.get(it["conv_id"], 0):
             # A newly prioritized contact outside this batch enters the next scan.
             break
@@ -4438,7 +4759,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         # 后继时，本条客户回复直接交给 chat，不能消耗掉后再等客户重说。
         hint = str(it.get("dify_turn") or _inbound_hint(it))
         if len(batch) > 1:
-            lines = [str(item.get("dify_turn") or _inbound_hint(item)) for item in batch]
+            ordered = sorted(batch, key=lambda row: (float(row["msg_time"] or 0), row["id"]))
+            lines = [str(item.get("dify_turn") or _inbound_hint(item)) for item in ordered]
             hint = "\n".join(filter(None, lines))[-2000:]
             if not dry:
                 rlog.merge_reply_turn(cid, mid, [item["message_id"] for item in batch if item is not it], hint)
@@ -4641,6 +4963,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                             if reason:
                                 if sent_items:
                                     rlog.mark_unknown(mid, cid, reason, "开场", partial=True)
+                                elif reason == _WECOM_WINDOW_CHANGED:
+                                    stats["blocked"] += 1
+                                    return stats
                                 else:
                                     rlog.mark_held(mid, cid, reason, "开场")
                                 stats["blocked"] += 1
@@ -4698,6 +5023,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                         stats["unknown"] += 1
                                         log("wecom_send_hold", level="warning", scope="send", route="opening",
                                             message_id=mid, trace_id=trace, part=seq, completed_items=sent_items)
+                                    elif status == "blocked" and detail == _WECOM_WINDOW_CHANGED:
+                                        rlog.defer_wecom_send(mid, cid, recovery_step, detail)
+                                        stats["blocked"] += 1
                                     elif status == "blocked" and not reviewed_opening:
                                         if detail == _RECIPIENT_BLOCKED:
                                             rlog.mark_held(mid, cid, detail, "开场")
@@ -5135,13 +5463,13 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                             f"{'成功' if media_status == 'sent' else '失败'}：{detail_m}",
                             level="info" if media_status == "sent" else "warning",
                             scope="media", message_id=mid, trace_id=trace)
-                        if media_status == "blocked":
+                        if media_status == "blocked" or detail_m == _WECOM_WINDOW_CHANGED:
                             status, detail = media_status, detail_m
                             break
                     except Exception as exc:  # noqa: BLE001
                         log(f"    [媒体] {kind}:{mname} 异常（忽略）：{type(exc).__name__}: {exc}",
                             level="warning", scope="media", message_id=mid, trace_id=trace)
-                if status == "blocked":
+                if status in ("blocked", "unknown"):
                     break
                 if idx < len(parts) - 1:
                     time.sleep(2.0)
@@ -5152,7 +5480,15 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 # 记 unknown 不参与自动补发，核对后只能逐条恢复。
                 if confirmed_parts:
                     detail = f"已确认 {confirmed_parts} 条消息，其余未完成：{detail}"
-                rlog.mark_unknown(mid, cid, detail, scene, text, partial=bool(confirmed_parts))
+                receipt_options = {}
+                if (not confirmed_parts and send_evidence.get("wecom_enter_at") and len(parts) == 1
+                        and not (dify_plan or medias or agent_medias or agent_card)):
+                    receipt_options = {
+                        "wecom_enter_at": send_evidence["wecom_enter_at"],
+                        "wecom_before_ids": send_evidence["wecom_before_ids"],
+                        "wecom_trace_id": agent_trace_id,
+                    }
+                rlog.mark_unknown(mid, cid, detail, scene, text, partial=bool(confirmed_parts), **receipt_options)
                 if _brain is not None:
                     _brain.log_delivery(agent_trace_id, "unknown", session_key=cid, detail=detail)
                 _last_error = detail[:200]
@@ -5179,6 +5515,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 # 下载），缺了再从 4222 媒体库拉（bridge 通道，设备令牌鉴权），
                 # 然后走上游原生 paste_media 真实发送。失败只记日志不影响
                 # 文本已发状态，也不自动重发（防重复）。
+                attachment_interrupted = False
                 for kind, mname in agent_medias:
                     if not mname.strip():
                         continue
@@ -5199,8 +5536,18 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     level = "info" if ok_m else "warning"
                     log(f"    [媒体] {kind}:{mname} {'已发送' if ok_m else '发送失败：' + detail_m}",
                         level=level, scope="media", message_id=mid, trace_id=trace)
+                    if detail_m == _WECOM_WINDOW_CHANGED:
+                        rlog.mark_unknown(mid, cid, detail_m, scene, text, partial=True)
+                        if _brain is not None:
+                            _brain.log_delivery(agent_trace_id, "unknown", session_key=cid, detail=detail_m)
+                        stats["sent"] -= 1
+                        stats["unknown"] += 1
+                        attachment_interrupted = True
+                        break
                     if media_status == "blocked":
                         break
+                if attachment_interrupted:
+                    break
 
                 # 位置卡：客户问定位时服务端给出面试点坐标，文本送达后再补发原生卡。
                 # 文本已确认才发；失败只记日志，不重试（防重复、防风控）。
@@ -5219,7 +5566,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         level="info" if ok_card else "warning",
                         scope="media", message_id=mid, trace_id=trace)
             else:
-                if status == "blocked" and detail == _RECIPIENT_BLOCKED:
+                if status == "blocked" and detail == _WECOM_WINDOW_CHANGED and send_evidence.get("unsent"):
+                    rlog.defer_wecom_send(mid, cid, recovery_step, detail)
+                elif status == "blocked" and detail == _RECIPIENT_BLOCKED:
                     rlog.mark_held(mid, cid, detail, scene)
                 else:
                     rlog.mark_failed(mid, cid, detail, scene, text)
@@ -5239,6 +5588,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     stats["failed"] += 1
                 log(f"    发送失败：{detail}", level="warning", scope="send",
                     message_id=mid, trace_id=trace, duration_ms=duration_ms)
+                if detail == _WECOM_WINDOW_CHANGED:
+                    break
         except Exception as exc:  # noqa: BLE001
             _last_error = f"发送流程异常（{type(exc).__name__}），请核对实际落点"
             if not text_recorded:
@@ -5252,6 +5603,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 message_id=mid, trace_id=trace)
             break
 
+    if account:
+        _resume_opening_cards(store, cfg, account)
     if items:
         log(f"[队列] 本轮结束：{stats} 耗时 {int((time.time() - started_at) * 1000)}ms",
             scope="queue")
@@ -5346,6 +5699,49 @@ def _outbound_snapshot(store: Store, contact_id: str, *,
                 for message_id, content in rows if message_id}
     except Exception:  # noqa: BLE001
         return None
+
+
+def _reconcile_wecom_sends(store: Store, account: str) -> None:
+    """A unique, new matching outbound can confirm an interrupted plain reply."""
+    if _recipient_account(store) != account:
+        return
+    pending = rlog.interrupted_wecom_sends(account)
+    if not pending:
+        return
+    try:
+        refresh_store(store)
+        connection = store._conn("message.db")
+        if connection is None or _recipient_account(store) != account:
+            if connection is not None:
+                connection.close()
+            return
+        with closing(connection):
+            for item in pending:
+                cid, mid, entered = item["conv_id"], item["message_id"], item["enter_at"]
+                before = set(json.loads(item["before_ids"]))
+                rows = connection.execute(
+                    """SELECT message_id,content_type,content FROM message_table
+                       WHERE conversation_id=? AND CAST(sender_id AS TEXT)=?
+                       AND (send_time BETWEEN ? AND ? OR send_time BETWEEN ? AND ?) LIMIT 102""",
+                    (cid, account, int(entered), int(entered) + 3, int(entered * 1000), int((entered + 3) * 1000)),
+                ).fetchall()
+                if len(rows) >= 102:
+                    continue
+                new = [(str(key), kind, body) for key, kind, body in rows if str(key) not in before]
+                if len(new) != 1 or new[0][1] not in (2, 573):
+                    continue
+                outbound, _, body = new[0]
+                expected = _normalize_outbound_text(item["reply_text"])
+                observed = (_normalize_outbound_text(_pb_text(body)),
+                            _normalize_outbound_text(_fragmented_outbound_text(body) or ""))
+                if expected and expected in observed and rlog.confirm_interrupted_wecom_send(cid, mid, entered, outbound):
+                    if _brain is not None and item["trace_id"]:
+                        _brain.log_delivery(item["trace_id"], "sent", session_key=cid, message_id=f"{cid}:{outbound}",
+                                            detail="企微重启后核对到实际出站")
+                    log("wecom_interrupted_send_confirmed", scope="send", conv_id=cid,
+                        message_id=mid, outbound_id=outbound)
+    except (OSError, RuntimeError, sqlite3.Error, ValueError, TypeError):
+        log("wecom_outbound_reconcile_deferred", level="warning", scope="send")
 
 
 def flush_manual_receipts(bridge, *, force: bool = False) -> bool:
@@ -6153,9 +6549,9 @@ def pump_commands(
         for kind, mname in cmd_medias:
             try:
                 media_status, detail_m = _send_media(store, contact_id, mname, lambda s: mlog(f"    {s}"), route="manual")
-                if media_status == "blocked":
+                if media_status == "blocked" or detail_m == _WECOM_WINDOW_CHANGED:
                     _last_error = detail_m[:200]
-                    mlog("    文本已通过回读，附件未执行发送，待核对", level="warning", message_id=message_id)
+                    mlog("    文本已通过回读，附件结果待核对", level="warning", message_id=message_id)
                     receipt("unknown", message_id)
                     stats["failed"] += 1
                     return stats
@@ -6699,8 +7095,15 @@ def main() -> int:
     if reporter is not None:
         reporter.runtime_heartbeat = runtime_heartbeat
 
-    def reception_ready(state: str) -> bool:
-        allowed = _check_reply_mode(state, reporter)
+    def current_wecom_window() -> bool:
+        return bool(_active_wecom_window and _wecom_selected_identity() == _active_wecom_window)
+
+    def reception_ready(state: str, *, prepare_window: bool = True) -> bool:
+        window_ready = (cfg["dry_run"] or
+                        (_prepare_wecom_reception(store, state) if prepare_window
+                         else current_wecom_window()))
+        mode_ready = _check_reply_mode("unknown" if state == "online" and not window_ready else state, reporter)
+        allowed = mode_ready and window_ready
         if runtime_heartbeat is not None:
             mode = getattr(_brain, "reply_mode_status", {})
             issue = mode.get("local_issue", "") if isinstance(mode, dict) else ""
@@ -6718,6 +7121,8 @@ def main() -> int:
             elif _llm_balance_exhausted():
                 # 模型欠费：发送链路是好的，卡在生成这一步，单独报出来
                 reason = "llm_balance"
+            elif not window_ready:
+                reason = "desktop_unavailable"
             elif allowed and not cfg.get("dry_run"):
                 reason = window_reason
                 if reason == "ready" and _consecutive_send_failures:
@@ -6726,6 +7131,11 @@ def main() -> int:
                 reason = "reply_paused"
             runtime_heartbeat.observe(state, str(store.self_id() or ""), reason, reporter)
         return allowed
+
+    def pump_reception(state: str) -> None:
+        if state == "online" and not cfg["dry_run"] and not current_wecom_window():
+            state = "unknown"
+        pump_safely(store, cfg, reporter, state)
 
     # 远端配置（Node 4222 下发）：启动拉一次，成功则合并运行参数并缓存
     # config.remote.json；拉不到时 RemoteConfig 内部用缓存兜底，只记一行日志。
@@ -6752,14 +7162,14 @@ def main() -> int:
         scan(store, cfg)
         if ready:
             result = drain(store, cfg, dry=cfg["dry_run"], wecom_state=wecom_state)
-            if reception_ready(wecom_state):
+            if reception_ready(wecom_state, prepare_window=False):
                 _flow_tick(store, cfg, wecom_state)
         else:
             result = {"waiting_reply_mode": True}
         # 指令泵不受接待闸门限制（2026-11-23）：登录态下它只领
         # kind=refresh_login_qr，这正是「网页点刷新」在没登录时唯一的出口。
         # 放在闸门里会导致二维码过期后永远领不到指令（21:04 实测指令挂了 5 分钟没人领）。
-        pump_safely(store, cfg, reporter, wecom_state)
+        pump_reception(wecom_state)
         _flow_report(cfg)
         if reporter is not None:
             reporter.wait(25)  # 等心跳/上报发完再退出，最多 25 秒
@@ -6773,13 +7183,14 @@ def main() -> int:
     scan(store, cfg)
     if ready:
         drain(store, cfg, dry=cfg["dry_run"], wecom_state=wecom_state)
-        if reception_ready(wecom_state):
+        if reception_ready(wecom_state, prepare_window=False):
             _flow_tick(store, cfg, wecom_state)
-    pump_safely(store, cfg, reporter, wecom_state)
+    pump_reception(wecom_state)
     _flow_report(cfg)
     log("开始监听（Ctrl+C 退出）")
     while True:
         try:
+            time.sleep(cfg["interval"])
             # 换账号检测：自动发现目录的机器，企微退登录再扫码后旧目录不再写入，
             # 这里主动退出（退出码 3）交给计划任务重启重新解析。显式配了
             # data_dir 的机器不适用——运营明确指定了盯哪个账号。
@@ -6826,7 +7237,6 @@ def main() -> int:
             if reporter is not None:
                 reporter.tick(wecom_state, pending_count())
 
-            time.sleep(cfg["interval"])
             sig = wal_signature(store.data_dir)
             if sig != last_sig:
                 refresh_store(store)
@@ -6838,10 +7248,10 @@ def main() -> int:
                 log(f"新登记 {n} 条")
             if ready:
                 drain(store, cfg, dry=cfg["dry_run"], wecom_state=wecom_state)
-                if reception_ready(wecom_state):
+                if reception_ready(wecom_state, prepare_window=False):
                     _flow_tick(store, cfg, wecom_state)
             # 同上：指令泵每轮都跑，登录态下只领刷新二维码指令。
-            pump_safely(store, cfg, reporter, wecom_state)
+            pump_reception(wecom_state)
             _flow_report(cfg)
         except KeyboardInterrupt:
             log("已停止")
@@ -6850,7 +7260,6 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001
             log(f"本轮失败：{type(exc).__name__}: {exc}")
             traceback.print_exc(limit=2)
-            time.sleep(cfg["interval"])
 
 
 if __name__ == "__main__":
