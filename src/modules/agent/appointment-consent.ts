@@ -34,6 +34,9 @@ function attendanceClause(text: string): string {
       || /哪天|几点|什么时候|哪个|哪里|地址|定位|工资|薪资|待遇|住宿|宿舍|班次|工时|工作内容/.test(clause)) continue;
     const context = parts.slice(Math.max(0, index - 1), index + 1).join("");
     const attendance = /(?:能|可以|确定|方便|会|准时).{0,5}(?:到|来|去|参加)|(?:这个时间|这个安排|这样).{0,5}(?:可以|行|合适)|(?:确认|接受).{0,5}(?:面试|报名|安排)/;
+    const preceding = context.slice(0, -clause.length).trim().replace(/[，,。]+$/u, "").split(/[，,。]/u).at(-1) || "";
+    if (/^(?:行|可以|方便|合适)吗[?？]?$/u.test(clause.trim()) && statesSchedule(preceding)
+      && /(?:来|去|到厂|参加|过来)\s*面试|面试安排/u.test(preceding)) return preceding;
     if (attendance.test(clause) && statesSchedule(context) && /面试|报名|登记|到厂|最近一场/.test(context)) {
       if (statesSchedule(clause)) return clause;
       const datedClauses = context.split(/[，,。]/).filter(part => statesSchedule(part)
@@ -119,7 +122,7 @@ const eventNumber = (session: string, eventId: string) => {
   return /^\d+$/.test(id) ? BigInt(id) : undefined;
 };
 
-function appointmentOutbounds(db: DatabaseSync, code: string, session: string, turnId = "") {
+function appointmentOutbounds(db: DatabaseSync, code: string, session: string, turnId = "", historySince: string | null = null) {
   if (!code || !session) return [];
   const conversations = db.prepare("SELECT customer_id FROM agent_conversations WHERE device_code=? AND external_conversation_id=?").all(code, session);
   if (conversations.length !== 1) return [];
@@ -130,19 +133,22 @@ function appointmentOutbounds(db: DatabaseSync, code: string, session: string, t
   return db.prepare(`SELECT m.content,julianday(m.created_at) AS stamp,b.event_id FROM agent_messages m
     LEFT JOIN bridge_outbound b ON b.source_event_id=m.source_event_id AND b.device_code=m.device_code AND b.contact_id=?
     WHERE m.device_code=? AND m.customer_id=? AND m.direction='outbound' AND m.status='sent'
-    ORDER BY julianday(m.created_at) DESC,m.id DESC LIMIT 30`).all(session, code, customer).flatMap(row => {
+      AND (? IS NULL OR julianday(m.created_at)>=julianday(?))
+    ORDER BY julianday(m.created_at) DESC,m.id DESC LIMIT 30`).all(session, code, customer, historySince, historySince).flatMap(row => {
     const stamp = Number(row.stamp);
     const millis = Math.round((stamp - 2440587.5) * 86_400_000);
     const age = Date.now() - millis;
     if (!Number.isFinite(age) || age < -60_000 || age >= 86_400_000) return [];
     const outboundId = eventNumber(session, String(row.event_id || ""));
     const inboundId = eventNumber(session, `${session}:${turnId}`);
+    const orderedById = outboundId !== undefined && inboundId !== undefined;
+    if (orderedById && outboundId >= inboundId) return [];
     if (inbound && row.event_id) {
-      if (outboundId !== undefined && inboundId !== undefined && outboundId >= inboundId) return [];
       if (stamp > Number(inbound.stamp)) return [];
-      if (stamp === Number(inbound.stamp) && (outboundId === undefined || inboundId === undefined)) return [];
+      if (stamp === Number(inbound.stamp) && !orderedById) return [];
     }
-    return [{ content: normalize(String(row.content ?? "")), millis, observed: Boolean(row.event_id) }];
+    return [{ content: normalize(String(row.content ?? "")), millis, observed: Boolean(row.event_id),
+      ordered: orderedById || Boolean(inbound && stamp < Number(inbound.stamp)) }];
   });
 }
 
@@ -152,10 +158,10 @@ export function deliveredAppointmentPrompt(db: DatabaseSync, code: string, sessi
   return Boolean(latest && prompts.some(prompt => normalize(prompt) === latest.content));
 }
 
-export function recentAgentAppointment(db: DatabaseSync, code: string, session: string, turnId: string, prompts: string[]) {
+export function recentAgentAppointment(db: DatabaseSync, code: string, session: string, turnId: string, prompts: string[], historySince: string | null = null) {
   if (!prompts.length) return;
   const candidates = new Set(prompts.map(normalize));
-  const outbounds = appointmentOutbounds(db, code, session, turnId);
+  const outbounds = appointmentOutbounds(db, code, session, turnId, historySince);
   const invitations = outbounds.flatMap(row => {
     if (!row.observed || !candidates.has(row.content)) return [];
     const slot = appointmentSlotFromPrompt(row.content, localDate(row.millis));
@@ -165,5 +171,5 @@ export function recentAgentAppointment(db: DatabaseSync, code: string, session: 
   if (!latest) return;
   const immediate = latest.row === outbounds[0];
   if (!immediate && invitations.some(item => JSON.stringify(item.slot) !== JSON.stringify(latest.slot))) return;
-  return { ...latest.slot, immediate };
+  return { ...latest.slot, immediate, ordered: latest.row.ordered };
 }

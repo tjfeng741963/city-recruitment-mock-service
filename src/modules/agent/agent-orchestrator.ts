@@ -235,7 +235,7 @@ function hasReplyContent(item: DialogueItem): boolean {
  *   3. 把 `agent_session` 里有、流水里没有的 assistant 轮次（例如开场注入）补回来；
  *   4. 按时间升序排好，取最后 limit 条。
  *
- * 客户消息只从流水取，不再叠加 `agent_session` 里的客户条目，避免同一句出现两次。
+ * 同步可能晚于回复请求，补回会话里已经处理、但流水尚未收到的客户原话。
  */
 export function rebuildHistory(options: {
   sessionEntries: DialogueItem[];
@@ -247,6 +247,7 @@ export function rebuildHistory(options: {
   const limit = Math.max(1, Number(options.limit ?? MAX_HISTORY_ENTRIES) || MAX_HISTORY_ENTRIES);
   const sessionEntries = Array.isArray(options.sessionEntries) ? options.sessionEntries : [];
   let rows = Array.isArray(options.messages) ? options.messages : [];
+  const inboundRows = [...rows.filter(row => row.direction === "inbound")].reverse();
 
   // 本轮这句话通常已经由客户端写进流水；buildOrchestration 末尾会再拼一次 input，
   // 这里不剔除就会出现「同一条客户消息两次」。只剔除最后一条、且内容完全一致的 inbound。
@@ -313,7 +314,7 @@ export function rebuildHistory(options: {
           at: entry.at ?? at,
           // 命中就回灌完整信封：capture/interview 必须还在，否则档案从第 2 轮起不再更新。
           reply: entry.reply ?? undefined,
-          ...(entry.reply ? {} : { text: entry.text ?? content }),
+          text: content,
         },
         time: rowTime ?? Number.NEGATIVE_INFINITY,
         seq: index,
@@ -325,6 +326,28 @@ export function rebuildHistory(options: {
     if (!text) return;
     timeline.push({ item: { role: "agent", text, at }, time: rowTime ?? Number.NEGATIVE_INFINITY, seq: index });
   });
+
+  const matchedInbound = new Set<number>();
+  const matchInbound = (value: string, time: number | null) => {
+    const index = inboundRows.findIndex((row, index) => {
+      const stamp = parseMoment(row.created_at);
+      return !matchedInbound.has(index) && String(row.content ?? "").trim() === value
+        && (stamp === null || time === null || Math.abs(stamp - time) <= 5 * 60_000);
+    });
+    if (index < 0) return false;
+    matchedInbound.add(index);
+    return true;
+  };
+  for (const [index, entry] of sessionEntries.slice(-limit).reverse().entries()) {
+    const original = String(entry.text ?? "").trim();
+    if (entry.role !== "customer" || !original) continue;
+    const time = parseMoment(entry.at);
+    if (matchInbound(original, time)) continue;
+    // A Win batch can contain both synced and unsynced messages.
+    const missing = original.split(/\r?\n/u).filter(line => line.trim() && !matchInbound(line.trim(), time));
+    if (missing.length) timeline.push({ item: { ...entry, text: missing.join("\n") },
+      time: time ?? Number.NEGATIVE_INFINITY, seq: -index - 1 });
+  }
 
   // 补回 session 里有、流水里没有的 assistant 轮次（例如开场注入的）。空回复没有内容，跳过。
   assistantEntries.forEach((entry, index) => {
