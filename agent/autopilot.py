@@ -1403,11 +1403,11 @@ def resolve_device_code(cfg: dict) -> str:
 
 
 def match_target(m: dict, target: str) -> bool:
-    if target == "all":
-        return not is_system_conv(m.get("conv_id") or "", m.get("conv_name") or "")
     name = m.get("conv_name") or ""
     cid = m.get("conv_id") or ""
-    return target in name or target in cid
+    if not cid.startswith("S:") or is_system_conv(cid, name):
+        return False
+    return target == "all" or target in name or target in cid
 
 
 def scan_added_contacts(store: Store, cfg: dict) -> int:
@@ -2229,6 +2229,7 @@ _TitleRaster = tuple[int, int, bytes]
 _RecipientHeading = tuple[int, bytes, bytes, _TitleRaster, bool]
 _recipient_proof: tuple[str, _RecipientHeading] | None = None
 _RECIPIENT_BLOCKED = "发送前无法核对企微当前会话，已保留待回复记录"
+_AUTO_REPLY_PRIVATE_ONLY = "自动接待仅处理企微私聊"
 
 
 class _ReplyRoundChanged(Exception):
@@ -2710,8 +2711,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     global _recipient_proof
     if evidence is not None:
         evidence.clear()
-    core_step = -1
     _recipient_proof = None
+    if not cid.startswith("S:") and route not in ("manual", "manual_attachment"):
+        return "blocked", _AUTO_REPLY_PRIVATE_ONLY, ""
+    core_step = -1
     require_recipient = require_recipient or open_only
     account = _recipient_account(store)
     peer = _recipient_other(account, cid)
@@ -2978,6 +2981,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
 
 
 def _send_media(store: Store, cid: str, name: str, log_fn, *, route: str, authorize=None) -> tuple[str, str]:
+    if not cid.startswith("S:") and route != "manual":
+        return "blocked", _AUTO_REPLY_PRIVATE_ONLY
     if not _recipient_unchanged(store, cid):
         return "blocked", _RECIPIENT_BLOCKED
     ready, detail = desktop_send_ready(route)
@@ -3001,6 +3006,8 @@ def _send_media(store: Store, cid: str, name: str, log_fn, *, route: str, author
 
 
 def _send_location_to_recipient(store: Store, cid: str, *args, authorize=None, authorize_enter=None, **kwargs):
+    if not cid.startswith("S:"):
+        return False, _AUTO_REPLY_PRIVATE_ONLY
     ready, detail = desktop_send_ready("health")
     if not ready:
         return False, detail
@@ -3258,6 +3265,8 @@ def _send_faq_plan(store: Store, cfg: dict, name: str, cid: str, plan: list[dict
                    authorize_asset, source: tuple | None = None, evidence=None, dispatch_guard=None) -> tuple[str, str, int]:
     """Execute the saved FAQ sequence against the same verified direct conversation."""
     global _last_reply_at
+    if not cid.startswith("S:"):
+        return "blocked", _AUTO_REPLY_PRIVATE_ONLY, 0
     if source is None:
         source = _reply_source_identity()
     account = _recipient_account(store)
@@ -3265,10 +3274,8 @@ def _send_faq_plan(store: Store, cfg: dict, name: str, cid: str, plan: list[dict
     reason = _sequence_block_reason(cid, cfg, source, store, name)
     if reason:
         return "blocked", reason, 0
-    # Group chats can receive the existing text reply, but lack direct-recipient proof.
-    require_recipient = cid.startswith("S:")
     status, detail, _ = _send_text(
-        store, name, cid, plan[0]["content"], route="auto", log_fn=log_fn, require_recipient=require_recipient,
+        store, name, cid, plan[0]["content"], route="auto", log_fn=log_fn, require_recipient=True,
         evidence=evidence, dispatch_guard=dispatch_guard,
     )
     if status != "sent":
@@ -3277,7 +3284,7 @@ def _send_faq_plan(store: Store, cfg: dict, name: str, cid: str, plan: list[dict
     # 开场是多段连发，中途被切走代价最大，所以这里仍要求证据：
     #   有 proof 就必须 cid 对得上；没有 proof 时，只有 OCR 开启才拦（拿不到
     #   基准属保守拒绝），OCR 关闭时视为无法取证放行。
-    if require_recipient and ((proof and proof[0] != cid) or (not proof and _recipient_ocr_enabled)):
+    if (proof and proof[0] != cid) or (not proof and _recipient_ocr_enabled):
         return "blocked", _RECIPIENT_BLOCKED, 1
 
     def authorized() -> bool:
@@ -3617,6 +3624,9 @@ def _run_flow(store: Store, cfg: dict, cid: str, name: str, flow: dict, *, node_
     """Run from a node until the next await gate; no chat call is made here."""
     global _last_reply_at, _last_error, _consecutive_send_failures
     state = _flow_store()
+    if not cid.startswith("S:"):
+        state.set_phase(cid, "held", error=_AUTO_REPLY_PRIVATE_ONLY)
+        return "held"
     current = _flow_node(flow, node_key)
     if current is None:
         state.set_phase(cid, "held", error="流程节点不存在，待人工核对")
@@ -3799,6 +3809,9 @@ def _flow_tick(store: Store, cfg: dict, wecom_state: str) -> None:
     for row in state.due_followups(now):
         cid = str(row["session_key"])
         name = str(row.get("conv_name") or "")
+        if not cid.startswith("S:"):
+            state.set_phase(cid, "held", error=_AUTO_REPLY_PRIVATE_ONLY)
+            continue
         if cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions() or rlog.queue_contact_blocked(cid):
             continue
         if not name or name == cid or is_system_conv(cid, name):
@@ -4181,6 +4194,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         return stats
 
     if not dry:
+        stats["skipped"] += rlog.skip_non_private_pending(_AUTO_REPLY_PRIVATE_ONLY)
         stats["skipped"] += rlog.skip_superseded_reply_recoveries()
         if cfg.get("_reply_mode_enabled"):
             expired = _hold_expired_replies()
@@ -4205,6 +4219,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
     by_session: dict[str, list[dict]] = {}
     for it in items:
         cid = it["conv_id"]
+        if not cid.startswith("S:"):
+            stats["skipped"] += int(dry)
+            continue
         by_session.setdefault(cid, []).append(it)
         cur = newest.get(cid)
         if cur is None:

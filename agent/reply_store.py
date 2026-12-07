@@ -1147,6 +1147,17 @@ def mark_held(message_id: str, conv_id: str, reason: str, scene: str | None = No
         con.close()
 
 
+def skip_non_private_pending(reason: str) -> int:
+    """Retire old automatic work while preserving confirmed and uncertain sends."""
+    with _welcome_conn() as con:
+        return con.execute(
+            """UPDATE reply_log SET status='skipped', last_step='skipped', error=?, replied_at=?
+               WHERE substr(conv_id, 1, 2)<>'S:' AND status IN ('pending','failed')
+                 AND last_step NOT IN ('sending','partial')""",
+            (reason, time.time()),
+        ).rowcount
+
+
 def hold_before(cutoff: float) -> int:
     """Keep aged customer inputs available for review. Never touch unknown sends."""
     con = _conn()

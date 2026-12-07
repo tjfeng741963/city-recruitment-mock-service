@@ -38,6 +38,22 @@ describe("Dify second reply route", () => {
     bridge.heartbeat(code,"online","test-account");return result;
   };
   const chat=(session="S:test",text="工资多少？",headers=device)=>app.inject({method:"POST",url:"/api/v1/agent/chat",headers,payload:{device_code:code,session_key:session,text}});
+  it("skips group inbound before calling Dify and still answers the same private inbound", async () => {
+    expect((await select()).statusCode).toBe(200);
+    const model = vi.fn(async () => new Response(JSON.stringify({ answer: "工资22元/小时。", conversation_id: "private-reply" })));
+    vi.stubGlobal("fetch", model);
+    const reply = (session_key: string) => app.inject({ method: "POST", url: "/api/v1/agent/chat", headers: device,
+      payload: { device_code: code, session_key, text: "工资多少" } });
+
+    const group = await reply("R:work");
+    expect(group.statusCode).toBe(200);
+    expect(group.json()).toMatchObject({ ok: true, code: "group_auto_reply_disabled", reply: { skip: true, messages: [] } });
+    expect(model).not.toHaveBeenCalled();
+    const direct = await reply("S:test-account_candidate");
+    expect(direct.json()).toMatchObject({ ok: true, provider: "dify", reply: { messages: [{ type: "text", content: "工资22元/小时。" }] } });
+    expect(model).toHaveBeenCalledTimes(1);
+  });
+
   it("preserves a Dify main answer and rolls back a partial cycle when follow-up persistence fails",async()=>{
     await select();
     const bridge=new DeviceBridgeStore(app.db),cid="S:test-account_isolation";

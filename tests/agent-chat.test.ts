@@ -104,6 +104,19 @@ describe("agent chat routes", () => {
   const anchors = () => app.db.prepare("SELECT trace_id,stage,delivered_at FROM recontact_anchors").all();
   const jobs = () => app.db.prepare("SELECT stage,due_at FROM recontact_jobs").all();
 
+  it("skips group inbound before calling Agent and still answers the same private inbound", async () => {
+    const fixture = recontactFixture("工资多少");
+    const model = mockAgentReply({ messages: [{ type: "text", content: "工资22元/小时。" }] });
+    const group = await fixture.chat({ session_key: " R:work " });
+    expect(group.statusCode).toBe(200);
+    expect(group.json()).toMatchObject({ ok: true, code: "group_auto_reply_disabled", reply: { skip: true, messages: [] } });
+    expect(model).not.toHaveBeenCalled();
+    expect(app.db.prepare("SELECT 1 FROM agent_execution_trace WHERE session_key='R:work'").get()).toBeUndefined();
+    const direct = await fixture.chat();
+    expect(direct.json()).toMatchObject({ ok: true, reply: { messages: [{ type: "text", content: "工资22元/小时。" }] } });
+    expect(model).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the normal Agent answer when optional follow-up state cannot be read",async()=>{
     const fixture=recontactFixture("工资多少");
     const messages=[{type:"text",content:"工资22元/小时。"}];
