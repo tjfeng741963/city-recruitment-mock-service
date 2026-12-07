@@ -1,7 +1,9 @@
 import json
 import sqlite3
+import sys
 from pathlib import Path
 from subprocess import CompletedProcess
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -658,6 +660,43 @@ def test_manual_location_waits_for_a_verified_title_in_the_same_window(
         assert read_heading.call_count == 6
     keyboard.hotkey.assert_called_once_with("ctrl", "v")
     keyboard.tap.assert_called_once_with("enter")
+
+
+@pytest.mark.parametrize("header", ["chat", "no_badge", "no_divider", "ambiguous_divider"])
+def test_heading_capture_uses_the_chat_pane_in_a_narrow_window(recipient, monkeypatch, header):
+    agent, _, _ = recipient
+    width, height = 1024, 650
+    pixels = bytearray(bytes((250, 247, 245, 255)) * width * height)
+
+    def rect(left, top, right, bottom, rgb):
+        row = bytes((*reversed(rgb), 255)) * (right - left)
+        for y in range(top, bottom):
+            start = (y * width + left) * 4
+            pixels[start:start + len(row)] = row
+
+    rect(0, 0, 399, 100, (240, 243, 247))
+    if header != "no_divider":
+        rect(399, 0, 400, 100, (223, 225, 226))
+    if header == "ambiguous_divider":
+        rect(300, 0, 301, 100, (223, 225, 226))
+        rect(301, 0, 307, 100, (245, 247, 250))
+    rect(226, 32, 237, 43, (24, 24, 24))
+    rect(360, 32, 373, 45, (24, 24, 24))
+    rect(417, 31, 449, 47, (24, 24, 24))
+    if header != "no_badge":
+        rect(457, 33, 489, 43, (90, 172, 100))
+    monkeypatch.setattr(agent.win, "find_window", lambda: {"hwnd": 1, "visible": True})
+    monkeypatch.setattr(agent.win.win32gui, "GetForegroundWindow", lambda: 1)
+    monkeypatch.setitem(sys.modules, "screenshot", SimpleNamespace(
+        grab=lambda *_args, **_kwargs: (width, height, pixels),
+        encode_png=lambda w, h, _pixels: (w, h),
+    ))
+    result = agent._recipient_heading()
+    if header == "chat":
+        assert result is not None
+        assert result[3][:2] == (64, 48)
+    else:
+        assert result is None
 
 
 @pytest.mark.parametrize("nickname", [

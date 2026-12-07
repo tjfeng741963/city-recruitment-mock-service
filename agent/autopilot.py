@@ -2282,6 +2282,23 @@ def _has_rainbow_badge(pixels: bytes, width: int, height: int, right: int, top: 
     return sha256(patch).hexdigest() == _RAINBOW_BADGE_DIGEST
 
 
+def _chat_header_left(pixels: bytes, width: int, left: int, right: int, top: int, bottom: int) -> int | None:
+    """Find the light-theme divider between the search pane and the conversation."""
+    sidebar = b"\xf7\xf3\xf0"
+    divider = b"\xe2\xe1\xdf"
+    header = b"\xfa\xf7\xf5"
+
+    def edge_at(x: int, y: int) -> bool:
+        offset = (width * y + x) * 4
+        return (pixels[offset:offset + 3] == divider
+                and all(pixels[offset - shift:offset - shift + 3] == sidebar for shift in (4, 8, 12))
+                and all(pixels[offset + shift:offset + shift + 3] == header for shift in (4, 8, 12)))
+
+    rows = (top + (bottom - top) // 6, top + (bottom - top) // 3, bottom - 3)
+    edges = [x for x in range(left, right) if all(edge_at(x, y) for y in rows)]
+    return edges[0] + 1 if len(edges) == 1 else None
+
+
 def _recipient_heading() -> _RecipientHeading | None:
     """Read the title from the selected, foreground WeCom main window."""
     from screenshot import encode_png, grab
@@ -2298,6 +2315,11 @@ def _recipient_heading() -> _RecipientHeading | None:
         # header strip, and require the adjacent green external-contact badge.
         x1, x2 = int(width * .225), int(width * .47)
         y1, y2 = int(height * .01), int(height * .085)
+        header_left = _chat_header_left(pixels, width, x1, x2, y1, y2)
+        if header_left is not None:
+            # On a narrow window the proportional strip crosses the search box
+            # and may clip the green badge. Move it into the actual chat pane.
+            x1, x2 = header_left, header_left + (x2 - x1)
         ink = []
         badge = []
         for y in range(y1, y2):
