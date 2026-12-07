@@ -2705,6 +2705,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                log_fn, readback_before: dict[str, str] | None = None,
                require_recipient: bool = False, authorize=None, authorize_before_paste=None, open_only: bool = False,
                capture_recipient: bool = False, prepare_draft: bool = False, evidence=None, dispatch_guard=None,
+               retry_missing_heading: bool = False,
                **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
     global _recipient_proof
@@ -2843,7 +2844,24 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                         raise _RecipientUnverified("foreground_changed_after_search")
                 else:
                     raise _RecipientUnverified("recipient_picker_open")
-            heading = _recipient_heading()
+            if retry_missing_heading:
+                # Search already proved which main window was used. Allow its
+                # header to finish rendering without repeating any input.
+                hwnd = search_before[0] if search_before else 0
+                for attempt in range(6):
+                    if attempt:
+                        time.sleep(.10)
+                    if not hwnd or win.win32gui.GetForegroundWindow() != hwnd:
+                        raise _RecipientUnverified("foreground_changed_after_search")
+                    if authorize is not None and not authorize():
+                        raise _RecipientUnverified("changed_after_heading")
+                    heading = _recipient_heading()
+                    if win.win32gui.GetForegroundWindow() != hwnd or (heading and heading[0] != hwnd):
+                        raise _RecipientUnverified("foreground_changed_after_search")
+                    if heading:
+                        break
+            else:
+                heading = _recipient_heading()
             if not heading:
                 raise _RecipientUnverified("heading_capture")
             # A stable frame alone does not identify the search result.
@@ -2905,9 +2923,19 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             evidence["unsent"] = True
         return "blocked", "来信、账号或回复配置已变化，停止旧回复", ""
     except _RecipientUnverified as exc:
+        stage = str(exc) or phase
         event("result", level="warning", outcome="blocked", reason_code="recipient_unverified",
-              verification_stage=str(exc) or phase, duration_ms=int((monotonic() - started) * 1000))
-        return "blocked", _RECIPIENT_BLOCKED, ""
+              verification_stage=stage, duration_ms=int((monotonic() - started) * 1000))
+        detail = _RECIPIENT_BLOCKED
+        if retry_missing_heading:
+            detail = {
+                "heading_capture": "未能截取企微会话标题，位置卡未发送",
+                "heading_identity_unverified": "企微会话标题与目标收件人不匹配，位置卡未发送",
+                "foreground_changed_after_search": "企微窗口在核对期间变化，位置卡未发送",
+                "changed_after_heading": "企微会话或发送授权在核对期间变化，位置卡未发送",
+                "changed_after_preparation": "企微会话或发送授权在核对期间变化，位置卡未发送",
+            }.get(stage, detail)
+        return "blocked", detail, ""
     except Exception as exc:
         event("result", level="warning", outcome="unknown", reason_code="sender_exception",
               exception_type=type(exc).__name__, duration_ms=int((monotonic() - started) * 1000))
@@ -5654,7 +5682,8 @@ def _execute_manual_attachment(store: Store, cfg: dict, bridge, command: dict, l
             return "succeeded", "", mid
         return ("failed" if status in ("failed", "blocked") else "unknown"), detail, ""
     opened, detail, _ = _send_text(store, name, cid, "", route="manual_attachment", log_fn=log_fn,
-                                   authorize=permitted, open_only=True, prepare_draft=True, command_id=command["id"])
+                                   authorize=permitted, open_only=True, prepare_draft=True,
+                                   retry_missing_heading=card is not None, command_id=command["id"])
     proof = _recipient_proof
     if opened != "ready" or not proof or proof[0] != cid:
         return "failed", detail or "素材发送前无法核对收件人", ""

@@ -118,6 +118,7 @@ def test_manual_location_opens_verified_conversation_and_receipts_only_native_ca
     def navigate(*args, **kwargs):
         assert args[3] == "" and kwargs["open_only"] and kwargs["prepare_draft"]
         assert kwargs["route"] == "manual_attachment"
+        assert kwargs["retry_missing_heading"]
         autopilot._recipient_proof = (cid if recipient_ok else "S:wrong", object())
         return "ready", "", ""
 
@@ -150,6 +151,7 @@ def test_manual_image_loads_versioned_server_file_before_opening_chat(monkeypatc
     def navigate(*args, **kwargs):
         download.assert_called_once()
         assert kwargs["prepare_draft"]
+        assert not kwargs["retry_missing_heading"]
         autopilot._recipient_proof = (cid, object())
         return "ready", "", ""
 

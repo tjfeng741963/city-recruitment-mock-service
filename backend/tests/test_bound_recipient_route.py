@@ -602,6 +602,64 @@ def test_search_enter_requires_chat_before_body(recipient, monkeypatch, foregrou
     assert any(event.kwargs.get("verification_stage") == stage for event in events.call_args_list)
 
 
+@pytest.mark.parametrize(("next_frame", "window_changed", "outcome", "detail"), [
+    ((1, b"target"), False, "ready", "已核对企微会话和输入框"),
+    ((1, b"other"), False, "blocked", "企微会话标题与目标收件人不匹配，位置卡未发送"),
+    (None, False, "blocked", "未能截取企微会话标题，位置卡未发送"),
+    ((2, b"target"), True, "blocked", "企微窗口在核对期间变化，位置卡未发送"),
+])
+def test_manual_location_waits_for_a_verified_title_in_the_same_window(
+    recipient, monkeypatch, next_frame, window_changed, outcome, detail,
+):
+    agent, store, _ = recipient
+    cid = "S:self_one"
+    name = "RCP8K6AXH"
+    window = MagicMock(return_value=1)
+    monkeypatch.setattr(agent.win.win32gui, "GetForegroundWindow", window)
+    frames = iter([None])
+    read_heading = MagicMock(side_effect=lambda: next(frames, next_frame))
+    monkeypatch.setattr(agent, "_recipient_heading", read_heading)
+    verified = MagicMock(side_effect=lambda heading, *_: heading == (1, b"target"))
+    monkeypatch.setattr(agent, "_verified_recipient_heading", verified)
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_foreground_sample", lambda: {"foreground_pid": 8, "window_class": "WeWorkWindow"})
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
+    keyboard = MagicMock()
+    monkeypatch.setattr(agent.win, "tap", keyboard.tap)
+    monkeypatch.setattr(agent.win, "hotkey", keyboard.hotkey)
+
+    def wait(_):
+        if window_changed:
+            window.return_value = 2
+
+    monkeypatch.setattr(agent.time, "sleep", wait)
+    prepared = MagicMock()
+
+    def sender(_store, term, _body, *, expect_id, dry, verify_db, log):
+        assert term == name and expect_id == cid
+        log("步骤0 前台就位")
+        agent.win.hotkey("ctrl", "v")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        prepared()
+        log("步骤2 已清空输入框残留")
+
+    agent.core_send.send.side_effect = sender
+    status, receipt, _ = agent._send_text(
+        store, name, cid, "", route="manual_attachment", log_fn=MagicMock(),
+        open_only=True, prepare_draft=True, retry_missing_heading=True, authorize=lambda: True,
+    )
+    assert (status, receipt) == (outcome, detail)
+    assert prepared.call_count == int(outcome == "ready")
+    assert verified.call_count == int(next_frame is not None and not window_changed)
+    if window_changed:
+        read_heading.assert_called_once()
+    if next_frame is None:
+        assert read_heading.call_count == 6
+    keyboard.hotkey.assert_called_once_with("ctrl", "v")
+    keyboard.tap.assert_called_once_with("enter")
+
+
 @pytest.mark.parametrize("nickname", [
     ":  )", "小 林!", "名字！", "☀️", "🌈", "👩‍💻", "小\u200b林", "\u3164", "😔 梦醒时分 °",
 ])
