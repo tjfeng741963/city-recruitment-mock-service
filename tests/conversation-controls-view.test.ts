@@ -4,15 +4,25 @@ import { describe, expect, it } from "vitest";
 const view = readFileSync(new URL("../frontend-vue/src/views/ConversationView.vue", import.meta.url), "utf8");
 
 describe("conversation management controls", () => {
-  it("offers an explicit account-wide AI pause beside device status and the queue", () => {
+  it("reserves the device list for full-row account selection", () => {
     const deviceList = view.slice(view.indexOf('<aside class="left-panel">'), view.indexOf("</aside>"));
-    expect(deviceList).toContain("账号已暂停");
-    expect(deviceList).toContain('@click.stop="openCatchup(device)"');
-    // 2026-12-06 用户确认：会话页设备行增加一键暂停/恢复本账号自动回复。
-    // 暂停会停掉整个账号，必须经二次确认，不能一点就停。
-    expect(deviceList).toContain('@click.stop="toggleAccountAi(device)"');
-    expect(view).toContain("await ElMessageBox.confirm(");
-    expect(view).toContain("setAiControl(code, paused)");
+    expect(deviceList).toMatch(/<button\s+v-for="device in devices"[\s\S]*?@click="selectDevice\(device\)"/);
+    expect(deviceList).toContain(':aria-pressed="activeDevice?.id === device.id"');
+    expect(deviceList).toContain('v-loading="devicesLoading && !devices.length"');
+    expect(deviceList).not.toMatch(/openQueue|openCatchup|暂停AI|恢复AI|deviceUnread|el-badge/);
+    expect(view.match(/\.device-name\s*\{[^}]+\}/)?.[0]).not.toMatch(/line-clamp|ellipsis/);
+  });
+
+  it("shows status and one queue entrance for the active device in the customer pane", () => {
+    const header = view.slice(view.indexOf('<div class="mid-panel">'), view.indexOf('<div v-loading="convLoading"'));
+    expect(header).toContain("activeDevice.name || activeDevice.device_code");
+    expect(header).toContain("activeDeviceStatus");
+    expect(header).toContain("deviceUnread[activeDevice.id]");
+    expect(header).toContain("账号已暂停");
+    expect(header.match(/@click="openQueue\(activeDevice\)"/g)).toHaveLength(1);
+    expect(view).toContain("queueDevice.value = device");
+    expect(view).toContain("deviceCatchup(device) > 0 ? 'catchup' : 'client'");
+    expect(view).not.toMatch(/setAiControl|toggleAccountAi/);
   });
 
   it("keeps customer takeover available and renders a paused account as read-only status", () => {

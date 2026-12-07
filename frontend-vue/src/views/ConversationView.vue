@@ -6,65 +6,19 @@
           <span>设备列表</span>
           <el-button link size="small" aria-label="收起设备列表" @click="leftCollapsed = true">收起</el-button>
         </div>
-        <div v-loading="devicesLoading" class="device-list">
-          <div v-for="device in devices" :key="device.id" class="device-block">
-            <div
-              class="device-item"
-              :class="{ active: activeDevice?.id === device.id }"
-              @click="selectDevice(device)"
-            >
-              <span class="online-dot" :class="isOnline(device) ? 'on' : 'off'" />
-              <span class="device-name" :title="device.name || device.device_code">
-                {{ device.name || device.device_code }}
-              </span>
-              <span v-if="!isOnline(device)" class="offline-tag">掉线</span>
-              <button
-                type="button"
-                class="queue-indicator"
-                :class="{ warn: (device.queue_depth || 0) + (device.client_queue_depth || 0) > 0, paused: isDevicePaused(device) }"
-                :title="
-                  isDevicePaused(device)
-                    ? '账号已暂停自动发送，仍可查看和整理队列'
-                    : device.client_queue_stale ? '客户端队列同步已过期，请打开核对' : `查看 ${device.name || device.device_code} 的设备队列`
-                "
-                @click.stop="openQueue(device)"
-              >
-                队列 {{ (device.queue_depth || 0) + (device.client_queue_depth || 0) }}{{ device.client_queue_stale ? '*' : '' }} ▸
-              </button>
-              <button
-                type="button"
-                class="ai-pause-toggle"
-                :class="{ paused: isDevicePaused(device) }"
-                :disabled="aiControlSaving[device.device_code] === true"
-                :title="
-                  isDevicePaused(device)
-                    ? '恢复本账号自动回复，队列里积压的消息继续处理'
-                    : '暂停本账号自动回复，待回复消息保留，处理完再恢复'
-                "
-                @click.stop="toggleAccountAi(device)"
-              >
-                {{ aiControlSaving[device.device_code] ? '…' : isDevicePaused(device) ? '恢复AI' : '暂停AI' }}
-              </button>
-              <el-badge
-                v-if="deviceUnread[device.id]"
-                :value="deviceUnread[device.id]"
-                :max="99"
-                class="device-badge"
-              />
-            </div>
-            <div v-if="isDevicePaused(device)" class="device-paused-strip">
-              <span class="paused-label">账号已暂停</span>
-              <button
-                v-if="deviceCatchup(device) > 0"
-                type="button"
-                class="catchup-badge"
-                :title="`${deviceCatchup(device)} 个客户在等回复，点击查看`"
-                @click.stop="openCatchup(device)"
-              >
-                {{ deviceCatchup(device) }} 待回复
-              </button>
-            </div>
-          </div>
+        <div v-loading="devicesLoading && !devices.length" class="device-list">
+          <button
+            v-for="device in devices"
+            :key="device.id"
+            type="button"
+            class="device-item"
+            :class="{ active: activeDevice?.id === device.id }"
+            :aria-pressed="activeDevice?.id === device.id"
+            @click="selectDevice(device)"
+          >
+            <span class="online-dot" :class="activeDeviceStatus(device).tone" aria-hidden="true" />
+            <span class="device-name">{{ device.name || device.device_code }}</span>
+          </button>
           <el-empty v-if="!devicesLoading && !devices.length" description="暂无设备" :image-size="60" />
           <p v-if="devicesError" class="panel-error">{{ devicesError }}</p>
         </div>
@@ -79,6 +33,24 @@
               <el-button v-if="leftCollapsed" link size="small" @click="leftCollapsed = false">展开设备</el-button>
               <el-button link size="small" :loading="convLoading" @click="loadConversations()">刷新</el-button>
             </span>
+          </div>
+          <div v-if="activeDevice" class="selected-device">
+            <div class="selected-device-name">{{ activeDevice.name || activeDevice.device_code }}</div>
+            <div class="selected-device-row">
+              <div class="selected-device-meta">
+                <span class="selected-device-status">
+                  <span class="online-dot" :class="activeDeviceStatus(activeDevice).tone" aria-hidden="true" />
+                  {{ activeDeviceStatus(activeDevice).label }}
+                </span>
+                <span v-if="deviceUnread[activeDevice.id]">{{ deviceUnread[activeDevice.id] }} 条未读</span>
+                <span v-if="isDevicePaused(activeDevice)" class="account-paused">账号已暂停</span>
+                <span v-if="deviceCatchup(activeDevice) > 0">{{ deviceCatchup(activeDevice) }} 待回复</span>
+              </div>
+              <el-button link type="primary" size="small" class="selected-device-queue" @click="openQueue(activeDevice)">
+                {{ activeQueueDepth > 0 ? `查看队列（${activeQueueDepth}）` : '查看队列' }}
+              </el-button>
+            </div>
+            <div v-if="activeDevice.client_queue_stale" class="queue-stale-note">客户端队列未同步</div>
           </div>
           <div class="filter-row">
             <el-select v-model="statusFilter" size="small" class="filter-select" @change="onStatusChange">
@@ -358,10 +330,11 @@ import {
   type AgentMessage,
   type SendOption,
 } from '../api/agent'
-import { getAiControl, getCatchup, setAiControl, type AiControlState } from '../api/ai-control'
+import { getAiControl, getCatchup, type AiControlState } from '../api/ai-control'
 import { oldCustomersApi } from '../api/old-customers'
 import { createAgentStream } from '../api/realtime'
 import { formatDateTime } from '../utils/format'
+import { deviceOnline, isWebTestDevice } from '../components/agent/device-workflow-entry'
 import { recontactReturnRoute } from '../components/recontact/recontact-view'
 
 const router = useRouter()
@@ -373,6 +346,8 @@ const devicesLoading = ref(false)
 const devicesError = ref('')
 const deviceUnread = ref<Record<number, number>>({})
 const activeDevice = ref<AgentDeviceItem | null>(null)
+let deviceSelection = 0
+const activeQueueDepth = computed(() => (activeDevice.value?.queue_depth ?? 0) + (activeDevice.value?.client_queue_depth ?? 0))
 
 const conversations = ref<AgentConversation[]>([])
 const convLoading = ref(false)
@@ -411,8 +386,8 @@ const takeoverSaving = ref(false)
 const leftCollapsed = ref(false)
 const queueOpen = ref(false)
 const queueDevice = ref<AgentDeviceItem | null>(null)
-const queueTab = ref<'client' | 'queue' | 'catchup' | 'failed'>('client')
-/** 暂停账号的待回复数量，按 device_code 存，用于设备行徽标 */
+const queueTab = ref<'client' | 'catchup'>('client')
+/** 暂停账号的待回复数量，按 device_code 存，用于选中账号的详情 */
 const catchupCounts = ref<Record<string, number>>({})
 
 /** 账号级急停：按 device_code 存，换账号后运营意图仍然有效 */
@@ -451,8 +426,11 @@ function lastWeekRange(): [string, string] {
   return [fmt(start), fmt(end)]
 }
 
-function isOnline(device: AgentDeviceItem): boolean {
-  return Boolean(device.online || device.status)
+function activeDeviceStatus(device: AgentDeviceItem) {
+  if (isWebTestDevice(device)) return { label: '网页测试', tone: 'neutral' }
+  if (deviceOnline(device)) return { label: '在线', tone: 'on' }
+  if (device.bridge_state === 'scanning') return { label: '等待扫码', tone: 'waiting' }
+  return { label: '离线', tone: 'off' }
 }
 
 function normalizeStatus(conversation: AgentConversation): string {
@@ -616,8 +594,10 @@ async function loadDevices(): Promise<void> {
       }
       const linkedCustomer = linkedDevice ? route.query.customer_id : undefined
       if (typeof linkedCustomer === 'string') dateRange.value = null
-      await selectDevice(device)
-      if (typeof linkedCustomer === 'string') {
+      const selection = selectDevice(device)
+      const selected = deviceSelection
+      await selection
+      if (typeof linkedCustomer === 'string' && selected === deviceSelection) {
         const conversation = conversations.value.find(item => String(item.customer_id) === linkedCustomer)
         if (conversation) await selectConversation(conversation)
         else if (!convError.value) convError.value = '该客户会话不可访问'
@@ -626,7 +606,6 @@ async function loadDevices(): Promise<void> {
       const current = devices.value.find((item) => item.id === activeDevice.value?.id)
       if (current) activeDevice.value = current
     }
-    void loadUnreadCounts()
     void loadAiControls().then(() => loadCatchupCounts())
   } catch (err: any) {
     devicesError.value = err?.response?.data?.detail || '设备列表加载失败'
@@ -650,38 +629,7 @@ async function loadAiControls(): Promise<void> {
   aiControl.value = next
 }
 
-/** 一键暂停/恢复本账号自动回复，写的就是后台账号级急停那份状态 */
-const aiControlSaving = ref<Record<string, boolean>>({})
-async function toggleAccountAi(device: AgentDeviceItem): Promise<void> {
-  const code = device.device_code
-  if (!code || aiControlSaving.value[code]) return
-  const paused = !isDevicePaused(device)
-  if (paused) {
-    try {
-      await ElMessageBox.confirm(
-        '暂停后本账号不再自动回复，待回复消息会保留在队列里。处理完再点「恢复AI」继续。',
-        '暂停本账号自动回复',
-        { confirmButtonText: '暂停', cancelButtonText: '取消', type: 'warning' },
-      )
-    } catch {
-      return
-    }
-  }
-  aiControlSaving.value = { ...aiControlSaving.value, [code]: true }
-  try {
-    const { data } = await setAiControl(code, paused)
-    aiControl.value = { ...aiControl.value, [code]: data }
-    ElMessage.success(paused ? '已暂停本账号自动回复' : '已恢复本账号自动回复')
-    void loadCatchupCounts()
-    void loadConversations(true)
-  } catch (err: any) {
-    ElMessage.error(err?.response?.data?.detail || '切换失败，请重试')
-  } finally {
-    aiControlSaving.value = { ...aiControlSaving.value, [code]: false }
-  }
-}
-
-/** 只给暂停中的账号拉待回复数量；恢复后清空，设备行徽标跟着消失 */
+/** 只给暂停中的账号拉待回复数量 */
 async function loadCatchupCounts(): Promise<void> {
   const pausedDevices = devices.value.filter(isDevicePaused)
   if (!pausedDevices.length) {
@@ -705,27 +653,14 @@ function deviceCatchup(device: AgentDeviceItem): number {
   return catchupCounts.value[device.device_code] || 0
 }
 
-async function loadUnreadCounts(): Promise<void> {
-  const entries = await Promise.allSettled(
-    devices.value.map(async (device) => {
-      const { data } = await conversationsApi.list({
-        device_code: device.device_code,
-        page: 1,
-        page_size: 1000,
-      })
-      return [device.id, data.total_unread || 0] as const
-    }),
-  )
-  const next: Record<number, number> = {}
-  for (const entry of entries) {
-    if (entry.status === 'fulfilled') next[entry.value[0]] = entry.value[1]
-  }
-  deviceUnread.value = next
-}
-
 async function selectDevice(device: AgentDeviceItem): Promise<void> {
+  if (activeDevice.value?.id === device.id) return
+  deviceSelection += 1
   activeDevice.value = device
   activeConversation.value = null
+  conversations.value = []
+  msgSeq += 1
+  msgLoading.value = false
   messages.value = []
   draft.value = ''
   await loadConversations()
@@ -733,14 +668,7 @@ async function selectDevice(device: AgentDeviceItem): Promise<void> {
 
 function openQueue(device: AgentDeviceItem): void {
   queueDevice.value = device
-  queueTab.value = 'client'
-  queueOpen.value = true
-}
-
-/** 暂停中的账号仍要能看积压，所以这里不挡已暂停 */
-function openCatchup(device: AgentDeviceItem): void {
-  queueDevice.value = device
-  queueTab.value = 'catchup'
+  queueTab.value = deviceCatchup(device) > 0 ? 'catchup' : 'client'
   queueOpen.value = true
 }
 
@@ -749,7 +677,10 @@ async function openCatchupConversation(customerId: number): Promise<void> {
   const device = queueDevice.value
   queueOpen.value = false
   if (!device) return
-  if (activeDevice.value?.id !== device.id) await selectDevice(device)
+  const selection = selectDevice(device)
+  const selected = deviceSelection
+  await selection
+  if (selected !== deviceSelection) return
   const found = conversations.value.find((item) => item.customer_id === customerId)
   if (found) {
     await selectConversation(found)
@@ -759,6 +690,7 @@ async function openCatchupConversation(customerId: number): Promise<void> {
   dateRange.value = null
   statusFilter.value = 'all'
   await loadConversations()
+  if (selected !== deviceSelection) return
   const retried = conversations.value.find((item) => item.customer_id === customerId)
   if (retried) await selectConversation(retried)
   else ElMessage.warning('当前设备会话列表里找不到这位客户')
@@ -1136,7 +1068,7 @@ function startTimers(): void {
   convTimer = setInterval(() => {
     if (document.hidden) return
     if (activeDevice.value) void loadConversations(true)
-    // 只轮询暂停中的账号，积压数量变化时设备行徽标能跟上
+    // 只轮询暂停中的账号，保持详情里的积压数量更新。
     if (devices.value.some(isDevicePaused)) void loadCatchupCounts()
   }, 10000)
   msgTimer = setInterval(() => {
@@ -1173,7 +1105,6 @@ function throttledConvRefresh(): void {
   if (now - lastConvRefresh < REFRESH_THROTTLE_MS) return
   lastConvRefresh = now
   void loadConversations(true)
-  void loadUnreadCounts()
 }
 
 const stream = createAgentStream({
@@ -1290,6 +1221,8 @@ onBeforeUnmount(() => {
 
 .device-list {
   flex: 1;
+  min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 8px 0;
 }
@@ -1298,8 +1231,17 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  width: calc(100% - 12px);
+  min-height: 44px;
+  margin: 2px 6px;
   padding: 10px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
   font-size: 13px;
+  text-align: start;
   cursor: pointer;
   transition: background 0.15s;
 }
@@ -1310,7 +1252,12 @@ onBeforeUnmount(() => {
 
 .device-item.active {
   background: #ecf5ff;
-  color: #409eff;
+  color: var(--el-color-primary);
+}
+
+.device-item:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: -2px;
 }
 
 .online-dot {
@@ -1329,129 +1276,64 @@ onBeforeUnmount(() => {
   background: #f56c6c;
 }
 
+.online-dot.waiting {
+  background: var(--el-color-warning);
+}
+
 .device-name {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  display: -webkit-box;
   line-height: 1.35;
   white-space: normal;
-  word-break: break-all;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
 }
 
-.offline-tag {
-  flex-shrink: 0;
-  padding: 1px 5px;
-  border-radius: 3px;
-  background: #fef0f0;
-  color: #f56c6c;
-  font-size: 10px;
+.selected-device {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--el-fill-color-light);
+}
+
+.selected-device-name {
+  color: var(--el-text-color-primary);
   line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
-.queue-indicator {
-  flex-shrink: 0;
-  padding: 1px 6px;
-  border: 0;
-  border-radius: 10px;
-  background: #f0f2f5;
-  color: #606266;
-  font-family: inherit;
-  font-size: 11px;
-  line-height: 1.5;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.queue-indicator:hover {
-  background: #e4e7ed;
-}
-
-.ai-pause-toggle {
-  flex-shrink: 0;
-  padding: 1px 6px;
-  border: 0;
-  border-radius: 10px;
-  background: #fef0f0;
-  color: #f56c6c;
-  font-family: inherit;
-  font-size: 11px;
-  line-height: 1.5;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.ai-pause-toggle:hover {
-  background: #fde2e2;
-}
-
-.ai-pause-toggle.paused {
-  background: #f0f9eb;
-  color: #67c23a;
-}
-
-.ai-pause-toggle.paused:hover {
-  background: #e1f3d8;
-}
-
-.ai-pause-toggle:disabled {
-  cursor: wait;
-  opacity: 0.6;
-}
-
-.queue-indicator.warn {
-  background: #fff7e6;
-  color: #fa8c16;
-}
-
-.queue-indicator.warn:hover {
-  background: #ffedd1;
-}
-
-.queue-indicator.paused,
-.queue-indicator:disabled {
-  background: #f4f4f5;
-  color: #c0c4cc;
-  cursor: not-allowed;
-}
-
-.device-paused-strip {
+.selected-device-row,
+.selected-device-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 2px 14px 4px;
-  background: #f4f4f5;
-  color: #909399;
-  font-size: 11px;
-  line-height: 1.5;
+  gap: 2px 8px;
 }
 
-.paused-label {
-  flex-shrink: 0;
+.selected-device-row {
+  justify-content: space-between;
 }
 
-.catchup-badge {
-  flex-shrink: 0;
-  padding: 0 6px;
-  border: 1px solid #faecd8;
-  border-radius: 9px;
-  background: #fdf6ec;
-  color: #b88230;
-  font-family: inherit;
-  font-size: 11px;
-  line-height: 16px;
+.selected-device-meta,
+.queue-stale-note {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.selected-device-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.account-paused,
+.queue-stale-note {
+  color: var(--el-color-warning-dark-2);
+}
+
+.selected-device-queue {
   white-space: nowrap;
-  cursor: pointer;
-}
-
-.catchup-badge:hover {
-  background: #faecd8;
-}
-
-.device-badge {
-  margin-left: auto;
 }
 
 .panel-error {
