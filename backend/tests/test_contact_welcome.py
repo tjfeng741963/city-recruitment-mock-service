@@ -144,6 +144,43 @@ def test_opening_card_renewal_denial_stops_enter_even_if_sender_catches(agent, s
     tap.assert_not_called()
 
 
+@pytest.mark.parametrize("interruption", ["before_paste", "before_enter", "after_enter"])
+def test_wecom_replacement_does_not_replay_opening_text(agent, store, monkeypatch, interruption):
+    location_messages(agent, store)
+    agent._active_wecom_window = (20, 901, 100)
+    agent._active_wecom_account = "own"
+    live = agent._active_wecom_window
+    tap = agent.win.tap
+    monkeypatch.setattr(agent, "_wecom_foreground_identity", lambda: live)
+    monkeypatch.setattr(agent, "_wecom_selected_identity", lambda: live)
+    monkeypatch.setattr(agent, "_recipient_unchanged", lambda *_: True)
+
+    def send_card(*args, **kwargs):
+        nonlocal live
+        try:
+            if interruption == "before_paste":
+                live = (30, 902, 200)
+            agent.win.hotkey("ctrl", "v")
+            if interruption == "before_enter":
+                live = (30, 902, 200)
+            agent.win.tap("enter")
+            live = (30, 902, 200)
+        except agent._RecipientUnverified:
+            return False, "sender caught denial"
+        return True, "已回车"
+
+    monkeypatch.setattr(agent.location_card, "send_card", send_card)
+    version = "a" * 64
+    agent.rlog.stage_opening_card(CID, 2, version, f"{CID}:10", agent.time.time())
+    assert agent._attempt_opening_card(
+        store, CID, 2, version, f"{CID}:10", CARD, lambda: True, lambda: True,
+    ) == ("deferred" if interruption == "before_paste" else "unknown")
+    assert tap.call_count == int(interruption == "after_enter")
+    assert read(agent.rlog.DB_PATH, "SELECT state,attempts,text_id FROM opening_cards") == [
+        ("ready", 0, f"{CID}:10") if interruption == "before_paste" else ("unknown", 1, f"{CID}:10"),
+    ]
+
+
 @pytest.mark.parametrize("landed", [False, True])
 def test_opening_card_restart_reconciles_without_replay(agent, store, monkeypatch, landed):
     path = location_messages(agent, store)

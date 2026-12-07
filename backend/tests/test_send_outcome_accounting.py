@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sqlite3
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -213,6 +214,156 @@ def test_process_exit_during_send_leaves_a_durable_unknown(agent):
     agent.drain(MagicMock(), CFG)
     agent.core_send.send.assert_called_once()
 
+
+@pytest.mark.parametrize("after_enter", [False, True])
+def test_wecom_window_replacement_stops_the_old_send(agent, monkeypatch, after_enter):
+    old_window, new_window = (20, 901, 100), (30, 902, 200)
+    current = old_window
+    agent._active_wecom_window = old_window
+    agent._active_wecom_account = "own"
+    store = MagicMock()
+    store.self_id.return_value = "own"
+    monkeypatch.setattr(agent, "_wecom_foreground_identity", lambda: current, raising=False)
+    tap = agent.win.tap
+    hotkey = agent.win.hotkey
+    events = MagicMock()
+    monkeypatch.setattr(agent, "log", events)
+
+    def sender(*args, log, **kwargs):
+        nonlocal current
+        log("步骤0 前台就位")
+        log("步骤1 已回车进入会话")
+        if after_enter:
+            log("步骤3 输入框校验通过")
+            agent.win.tap("enter")
+        current = new_window
+        agent.win.hotkey("ctrl", "v")
+        return {"ok": False, "detail": "window changed"}
+
+    agent.core_send.send.side_effect = sender
+    evidence = {}
+    status, _, _ = agent._send_text(store, "Customer", "S:own_customer", "reply",
+                                    route="auto", log_fn=MagicMock(), evidence=evidence)
+    assert status == ("unknown" if after_enter else "blocked")
+    assert evidence.get("unsent", False) is not after_enter
+    hotkey.assert_not_called()
+    assert tap.call_count == int(after_enter)
+    event = next(c.kwargs for c in events.call_args_list if c.kwargs.get("reason_code") == "wecom_window_changed")
+    assert (event["expected_wecom_pid"], event["observed_wecom_pid"]) == (901, 902)
+
+
+def test_wecom_reception_requires_same_account_after_replacement(monkeypatch, tmp_path):
+    agent = load_autopilot()
+    original, replacement = (20, 901, 100), (30, 902, 200)
+    selected = original
+    store = MagicMock()
+    store.self_id.return_value = "own"
+    monkeypatch.setattr(agent, "_wecom_selected_identity", lambda: selected, raising=False)
+    store.data_dir = tmp_path / "Documents" / "WXWork" / "own" / "Data"
+    other_dir = store.data_dir.parents[1] / "other" / "Data"
+    for directory in (store.data_dir, other_dir):
+        directory.mkdir(parents=True)
+        (directory / "message.db").touch()
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    owners = {store.data_dir / "message.db": {original[1]}, other_dir / "message.db": {replacement[1]}}
+    monkeypatch.setattr(agent, "_wecom_database_owners", owners.get)
+    refreshed = MagicMock()
+    monkeypatch.setattr(agent, "refresh_store", refreshed)
+
+    assert agent._prepare_wecom_reception(store, "online")
+    assert not agent._prepare_wecom_reception(store, "login_required")
+    selected = replacement
+    store.self_id.return_value = "other"
+    assert not agent._prepare_wecom_reception(store, "online")
+    assert agent._active_wecom_window is None
+    owners[other_dir / "message.db"] = set()
+    owners[store.data_dir / "message.db"] = {replacement[1]}
+    assert not agent._prepare_wecom_reception(store, "online")
+    store.self_id.return_value = "own"
+    assert agent._prepare_wecom_reception(store, "online")
+    assert agent._active_wecom_window == replacement
+    assert refreshed.call_count == 2
+
+
+def test_unsent_replacement_preserves_pending_reply(agent, monkeypatch):
+    store = MagicMock()
+    store.self_id.return_value = "own"
+    agent._active_wecom_window = (20, 901, 100)
+    agent._active_wecom_account = "own"
+    with sqlite3.connect(agent.rlog.DB_PATH) as db:
+        db.execute("UPDATE reply_log SET conv_id='S:own_customer' WHERE message_id='10'")
+    monkeypatch.setattr(agent, "_wecom_foreground_identity", lambda: (30, 902, 200))
+
+    def sender(*args, log, **kwargs):
+        log("步骤0 前台就位")
+        agent.win.hotkey("ctrl", "f")
+        return {"ok": False}
+
+    agent.core_send.send.side_effect = sender
+    stats = agent.drain(store, CFG)
+    row = next(row for row in agent.rlog.recent(5) if row["message_id"] == "10")
+    assert (row["status"], row["attempts"], stats["blocked"]) == ("pending", 0, 1)
+    agent.win.hotkey.assert_not_called()
+
+
+def test_recovery_priority_applies_before_pending_batch_limit(agent):
+    agent.rlog.record_incoming({"id": 11, "conv_id": "S:own_new", "conv_name": "New Customer",
+                                "text": "new question", "type": 2, "time": 200})
+    assert [row["message_id"] for row in agent.rlog.pending(limit=1)] == ["10"]
+    assert [row["message_id"] for row in agent.rlog.pending(limit=1, prefer_since=150)] == ["11"]
+
+
+def test_window_switch_between_chord_keys_vetoes_second_key(agent, monkeypatch):
+    current = (20, 901, 100)
+    monkeypatch.setattr(agent, "_wecom_foreground_identity", lambda: current)
+    physical_key = agent.win._key
+
+    def ctrl_v(*_):
+        nonlocal current
+        agent.win._key(17)
+        current = (30, 902, 200)
+        agent.win._key(86)
+
+    agent.win.hotkey.side_effect = ctrl_v
+    with pytest.raises(agent._WecomWindowChanged):
+        with agent._check_recipient_at_enter(False, lambda: True,
+                before_input=lambda: agent._require_wecom_input_window((20, 901, 100))):
+            agent.win.hotkey("ctrl", "v")
+    physical_key.assert_called_once_with(17, up=False)
+
+
+def test_rebound_account_cannot_send_a_previous_accounts_private_reply(agent):
+    agent._active_wecom_account = "own"
+    store = MagicMock()
+    store.self_id.return_value = "own"
+    status, _, _ = agent._send_text(store, "Customer", "S:old_customer", "reply",
+                                    route="auto", log_fn=MagicMock())
+    assert status == "blocked"
+    agent.core_send.send.assert_not_called()
+
+
+@pytest.mark.parametrize("outgoing", [[], ["hi"], ["hi", "hi"], ["different"]])
+def test_recovery_confirms_only_a_unique_outbound(agent, tmp_path, outgoing):
+    account, cid, mid = "own", "S:own_customer", "11"
+    agent.rlog.record_incoming({"id": mid, "conv_id": cid, "conv_name": "Customer",
+                                "text": "salary?", "type": 2, "time": 100})
+    assert agent.rlog.begin_reply_attempt(mid, cid, "Agent", "hi")
+    agent.rlog.mark_unknown(mid, cid, "window changed", "Agent", "hi",
+                            wecom_enter_at=110.1, wecom_before_ids=["20"])
+    path = tmp_path / "outgoing.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE message_table (message_id INTEGER, conversation_id TEXT, sender_id TEXT,"
+                     " send_time INTEGER, content_type INTEGER, content TEXT)")
+        conn.execute("INSERT INTO message_table VALUES (20,?,'own',110,2,'hi')", (cid,))
+        conn.executemany("INSERT INTO message_table VALUES (?,?,'own',111,2,?)",
+                         [(index, cid, body) for index, body in enumerate(outgoing, 21)])
+    store = MagicMock()
+    store.self_id.return_value = account
+    store._conn.side_effect = lambda _: sqlite3.connect(path)
+    agent._reconcile_wecom_sends(store, account)
+    row = next(row for row in agent.rlog.recent(5) if row["message_id"] == mid)
+    assert row["last_step"] == ("sent-confirmed" if outgoing == ["hi"] else "unknown")
+    assert all(pending["message_id"] != mid for pending in agent.rlog.pending())
 
 def test_send_events_link_foreground_samples_without_message_content(agent, monkeypatch, tmp_path):
     monkeypatch.setattr(agent, "LOG_DIR", tmp_path)

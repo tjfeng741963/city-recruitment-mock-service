@@ -1075,6 +1075,11 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     if (!isAdmin(request) && (!deviceCode || !hasDifyDeviceToken(db, request, deviceCode))) {
       return reply.code(403).send(ADMIN_REQUIRED);
     }
+    const requestedSessionKey = text(body.session_key).trim();
+    if (deviceCode && requestedSessionKey.startsWith("R:")) {
+      // Older clients already know how to consume a skipped reply.
+      return { ok: true, code: "group_auto_reply_disabled", reply: { skip: true, messages: [] } };
+    }
     if (deviceCode && replyModePending(db, deviceCode)) {
       return { ok: false, code: "reply_mode_pending", error: "回复来源正在切换" };
     }
@@ -1091,7 +1096,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       if (!input || input.length > 2000) return reply.code(422).send({ detail: "text is required (max 2000)" });
       const admin = isAdmin(request);
       return generateDifyReply(db, { deviceCode, positionId: positionOfDevice(db, deviceCode),
-        sessionKey: admin && body.dry !== true ? `admin:${request.auth?.id}:${text(body.session_key).trim().slice(0,100)}` : text(body.session_key).trim().slice(0,120),
+        sessionKey: admin && body.dry !== true ? `admin:${request.auth?.id}:${requestedSessionKey.slice(0,100)}` : requestedSessionKey.slice(0,120),
         text: input, dry: body.dry === true, ordered: body.ordered_reply === true, faqMedia: body.faq_media === true && body.ordered_reply === true,
         turnId: !admin && /^[A-Za-z0-9_-]{1,80}$/.test(text(body.turn_id)) ? text(body.turn_id) : undefined,
         canWriteRegistration: hasDifyDeviceToken(db,request,deviceCode) });
@@ -1125,7 +1130,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     // 传 session_key 时，全量上下文存 agent_session 表，客户端只报
     // 「这个会话来了这句话」，不传历史；不传 session_key 走旧的无状态
     // history 参数（/dev 调试台兼容）。开场序列是岗位配置，每轮现读注入。
-    const sessionKey = text(body.session_key).trim().slice(0, 120);
+    const sessionKey = requestedSessionKey.slice(0, 120);
     const oldReplyPaused = () => deviceCode && sessionKey && body.dry !== true && oldCustomerPolicy(db, deviceCode, sessionKey) === "paused";
     if (oldReplyPaused()) return oldCustomerPaused;
     const isTakenOver = () => Boolean(deviceCode && sessionKey && body.dry !== true && db.prepare(

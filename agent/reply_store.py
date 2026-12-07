@@ -169,6 +169,13 @@ CREATE TABLE IF NOT EXISTS opening_reviews (
   message_id TEXT NOT NULL, cutoff REAL NOT NULL, operator TEXT NOT NULL,
   note TEXT NOT NULL, before_json TEXT NOT NULL, created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS wecom_interrupted_sends (
+  conv_id TEXT NOT NULL, message_id TEXT NOT NULL, enter_at REAL NOT NULL, before_ids TEXT NOT NULL,
+  trace_id TEXT NOT NULL DEFAULT '', outbound_id TEXT,
+  PRIMARY KEY(conv_id,message_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wecom_interrupted_outbound
+  ON wecom_interrupted_sends(conv_id,outbound_id) WHERE outbound_id IS NOT NULL;
 """
 _queue_account = ""
 _queue_epoch = ""
@@ -474,20 +481,6 @@ def retry_unsent_plan(cid: str, mid: str) -> None:
                        AND EXISTS (SELECT 1 FROM reply_log WHERE conv_id=? AND message_id=? AND status='failed')""",
                     (time.time() + 30, _queue_account, cid, str(mid), cid, str(mid)))
 
-_RECOVERY_TRIGGER = """
-CREATE TRIGGER IF NOT EXISTS record_reply_recovery_result
-AFTER UPDATE OF status, last_step ON reply_log
-WHEN NEW.last_step <> 'recovery-queued'
-BEGIN
-    UPDATE reply_recoveries
-    SET outcome=CASE WHEN NEW.last_step='recovery-failed' THEN 'failed' ELSE NEW.status END,
-        outcome_error=NEW.error,
-        finished_at=CASE WHEN NEW.last_step='sending' THEN NULL
-                         ELSE MAX(requested_at,(julianday('now')-2440587.5)*86400.0) END
-    WHERE conv_id=NEW.conv_id AND message_id=NEW.message_id AND finished_at IS NULL;
-END;
-"""
-
 _HAS_INBOUND_TEXT = "TRIM(COALESCE({row}.in_text,''),CHAR(9,10,11,12,13,32))<>''"
 _RECOVERY_HAS_NEWER_MESSAGE = f"""EXISTS (
     SELECT 1 FROM reply_log AS newer
@@ -509,6 +502,19 @@ _QUEUED_RECOVERY_STEPS = (
     _REVIEWED_TITLE_RECOVERY, "opening-review-queued",
 )
 _QUEUED_RECOVERY_STEPS_SQL = ",".join(f"'{step}'" for step in _QUEUED_RECOVERY_STEPS)
+_RECOVERY_TRIGGER = f"""
+CREATE TRIGGER IF NOT EXISTS record_reply_recovery_result
+AFTER UPDATE OF status, last_step ON reply_log
+WHEN NEW.last_step NOT IN ({_QUEUED_RECOVERY_STEPS_SQL})
+BEGIN
+    UPDATE reply_recoveries
+    SET outcome=CASE WHEN NEW.last_step='recovery-failed' THEN 'failed' ELSE NEW.status END,
+        outcome_error=NEW.error,
+        finished_at=CASE WHEN NEW.last_step='sending' THEN NULL
+                         ELSE MAX(requested_at,(julianday('now')-2440587.5)*86400.0) END
+    WHERE conv_id=NEW.conv_id AND message_id=NEW.message_id AND finished_at IS NULL;
+END;
+"""
 _UNCERTAIN_CONVERSATION_SEND = """EXISTS (
     SELECT 1 FROM reply_log AS attempt WHERE attempt.conv_id=selected.conv_id
       AND (attempt.status='unknown' OR attempt.last_step IN ('sending','partial'))
@@ -583,11 +589,13 @@ def opening_card_evidence(cid: str) -> set[str]:
             "SELECT message_id FROM opening_cards WHERE conv_id=? AND state='sent'", (cid,))}
 
 
-def reconcile_opening_card(cid: str, seq: int, version: str, state: str, detail: str, message_id: str = "") -> None:
+def reconcile_opening_card(cid: str, seq: int, version: str, state: str, detail: str, message_id: str = "") -> bool:
     with _welcome_conn() as con:
-        con.execute("""UPDATE opening_cards SET state=?,retry_at=?,error=?,message_id=?
-                       WHERE conv_id=? AND seq=? AND version=? AND state='unknown'""",
-                    (state, time.time()+60, detail[:500], message_id, cid, seq, version))
+        return con.execute("""UPDATE opening_cards SET state=?,retry_at=?,error=?,message_id=?
+                       WHERE conv_id=? AND seq=? AND version=? AND
+                       (state='unknown' OR (state='ready' AND ?='sent' AND ?<>''))""",
+                    (state, time.time()+60, detail[:500], message_id, cid, seq, version,
+                     state, message_id)).rowcount == 1
 
 
 def opening_card_pending_count() -> int:
@@ -665,6 +673,8 @@ def init() -> None:
                 con.execute(f"ALTER TABLE reply_log ADD COLUMN {name} {ddl}")
         con.commit()
         _migrate_reply_log_key(con)
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("DROP TRIGGER IF EXISTS record_reply_recovery_result")
         con.execute(_RECOVERY_TRIGGER)
         con.commit()
     finally:
@@ -866,7 +876,8 @@ def restore_recipient_blocked(conv_id: str, message_id: str, *, conv_name: str,
     return changed == 1
 
 
-def pending(include_failed: bool = True, limit: int = 200) -> list[dict]:
+def pending(include_failed: bool = True, limit: int = 200, *, prefer_since: float = 0,
+            private_account: str = "") -> list[dict]:
     """待发送的条目，按消息时间正序（失败的可一起补发）。"""
     statuses = ("pending", "failed") if include_failed else ("pending",)
     marks = ",".join("?" * len(statuses))
@@ -884,15 +895,20 @@ def pending(include_failed: bool = True, limit: int = 200) -> list[dict]:
             statuses,
         ).fetchall()
         result = [dict(r) for r in rows]
+        if private_account:
+            result = [row for row in result if _queue_direct(private_account, row["conv_id"])]
         if _queue_epoch:
             result = [row for row in result if not row["conv_id"].startswith("S:")
                       or _queue_direct(_queue_account, row["conv_id"])]
+        rounds = {row["conv_id"]: row for row in _queue_rounds(con, _queue_account)} if _queue_account else {}
         if _queue_account:
-            rounds = {row["conv_id"]: row for row in _queue_rounds(con, _queue_account)}
             result = [row for row in result if not _queue_direct(_queue_account, row["conv_id"]) or (
                 row["id"] in rounds.get(row["conv_id"], {}).get("active_ids", set())
                 and rounds[row["conv_id"]]["state"] in ("pending", "failed", "generating"))]
-            result.sort(key=lambda row: (-rounds.get(row["conv_id"], {}).get("priority", 0), row["msg_time"] or 0, row["id"]))
+        if _queue_account or prefer_since:
+            result.sort(key=lambda row: (-rounds.get(row["conv_id"], {}).get("priority", 0),
+                                         float(row["msg_time"] or 0) < prefer_since,
+                                         row["msg_time"] or 0, row["id"]))
         return result[:limit]
     finally:
         con.close()
@@ -997,10 +1013,24 @@ def begin_reply_attempt(message_id: str, conv_id: str, scene: str, reply_text: s
         else:
             con.execute("UPDATE reply_plans SET attempted=1 WHERE account_id=? AND conv_id=? AND message_id=?",
                         (_queue_account, conv_id, str(message_id)))
+            con.execute("DELETE FROM wecom_interrupted_sends WHERE conv_id=? AND message_id=?",
+                        (conv_id, str(message_id)))
         con.commit()
         return result.rowcount == 1
     finally:
         con.close()
+
+
+def defer_wecom_send(message_id: str, conv_id: str, previous_step: str, reason: str) -> None:
+    """Restore an attempt vetoed before the first send Enter."""
+    with _welcome_conn() as con:
+        if con.execute(
+            """UPDATE reply_log SET status='pending',last_step=?,error=?,reply_text='',replied_at=NULL
+               WHERE conv_id=? AND message_id=? AND status='unknown' AND last_step='sending'""",
+            (previous_step or "pending", reason, conv_id, str(message_id)),
+        ).rowcount:
+            con.execute("DELETE FROM reply_plans WHERE account_id=? AND conv_id=? AND message_id=?",
+                        (_queue_account, conv_id, str(message_id)))
 
 
 def reopen_for_reply(message_id: str, conv_id: str) -> bool:
@@ -1079,7 +1109,8 @@ def mark_failed(message_id: str, conv_id: str, error: str, scene: str = "", repl
 
 
 def mark_unknown(message_id: str, conv_id: str, error: str, scene: str = "",
-                 reply_text: str = "", *, partial: bool = False) -> None:
+                 reply_text: str = "", *, partial: bool = False, wecom_enter_at: float = 0,
+                 wecom_before_ids: list[str] | None = None, wecom_trace_id: str = "") -> None:
     """回车已按但回读确认不了：结果不明。
 
     不能记 sent（可能静默丢失），也不能记 failed（下一轮自动补发会把
@@ -1095,9 +1126,42 @@ def mark_unknown(message_id: str, conv_id: str, error: str, scene: str = "",
              time.time(), str(conv_id), str(message_id)),
 
         )
+        if not partial and wecom_enter_at and wecom_before_ids is not None:
+            con.execute("""INSERT OR IGNORE INTO wecom_interrupted_sends
+                           (conv_id,message_id,enter_at,before_ids,trace_id) VALUES (?,?,?,?,?)""",
+                        (str(conv_id), str(message_id), wecom_enter_at, json.dumps(wecom_before_ids), wecom_trace_id))
         con.commit()
     finally:
         con.close()
+
+
+def interrupted_wecom_sends(account: str) -> list[dict]:
+    with _welcome_conn() as con:
+        return [dict(row) for row in con.execute(
+            """SELECT e.*,r.reply_text FROM wecom_interrupted_sends e
+               JOIN reply_log r ON r.conv_id=e.conv_id AND r.message_id=e.message_id
+               WHERE r.status='unknown' AND r.last_step='unknown'
+               AND (instr(e.conv_id,'S:'||?||'_')=1 OR substr(e.conv_id,-length(?)-1)='_'||?)
+               ORDER BY e.enter_at DESC LIMIT 100""", (account, account, account),
+        ) if _queue_direct(account, row["conv_id"])]
+
+
+def confirm_interrupted_wecom_send(cid: str, mid: str, enter_at: float, outbound: str) -> bool:
+    with _welcome_conn() as con:
+        claimed = con.execute(
+            """UPDATE OR IGNORE wecom_interrupted_sends SET outbound_id=?
+               WHERE conv_id=? AND message_id=? AND enter_at=? AND outbound_id IS NULL
+               AND EXISTS (SELECT 1 FROM reply_log WHERE conv_id=? AND message_id=?
+                           AND status='unknown' AND last_step='unknown')""",
+            (outbound, cid, mid, enter_at, cid, mid),
+        ).rowcount
+        if not claimed:
+            return False
+        changed = con.execute(
+            """UPDATE reply_log SET status='sent',last_step='sent-confirmed',error=NULL,replied_at=?
+               WHERE conv_id=? AND message_id=?""", (time.time(), cid, mid),
+        ).rowcount
+        return bool(changed)
 
 
 def mark_skipped(message_id: str, conv_id: str, reason: str) -> None:
@@ -1145,6 +1209,17 @@ def mark_held(message_id: str, conv_id: str, reason: str, scene: str | None = No
         con.commit()
     finally:
         con.close()
+
+
+def skip_non_private_pending(reason: str) -> int:
+    """Retire old automatic work while preserving confirmed and uncertain sends."""
+    with _welcome_conn() as con:
+        return con.execute(
+            """UPDATE reply_log SET status='skipped', last_step='skipped', error=?, replied_at=?
+               WHERE substr(conv_id, 1, 2)<>'S:' AND status IN ('pending','failed')
+                 AND last_step NOT IN ('sending','partial')""",
+            (reason, time.time()),
+        ).rowcount
 
 
 def hold_before(cutoff: float) -> int:

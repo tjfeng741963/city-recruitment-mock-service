@@ -79,6 +79,71 @@ def test_picker_opening_during_generation_preserves_the_unsent_round(agent):
     assert agent.drain(MagicMock(), CFG)["sent"] == 1
 
 
+@pytest.mark.parametrize("entry", ["scan", "bootstrap"])
+@pytest.mark.parametrize("target", ["all", "Company"])
+def test_inbound_registration_excludes_group_but_accepts_private_chat(agent, entry, target):
+    messages = [
+        {"id": 11, "conv_id": "R:work", "conv_name": "Company", "text": "工资多少", "type": 2, "time": agent.time.time()},
+        {"id": 12, "conv_id": "S:customer", "conv_name": "Company", "text": "工资多少", "type": 2, "time": agent.time.time()},
+    ]
+    store = MagicMock()
+    store.recent.return_value = messages
+    with agent.rlog._conn() as db:
+        db.execute("DELETE FROM reply_log")
+    getattr(agent, entry)(store, {**CFG, "target": target, "backfill_hours": 1})
+    assert [(row["conv_id"], row["message_id"]) for row in agent.rlog.recent()] == [("S:customer", "12")]
+
+
+@pytest.mark.parametrize("reply_mode_enabled", [False, True])
+def test_drain_skips_legacy_group_backlog_and_replies_to_private_chat(agent, monkeypatch, reply_mode_enabled):
+    for mid in (11, 12):
+        agent.rlog.record_incoming({"id": mid, "conv_id": "R:work", "conv_name": "Company", "text": "工资多少", "type": 2, "time": mid})
+    with agent.rlog._conn() as db:
+        db.execute("UPDATE reply_log SET msg_time=? WHERE conv_id='S:customer'", (agent.time.time(),))
+    monkeypatch.setattr(agent, "_check_reply_mode", lambda *_: True)
+    assert agent.drain(MagicMock(), {**CFG, "_reply_mode_enabled": reply_mode_enabled})["sent"] == 1
+    assert {(row["conv_id"], row["status"]) for row in agent.rlog.recent()} == {("R:work", "skipped"), ("S:customer", "sent")}
+    assert agent.rlog.pending() == []
+    assert [call.args[1] for call in agent._brain.chat.call_args_list] == ["S:customer"]
+    assert [call.kwargs["expect_id"] for call in agent.core_send.send.call_args_list] == ["S:customer"]
+
+
+@pytest.mark.parametrize("route", ["auto", "opening", "opening_card_recovery", "node", "dify", "recontact"])
+def test_automatic_send_blocks_group_before_desktop_input(agent, route):
+    assert agent._send_text(MagicMock(), "Company", "R:work", "招聘回复", route=route, log_fn=MagicMock())[0] == "blocked"
+    agent.core_send.send.assert_not_called()
+
+
+def test_authorized_group_notice_still_uses_manual_send_route(agent):
+    cid = "R:registration"
+    agent.core_send.send.return_value = {"ok": True, "conversation_id": cid, "detail": "sent"}
+    confirm = agent._send_text(MagicMock(), "报名群", cid, "报名通知", route="manual",
+                               readback_before={}, log_fn=MagicMock())
+    assert confirm[0] == "sent"
+    assert confirm[2] == f"{cid}:1"
+    agent.core_send.send.assert_called_once()
+
+
+def test_automatic_media_and_location_block_group_before_desktop_input(agent, monkeypatch):
+    card = MagicMock(return_value=(True, "sent"))
+    monkeypatch.setattr(agent.location_card, "send_card", card)
+    agent.core_send.paste_media.return_value = (True, "sent")
+    assert agent._send_media(MagicMock(), "R:work", "asset.png", MagicMock(), route="auto")[0] == "blocked"
+    assert agent._send_location_to_recipient(MagicMock(), "R:work", 113, 23, "地址", "面试点")[0] is False
+    agent.core_send.paste_media.assert_not_called()
+    card.assert_not_called()
+
+
+def test_resuming_old_group_flow_stops_before_creating_trace_or_sending(agent, monkeypatch):
+    state = MagicMock()
+    monkeypatch.setattr(agent, "_flow_store", lambda: state)
+    flow = {"nodes": [{"node_key": "intro", "parts": []}]}
+    assert agent._run_flow(MagicMock(), CFG, "R:work", "Company", flow, node_key="intro") == "held"
+    state.set_phase.assert_called_once()
+    agent._brain.start_trace.assert_not_called()
+    agent.core_send.send.assert_not_called()
+
+
 def test_dify_passes_consecutive_messages_in_order_in_one_call(agent):
     agent._brain.reply_provider = "dify"
     agent.rlog.record_incoming({"id": 11, "conv_id": "S:customer", "conv_name": "Customer", "text": "only one shift?", "type": 2, "time": 101})

@@ -98,7 +98,7 @@ def test_faq_plan_confirms_text_and_holds_media_without_verified_recipient(monke
     send_media.assert_not_called()
 
 
-def test_faq_group_keeps_text_without_attempting_media(monkeypatch):
+def test_faq_group_stops_before_text_or_media(monkeypatch):
     agent = load_autopilot()
     send_text = MagicMock(return_value=("sent", "readback", "id"))
     monkeypatch.setattr(agent, "_sequence_block_reason", lambda *args: "")
@@ -108,8 +108,8 @@ def test_faq_group_keeps_text_without_attempting_media(monkeypatch):
     status, _, count = agent._send_faq_plan(
         MagicMock(), {}, "群聊", "R:room", plan, MagicMock(), authorize_asset=lambda _: True,
     )
-    assert (status, count) == ("blocked", 1)
-    assert send_text.call_args.kwargs["require_recipient"] is False
+    assert (status, count) == ("blocked", 0)
+    send_text.assert_not_called()
     agent.core_send.paste_media.assert_not_called()
 
 
