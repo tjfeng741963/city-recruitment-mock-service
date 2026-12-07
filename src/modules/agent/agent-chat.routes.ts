@@ -390,10 +390,11 @@ const BACKFILL_NAME_REJECT = [
 ];
 
 function backfillNameCandidates(text: string, allowBareName: boolean): string[] {
-  const named = /我叫|叫我|姓名\s*[:：]/u.test(text) || (allowBareName && /我是/u.test(text)) ? guessCustomerName(text) : "";
-  if (named || !allowBareName) return named ? [named] : [];
   const names: string[] = [];
   for (const raw of String(text ?? "").split(/\r?\n/)) {
+    const named = /我叫|叫我|姓名\s*[:：]/u.test(raw) || (allowBareName && /我是/u.test(raw)) ? guessCustomerName(raw) : "";
+    if (named) names.push(named);
+    if (named || !allowBareName) continue;
     const value = raw.trim().replace(/\s+/g, "");
     if (!/^[\u4e00-\u9fa5]{2,4}$/.test(value)) continue;
     if (BACKFILL_NAME_STOPWORDS.has(value)) continue;
@@ -406,6 +407,19 @@ function backfillNameCandidates(text: string, allowBareName: boolean): string[] 
 
 function backfillPhoneCandidates(text: string): string[] {
   return String(text ?? "").match(/(?<!\d)1[3-9]\d{9}(?!\d)/g) ?? [];
+}
+
+function statedPhoneNumber(line: string): string {
+  return /^(?:(?:我的)?(?:手机(?:号码?)?|电话(?:号码)?)\s*(?:是|为|改成|改为|[:：])?\s*)?(1[3-9]\d{9})[，,。.!！]?$/u.exec(line.trim())?.[1] || "";
+}
+
+function appointmentConsentInput(input: string, name: string, phone: string): string {
+  return input.split(/\r?\n/u).filter(line => {
+    const value = line.trim();
+    const nameOnLine = /^(?:我叫|姓名\s*[:：])\s*([\p{Script=Han}·]{2,4})[。.!！]?$/u.exec(value)?.[1];
+    const bareName = value === name && /^[\p{Script=Han}·]{2,4}$/u.test(value) && appointmentConsentSignal(value) === "other";
+    return !bareName && !(name && nameOnLine === name) && !(phone && statedPhoneNumber(value) === phone);
+  }).join("\n") || input;
 }
 
 /** 从近几条客户消息和本轮输入找唯一候选，供模型答复及档案缺字段时使用。 */
@@ -1140,14 +1154,17 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     if (isTakenOver()) return takeoverFailure;
     let sessionEntries: DialogueItem[] = [];
     let sessionReset = false;
+    let historySince: string | null = null;
     if (sessionKey) {
       const sessionRow = db
-        .prepare("SELECT position_id, context_json FROM agent_session WHERE session_key=?")
-        .get(sessionKey) as { position_id: number; context_json: string } | undefined;
+        .prepare("SELECT position_id, context_json, history_since FROM agent_session WHERE session_key=?")
+        .get(sessionKey) as { position_id: number; context_json: string; history_since: string | null } | undefined;
       if (sessionRow && Number(sessionRow.position_id) !== positionId) {
         // 会话绑到了别的岗位：视为换了业务，上下文清空重来
         sessionReset = true;
+        historySince = new Date().toISOString();
       } else if (sessionRow) {
+        historySince = sessionRow.history_since;
         try {
           const parsed = JSON.parse(sessionRow.context_json) as unknown;
           if (Array.isArray(parsed)) sessionEntries = parsed as DialogueItem[];
@@ -1157,30 +1174,28 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       }
     }
 
-    // 客户消息从消息流水补全（2026-12）：agent_session 只记成功轮次，失败/跳过的
-    // 客户消息永远进不了上下文。以 agent_messages 为时间轴主线重建，assistant 轮次
-    // 仍回灌 agent_session 里的完整 JSON 信封（保住 capture/interview）。
-    // 换岗位重置时不再补旧流水，否则会把上一个岗位的对话带回来。
+    // 以 agent_messages 为时间轴，再补上已处理但尚未同步的原话和 Agent 回复信封。
+    // 换岗位后只读取本次绑定以来的流水。
     let history: DialogueItem[];
     let hasDeviceConversation = false;
     if (sessionKey) {
       let flowRows: MessageFlowRow[] = [];
-      if (!sessionReset && deviceCode) {
+      if (deviceCode) {
         const conversation = db.prepare(
           `SELECT customer_id FROM agent_conversations
            WHERE device_code=? AND external_conversation_id=?
            ORDER BY updated_at DESC, id DESC LIMIT 1`,
         ).get(deviceCode, sessionKey) as { customer_id: number } | undefined;
-        if (conversation) {
-          hasDeviceConversation = true;
+        hasDeviceConversation = Boolean(conversation);
+        if (conversation && !sessionReset) {
           // 先取最近 200 条再按时间升序，避免老会话一次把整条流水读进来。
           flowRows = db.prepare(
             `SELECT id,direction,content,created_at FROM (
                SELECT id,direction,content,created_at FROM agent_messages
-               WHERE device_code=? AND customer_id=?
-               ORDER BY created_at DESC, id DESC LIMIT 200
-             ) ORDER BY created_at, id`,
-          ).all(deviceCode, conversation.customer_id) as MessageFlowRow[];
+                WHERE device_code=? AND customer_id=? AND (? IS NULL OR julianday(created_at)>=julianday(?))
+                ORDER BY julianday(created_at) DESC, id DESC LIMIT 200
+              ) ORDER BY julianday(created_at), id`,
+          ).all(deviceCode, conversation.customer_id, historySince, historySince) as MessageFlowRow[];
         }
       }
       history = rebuildHistory({ sessionEntries, messages: flowRows, limit: MAX_HISTORY_ENTRIES, input });
@@ -1238,24 +1253,44 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       ? db.prepare("SELECT interview_date,interview_time,interview_confirmed,name,phone FROM agent_archive WHERE session_key=? AND position_id=?").get(sessionKey, positionId) : undefined;
     const contact = contactFromHistory(history, input, directAppointment);
     const savedContact = directAppointment && hasDeviceConversation ? consentDraft : undefined;
-    const statedName = backfillNameCandidates(input, false)[0];
+    const statedNames = new Set(backfillNameCandidates(input, false));
+    const statedName = statedNames.size === 1 ? [...statedNames][0] : "";
+    const statedPhones = new Set(input.split(/\r?\n/u).map(statedPhoneNumber).filter(Boolean));
+    const statedPhone = statedPhones.size === 1 ? [...statedPhones][0] : "";
+    const knownName = statedName || text(savedContact?.name) || contact.name;
+    const knownPhone = statedPhone || text(savedContact?.phone) || contact.phone;
     const registrationContact = directAppointment && hasDeviceConversation ? {
-      name: statedName || text(savedContact?.name) || contact.name,
-      phone_received: Boolean(contact.phone || savedContact?.phone),
+      name: knownName,
+      phone_received: Boolean(knownPhone),
     } : undefined;
     const turnId = text(body.turn_id);
     const recentPrompts: string[] = [];
     for (const item of history.slice(-MAX_HISTORY_ENTRIES)) {
-      if (item.role === "customer" && !isUnrelatedAppointmentQuestion(item.text || "")
-        && ["decline", "tentative"].includes(appointmentConsentSignal(item.text || ""))) recentPrompts.length = 0;
+      const utterance = item.text || "";
+      if (isUnrelatedAppointmentQuestion(utterance)) recentPrompts.length = 0;
+      if (item.role === "customer") {
+        const signal = appointmentConsentSignal(utterance);
+        const mentionsTime = /今天|明天|后天|周[一二三四五六日天]|上午|下午|晚上|\d{1,2}[:：]\d\d|[\d一二两三四五六七八九十]点/u.test(utterance);
+        if (signal === "decline" || signal === "tentative"
+          || /改约|改期|重新约|[改换].{0,4}(?:时间|日期|地点|面试点)/u.test(utterance)
+          || (mentionsTime && (/[改换](?:成|到)/u.test(utterance) || (signal === "question" && !/地址|位置|定位|怎么走/u.test(utterance))))) {
+          recentPrompts.length = 0;
+        }
+      }
       if (item.role === "agent") {
+        if (item.text) recentPrompts.push(item.text);
         for (const message of item.reply?.messages ?? []) {
           if (message.type === "text" && message.content) recentPrompts.push(message.content);
         }
       }
     }
-    const recentInvitation = () => consentEnabled ? recentAgentAppointment(db, deviceCode, sessionKey, turnId, recentPrompts) : undefined;
+    const recentInvitation = () => consentEnabled && !sessionReset
+      ? recentAgentAppointment(db, deviceCode, sessionKey, turnId, recentPrompts, historySince) : undefined;
     const activeInvitation = recentInvitation();
+    // A short acknowledgement of a delivered, unambiguous invitation does not need a model decision.
+    const verifiedShortConsent = directAppointment && hasDeviceConversation && !consentDraft?.interview_confirmed
+      && activeInvitation?.immediate && activeInvitation.ordered
+      && appointmentConsentSignal(appointmentConsentInput(input, knownName, knownPhone)) === "ack";
     const draftSlot = consentDraft && !consentDraft.interview_confirmed
       && appointmentTime(String(consentDraft.interview_date || ""), String(consentDraft.interview_time || "")) > Date.now()
       ? { date: String(consentDraft.interview_date), time: String(consentDraft.interview_time) } : undefined;
@@ -1313,7 +1348,9 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const binding = device?.account_id
         ? { accountId: device.account_id, modeGeneration: replyModeRow(db, deviceCode)?.generation ?? "" }
         : undefined;
-      const result = await complete(messages, { db });
+      const result = verifiedShortConsent
+        ? { content: '{"skip":true}', model: "", usage: null, latency_ms: 0 }
+        : await complete(messages, { db });
       if (oldReplyPaused()) {
         saveTrace("failed", oldCustomerPaused);
         return { ...oldCustomerPaused, trace_id: traceId, evidence };
@@ -1356,7 +1393,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         };
       }
       const followup = parseAgentFollowup(parsed.followup);
-      const raw = agentRawForCaller(result.content, isAdmin(request), parsed);
+      const raw = verifiedShortConsent ? undefined : agentRawForCaller(result.content, isAdmin(request), parsed);
       let replyPayload: ReturnType<typeof normalizeReply>;
       let interviewTimeChanged = false;
       try {
@@ -1451,9 +1488,14 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         : undefined;
       const orderedReply = planned && { ...replyPayload, ...planned, delays_before_ms: difySendDelays(planned.messages) };
 
-      // 补齐模型没有返回的字段，让答复和档案使用同一份已收到的资料。
-      replyPayload.capture.name ||= statedName || (savedContact?.name ? "" : contact.name);
-      if (!savedContact?.phone) replyPayload.capture.phone ||= contact.phone;
+      // 真实私聊优先使用客户原话和已保存资料，避免下一轮模型覆盖已确认的字段。
+      if (registrationContact) {
+        replyPayload.capture.name = statedName || (savedContact?.name ? "" : contact.name || replyPayload.capture.name);
+        replyPayload.capture.phone = statedPhone || (savedContact?.phone ? "" : contact.phone || replyPayload.capture.phone);
+      } else {
+        replyPayload.capture.name ||= statedName || contact.name;
+        replyPayload.capture.phone ||= contact.phone;
+      }
 
       if (body.preview === true) return {
         ok: true, preview: true, reply: orderedReply || replyPayload, facts, knowledge,
@@ -1462,8 +1504,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         ...(favoriteLocation && { favorite_location_preview: favoriteLocation }),
       };
 
-      // 档案：模型 JSON（capture + interview）判断结果合并写入，
-      // 系统不做任何硬提取；改时间/改资料时新值覆盖旧值。
+      // 档案合并已收到的报名资料及经过校验的面试状态。
       const archiveRow = sessionKey
         ? (db
             .prepare("SELECT * FROM agent_archive WHERE session_key=?")
@@ -1477,10 +1518,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       if (archive && consentEnabled) {
         // A client may batch the acknowledgement and the requested contact
         // details. Keep any other lines, including a later refusal or question.
-        const consentText = input.split(/\r?\n/u).filter(line => {
-          const value = line.trim();
-          return !value || (value !== replyPayload.capture.name && value !== replyPayload.capture.phone);
-        }).join("\n") || input;
+        const consentText = appointmentConsentInput(input, archive.name, archive.phone);
         const previousConfirmed = Boolean(samePositionArchive?.interview_confirmed);
         const signal = appointmentConsentSignal(consentText);
         const modelConfirmed = replyPayload.interview.confirmed === true;
@@ -1623,11 +1661,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           });
         }
         db.prepare(
-          `INSERT INTO agent_session(session_key, position_id, context_json, updated_at)
-           VALUES (?,?,?,CURRENT_TIMESTAMP)
+          `INSERT INTO agent_session(session_key, position_id, context_json, updated_at, history_since)
+           VALUES (?,?,?,CURRENT_TIMESTAMP,?)
            ON CONFLICT(session_key) DO UPDATE SET
-             context_json=excluded.context_json, updated_at=CURRENT_TIMESTAMP`,
-        ).run(sessionKey, positionId, JSON.stringify(nextEntries));
+             position_id=excluded.position_id, context_json=excluded.context_json,
+             updated_at=CURRENT_TIMESTAMP, history_since=excluded.history_since`,
+        ).run(sessionKey, positionId, JSON.stringify(nextEntries), historySince);
       }
       const finalReply = orderedReply && orderedReply.skip === replyPayload.skip
         && JSON.stringify(orderedReply.messages[0]) === JSON.stringify(replyPayload.messages[0])

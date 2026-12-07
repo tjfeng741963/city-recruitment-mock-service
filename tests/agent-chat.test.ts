@@ -77,10 +77,10 @@ describe("agent chat routes", () => {
       app.db.prepare(`INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json)
         VALUES (?,?,1,30,540,1260,?)`).run(positionId, stage, JSON.stringify([{ kind: "text", value: "方便聊一下面试吗？", delay_ms: 0 }]));
     }
-    const recordInbound = (turnId: string, content: string) => {
+    const recordInbound = (turnId: string, content: string, at = new Date().toISOString()) => {
       const event = bridge.inboundEvent(code, `${contact}:${turnId}`, contact, content);
-      app.db.prepare(`INSERT INTO agent_messages(device_code,customer_id,direction,content,status,source_event_id)
-        VALUES (?,?,'inbound',?,'received',?)`).run(code, customerId, content, event);
+      app.db.prepare(`INSERT INTO agent_messages(device_code,customer_id,direction,content,status,source_event_id,created_at)
+        VALUES (?,?,'inbound',?,'received',?,?)`).run(code, customerId, content, event, at);
     };
     recordInbound("456", question);
     return {
@@ -265,6 +265,123 @@ describe("agent chat routes", () => {
     const result = (await fixture.chat()).json();
     expect(result.archive.interview_confirmed).toBe(false);
     expect(result.reply.skip).toBe(true);
+  });
+
+  it.each(["好的", "好", "行"])("replies to %s after observing an invitation without a model record", async (question) => {
+    const fixture = recontactFixture(question);
+    const bridge = new DeviceBridgeStore(app.db);
+    const date = new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const prompt = `面试安排是${date} 12:00，你能到厂面试吗？`;
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:455`, fixture.contact, prompt, "测试候选人", new Date(Date.now() - 60_000).toISOString());
+    const model = mockAgentReply({ skip: true, done: true });
+
+    const result = (await fixture.chat()).json();
+    expect(result).toMatchObject({ ok: true, archive: { interview_date: date, interview_time: "12:00", interview_confirmed: true },
+      reply: { skip: false, done: false, messages: [{ type: "text", content: expect.stringContaining("姓名和手机号") }] } });
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it("sends a registration receipt when separately synced details precede the acknowledgement", async () => {
+    const fixture = recontactFixture("行");
+    const bridge = new DeviceBridgeStore(app.db);
+    const date = new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const phone = "13800138000";
+    fixture.recordInbound("452", "我叫李深", new Date(Date.now() - 180_000).toISOString());
+    fixture.recordInbound("453", phone, new Date(Date.now() - 120_000).toISOString());
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:455`, fixture.contact, `面试安排是${date} 12:00，你能到厂面试吗？`,
+      "测试候选人", new Date(Date.now() - 60_000).toISOString());
+    const model = mockAgentReply({ skip: true });
+
+    const result = (await fixture.chat()).json();
+    expect(result.archive).toMatchObject({ name: "李深", phone, interview_confirmed: true });
+    expect(result.reply.messages).toEqual([{ type: "text", content: "收到，面试信息已登记。" }]);
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("keeps the intent of a batch containing self-introduction and phone (confirmed=%s)", async (confirmed) => {
+    const input = "好的\n我叫李深\n13800138000" + (confirmed ? "" : "\n我不一定能来");
+    const fixture = recontactFixture(input);
+    const date = new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    new DeviceBridgeStore(app.db).observeOutbound(fixture.code, `${fixture.contact}:455`, fixture.contact,
+      `${date} 12:00来面试，行吗？`, "测试候选人", new Date(Date.now() - 60_000).toISOString());
+    mockAgentReply({ skip: true });
+
+    const result = (await fixture.chat()).json();
+    expect(result.archive).toMatchObject({ name: "李深", phone: "13800138000", interview_confirmed: confirmed });
+    if (confirmed) expect(result.reply.messages).toEqual([{ type: "text", content: "收到，面试信息已登记。" }]);
+  });
+
+  it("does not treat an acknowledgement about wages as consent to the older delivered invitation", async () => {
+    const fixture = recontactFixture("好");
+    const bridge = new DeviceBridgeStore(app.db);
+    const date = new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:453`, fixture.contact, `面试安排是${date} 12:00，你能到厂面试吗？`,
+      "测试候选人", new Date(Date.now() - 120_000).toISOString());
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:455`, fixture.contact, "工资22元/小时。",
+      "测试候选人", new Date(Date.now() - 60_000).toISOString());
+    mockAgentReply({ skip: true });
+
+    const result = (await fixture.chat()).json();
+    expect(result.archive.interview_confirmed).toBe(false);
+    expect(result.reply.skip).toBe(true);
+  });
+
+  it("does not confirm a delivered invitation after the customer asks to change the time", async () => {
+    const fixture = recontactFixture("好");
+    const bridge = new DeviceBridgeStore(app.db);
+    const date = new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:453`, fixture.contact, `面试安排是${date} 12:00，你能到厂面试吗？`,
+      "测试候选人", new Date(Date.now() - 120_000).toISOString());
+    fixture.recordInbound("454", "能改成后天下午3点吗？", new Date(Date.now() - 60_000).toISOString());
+    const model = mockAgentReply({ skip: true });
+
+    const result = (await fixture.chat()).json();
+    expect(result.archive.interview_confirmed).toBe(false);
+    expect(model).toHaveBeenCalledOnce();
+  });
+
+  it("keeps an explicitly supplied name when a later model reply gets the name wrong", async () => {
+    const fixture = recontactFixture("我叫李深");
+    mockAgentReply({ skip: true });
+    expect((await fixture.chat()).json().archive.name).toBe("李深");
+
+    fixture.recordInbound("457", "13800138000");
+    mockAgentReply({ skip: true, capture: { name: "李升", phone: "13800138000" } });
+    const result = (await fixture.chat({ text: "13800138000", turn_id: "457" })).json();
+    expect(result.archive).toMatchObject({ name: "李深", phone: "13800138000" });
+  });
+
+  it("keeps the registered phone when a different person's number is mentioned, and accepts a correction", async () => {
+    const fixture = recontactFixture("13800138000");
+    mockAgentReply({ skip: true });
+    expect((await fixture.chat()).json().archive.phone).toBe("13800138000");
+
+    const thirdParty = "这是我朋友的号码13900139000，不要填这个";
+    fixture.recordInbound("457", thirdParty);
+    mockAgentReply({ skip: true, capture: { phone: "13900139000" } });
+    expect((await fixture.chat({ text: thirdParty, turn_id: "457" })).json().archive.phone).toBe("13800138000");
+
+    const correction = "我的手机号改成13900139000";
+    fixture.recordInbound("458", correction);
+    mockAgentReply({ skip: true });
+    expect((await fixture.chat({ text: correction, turn_id: "458" })).json().archive.phone).toBe("13900139000");
+  });
+
+  it("continues remembering new turns after a job change without reading the old job's transcript", async () => {
+    const fixture = recontactFixture("我叫张小明");
+    mockAgentReply({ skip: true });
+    expect((await fixture.chat()).json().archive.name).toBe("张小明");
+    const next = app.db.prepare("INSERT INTO service_positions(position_name,status) VALUES ('新岗位','enabled') RETURNING id").get()!;
+    app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.agent_position_id',?) WHERE json_extract(data_json,'$.device_code')=?")
+      .run(next.id, fixture.code);
+    const first = (await fixture.chat({ text: "我叫李深", turn_id: "457" })).json();
+    expect(first.archive.name).toBe("李深");
+
+    fixture.recordInbound("458", "13800138000");
+    const second = (await fixture.chat({ text: "13800138000", turn_id: "458" })).json();
+    expect(second.archive).toMatchObject({ name: "李深", phone: "13800138000" });
+    expect(JSON.stringify(second.messages)).toContain("我叫李深");
+    expect(JSON.stringify(second.messages)).not.toContain("张小明");
   });
 
   it.each([
