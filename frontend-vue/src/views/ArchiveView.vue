@@ -3,7 +3,7 @@
     <div class="arch-grid">
       <div class="arch-left">
         <div class="arch-card">
-          <div class="card-head">
+          <div class="card-head" data-onboarding="interview-list">
             <b>面试登记清单（{{ filteredItems.length }} 条）</b>
             <el-button link type="primary" @click="openManual">手动登记</el-button>
           </div>

@@ -1,6 +1,6 @@
 <template>
   <section data-device-settings-native>
-    <div class="page-header">
+    <div class="page-header" data-onboarding="device-status">
       <div>
         <h2 class="page-title">微信账号</h2>
       </div>

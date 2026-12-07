@@ -10,6 +10,7 @@
       </div>
 
       <el-menu
+        ref="sidebarMenu"
         :default-active="navPath"
         :collapse="collapsed"
         :collapse-transition="false"
@@ -26,7 +27,7 @@
           <el-sub-menu v-else :index="group.key">
             <template #title><el-icon><component :is="groupIcon(group.key)" /></el-icon><span>{{ group.label }}</span></template>
             <el-menu-item v-for="item in group.items" :key="item.path" :index="item.path" :route="menuTarget(item.path)"
-              :aria-label="item.label" tabindex="0" @keydown.enter.space.prevent="activateMenuItem">
+              :aria-label="item.label" :data-onboarding-menu="item.path" tabindex="0" @keydown.enter.space.prevent="activateMenuItem">
               <el-icon><component :is="itemIcon(item.path)" /></el-icon><template #title>{{ item.label }}</template>
             </el-menu-item>
           </el-sub-menu>
@@ -43,6 +44,8 @@
       <header class="top-header">
         <span v-if="pendingMenu" class="sidebar-navigation-status" role="status">正在打开{{ pendingMenu }}…</span>
         <div class="header-right">
+          <button v-if="guideKey && steps.length" ref="guideTrigger" class="guide-trigger" type="button"
+            data-onboarding="guide-trigger" aria-haspopup="dialog" @click="startGuide">新手引导</button>
           <el-avatar :size="32" class="user-avatar">{{ initial }}</el-avatar>
           <span class="user-name">{{ auth.user?.username || 'local-admin' }}</span>
           <el-button link class="logout-btn" @click="handleLogout">退出</el-button>
@@ -54,16 +57,24 @@
         </router-view>
       </main>
     </div>
+    <OnboardingGuide v-if="guideMode && guideStep && !guideSuspended" :mode="guideMode"
+      :title="guideMode === 'welcome' ? '熟悉招聘工作台' : guideStep.title"
+      :detail="guideMode === 'welcome' ? '跟着引导找到账号状态、岗位配置和日常接待入口。' : guideStep.detail"
+      :step-number="guideIndex + 1" :total="steps.length" :selector="guideSelector" :menu-label="guideMenuLabel"
+      :busy="guideBusy" :error="guideError" @next="nextGuideStep" @previous="goToGuideStep(guideIndex - 1)"
+      @skip="closeGuide('skipped')" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, type MenuInstance } from 'element-plus'
+import OnboardingGuide from '../components/OnboardingGuide.vue'
 import YuanyiMark from '../components/YuanyiMark.vue'
 import { useAuthStore } from '../stores/auth'
 import { navigationForRole, activeNavigationPath } from './navigation'
+import { guideStatusKey, guideSteps, resumedGuideIndex, shouldPromptGuide, type GuideStatus } from './onboarding-guide'
 import { readPositionContext } from '../utils/position-context'
 
 const route = useRoute()
@@ -110,7 +121,142 @@ async function handleMenuSelect(path: string, _indexPath: string[], _item: unkno
 // 对齐 theme/sidebar.js：收起状态记忆在 localStorage，窄屏（≤1200px）自动收起
 const NAV_COLLAPSED_KEY = 'rk-nav-collapsed'
 
-const collapsed = ref(readCollapsedPreference())
+const collapsedPreference = ref(readCollapsedPreference())
+const sidebarMenu = ref<MenuInstance>()
+const guideTrigger = ref<HTMLButtonElement>()
+const guideMode = ref<'welcome' | 'menu' | 'tour' | null>(null)
+const guideIndex = ref(0)
+const guideBusy = ref(false)
+const guideSuspended = ref(false)
+const guideError = ref('')
+const menuSpotReady = ref(false)
+const collapsed = computed(() => collapsedPreference.value && guideMode.value !== 'menu')
+const dismissedGuides = new Set<string>()
+const guideKey = computed(() => {
+  const user = auth.user
+  return user ? guideStatusKey(user.id ?? `name:${user.username}`) : ''
+})
+const steps = computed(() => guideSteps(navigation.value, auth.user?.role || 'customer'))
+const guideStep = computed(() => steps.value[guideIndex.value])
+const guideMenuLabel = computed(() => {
+  const item = navigation.value.flatMap(group => group.items).find(item => item.path === guideStep.value?.path)
+  return item ? `打开${item.label}` : '打开页面'
+})
+const guideSelector = computed(() => {
+  if (guideMode.value === 'welcome') return '[data-onboarding="guide-trigger"]'
+  if (!guideStep.value) return ''
+  if (guideMode.value === 'menu') return menuSpotReady.value ? `[data-onboarding-menu="${guideStep.value.path}"]` : ''
+  return route.path === guideStep.value.path ? `[data-onboarding="${guideStep.value.anchor}"]` : ''
+})
+
+function resetGuide(): void {
+  guideMode.value = null
+  guideIndex.value = 0
+  guideBusy.value = false
+  guideSuspended.value = false
+  guideError.value = ''
+  menuSpotReady.value = false
+}
+
+function saveGuideStatus(status: GuideStatus | `active:${string}`): void {
+  const key = guideKey.value
+  if (key) {
+    try { localStorage.setItem(key, status) } catch { /* Keep the preference for this visit. */ }
+  }
+}
+
+function closeGuide(status: GuideStatus): void {
+  if (guideKey.value) dismissedGuides.add(guideKey.value)
+  saveGuideStatus(status)
+  resetGuide()
+  void nextTick(() => guideTrigger.value?.focus({ preventScroll: true }))
+}
+
+function checkGuideWelcome(): void {
+  const key = guideKey.value
+  if (!key || !steps.value.length || guideMode.value) return
+  let status: string | null = null
+  try { status = localStorage.getItem(key) } catch { /* The guide still works without storage. */ }
+  const savedIndex = resumedGuideIndex(steps.value, route.path, status)
+  if (savedIndex >= 0) {
+    guideIndex.value = savedIndex
+    guideMode.value = 'tour'
+  } else if (!dismissedGuides.has(key) && shouldPromptGuide(route.path, status)) {
+    guideMode.value = 'welcome'
+  }
+}
+
+watch(guideKey, () => {
+  resetGuide()
+  checkGuideWelcome()
+})
+
+watch(() => route.path, path => {
+  if (!guideBusy.value && ((guideMode.value === 'tour' && path !== guideStep.value?.path)
+    || (guideMode.value === 'welcome' && path !== '/dashboard'))) {
+    closeGuide('skipped')
+  }
+  checkGuideWelcome()
+})
+
+async function startGuide(): Promise<void> {
+  const first = steps.value[0]
+  if (!first) return
+  const key = guideKey.value
+  guideIndex.value = 0
+  guideError.value = ''
+  if (route.path === first.path || !window.matchMedia('(min-width: 901px)').matches) {
+    await goToGuideStep(0)
+    return
+  }
+  guideMode.value = 'menu'
+  await nextTick()
+  if (guideMode.value !== 'menu' || guideKey.value !== key) return
+  const group = navigation.value.find(group => group.items.some(item => item.path === first.path))
+  if (group) sidebarMenu.value?.open(group.key)
+  await nextTick()
+  menuSpotReady.value = guideMode.value === 'menu'
+}
+
+async function goToGuideStep(index: number): Promise<void> {
+  const step = steps.value[index]
+  if (!step || guideBusy.value) return
+  const key = guideKey.value
+  guideError.value = ''
+  if (!guideMode.value) guideMode.value = 'tour'
+  guideBusy.value = true
+  try {
+    // The flow editor's leave confirmation must be able to take focus.
+    if (route.path === '/recruitment-flow' && route.path !== step.path) {
+      guideSuspended.value = true
+      await nextTick()
+    }
+    if (!guideMode.value || key !== guideKey.value) return
+    if (route.path !== step.path) await router.push(menuTarget(step.path))
+    if (!guideMode.value || key !== guideKey.value) return
+    if (route.path !== step.path) {
+      guideError.value = '页面未打开，可以再试一次。'
+      return
+    }
+    guideIndex.value = index
+    guideMode.value = 'tour'
+    saveGuideStatus(`active:${step.path}`)
+  } catch {
+    if (guideMode.value && key === guideKey.value) guideError.value = '页面未打开，可以再试一次。'
+  } finally {
+    if (key === guideKey.value) {
+      guideBusy.value = false
+      guideSuspended.value = false
+    }
+  }
+}
+
+function nextGuideStep(): void {
+  if (guideMode.value === 'welcome') void startGuide()
+  else if (guideMode.value === 'menu' || route.path !== guideStep.value?.path) void goToGuideStep(guideIndex.value)
+  else if (guideIndex.value + 1 === steps.value.length) closeGuide('completed')
+  else void goToGuideStep(guideIndex.value + 1)
+}
 
 function readCollapsedPreference(): boolean {
   const stored = localStorage.getItem(NAV_COLLAPSED_KEY)
@@ -120,13 +266,13 @@ function readCollapsedPreference(): boolean {
 }
 
 function toggleCollapsed(): void {
-  collapsed.value = !collapsed.value
-  localStorage.setItem(NAV_COLLAPSED_KEY, collapsed.value ? '1' : '0')
+  collapsedPreference.value = !collapsedPreference.value
+  localStorage.setItem(NAV_COLLAPSED_KEY, collapsedPreference.value ? '1' : '0')
 }
 
 const narrowQuery = window.matchMedia('(max-width: 1200px)')
 const onNarrowChange = (event: MediaQueryListEvent): void => {
-  if (!localStorage.getItem(NAV_COLLAPSED_KEY)) collapsed.value = event.matches
+  if (!localStorage.getItem(NAV_COLLAPSED_KEY)) collapsedPreference.value = event.matches
 }
 
 const initial = computed(() => (auth.user?.username || 'L').slice(0, 1).toUpperCase())
@@ -139,6 +285,7 @@ const defaultOpeneds = computed(() => {
 
 onMounted(() => {
   narrowQuery.addEventListener('change', onNarrowChange)
+  checkGuideWelcome()
 })
 
 onUnmounted(() => {
@@ -232,5 +379,36 @@ function handleLogout(): void {
   margin-right: auto;
   color: var(--rk-ink-2);
   font-size: 13px;
+}
+
+.guide-trigger {
+  flex: none;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 99px;
+  background: transparent;
+  color: var(--rk-accent-deep, #3659ab);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.guide-trigger:hover {
+  background: rgba(66, 110, 208, .1);
+}
+
+.guide-trigger:focus-visible {
+  outline: 2px solid #315fd6;
+  outline-offset: -2px;
+}
+
+@media (max-width: 480px) {
+  .header-right .user-name {
+    max-width: 72px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }
 </style>

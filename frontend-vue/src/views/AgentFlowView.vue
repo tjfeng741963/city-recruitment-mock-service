@@ -43,7 +43,7 @@
       <span v-if="flow" class="flow-version">版本 v{{ flow.version }} · {{ flow.nodes.length }} 节点 · {{ flow.edges.length }} 连接</span>
       <span v-if="isDirty" class="dirty-hint">未保存</span>
       <span class="toolbar-spacer" />
-      <el-button v-if="auth.user?.role === 'admin'" @click="testVisible = true">接待测试</el-button>
+      <el-button v-if="auth.user?.role === 'admin'" data-onboarding="reception-test" @click="testVisible = true">接待测试</el-button>
       <el-button :icon="Refresh" :disabled="!positionId || saving || migrating" :loading="loading" @click="reloadFlow">刷新</el-button>
       <el-dropdown trigger="click" :disabled="positionsLoading || loading || saving || migrating" @command="openConfiguration">
         <el-button type="primary" :disabled="positionsLoading || loading || saving || migrating">
