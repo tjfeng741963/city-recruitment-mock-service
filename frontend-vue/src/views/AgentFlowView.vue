@@ -320,7 +320,10 @@
                               :disabled="locationPointsLoading || Boolean(locationPointsError)" />
                           </el-select>
                           <div v-if="locationPointsError" class="field-note" role="status">{{ locationPointsError }}</div>
-                          <div v-else-if="!locationPointsLoading && !locationPoints.length" class="field-note">请到该岗位的「面试与门店」地图选点并保存，再展开此处。</div>
+                          <div v-else-if="!locationPointsLoading && !locationPoints.length" class="field-note">
+                            该岗位暂无可选地点。地图选点并保存后，即可在这里选择。
+                            <el-button v-if="currentPosition" link type="primary" @click="locationDrawerVisible = true">去添加面试点</el-button>
+                          </div>
                           <div v-else-if="!locationPointsLoading && part.interview_point && !locationPoints.some(point => point.key === part.interview_point)" class="field-note">该地点已变更或缺少地址、经纬度，请核对岗位资料。</div>
                           <div v-else-if="part.interview_point" class="field-note">本步骤发送岗位里填写的随卡文字、地址和导航链接。修改岗位地点后，请重新保存流程。</div>
                         </el-form-item>
@@ -441,12 +444,15 @@
       :initial-engine="route.query.test_engine === 'dify' ? 'dify' : 'agent'"
       :initial-device="typeof route.query.device_code === 'string' ? route.query.device_code : ''" />
     <PositionAgentDrawer v-model="agentDrawerVisible" :position="currentPosition" :initial-tab="agentDrawerTab" @changed="refreshOpeningContext" />
+    <PositionFormDrawer v-model="locationDrawerVisible" mode="edit"
+      :position-id="positionId" focus-interview-points @saved="onLocationPointSaved" />
   </section>
 </template>
 
 <script setup lang="ts">
 import ReceptionTestDrawer from '../components/agent/ReceptionTestDrawer.vue'
 import PositionAgentDrawer from '../components/basic/PositionAgentDrawer.vue'
+import PositionFormDrawer from '../components/basic/PositionFormDrawer.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { workflowPositionSelection } from '../components/agent/device-workflow-entry'
@@ -539,6 +545,7 @@ const currentPosition = computed(() => positions.value.find(item => item.id === 
 const locationPoints = computed(() => flowLocationOptions(currentPosition.value))
 const locationPointsLoading = ref(false)
 const locationPointsError = ref('')
+const locationDrawerVisible = ref(false)
 let evidenceTimer: ReturnType<typeof setInterval> | undefined
 const aiFacts = ref<Record<string, string>>({})
 const aiContextAvailable = ref(false)
@@ -708,6 +715,11 @@ async function refreshLocationPoints(visible: boolean): Promise<void> {
   }
 }
 
+function onLocationPointSaved(): void {
+  locationDrawerVisible.value = false
+  void refreshLocationPoints(true)
+}
+
 async function loadClientSync(id: number, sequence: number): Promise<void> {
   const scoped = devices.value.filter(device => Number(device.position_id) === id)
   const results = await Promise.all(scoped.map(async device => {
@@ -835,7 +847,7 @@ function endInspectorResize(event: PointerEvent): void {
   if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId)
 }
 function onWorkspaceKey(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && fullscreen.value && !agentDrawerVisible.value && !testVisible.value) exitFullscreen()
+  if (event.key === 'Escape' && fullscreen.value && !agentDrawerVisible.value && !testVisible.value && !locationDrawerVisible.value) exitFullscreen()
 }
 
 watch(canvas, value => { if (value) nextTick(() => value.fitToCanvas()) }, { flush: 'post' })

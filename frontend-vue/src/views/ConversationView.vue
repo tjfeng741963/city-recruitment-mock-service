@@ -31,7 +31,7 @@
             <span class="mid-actions">
               <el-button v-if="returnToRecontact" link size="small" @click="router.push(returnToRecontact)">返回发送记录</el-button>
               <el-button v-if="leftCollapsed" link size="small" @click="leftCollapsed = false">展开设备</el-button>
-              <el-button link size="small" :loading="convLoading" @click="loadConversations()">刷新</el-button>
+              <el-button link size="small" :loading="searchTerm ? searchLoading : convLoading" @click="refreshCustomerList">刷新</el-button>
             </span>
           </div>
           <div v-if="activeDevice" class="selected-device">
@@ -52,7 +52,10 @@
             </div>
             <div v-if="activeDevice.client_queue_stale" class="queue-stale-note">客户端队列未同步</div>
           </div>
-          <div class="filter-row">
+          <el-input v-model="customerSearch" clearable size="small" :prefix-icon="Search"
+            aria-label="按昵称或备注搜索历史客户" placeholder="搜索昵称或备注" />
+          <div v-if="searchTerm" class="search-scope">搜索所有账号的历史会话</div>
+          <div v-if="!searchTerm" class="filter-row">
             <el-select v-model="statusFilter" size="small" class="filter-select" @change="onStatusChange">
               <el-option label="全部" value="all" />
               <el-option label="进行中" value="active" />
@@ -74,7 +77,7 @@
             />
           </div>
         </div>
-        <div v-loading="convLoading" class="customer-list">
+        <div v-loading="convLoading" v-if="!searchTerm" class="customer-list">
           <el-alert
             v-if="convError"
             class="panel-alert"
@@ -168,6 +171,25 @@
             description="暂无客户"
             :image-size="60"
           />
+        </div>
+        <div v-else v-loading="searchLoading" class="customer-list" aria-label="历史客户搜索结果">
+          <el-alert v-if="searchError" class="panel-alert" type="warning" :title="searchError" show-icon :closable="false" />
+          <button
+            v-for="result in searchResults"
+            :key="`${result.device.device_code}:${result.conversation.customer_id}`"
+            type="button"
+            class="customer-item search-result"
+            :class="{ active: activeDevice?.id === result.device.id && activeConversation?.customer_id === result.conversation.customer_id }"
+            @click="openSearchResult(result)"
+          >
+            <span class="search-result-text">
+              <strong>{{ result.conversation.nickname || result.conversation.customer_id }}</strong>
+              <span v-if="result.conversation.remark && result.conversation.remark !== result.conversation.nickname">{{ result.conversation.remark }}</span>
+              <span class="search-account">{{ result.device.name || result.device.device_name || result.device.device_code }}</span>
+            </span>
+            <span class="customer-time">{{ shortConversationTime(result.conversation.last_msg_at) }}</span>
+          </button>
+          <el-empty v-if="!searchLoading && !searchError && !searchResults.length" description="未找到匹配客户" :image-size="60" />
         </div>
       </div>
 
@@ -318,6 +340,7 @@ import {
   ChatDotSquare,
   CircleCheck,
   CircleClose,
+  Search,
   Warning,
 } from '@element-plus/icons-vue'
 import ChatMessageList from '../components/ops/ChatMessageList.vue'
@@ -354,6 +377,16 @@ const convLoading = ref(false)
 const convError = ref('')
 const statusFilter = ref('all')
 const dateRange = ref<[string, string] | null>(lastWeekRange())
+type CustomerSearchResult = { device: AgentDeviceItem; conversation: AgentConversation }
+const customerSearch = ref('')
+const searchTerm = computed(() => customerSearch.value.trim().toLocaleLowerCase())
+const searchLoading = ref(false)
+const searchError = ref('')
+const history = ref<CustomerSearchResult[]>([])
+const searchResults = computed(() => history.value.filter(({ conversation }) =>
+  [conversation.nickname, conversation.remark].some(value => value?.toLocaleLowerCase().includes(searchTerm.value)),
+))
+let searchRequest: AbortController | undefined
 
 const activeConversation = ref<AgentConversation | null>(null)
 const messages = ref<AgentMessage[]>([])
@@ -417,6 +450,54 @@ const filteredConversations = computed(() => {
   }
   return list
 })
+
+watch([() => Boolean(searchTerm.value), () => JSON.stringify(devices.value.map(device => device.device_code))], ([searching]) => {
+  if (searching) void loadCustomerHistory()
+  else {
+    searchRequest?.abort()
+    history.value = []
+  }
+})
+
+async function loadCustomerHistory(): Promise<void> {
+  searchRequest?.abort()
+  const request = new AbortController()
+  searchRequest = request
+  searchLoading.value = true
+  searchError.value = ''
+  try {
+    const results = await Promise.allSettled(devices.value.map(async (device) => {
+      const { data } = await conversationsApi.list({ device_code: device.device_code }, request.signal)
+      return (data.items || []).map(conversation => ({ device, conversation }))
+    }))
+    if (request.signal.aborted) return
+    const loaded = results.flatMap(result => result.status === 'fulfilled' ? result.value : [])
+    history.value = loaded.sort((a, b) =>
+      (b.conversation.last_msg_at || '').localeCompare(a.conversation.last_msg_at || ''),
+    )
+    const failed = results.filter(result => result.status === 'rejected').length
+    if (failed) {
+      searchError.value = failed === results.length
+        ? '历史会话加载失败，请点刷新重试。'
+        : `${failed} 个账号的历史会话加载失败，可点刷新重试。`
+    }
+  } finally {
+    if (searchRequest === request) searchLoading.value = false
+  }
+}
+
+function refreshCustomerList(): void {
+  if (searchTerm.value) void loadCustomerHistory()
+  else void loadConversations()
+}
+
+function openSearchResult(result: CustomerSearchResult): void {
+  const device = devices.value.find(item => item.device_code === result.device.device_code)
+  if (!device) return
+  void selectDevice(device, true)
+  const current = conversations.value.find(item => item.customer_id === result.conversation.customer_id)
+  void selectConversation(current || result.conversation)
+}
 
 function lastWeekRange(): [string, string] {
   const end = new Date()
@@ -594,7 +675,7 @@ async function loadDevices(): Promise<void> {
       }
       const linkedCustomer = linkedDevice ? route.query.customer_id : undefined
       if (typeof linkedCustomer === 'string') dateRange.value = null
-      const selection = selectDevice(device)
+      const selection = selectDevice(device, true)
       const selected = deviceSelection
       await selection
       if (typeof linkedCustomer === 'string' && selected === deviceSelection) {
@@ -653,7 +734,8 @@ function deviceCatchup(device: AgentDeviceItem): number {
   return catchupCounts.value[device.device_code] || 0
 }
 
-async function selectDevice(device: AgentDeviceItem): Promise<void> {
+async function selectDevice(device: AgentDeviceItem, keepSearch = false): Promise<void> {
+  if (!keepSearch) customerSearch.value = ''
   if (activeDevice.value?.id === device.id) return
   deviceSelection += 1
   activeDevice.value = device
@@ -1135,6 +1217,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   stopTimers()
   stream.stop()
+  searchRequest?.abort()
 })
 </script>
 
@@ -1196,6 +1279,40 @@ onBeforeUnmount(() => {
 .mid-actions {
   display: inline-flex;
   align-items: center;
+}
+
+.search-scope {
+  width: 100%;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.search-result {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.search-result:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: -2px;
+}
+
+.search-result-text {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+
+.search-account {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
 }
 
 .filter-row {

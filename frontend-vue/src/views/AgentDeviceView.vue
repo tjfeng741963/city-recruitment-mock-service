@@ -188,16 +188,18 @@
     <el-alert v-if="receptionError" type="error" :closable="false" show-icon class="load-error">
       <template #title>{{ receptionError }}</template>
       <el-button v-if="receptionCityId" link type="primary" @click="returnToReception()">返回城市设置</el-button>
+      <el-button v-else-if="registrationKey" link type="primary" @click="returnToRegistration">返回面试登记</el-button>
     </el-alert>
 
     <!-- 新增 / 编辑 -->
     <el-dialog
       v-model="formVisible"
-      :title="editingId ? '接待设置' : '连接新账号'"
+      :title="notificationSettingsOpened ? `接待设置 · ${form.name || form.device_code}` : editingId ? '接待设置' : '连接新账号'"
       width="640px"
       :close-on-click-modal="false"
       :close-on-press-escape="!saving"
       :show-close="!saving"
+      @opened="scrollToNotificationGroup"
       @closed="closeDeviceForm"
     >
       <el-alert v-if="receptionPosition" title="第 3 步 · 确认接待设置" type="info" :closable="false" class="load-error">
@@ -267,9 +269,11 @@
             此岗位所属工厂不在当前绑定范围内。请在上方加入该工厂，或返回上一步换一个账号。
           </div>
         </el-form-item>
-        <el-form-item label="报名通知群">
-          <NotificationGroupSelect :device-code="editingId ? form.device_code : undefined" v-model="form.group_chat" />
-        </el-form-item>
+        <div ref="notificationGroupSection" tabindex="-1" role="group" aria-label="报名通知群">
+          <el-form-item label="报名通知群">
+            <NotificationGroupSelect :device-code="editingId ? form.device_code : undefined" v-model="form.group_chat" />
+          </el-form-item>
+        </div>
         <el-form-item label="预约后改备注并通知群">
           <el-switch v-model="form.appointment_dispatch_enabled" />
           <div class="form-hint">开启后，确认面试且姓名手机号齐全时，先修改并核验企微备注，再向上方报名群发送该备注。替代原报名通知，不补发历史登记。</div>
@@ -313,9 +317,9 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button :disabled="saving" @click="formVisible = false">{{ receptionPosition ? '返回上一步' : '取消' }}</el-button>
+        <el-button :disabled="saving" @click="formVisible = false">{{ receptionPosition ? '返回上一步' : notificationSettingsOpened && registrationKey ? '返回面试登记' : '取消' }}</el-button>
         <el-button type="primary" :loading="saving" :disabled="receptionFactoryConflict" @click="saveDevice">
-          {{ receptionPosition ? '保存并返回城市' : '保存' }}
+          {{ receptionPosition ? '保存并返回城市' : notificationSettingsOpened && registrationKey ? '保存并返回面试登记' : '保存' }}
         </el-button>
       </template>
     </el-dialog>
@@ -545,6 +549,10 @@ const receptionCityId = readCityReceptionId(route.query.reception_city)
 const receptionPosition = ref<ServicePosition | null>(null)
 const receptionPreviousPositionId = ref<number | null>(null)
 const receptionError = ref('')
+const notificationGroupDeviceCode = computed(() => typeof route.query.notification_group === 'string' ? route.query.notification_group : '')
+const registrationKey = computed(() => typeof route.query.registration === 'string' ? route.query.registration : '')
+const notificationSettingsOpened = ref(false)
+const notificationGroupSection = ref<HTMLElement | null>(null)
 const providerFilter = ref('')
 const kindFilter = ref('')
 const onlineFilter = ref('')
@@ -756,8 +764,35 @@ function returnToReception(resume = true): void {
 }
 
 function closeDeviceForm(): void {
-  if (receptionPosition.value) returnToReception()
-  else resetForm()
+  if (receptionPosition.value) {
+    returnToReception()
+  } else if (notificationSettingsOpened.value && registrationKey.value) {
+    returnToRegistration()
+  } else {
+    notificationSettingsOpened.value = false
+    resetForm()
+  }
+}
+
+function returnToRegistration(): void {
+  void router.replace({ name: 'archive', query: { registration: registrationKey.value } })
+}
+
+function openNotificationSettings(): void {
+  if (formVisible.value) return
+  const account = devices.value.find(device => device.device_code === notificationGroupDeviceCode.value)
+  if (!account) {
+    receptionError.value = error.value ? '账号加载失败，请返回面试登记后重试。' : '登记关联的微信账号不可用，无法打开报名通知群设置。'
+    return
+  }
+  openEdit(account)
+  notificationSettingsOpened.value = true
+}
+
+function scrollToNotificationGroup(): void {
+  if (!notificationSettingsOpened.value) return
+  notificationGroupSection.value?.scrollIntoView({ block: 'center', inline: 'nearest' })
+  notificationGroupSection.value?.focus({ preventScroll: true })
 }
 
 function openCreate(): void {
@@ -1207,6 +1242,7 @@ async function openGroups(row: AgentDeviceItem): Promise<void> {
 onMounted(() => {
   const initialLoad = Promise.all([load(), loadFactories(), loadPositions()])
   if (route.query.reception_city !== undefined) void initialLoad.then(openCityReception)
+  else if (route.query.notification_group !== undefined) void initialLoad.then(openNotificationSettings)
   devicePoll = setInterval(() => { if (!loading.value) void load(true) }, 15000)
 })
 onUnmounted(() => { clearInterval(devicePoll); latestDeviceRequest += 1 })

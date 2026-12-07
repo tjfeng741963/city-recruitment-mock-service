@@ -65,7 +65,7 @@
         <el-table-column label="岗位名称" width="175">
           <template #default="{ row }">
             <div class="position-name">{{ row.position_name }}</div>
-
+            <el-button link type="primary" size="small" @click="openEdit(row, true)">面试地点</el-button>
           </template>
         </el-table-column>
         <el-table-column label="工厂" width="120">
@@ -144,6 +144,7 @@
       v-model="formVisible"
       :mode="formMode"
       :position-id="activePositionId"
+      :focus-interview-points="focusInterviewPoints"
       :initial-city-id="linkedCityId || cities.find(city => city.city_name === cityFilter)?.id"
       @saved="load"
     />
@@ -227,6 +228,7 @@ const importVisible = ref(false)
 const bindingVisible = ref(false)
 const holidaysVisible = ref(false)
 const formMode = ref<'create' | 'edit' | 'copy'>('create')
+const focusInterviewPoints = ref(false)
 const activePositionId = ref<number | null>(null)
 const activePositionName = ref('')
 
@@ -321,18 +323,21 @@ async function toggleFeatured(row: PositionRow): Promise<void> {
 }
 
 function openCreate(): void {
+  focusInterviewPoints.value = false
   formMode.value = 'create'
   activePositionId.value = null
   formVisible.value = true
 }
 
-function openEdit(row: PositionRow): void {
+function openEdit(row: PositionRow, atInterviewPoints = false): void {
+  focusInterviewPoints.value = atInterviewPoints
   formMode.value = 'edit'
   activePositionId.value = row.id
   formVisible.value = true
 }
 
 function openCopy(row: PositionRow): void {
+  focusInterviewPoints.value = false
   formMode.value = 'copy'
   activePositionId.value = row.id
   formVisible.value = true

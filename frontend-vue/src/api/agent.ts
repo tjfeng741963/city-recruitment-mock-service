@@ -206,8 +206,8 @@ export interface MessageListResult {
 }
 
 export const conversationsApi = {
-  list: (params: PageQuery = {}) =>
-    http.get<ConversationListResult>('/api/v1/agent/conversations', { params }),
+  list: (params: PageQuery = {}, signal?: AbortSignal) =>
+    http.get<ConversationListResult>('/api/v1/agent/conversations', { params, signal }),
   messages: (params: PageQuery = {}) =>
     http.get<MessageListResult>('/api/v1/agent/messages', { params }),
   issueRecipientRemark: (deviceCode: string, customerId: number) =>

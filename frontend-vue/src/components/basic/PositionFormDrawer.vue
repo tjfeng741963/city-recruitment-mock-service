@@ -6,6 +6,7 @@
     :close-on-click-modal="false"
     @update:model-value="(v: boolean) => emit('update:modelValue', v)"
     @open="reset"
+    @opened="scrollToInterviewPoints"
   >
     <div v-loading="loading" class="drawer-body">
       <el-form ref="formRef" :model="form" :rules="rules" label-position="top">
@@ -180,7 +181,7 @@
                 <el-option v-for="day in form.interview_days" :key="day" :label="day" :value="day" />
               </el-select>
             </el-form-item>
-            <section class="interview-points" aria-label="面试点">
+            <section ref="interviewPointsSection" class="interview-points" aria-label="面试点" tabindex="-1">
               <div class="section-title point-heading">
                 <span>面试点</span>
                 <el-button type="primary" plain @click="form.interview_points.push(emptyPoint())">新增面试点</el-button>
@@ -304,6 +305,7 @@ const props = defineProps<{
   mode: Mode
   positionId?: number | null
   initialCityId?: number
+  focusInterviewPoints?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -344,6 +346,12 @@ const formRef = ref<FormInstance>()
 const loading = ref(false)
 const saving = ref(false)
 const activeTab = ref('base')
+const interviewPointsSection = ref<HTMLElement | null>(null)
+function scrollToInterviewPoints(): void {
+  if (!props.focusInterviewPoints || activeTab.value !== 'interview') return
+  interviewPointsSection.value?.scrollIntoView({ block: 'start', inline: 'nearest' })
+  interviewPointsSection.value?.focus({ preventScroll: true })
+}
 const openGroups = ref<string[]>(['recruit'])
 const auth = useAuthStore()
 const router = useRouter()
@@ -553,7 +561,7 @@ function fill(source: ServicePosition): void {
 
 async function reset(): Promise<void> {
   formRef.value?.clearValidate()
-  activeTab.value = 'base'
+  activeTab.value = props.focusInterviewPoints ? 'interview' : 'base'
   agentEditorOpened.value = false
   base.value = {}
   original.value = null

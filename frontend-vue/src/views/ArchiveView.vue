@@ -44,20 +44,6 @@
           </div>
         </div>
 
-        <div class="arch-card">
-          <b>设备绑定群聊（登记完成后自动推送）</b>
-          <div v-for="device in devices" :key="device.id" class="arch-row">
-            <span class="device-label">{{ device.name || device.device_name || device.device_code }}</span>
-            <NotificationGroupSelect
-              :model-value="device.group_chat"
-              :device-code="device.device_code"
-              class="group-select"
-              @update:model-value="(value: string) => bindGroup(device, value)"
-            />
-          </div>
-          <div v-if="!devices.length" class="arch-empty">暂无设备</div>
-        </div>
-
         <section v-if="items.length" class="arch-card conversation-coverage" aria-labelledby="coverage-title">
           <h2 id="coverage-title">对话覆盖</h2>
           <div class="coverage-value"><strong>{{ linkedCount }}</strong><span> / {{ items.length }} 条登记可分析</span></div>
@@ -89,30 +75,35 @@
               <div class="v">{{ selected.interview_date }} {{ selected.interview_time }}</div>
               <div class="k">客户</div>
               <div class="v">{{ selected.customer_nickname || '-' }}</div>
-              <div class="k">设备</div>
-              <div class="v">
-                {{ selected.device_code || '-' }}
-                <template v-if="selected.group_chat">（群聊：{{ selected.group_chat }}）</template>
-              </div>
+              <div class="k">接待账号</div>
+              <div class="v">{{ selectedDevice?.name || selectedDevice?.device_name || selected.device_code || '-' }}</div>
               <div class="k">确认</div>
               <div class="v">
                 <span :class="selected.interview_confirmed ? 'tag-ok' : 'tag-wait'">
                   {{ selected.interview_confirmed ? '已确认' : '待确认' }}
                 </span>
               </div>
-              <div class="k">群聊通知</div>
+              <div class="k">登记通知</div>
               <div class="v">
                 <span class="pill" :class="`pill-${statusKey(selected.notify_status).replace(/_/g, '-')}`">
                   {{ statusText(selected.notify_status) }}
                 </span>
-                <p v-if="selected.notify_detail" class="arch-hint">{{ selected.notify_detail }}</p>
+                <p v-if="selected.notify_detail" class="arch-hint">{{ selected.notify_detail.replace('设备绑定群聊', '微信账号的「接待设置」') }}</p>
                 <p v-if="selected.appointment_dispatch" class="arch-hint">{{ selected.appointment_dispatch.verified ? '已核验备注' : '计划备注' }}：{{ selected.appointment_dispatch.remark }}</p>
               </div>
-              <div class="k">群通知</div>
+              <div class="k">改备注后群通知</div>
               <div class="v">
                 <span class="pill" :class="`pill-${(selected.appointment_dispatch?.group_status || 'absent').replace(/_/g, '-')}`">
                   {{ groupStatusText(selected.appointment_dispatch?.group_status) }}
                 </span>
+              </div>
+              <div class="k">报名通知群</div>
+              <div class="v">
+                {{ selected.group_chat?.startsWith('R:') ? '群名称待核对' : selected.group_chat || '未记录' }}
+                <router-link v-if="selected.device_code" class="group-settings-link" :to="{
+                  name: 'agent-devices',
+                  query: { notification_group: selected.device_code, registration: selected.session_key },
+                }">去设置报名通知群</router-link>
               </div>
               <div class="k">更新时间</div>
               <div class="v">{{ selected.updated_at || '-' }}</div>
@@ -228,11 +219,11 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Aim, ChatLineRound, Flag, Suitcase } from '@element-plus/icons-vue'
 import http from '../api/http'
 import { archiveApi, type ArchiveFollowupSummary } from '../api/agent'
-import NotificationGroupSelect from '../components/agent/NotificationGroupSelect.vue'
 
 interface ArchiveItem {
   session_key: string
@@ -260,9 +251,9 @@ interface DeviceRow {
   device_code: string
   name?: string
   device_name?: string
-  group_chat?: string
 }
 
+const route = useRoute()
 const items = ref<ArchiveItem[]>([])
 const linkedCount = computed(() => items.value.filter(item => item.has_conversation).length)
 
@@ -301,6 +292,7 @@ const filteredItems = computed(() =>
 
 const devices = ref<DeviceRow[]>([])
 const selected = ref<ArchiveItem | null>(null)
+const selectedDevice = computed(() => devices.value.find(device => device.device_code === selected.value?.device_code))
 const followups = reactive(new Map<string, { summary?: ArchiveFollowupSummary; loading?: boolean; error?: string }>())
 const currentFollowup = computed(() => selected.value?.has_conversation ? followups.get(selected.value.session_key) : undefined)
 const loading = ref(false)
@@ -360,8 +352,10 @@ async function load(): Promise<void> {
   try {
     const { data } = await http.get<{ items?: ArchiveItem[] }>('/api/v1/agent/archive/list')
     items.value = data.items || []
-    if (!selected.value && items.value.length) selected.value = items.value[0]
-    else if (selected.value) {
+    if (!selected.value && items.value.length) {
+      const key = route.query.registration
+      selected.value = (typeof key === 'string' ? items.value.find(item => item.session_key === key) : undefined) || items.value[0]
+    } else if (selected.value) {
       const fresh = items.value.find((i) => i.session_key === selected.value?.session_key)
       if (fresh) selected.value = fresh
     }
@@ -398,19 +392,6 @@ async function generateFollowup(): Promise<void> {
   } catch (error) {
     const response = (error as { response?: { data?: { detail?: string } } })?.response
     followups.set(key, { summary: previous?.summary, error: response?.data?.detail || '摘要暂未生成，请重试' })
-  }
-}
-
-async function bindGroup(device: DeviceRow, value: string): Promise<void> {
-  const previous = device.group_chat
-  device.group_chat = value
-  try {
-    await http.put(`/api/v1/agent/devices/${device.id}`, { group_chat: value })
-    ElMessage.success(value ? '已绑定报名通知群' : '已取消绑定')
-    await load()
-  } catch (error: any) {
-    device.group_chat = previous
-    ElMessage.error(error?.response?.data?.detail || '群聊绑定保存失败')
   }
 }
 
@@ -796,23 +777,12 @@ onMounted(async () => {
   color: var(--bd-text-tertiary, #8a94a6);
 }
 
-.arch-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-}
-
-.device-label {
-  flex: 0 1 42%;
-  overflow-wrap: anywhere;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--bd-text-secondary, #5f6b7a);
-}
-
-.group-select {
-  flex: 1 1 140px;
+.group-settings-link {
+  display: block;
+  width: fit-content;
+  margin-top: 3px;
+  color: var(--el-color-primary);
+  text-decoration: underline;
 }
 
 .arch-empty {
