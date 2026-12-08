@@ -57,6 +57,16 @@ describe("rebuildHistory 历史重建", () => {
     expect(history.filter((item) => item.role === "customer" && item.text === "你好")).toHaveLength(1);
   });
 
+  it("保留尚未同步的分段来信，已经同步的行不再重复", () => {
+    const sessionEntries: DialogueItem[] = [
+      { role: "customer", text: "你好\n我叫李深", at: at(1) },
+      { role: "agent", at: at(2), reply: { messages: [{ type: "text", content: "请发手机号。" }] } },
+    ];
+    const messages = [inbound("你好", 0), outbound("请发手机号。", 2), inbound("13800138000", 3)];
+    const history = rebuildHistory({ sessionEntries, messages, input: "13800138000" });
+    expect(history.filter(item => item.role === "customer").map(item => item.text)).toEqual(["你好", "我叫李深"]);
+  });
+
   it("assistant 轮次匹配上时回灌完整 JSON 信封，capture/interview 仍在", () => {
     const sessionEntries: DialogueItem[] = [
       {
