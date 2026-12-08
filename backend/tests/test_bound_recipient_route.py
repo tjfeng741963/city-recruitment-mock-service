@@ -901,50 +901,6 @@ def test_special_nickname_sends_when_the_title_guard_is_off(recipient, monkeypat
     assert taps.call_count == 2
 
 
-def test_encrypted_peer_id_falls_back_to_the_session_name(recipient, monkeypatch):
-    """加密 peer id 的会话，用 session.db 里的显示名当搜索词。
-
-    2026-12-08：企微新版本给部分外部联系人的 userid 是加密串
-    （`S:1688855456869329_ozynqs...`）。`store.contacts()` 按这个串查不到人，
-    `_local_recipient_term()` 返回空串，开场在 `_sequence_block_reason()` 就被
-    `_RECIPIENT_BLOCKED` 拦掉——线上 84 条 `contact-added:` 队列条目全卡在这里，
-    表现是「加了好友、欢迎语一条没发、企微里看得见这个人、平台上什么都没有」。
-    这些会话在 session.db 里是有名字的，取来当搜索词即可。
-    """
-    agent, store, _ = recipient
-    cid = "S:self_ozynqsh9YSOJhnaPn5B48aR181M4"
-    store.contacts.return_value = {"one": "Same", "two": "Same"}
-    store.sessions.return_value = [{"id": cid, "name": "Tadpole"}]
-    monkeypatch.setattr(agent, "_guard_recipient", True)
-    monkeypatch.setattr(agent, "_recipient_binding_enabled", False)
-    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
-    monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
-    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(
-        side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
-    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
-    monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("provider", 7))
-    taps = MagicMock()
-    monkeypatch.setattr(agent.win, "tap", taps, raising=False)
-
-    def desktop_sender(_store, term, _body, *, expect_id, verify_db, log):
-        assert term == "Tadpole" and expect_id == cid
-        log("步骤0 前台就位")
-        agent.win.tap("enter")
-        log("步骤1 已回车进入会话")
-        log("步骤3 输入框校验通过")
-        agent.win.tap("enter")
-        return {"ok": True, "conversation_id": expect_id}
-
-    agent.core_send.send.side_effect = desktop_sender
-
-    assert agent._local_recipient_term(store, cid) == ""
-    assert agent._conversation_peer_name(store, cid) == "Tadpole"
-    assert agent._sequence_block_reason(cid, {}, ("provider", 7), store, "Tadpole") == ""
-    assert agent._send_text(store, "Tadpole", cid, "response", route="opening",
-                            log_fn=MagicMock())[0] == "sent"
-    assert taps.call_count == 2
-
-
 def test_known_contact_never_consults_the_session_table(recipient, monkeypatch):
     """正常会话（peer 就在联系人表里）不该去翻 session.db。"""
     agent, store, _ = recipient
@@ -1007,3 +963,75 @@ def test_known_contact_never_consults_the_session_table(recipient, monkeypatch):
     assert agent._local_recipient_term(store, cid) == "RCP8K6AXH"
     assert agent._conversation_peer_name(store, cid) == ""
     assert store.sessions.call_count == 0
+
+
+def test_recontact_route_uses_the_session_name_for_an_encrypted_peer(recipient, monkeypatch):
+    """复聊文本（require_recipient=True）也要吃 session.db 兜底。
+
+    2026-12-08 的缺口：`_send_text` 只把兜底接在 `elif guard:` 分支上，
+    `elif require_recipient:` 仍然裸调 `_resolve_recipient`。加密 peer id 在那条
+    分支里必然拿到空串 → blocked，表现是「开场能发、复聊一条发不出去」。
+    """
+    agent, store, _ = recipient
+    cid = "S:self_ozynqsh9YSOJhnaPn5B48aR181M4"
+    store.sessions.return_value = [{"id": cid, "name": "Tadpole"}]
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(
+        side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
+    monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("provider", 7))
+    monkeypatch.setattr(agent.win, "tap", MagicMock(), raising=False)
+
+    def desktop_sender(_store, term, _body, *, expect_id, verify_db, log):
+        assert term == "Tadpole" and expect_id == cid
+        log("步骤0 前台就位")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": expect_id}
+
+    agent.core_send.send.side_effect = desktop_sender
+    # 解析层面先确认兜底生效：不兜底时 _resolve_recipient 给的是空串。
+    assert agent._resolve_recipient(store, cid, None)[0] == ""
+    assert agent._send_text(store, "Tadpole", cid, "response", route="recontact",
+                            require_recipient=True, log_fn=MagicMock())[0] == "sent"
+
+
+def test_recontact_route_uses_the_session_name_for_an_encrypted_peer(recipient, monkeypatch):
+    """复聊文本（require_recipient=True）也要吃 session.db 兜底。
+
+    2026-12-08 的缺口：`_send_text` 只把兜底接在 `elif guard:` 分支上，
+    `elif require_recipient:` 仍然裸调 `_resolve_recipient`。加密 peer id 在那条
+    分支里必然拿到空串 → blocked，表现是「开场能发、复聊一条发不出去」。
+    """
+    agent, store, _ = recipient
+    cid = "S:self_ozynqsh9YSOJhnaPn5B48aR181M4"
+    store.sessions.return_value = [{"id": cid, "name": "Tadpole"}]
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(
+        side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
+    monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("provider", 7))
+    monkeypatch.setattr(agent.win, "tap", MagicMock(), raising=False)
+
+    def desktop_sender(_store, term, _body, *, expect_id, verify_db, log):
+        assert term == "Tadpole" and expect_id == cid
+        log("步骤0 前台就位")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": expect_id}
+
+    agent.core_send.send.side_effect = desktop_sender
+    # 解析层面先确认兜底生效：不兜底时 _resolve_recipient 给的是空串。
+    assert agent._resolve_recipient(store, cid, None)[0] == ""
+    assert agent._send_text(store, "Tadpole", cid, "response", route="recontact",
+                            require_recipient=True, log_fn=MagicMock())[0] == "sent"

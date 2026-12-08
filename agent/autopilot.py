@@ -2825,6 +2825,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             return "blocked", _RECIPIENT_BLOCKED, ""
     elif require_recipient:
         name, _ = _resolve_recipient(store, cid, None)
+        # 加密 peer id 不在联系人表里，_resolve_recipient 必然返回空。
+        # 这条分支（复聊文本 / 人工附件）以前就直接判 blocked，导致同一类客户
+        # 在开场能发、复聊却一条发不出去。与 _send_text 的 guard 分支统一口径。
+        name = name or _conversation_peer_name(store, cid)
         if not name:
             return "blocked", _RECIPIENT_BLOCKED, ""
     elif guard:
@@ -4536,7 +4540,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 stats["blocked"] += 1
                 continue
         if local_recipient:
-            name = _local_recipient_term(store, cid)
+            # 与发送侧同一个口径：加密 peer id 在联系人表里查不到，
+            # 退回 session.db 的会话显示名，否则这一整类客户在补回队列里
+            # 永远走不到发送（fe6df81 只补了 _send_text，这条路径漏了）。
+            name = _recipient_term_for_send(store, cid)
             if not name:
                 if not rlog.mark_recipient_blocked(mid, cid, _RECIPIENT_BLOCKED):
                     rlog.mark_held(mid, cid, _RECIPIENT_BLOCKED)
@@ -5726,6 +5733,9 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
             return "failed", _RECIPIENT_BLOCKED, ""
         binding = deepcopy(remote_cfg.recipient_bindings(account).get(cid)) if _recipient_binding_enabled else None
         term, _ = _resolve_recipient(store, cid, binding)
+        # 同 _send_text：加密 peer id 走 session.db 显示名兜底，否则复聊素材
+        # 对这类客户永远停在「无法核对当前窗口的收件人」。
+        term = term or _conversation_peer_name(store, cid)
         if not term or (binding and binding.get("status") != "verified"):
             return "failed", "复聊素材发送前无法核对当前窗口的收件人", ""
         heading = _recipient_heading()
