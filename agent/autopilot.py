@@ -1563,6 +1563,45 @@ def _name_from_direct_contact(cid: str, names: tuple[str, dict[str, str], dict[s
     return name if other and owners.get(_recipient_key(name)) == {other} else ""
 
 
+def _conversation_peer_name(store: Store, cid: str) -> str:
+    """取「这个会话」在企微本机库里的显示名，专供加密 peer id 使用。
+
+    2026-12-08：企微新版本把部分外部联系人的 userid 换成加密串
+    （`S:1688855456869329_ozynqs...`）。`store.contacts()` 按这个串查不到人，
+    `_local_recipient_term()` 于是返回空串，开场在 `_sequence_block_reason()`
+    就被 `_RECIPIENT_BLOCKED` 拦掉——线上 84 条 `contact-added:` 队列条目全卡在这里，
+    表现是「加了好友、欢迎语一条没发、企微里看得见这个人、平台上什么都没有」。
+
+    只在「peer 不是联系人表里的 id」时才走这条路，正常会话一次都不多查。
+    落点安全仍由发送侧的 expect_id + 发后回读 message.db 兜底。
+    """
+    account = _recipient_account(store)
+    other = _recipient_other(account, cid) if account else ""
+    if not other:
+        return ""
+    try:
+        contacts = store.contacts()
+    except (OSError, sqlite3.Error, AttributeError):
+        return ""
+    if not isinstance(contacts, dict) or other in contacts:
+        return ""
+    try:
+        for session in store.sessions():
+            if str(session.get("id") or "") != cid:
+                continue
+            name = str(session.get("name") or "").strip()
+            if name and name != cid:
+                return name
+    except (OSError, sqlite3.Error, AttributeError, TypeError):
+        pass
+    return ""
+
+
+def _recipient_term_for_send(store: Store, cid: str) -> str:
+    """发送前的搜索词：库内备注优先，加密 peer id 退回会话显示名。"""
+    return _local_recipient_term(store, cid) or _conversation_peer_name(store, cid)
+
+
 def _needs_direct_name(cid: str, name: object) -> bool:
     return cid.startswith("S:") and str(name or "").strip() in ("", cid)
 
@@ -2789,7 +2828,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if not name:
             return "blocked", _RECIPIENT_BLOCKED, ""
     elif guard:
-        name = _local_recipient_term(store, cid)
+        name = _recipient_term_for_send(store, cid)
         if not name:
             log("wecom_send", level="warning", scope="send", route=route, phase="result",
                 reason_code="recipient_alias_unverified", outcome="blocked", sender_pid=os.getpid(), **context)
@@ -2824,7 +2863,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 remote_cfg.recipient_binding_account_active(account)
                 and remote_cfg.recipient_bindings(account).get(cid) == binding
             ))
-            and (use_binding_cache or _local_recipient_term(store, cid) == name)
+            and (use_binding_cache or _recipient_term_for_send(store, cid) == name)
             and (not heading or _recipient_heading() == heading)
         )
 
@@ -3284,7 +3323,7 @@ def _sequence_block_reason(cid: str, cfg: dict, source: tuple, store: Store, nam
             term, _ = _resolve_recipient(store, cid, binding)
             return "" if term and binding["status"] == "verified" else _RECIPIENT_BLOCKED
         if _recipient_guard_enabled(cid):
-            return "" if _local_recipient_term(store, cid) else _RECIPIENT_BLOCKED
+            return "" if _recipient_term_for_send(store, cid) else _RECIPIENT_BLOCKED
         # Only actual two-member IDs can identify the counterpart. Do not
         # guess by splitting underscores, which can occur in external IDs.
         if isinstance(me, str) and me not in ("", "unknown") and cid.startswith("S:"):
