@@ -129,6 +129,28 @@ def test_sending_remains_visible_when_a_new_message_arrives():
     assert q.queue_snapshot(ACCOUNT)["items"][0]["message_id"]=="2"
 
 
+def test_self_conversation_never_enters_the_queue_snapshot():
+    """自己的会话不算单聊：上报后服务端整包快照会被判「队列项无效」。
+
+    旧实现只看 `S:<自己>_` 前缀，把 `S:self_self`（文件传输/自己的聊天）当成
+    客户会话上报，服务端 `directRecipientPeer` 明确排除 peer == account，
+    于是队列同步恒 409、网页队列永远为空、暂停/恢复全部失效。
+    """
+    add("1",cid="S:self_self");add("2",cid="S:self_peer",stamp=101)
+    assert q._queue_direct(ACCOUNT,"S:self_peer")
+    assert not q._queue_direct(ACCOUNT,"S:self_self")
+    assert not q._queue_direct(ACCOUNT,"S:other_peer")
+    assert not q._queue_direct("","S:self_peer")
+    convs=[row["conv_id"] for row in q.queue_snapshot(ACCOUNT)["items"]]
+    assert convs==["S:self_peer"]
+
+
+def test_self_conversation_stays_out_when_it_has_the_latest_message():
+    add("1",cid="S:self_peer")
+    add("9",cid="S:self_self",stamp=999)
+    assert q.queue_snapshot(ACCOUNT)["total"]==1
+
+
 def test_complete_plan_keeps_trace_parts_media_card_and_is_never_replayed_after_attempt():
     add()
     plan={"ok":True,"trace_id":"trace","reply":"一","parts":["一","二"],"medias":[["image","a.png"]],

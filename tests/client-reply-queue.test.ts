@@ -80,8 +80,21 @@ describe("client reply queue control protocol",()=>{
   it("rejects malformed and duplicate targets without replacing the prior snapshot",()=>{
     syncReplyQueue(db,device,snapshot(),now);
     expect(()=>syncReplyQueue(db,device,snapshot(2,[item(),item()]),now)).toThrow();
-    expect(()=>syncReplyQueue(db,device,snapshot(2,[item("pending","S:other_peer")]),now)).toThrow();
+    expect(()=>syncReplyQueue(db,device,snapshot(2,[{...item(),message_id:""}]),now)).toThrow();
+    expect(()=>syncReplyQueue(db,device,snapshot(2,[{...item(),state:"bogus"}]),now)).toThrow();
     expect(readReplyQueue(db,device,now).items[0].conv_id).toBe("S:owner_peer");
+  });
+  it("skips targets the operator can never act on instead of failing the whole snapshot",()=>{
+    // 群聊、自己的会话（S:<自己>_<自己>）不是可操作的单聊。旧实现把它们当成
+    // 非法项直接抛错，一条脏数据就让队列同步恒 409：网页队列永远为空，
+    // 暂停/恢复/置顶全部失效。跳过它们，其余项照常同步。
+    syncReplyQueue(db,device,snapshot(1,[item("pending","S:owner_peer"),item("pending","S:owner_owner")],{total:2}),now);
+    const view=readReplyQueue(db,device,now);
+    expect(view.items.map(i=>i.conv_id)).toEqual(["S:owner_peer"]);
+    expect(view.total).toBe(1);
+    expect(view.truncated).toBe(false);
+    syncReplyQueue(db,device,snapshot(2,[item("pending","S:owner_owner")],{total:1}),now);
+    expect(readReplyQueue(db,device,now)).toMatchObject({total:0,items:[]});
   });
   it("requires updated client capability, explicit review, and audited server actor",()=>{
     syncReplyQueue(db,device,snapshot(1,[item("held")]),now);

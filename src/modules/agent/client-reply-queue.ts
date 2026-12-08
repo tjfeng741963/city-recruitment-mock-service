@@ -67,18 +67,25 @@ export function syncReplyQueue(db:DatabaseSync,device:string,input:Record<string
   if (!observed || observed>now+5000) throw new Error("无效的队列采集时间");
   if (!Array.isArray(input.items) || input.items.length>500) throw new Error("队列快照格式错误");
   const seen=new Set<string>();
-  const items:Item[]=input.items.map(raw=>{
+  const items:Item[]=[];
+  for (const raw of input.items) {
     const row=object(raw),conv=text(row.conv_id),state=text(row.state,30);
-    if (!isDirectRecipient(account,conv) || seen.has(conv) || !text(row.message_id) || !text(row.version,80) || !STATES.includes(state))
+    // 群聊、自己的会话这类运营无法操作的项直接跳过：它们不该让整包快照作废。
+    // 旧客户端会把 `S:<自己>_<自己>` 当成单聊上报，一条脏数据导致整个队列同步
+    // 恒返回 409，网页队列永远为空，暂停/恢复/置顶全部失效。
+    if (!isDirectRecipient(account,conv)) continue;
+    if (seen.has(conv) || !text(row.message_id) || !text(row.version,80) || !STATES.includes(state))
       throw new Error("队列项无效");
     seen.add(conv);
-    return {conv_id:conv,message_id:text(row.message_id),version:text(row.version,80),state,
+    items.push({conv_id:conv,message_id:text(row.message_id),version:text(row.version,80),state,
       order:number(row.order),nickname:text(row.nickname,100),preview:text(row.preview,500),queued_at:number(row.queued_at),
       count:Math.max(1,number(row.count)),error:text(row.error,300),reply_preview:text(row.reply_preview,500),priority:number(row.priority),
-      can_review_opening:state==="held" && row.can_review_opening===true};
-  });
-  const total=number(input.total),executable=number(input.executable);
-  if (total<items.length || executable>total) throw new Error("队列统计无效");
+      can_review_opening:state==="held" && row.can_review_opening===true});
+  }
+  // 被跳过的项不再计入总数，否则看板会把它们算成「截断丢失」。
+  const dropped=Math.max(0,input.items.length-items.length);
+  const total=Math.max(items.length,number(input.total)-dropped),executable=Math.min(number(input.executable),total);
+  if (total<items.length) throw new Error("队列统计无效");
   db.exec("SAVEPOINT reply_queue_sync");
   try {
     if (prior?.epoch!==epoch || prior?.account_id!==account) db.prepare(`UPDATE client_reply_controls SET status='expired',

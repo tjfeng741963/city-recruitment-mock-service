@@ -285,6 +285,15 @@ _RECIPIENT_PICKER_BLOCKED = "企微停在选人窗口，待回复已保留"
 _last_block_log = 0.0
 _last_contact_scan_error_at = 0.0
 
+# ── 单条卡死上限（2026-12-08）──────────────────────────────────────────────
+# 同一条来信反复尝试仍然发不出去（收件人核验、标题采集、桌面不可用、选人窗口
+# 未关闭……）时，过去会一直留在队列里，每轮都重新占用一次发送窗口，后面的客户
+# 排不上。客户在企微里等一分钟已经够久，超过就把这条标记成异常交人工，队列继续
+# 处理下一个。恢复类任务（人工核对后的重试）不套用这个上限，避免把人工流程截断。
+SEND_STALL_SECONDS = 60.0
+SEND_STALLED = "一分钟内多次尝试仍未发出，已标记异常，待人工核对"
+_send_stall: dict[tuple[str, str], tuple[float, int]] = {}
+
 # ── 桥接心跳（Node 桥 4222，与主心跳同一周期、同一线程触发）──────────────────
 # 桥只认 online/offline/scanning。映射要保守：只有确认 online 才报 online，
 # hidden / login_required / not_running / unknown 一律 offline（宁可显示掉线）。
@@ -4286,6 +4295,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             f"merge_delay={merge_delay:.0f}s，上限={merge_max_defer:.0f}s", scope="queue")
 
     remaining = list(newest.values())
+    # 卡死计时只对当前队列有意义：离开队列很久的条目直接丢弃，避免字典无限增长。
+    _stale_after = SEND_STALL_SECONDS * 10
+    for _key in [k for k, (first_at, _) in _send_stall.items() if time.monotonic() - first_at > _stale_after]:
+        _send_stall.pop(_key, None)
     while remaining:
         # Yield between complete rounds, never interrupt a desktop action sequence.
         if time.time() - started_at >= max(20.0, float(cfg.get("interval") or 20)):
@@ -4315,6 +4328,30 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         recovering = reviewed_title_recovery or recovery_step in ("recovery-queued", "recipient-recovery-queued") or (
             title_recovery and it.get("scene") != "开场"
         )
+        # ── 单条卡死上限：一分钟还没发出去就交人工，别把队列堵住 ──────────
+        # 只统计「同一条来信」的尝试次数；换了新来信就是新的一轮，重新计时。
+        # 两类不参与：
+        #   · 人工核对后的恢复任务——否则会把刚修好的重试又截断；
+        #   · recipient-blocked——必须保留这个 last_step，客户加了唯一备注后
+        #     才能被自动恢复流程捡回来，而且它们本身几乎不耗时。
+        stall_key = (cid, str(mid))
+        track_stall = (recovery_step != "recipient-blocked" and not recovering
+                       and not reviewed_opening)
+        stall = _send_stall.get(stall_key) if track_stall else None
+        if stall is not None:
+            first_at, tries = stall
+            waited = time.monotonic() - first_at
+            if waited > SEND_STALL_SECONDS:
+                _send_stall.pop(stall_key, None)
+                if not dry:
+                    rlog.mark_held(mid, cid, SEND_STALLED)
+                stats["failed"] += 1
+                log("send_stalled", level="warning", scope="queue", conv_id=cid, message_id=mid,
+                    attempts=tries, stalled_s=round(waited, 1))
+                continue
+        if track_stall:
+            _send_stall[stall_key] = (stall[0] if stall else time.monotonic(),
+                                      (stall[1] if stall else 0) + 1)
         preview = (it["in_text"] or "").strip()[:20].replace("\n", " ") or f"[type={it['in_type']}]"
         # ── 发送前复核：本条是不是已经被同会话的新消息取代 ──────────────
         # 每轮只合并「取快照那一刻」的待回复。客户连发的两条隔着 20 秒扫描
@@ -5204,6 +5241,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
 
                 _consecutive_send_failures = 0
                 _last_error = ""
+                # 发出去了就清掉卡死计时，下一轮从零开始。
+                _send_stall.pop(stall_key, None)
                 stats["sent"] += 1
                 log(f"    已发送：{detail}", scope="send",
                     message_id=mid, trace_id=trace, duration_ms=duration_ms)

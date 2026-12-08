@@ -190,8 +190,24 @@ def queue_context(account: str, epoch: str) -> None:
 
 
 def _queue_direct(account: str, conv: str) -> bool:
-    return bool(account and conv.startswith("S:") and (
-        conv.startswith("S:" + account + "_") or conv.endswith("_" + account)))
+    """单聊会话属于当前账号，且对方不是自己。
+
+    自己给自己的会话（`S:<自己>_<自己>`，文件传输/自己的聊天）在 id 形状上满足
+    前缀条件，但服务端 `directRecipientPeer` 明确排除 peer == account：上报后
+    整包快照会被判「队列项无效」，一条脏数据就让队列同步一直 409，网页上看不到
+    任何待回复，暂停/恢复全部失效。这里与服务端保持同一口径。
+    """
+    if not account or not conv.startswith("S:"):
+        return False
+    members = conv[2:]
+    prefix, suffix = account + "_", "_" + account
+    if members.startswith(prefix):
+        peer = members[len(prefix):]
+    elif members.endswith(suffix):
+        peer = members[: -len(suffix)]
+    else:
+        return False
+    return bool(peer) and peer != account
 
 
 def _queue_version(row: dict) -> str:
