@@ -83,7 +83,10 @@ def test_unbound_nickname_with_another_contacts_remark_is_a_conflict(recipient):
         ("Same", "moved", "blocked", 0),
         ("Same", "duplicate_remark", "blocked", 0),
         ("Same", "nickname_collision", "blocked", 0),
-        ("Same", "wrong_title", "blocked", 1),
+        # 2026-12-08：标题读成别人不再阻断。标题认字路线已废弃
+        # （docs/收件人核验-OCR路线废弃-20261208.md），落点交给发送后回读
+        # message.db 的 conversation_id 兜底。
+        ("Same", "wrong_title", "sent", 2),
         ("Same", "moved_before_paste", "blocked", 1),
         ("Same", "moved_before_enter", "blocked", 1),
     ],
@@ -183,8 +186,13 @@ def test_bound_send_checks_both_enters(recipient, monkeypatch, failure):
 
     agent.core_send.send.side_effect = desktop_sender
     result = agent._send_text(store, "Same", cid, "response", route="auto", log_fn=MagicMock())
-    assert result[0] == ("blocked" if failure else "sent")
-    expected_enters = 0 if failure in {"unchanged_search", "wrong_search"} else 1 if failure else 2
+    # 2026-12-08：`wrong_chat` 是「标题读成别的人名」，属认字路线，不再阻断。
+    # 仍然阻断的三项都是像素事实，与 OCR 无关：
+    #   unchanged_search / wrong_search —— 搜索框没出现新内容
+    #   focus_changed —— 标题帧真的换了（窗口在回车前被切走）
+    blocked = failure in {"unchanged_search", "wrong_search", "focus_changed"}
+    assert result[0] == ("blocked" if blocked else "sent")
+    expected_enters = (1 if failure == "focus_changed" else 0) if blocked else 2
     assert inputs.call_count == expected_enters
 
 
@@ -235,7 +243,12 @@ def test_title_ocr_uses_grayscale_only_after_empty_chinese_read(monkeypatch, nam
 
 
 @pytest.mark.parametrize("heading", [None, (42, b"another contact")])
-def test_unique_contact_does_not_authorize_a_missing_or_different_title(monkeypatch, heading):
+def test_missing_or_different_title_never_blocks_the_send(monkeypatch, heading):
+    """标题截不到、或读成别人，都不再阻断发送（2026-12-08 产品决定）。
+
+    见 docs/收件人核验-OCR路线废弃-20261208.md：标题识别整条路线不参与判定，
+    认字结果一律丢弃。落点由发送后回读 message.db 的 conversation_id 兜底。
+    """
     agent = load_autopilot()
     store = MagicMock()
     store.self_id.return_value = "self"
@@ -243,7 +256,7 @@ def test_unique_contact_does_not_authorize_a_missing_or_different_title(monkeypa
     monkeypatch.setattr(agent, "_guard_recipient", True)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: heading)
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: "Another contact")
-    monkeypatch.setattr(agent, "_outbound_snapshot", lambda *_: {})
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
     presses = MagicMock()
     monkeypatch.setattr(agent.win, "tap", presses, raising=False)
 
@@ -258,8 +271,8 @@ def test_unique_contact_does_not_authorize_a_missing_or_different_title(monkeypa
     agent.core_send.send.side_effect = desktop_sender
     result = agent._send_text(store, "Dark", "S:self_one", "response", route="opening", log_fn=MagicMock())
 
-    assert result[0] == "blocked"
-    presses.assert_called_once_with("enter")
+    assert result[0] == "sent"
+    assert presses.call_count == 2
 
 
 
@@ -376,13 +389,19 @@ def test_grayscale_recovers_nonempty_misread_but_not_a_competing_contact(
     assert agent._verified_recipient_heading(heading, "林缘", store, "self", "S:self_one") is verified
 
 
-def test_live_mode_reports_title_failure_without_pausing_the_resident_sender(recipient, monkeypatch, tmp_path):
+def test_title_failure_never_blocks_or_pauses_the_resident_sender(recipient, monkeypatch, tmp_path):
+    """标题读出「Wrong chat」也不拦、不暂停、不留发送异常。
+
+    2026-12-08：标题识别路线整体废弃（docs/收件人核验-OCR路线废弃-20261208.md）。
+    旧规格要求 conflict 必须拦下，线上代价是 8 个会话零回复；现在改为静默放行，
+    落点交给发送后回读 message.db。
+    """
     agent, store, _ = recipient
     monkeypatch.setattr(agent, "_guard_recipient", True)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: "Wrong chat")
     monkeypatch.setattr(agent, "_reply_desktop_active", lambda: True)
-    monkeypatch.setattr(agent, "_outbound_snapshot", lambda *_: {})
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
     monkeypatch.setattr(agent, "CLIENT_STATE_PATH", tmp_path / "client-state.json")
     brain = MagicMock(reply_mode_status={"effective": "agent"})
     brain.sync_reply_mode.return_value = True
@@ -395,25 +414,28 @@ def test_live_mode_reports_title_failure_without_pausing_the_resident_sender(rec
         log("步骤0 前台就位")
         agent.win.tap("enter")
         log("步骤1 已回车进入会话")
-        raise AssertionError("Sending must stop before body input")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": expect_id}
 
     agent.core_send.send.side_effect = desktop_sender
     status, *_ = agent._send_text(store, "Same", "S:self_one", "response", route="auto", log_fn=MagicMock())
-    assert status == "blocked"
+    assert status == "sent"
     assert agent._check_reply_mode("online") is True
     state = json.loads((tmp_path / "reply-mode-state.json").read_text(encoding="utf-8"))
     assert state["send_issue"] == ""
     assert state["ready"] is True
-    # 标题读出「Wrong chat」与目标完全无关，属于 conflict：必须拦下。
-    # （读不出/认错字不再阻断，交给发送后回读 message.db。）
-    assert any(call.kwargs.get("verification_stage") == "heading_conflict"
-               for call in events.call_args_list)
+    # 不再产生任何 heading 类拦截事件（verification_stage 一律不出现 heading_*）
+    assert not [call for call in events.call_args_list
+                if str(call.kwargs.get("verification_stage") or "").startswith("heading")]
 
 
 @pytest.mark.parametrize(("other_nickname", "visible_heading", "term", "status"), [
     ("其他人", "😔 梦醒时分 °", "梦醒时分", "sent"),
-    ("其他人", "梦醒时分", "梦醒时分", "blocked"),
-    ("小梦醒时分", "梦醒时分", "😔 梦醒时分 °", "blocked"),
+    # 标题只显示出短名（认不出 emoji/空格）不再阻断，见
+    # docs/收件人核验-OCR路线废弃-20261208.md。
+    ("其他人", "梦醒时分", "梦醒时分", "sent"),
+    ("小梦醒时分", "梦醒时分", "😔 梦醒时分 °", "sent"),
 ])
 def test_short_special_search_term_never_replaces_full_recipient_proof(
     recipient, monkeypatch, other_nickname, visible_heading, term, status,
@@ -536,7 +558,10 @@ def test_unreadable_heading_keeps_sending_and_leaves_placement_to_readback(recip
     agent.core_send.send.side_effect = desktop_sender
     status, *_ = agent._send_text(store, "Same", "S:self_one", "response", route="auto", log_fn=MagicMock())
     assert status == "sent"
-    assert any(kw.get("verdict") == "unreadable" for kw in calls)
+    # 认字结果一律丢弃：既不出 verdict，也不产生 heading_* 拦截事件。
+    assert not [kw for kw in calls if kw.get("verdict")]
+    assert not [kw for kw in calls
+                if str(kw.get("verification_stage") or "").startswith("heading")]
 
 
 @pytest.mark.parametrize(("name", "primary", "suffix", "competitor", "verified"), [
@@ -561,12 +586,13 @@ def test_recipient_verification_requires_full_text_and_rendered_rainbow_suffix(
     heading = (1, b"mono", b"gray", raster, suffix)
     assert agent._verified_recipient_heading(heading, name, store, "self", "S:self_one") is verified
 
-@pytest.mark.parametrize(("foreground", "frames", "stage"), [
-    ("weWorkSelectUser", [(1, b"stale")], "recipient_picker_open"),
-    ("WeWorkWindow", [None], "heading_capture"),
-    ("WeWorkWindow", [(1, b"target"), (1, b"changed")], "changed_after_heading"),
+@pytest.mark.parametrize(("foreground", "frames", "outcome", "stage"), [
+    ("weWorkSelectUser", [(1, b"stale")], "blocked", "recipient_picker_open"),
+    # 2026-12-08：截不到标题不再阻断（认字路线废弃），只在日志里留 debug。
+    ("WeWorkWindow", [None], "sent", ""),
+    ("WeWorkWindow", [(1, b"target"), (1, b"changed")], "blocked", "changed_after_heading"),
 ])
-def test_search_enter_requires_chat_before_body(recipient, monkeypatch, foreground, frames, stage):
+def test_search_enter_requires_chat_before_body(recipient, monkeypatch, foreground, frames, outcome, stage):
     agent, store, path = recipient
     with sqlite3.connect(path) as db:
         db.execute("UPDATE external_user_relation_v3 SET real_remarks=''")
@@ -579,7 +605,7 @@ def test_search_enter_requires_chat_before_body(recipient, monkeypatch, foregrou
     monkeypatch.setattr(agent, "_recipient_heading", MagicMock(side_effect=frames))
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: name)
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
-    monkeypatch.setattr(agent, "_outbound_snapshot", lambda *_: {})
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
     keyboard = MagicMock()
     monkeypatch.setattr(agent.win, "tap", keyboard.tap, raising=False)
     monkeypatch.setattr(agent.win, "hotkey", keyboard.hotkey, raising=False)
@@ -598,19 +624,25 @@ def test_search_enter_requires_chat_before_body(recipient, monkeypatch, foregrou
         return {"ok": True, "conversation_id": cid}
 
     agent.core_send.send.side_effect = sender
-    assert agent._send_text(store, name, cid, "response", route="opening", log_fn=MagicMock())[0] == "blocked"
-    keyboard.hotkey.assert_called_once_with("ctrl", "v")
-    keyboard.tap.assert_called_once_with("enter")
-    assert any(event.kwargs.get("verification_stage") == stage for event in events.call_args_list)
+    assert agent._send_text(store, name, cid, "response", route="opening", log_fn=MagicMock())[0] == outcome
+    if outcome == "sent":
+        assert keyboard.hotkey.call_count == 2
+        assert keyboard.tap.call_count == 2
+    else:
+        keyboard.hotkey.assert_called_once_with("ctrl", "v")
+        keyboard.tap.assert_called_once_with("enter")
+        assert any(event.kwargs.get("verification_stage") == stage for event in events.call_args_list)
 
 
 @pytest.mark.parametrize(("next_frame", "window_changed", "outcome", "detail"), [
     ((1, b"target"), False, "ready", "已核对企微会话和输入框"),
-    ((1, b"other"), False, "blocked", "企微会话标题与目标收件人不匹配，位置卡未发送"),
-    (None, False, "blocked", "未能截取企微会话标题，位置卡未发送"),
+    # 2026-12-08：标题读成别人 / 读不出，都不再阻断位置卡。认字路线已废弃
+    # （docs/收件人核验-OCR路线废弃-20261208.md），只剩「窗口有没有换」这条判据。
+    ((1, b"other"), False, "ready", "已核对企微会话和输入框"),
+    (None, False, "ready", "已核对企微会话和输入框"),
     ((2, b"target"), True, "blocked", "企微窗口在核对期间变化，位置卡未发送"),
 ])
-def test_manual_location_waits_for_a_verified_title_in_the_same_window(
+def test_manual_location_only_requires_the_same_window(
     recipient, monkeypatch, next_frame, window_changed, outcome, detail,
 ):
     agent, store, _ = recipient
@@ -653,7 +685,8 @@ def test_manual_location_waits_for_a_verified_title_in_the_same_window(
     )
     assert (status, receipt) == (outcome, detail)
     assert prepared.call_count == int(outcome == "ready")
-    assert verified.call_count == int(next_frame is not None and not window_changed)
+    # 认字函数一次都不该被调用：标题识别已不参与任何判定。
+    assert verified.call_count == 0
     if window_changed:
         read_heading.assert_called_once()
     if next_frame is None:
@@ -768,38 +801,41 @@ def test_recipient_picker_awaits_the_main_window_without_extra_input(recipient, 
     assert keyboard.hotkey.call_count == keyboard.tap.call_count == (2 if confirmed else 1)
 
 
-@pytest.mark.parametrize(("name", "uses_remark", "heading_matches", "search_changed", "expected"), [
-    (":  )", False, True, True, "sent"),
-    (":  )", False, False, True, "blocked"),
-    ("小 林！", False, False, True, "blocked"),
-    ("小林🌈", True, False, True, "blocked"),
-    ("小林🌈", True, True, False, "blocked"),
-    ("小林🌈", True, True, True, "sent"),
+@pytest.mark.parametrize(("name", "heading", "recognized"), [
+    (":  )", (1, b"title"), ":  )"),
+    (":  )", (1, b"title"), "Other"),
+    ("小 林！", None, ""),
+    ("小林🌈", (1, b"title"), "小林"),
+    ("小林🌈", None, ""),
 ])
-def test_special_nickname_checks_search_and_chat_when_general_guard_is_off(
-    recipient, monkeypatch, name, uses_remark, heading_matches, search_changed, expected,
-):
+def test_title_reading_never_blocks_a_special_nickname(recipient, monkeypatch, name, heading, recognized):
+    """核验开着时，特殊昵称也不会因为标题认不出/认错而被拦。
+
+    这是 2026-12-08 工厂 8 个会话零回复的直接原因：`🐰`、`🍇`、`C`、
+    `留多金💰`、`猛踹瘸子那条好腿.`、`0℃`、`ㅤ狂奔的蜗牛` 在
+    `verify_direct_chat_heading` 开着时全部 heading_capture /
+    heading_identity_unverified 拦死，客户 15:48 说的话 15:49 被整轮跳过。
+    见 docs/收件人核验-OCR路线废弃-20261208.md。
+    """
     agent, store, path = recipient
     cid = "S:self_one"
-    if not uses_remark:
-        with sqlite3.connect(path) as db:
-            db.execute("UPDATE external_user_relation_v3 SET real_remarks=''")
-    term = "RCP8K6AXH" if uses_remark else name
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE external_user_relation_v3 SET real_remarks=''")
     store.contacts.return_value = {"one": name, "two": "Other"}
-    monkeypatch.setattr(agent, "_guard_recipient", False)
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", False)
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
-    monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"title"))
-    monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: term if heading_matches else "Other")
-    before = (1, b"before")
-    after = (1, b"after") if search_changed else before
-    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[before, after, after]))
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: heading)
+    monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: recognized)
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(
+        side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
     keyboard = MagicMock()
     monkeypatch.setattr(agent.win, "tap", keyboard.tap, raising=False)
     monkeypatch.setattr(agent.win, "hotkey", keyboard.hotkey, raising=False)
 
     def sender(_store, search_term, _body, *, expect_id, verify_db, log):
-        assert search_term == term
+        assert search_term == name
         log("步骤0 前台就位")
         agent.win.hotkey("ctrl", "v")
         agent.win.tap("enter")
@@ -810,9 +846,10 @@ def test_special_nickname_checks_search_and_chat_when_general_guard_is_off(
         return {"ok": True, "conversation_id": expect_id}
 
     agent.core_send.send.side_effect = sender
-    assert agent._send_text(store, name, cid, "response", route="opening", log_fn=MagicMock())[0] == expected
-    assert keyboard.tap.call_count == (2 if expected == "sent" else int(search_changed))
-    assert keyboard.hotkey.call_count == (2 if expected == "sent" else 1)
+    result = agent._send_text(store, name, cid, "response", route="auto", log_fn=MagicMock())
+    assert result[0] == "sent"
+    assert keyboard.tap.call_count == 2
+    assert keyboard.hotkey.call_count == 2
 
 
 def test_recipient_ocr_config_is_an_optional_boolean(recipient, tmp_path):

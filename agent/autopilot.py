@@ -2220,19 +2220,22 @@ def _refresh_recipient_recoveries(store: Store) -> None:
 
 _guard_recipient = False
 _recipient_binding_enabled = False
-# 普通单聊的标题 OCR 默认关闭。特殊昵称和选人窗口恢复单独核验。
+# 标题 OCR 路线已整体废弃，恒为 False，config.json 的 verify_recipient_ocr 不再生效。
 #
-# 为什么默认不用：会话标题是 CEF 画在画布上的，Win32 读不到文本、UI Automation
+# 为什么不用：会话标题是 CEF 画在画布上的，Win32 读不到文本、UI Automation
 # 也只拿到窗口壳（实测 TOTAL_VISITED=6），OCR 是唯一手段，但它对真实客户名
 # 天然不可靠——2026-11-28 现场 15 个最近会话里 7 个的核验目标是 `，`、`1`、
 # `🐒`、`ㅤ`（U+3164 渲染为空白）这类，OCR 在原理上就读不出来，结果 46 条客户
-# 消息被 held 永久挂起。
+# 消息被 held 永久挂起。2026-12-08 又复现一次：8 个会话、开场被拦、
+# 客户 15:48 说的话 15:49 被整轮跳过，一条没回。
 #
-# 关闭后核验改由两处库内事实承担：
+# 现在落点由三处库内事实承担：
 #   1. _resolve_recipient 只在名字全库唯一时才给出搜索词（进错会话的前提被消除）
 #   2. 发送后 _find_new_sent 从 message.db 读新消息的 conversation_id 与
 #      expect_id 比对，不一致标 unknown（见 send._find_new_sent）
-# 需要时可用 config.json 的 verify_recipient_ocr 打开。
+#   3. 标题帧像素比对（_recipient_heading 的返回值相等性），只挡「会话被切走」，
+#      不认字；截不到标题时静默放行
+# 详见 docs/收件人核验-OCR路线废弃-20261208.md。
 _recipient_ocr_enabled = False
 _TitleRaster = tuple[int, int, bytes]
 _RecipientHeading = tuple[int, bytes, bytes, _TitleRaster, bool]
@@ -2705,11 +2708,19 @@ def _recipient_guard_enabled(cid: str) -> bool:
 
 
 def _recipient_unchanged(store: Store, cid: str) -> bool:
-    """Check a captured recipient even when the general title guard is disabled."""
+    """Check a captured recipient even when the general title guard is disabled.
+
+    2026-12-08：标题「认字」整条路线已废弃，见
+    docs/收件人核验-OCR路线废弃-20261208.md。这里只剩一条纯像素事实——标题帧没换。
+    原写法是 `_recipient_heading() == proof[1]`，截不到标题时左侧是 None，
+    恒不等于 proof[1]，于是位置卡和素材发送在「标题读不出」时一律被拦，
+    表现就是客户问到地址了、位置卡发不出去。
+    """
     proof = _recipient_proof
     if not proof:
         return not _recipient_guard_enabled(cid) or not _recipient_ocr_enabled
-    return proof[0] == cid and _recipient_heading() == proof[1]
+    current = _recipient_heading()
+    return proof[0] == cid and (current is None or current == proof[1])
 
 
 def _special_recipient_name(name: str) -> bool:
@@ -2748,11 +2759,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     account = _recipient_account(store)
     peer = _recipient_other(account, cid)
     guard = _recipient_guard_enabled(cid) or require_recipient
-    # 特殊昵称只是「核验要更严」的加成，不是「必须核验」的开关。
+    # 特殊昵称只决定「搜索用短词」，与「是否核验」彻底解耦。
     # 2026-12-08 线上：昵称带 `_`、`-`、`（）`、`+`、emoji 或空格都会被判成特殊名，
-    # 于是即便运营关掉标题核验，这些客户仍然走 heading_capture → 拦死，
-    # 表现就是「知识库明明有答案却一条都不回」。核验关闭时按普通名发送。
-    special_name = bool(guard) and cid.startswith("S:") and _needs_exact_recipient_heading(
+    # 一旦它顺带把核验打开，这些客户就走 heading_capture → 拦死，
+    # 表现是「知识库明明有答案却一条都不回」。
+    # 注意不能反过来把 special_name 判成 False：`:2784` 靠它把搜索词降级成短词，
+    # 否则拿 `😔 梦醒时分 °` 这种带 emoji 和空格的全名去搜，企微搜不到。
+    special_name = cid.startswith("S:") and _needs_exact_recipient_heading(
         store, peer, name if name != cid else "")
     if (special_name or require_recipient) and not peer:
         return "blocked", _RECIPIENT_BLOCKED, ""
@@ -2799,6 +2812,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             sender_pid=os.getpid(), **context, **_foreground_sample(), **fields)
 
     def recipient_still_current() -> bool:
+        # 2026-12-08：标题「认字」整条路线已废弃（见
+        # docs/收件人核验-OCR路线废弃-20261208.md），但「标题帧有没有变」保留：
+        # 它不是 OCR，是同一窗口的像素比对，误判率极低，且能挡住粘贴前会话被切走。
+        # 关键是 `heading` 为 None（截不到标题）时必须放行——原来写成
+        # `heading and ...`，截不到标题会让这里恒为 False，等于把拦截从
+        # heading_capture 挪到「回车前授权」，客户照样发不出去。
         return bool(
             account and _recipient_account(store) == account
             and (not use_binding_cache or (
@@ -2806,7 +2825,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 and remote_cfg.recipient_bindings(account).get(cid) == binding
             ))
             and (use_binding_cache or _local_recipient_term(store, cid) == name)
-            and heading and _recipient_heading() == heading
+            and (not heading or _recipient_heading() == heading)
         )
 
     def authorize_enter() -> bool:
@@ -2904,18 +2923,17 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             else:
                 heading = _recipient_heading()
             if not heading:
-                raise _RecipientUnverified("heading_capture")
-            # A stable frame alone does not identify the search result.
-            if picker_open or special_name or private_notice or route in ("opening_card_recovery", "manual_attachment"):
-                if not _verified_recipient_heading(heading, name, store, account, cid):
-                    raise _RecipientUnverified("heading_identity_unverified")
-            elif _recipient_ocr_enabled:
-                verdict = _recipient_heading_verdict(heading, name, store, account, cid)
-                if verdict == _RECIPIENT_VERDICT_CONFLICT:
-                    raise _RecipientUnverified("heading_conflict")
-                if verdict != _RECIPIENT_VERDICT_VERIFIED:
-                    log("recipient_heading_unverified", level="warning", scope="send", route=route,
-                        verdict=verdict, conv_id=cid, message_id=str(context.get("message_id") or ""))
+                # 2026-12-08 产品决定：标题识别整条路线不再参与发送判定。
+                # 见 docs/收件人核验-OCR路线废弃-20261208.md。真实昵称里的 emoji、
+                # 结尾 `.`、`℃`、U+3164 占位符让「绿色徽章 + 文字边界」这套像素判据
+                # 必然失手，拦掉的不是错发而是正常客户（12-08 工厂 8 个会话零回复）。
+                # 这里连日志都不再按 warning 记，避免把「截不到」当成异常信号；
+                # 发错由发送后回读 message.db 的 conversation_id 兜底（send._find_new_sent）。
+                log("recipient_heading_unavailable", level="debug", scope="send", route=route,
+                    conv_id=cid, message_id=str(context.get("message_id") or ""))
+            # 截到标题也不再调 OCR：这里唯一的用途是下面 recipient_still_current()
+            # 的像素帧比对（挡会话在粘贴前被切走）。认字结果一律丢弃、不落库、不判定。
+
             if not recipient_still_current():
                 raise _RecipientUnverified("changed_after_heading")
         if prepare_draft and step == "步骤2":
@@ -2924,7 +2942,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             raise _ExistingComposerPrepared()
         if guard and step == "步骤3":
             phase = "send"
-            if not heading or _recipient_heading() != heading:
+            # 只挡「标题帧真的换了」——同一窗口的像素比对，不认字。
+            # heading 为 None 表示这一轮压根没截到标题，必须静默放行，
+            # 否则拦截只是从 heading_capture 挪到了「回车前」。
+            if heading and _recipient_heading() not in (None, heading):
                 raise _RecipientUnverified("heading_changed_before_send")
         elif capture_recipient and step == "步骤3":
             heading = _recipient_heading()
@@ -5670,13 +5691,15 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
             return "failed", "复聊素材发送前无法核对当前窗口的收件人", ""
         heading = _recipient_heading()
         # 特殊昵称必须沿用同一会话的已核验证据，否则走 open_only 重新取证。
+        # 2026-12-08：截不到标题（heading 为 None）不再触发重新取证——重新取证
+        # 同样依赖标题，必然再失败一次，结果是复聊素材一条也发不出去。
         special_name = _needs_exact_recipient_heading(store, peer, name)
-        if not heading or (_recipient_proof != (cid, heading) and (
+        if heading and _recipient_proof != (cid, heading) and (
             special_name or (
                 _recipient_ocr_enabled
                 and _recipient_key(_recognize_recipient_heading(heading, term)) != _recipient_key(term)
             )
-        )):
+        ):
             if not authorize():
                 return "failed", denial, ""
             _last_reply_at = time.time()
@@ -5689,10 +5712,10 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
                 return "failed", denial or "复聊素材发送前无法核对收件人会话", ""
             heading = proof[1]
         else:
-            _recipient_proof = (cid, heading)
+            _recipient_proof = (cid, heading) if heading else None
 
         def authorize_media() -> bool:
-            return bool(authorize() and _recipient_heading() == heading and (
+            return bool(authorize() and (heading is None or _recipient_heading() == heading) and (
                 not _recipient_binding_enabled or (
                     remote_cfg.recipient_binding_account_active(account)
                     and remote_cfg.recipient_bindings(account).get(cid) == binding
@@ -6713,8 +6736,11 @@ def main() -> int:
 
     global _brain, _guard_recipient, _recipient_binding_enabled, _recipient_ocr_enabled
     _guard_recipient = cfg.get("verify_direct_chat_heading", False)
-    # 普通单聊默认只比对标题画面。特殊昵称及选人窗口恢复另有严格核验。
-    _recipient_ocr_enabled = bool(cfg.get("verify_recipient_ocr", False))
+    # 2026-12-08：标题 OCR 整条路线废弃，配置项 verify_recipient_ocr 保留但不生效。
+    # 见 docs/收件人核验-OCR路线废弃-20261208.md：服务器接受这个字段、客户端照常上报，
+    # 但两边都不据此做任何判定。写死 False 而不是 `and False` 是为了让所有
+    # `if _recipient_ocr_enabled:` 分支在字节码层面直接走空路径。
+    _recipient_ocr_enabled = False
     _recipient_binding_enabled = bool(cfg.get("enable_recipient_binding") and
                                       cfg.get("bridge_server") and cfg.get("bridge_token"))
     _brain = build_brain(cfg, log)
