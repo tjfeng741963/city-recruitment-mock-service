@@ -2747,7 +2747,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     require_recipient = require_recipient or open_only
     account = _recipient_account(store)
     peer = _recipient_other(account, cid)
-    special_name = cid.startswith("S:") and _needs_exact_recipient_heading(store, peer, name if name != cid else "")
+    guard = _recipient_guard_enabled(cid) or require_recipient
+    # 特殊昵称只是「核验要更严」的加成，不是「必须核验」的开关。
+    # 2026-12-08 线上：昵称带 `_`、`-`、`（）`、`+`、emoji 或空格都会被判成特殊名，
+    # 于是即便运营关掉标题核验，这些客户仍然走 heading_capture → 拦死，
+    # 表现就是「知识库明明有答案却一条都不回」。核验关闭时按普通名发送。
+    special_name = bool(guard) and cid.startswith("S:") and _needs_exact_recipient_heading(
+        store, peer, name if name != cid else "")
     if (special_name or require_recipient) and not peer:
         return "blocked", _RECIPIENT_BLOCKED, ""
     private_notice = route == "appointment_notice"
@@ -2757,7 +2763,6 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     strict_search = _recipient_binding_enabled or open_only or special_name or private_notice or route == "manual_attachment"
     managed = use_binding_cache and remote_cfg.recipient_binding_account_active(account)
     binding = remote_cfg.recipient_bindings(account).get(cid) if managed else None
-    guard = _recipient_guard_enabled(cid) or require_recipient or special_name
     if use_binding_cache and guard and not managed:
         return "blocked", _RECIPIENT_BLOCKED, ""
     if guard and use_binding_cache:

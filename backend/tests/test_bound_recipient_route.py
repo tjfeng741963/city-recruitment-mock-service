@@ -825,3 +825,40 @@ def test_recipient_ocr_config_is_an_optional_boolean(recipient, tmp_path):
     config.write_text('{"verify_recipient_ocr": "true"}', encoding="utf-8")
     with pytest.raises(ValueError, match="verify_recipient_ocr"):
         agent.load_config(Namespace(), config)
+
+
+@pytest.mark.parametrize("nickname", ["\u3164", "\U0001F347", "阿明（临时）", "Evans_峰"])
+def test_special_nickname_sends_when_the_title_guard_is_off(recipient, monkeypatch, nickname):
+    """特殊昵称只加强核验，不能单独把核验重新打开。
+
+    2026-12-08 线上：昵称含 `_`、`-`、`（）`、emoji 或占位符的客户，在运营关掉
+    `verify_direct_chat_heading` 之后仍然被判 special_name → 强制走
+    `_recipient_heading()`，拿不到绿色外部徽章就 heading_capture 拦死，
+    表现是「知识库有答案也一条都不回」。
+    """
+    agent, store, _ = recipient
+    cid = "S:self_one"
+    store.contacts.return_value["one"] = nickname
+    monkeypatch.setattr(agent, "_guard_recipient", False)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    heading = MagicMock()
+    monkeypatch.setattr(agent, "_recipient_heading", heading)
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
+    taps = MagicMock()
+    monkeypatch.setattr(agent.win, "tap", taps, raising=False)
+
+    def desktop_sender(_store, term, _body, *, expect_id, verify_db, log):
+        assert term == nickname
+        log("步骤0 前台就位")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": expect_id}
+
+    agent.core_send.send.side_effect = desktop_sender
+    result = agent._send_text(store, nickname, cid, "response", route="auto", log_fn=MagicMock())
+    assert result[0] == "sent"
+    assert heading.call_count == 0
+    assert taps.call_count == 2
