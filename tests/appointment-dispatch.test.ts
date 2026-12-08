@@ -17,7 +17,7 @@ describe("confirmed appointment remark then group notice", () => {
     noteAppointmentConfirmation(app.db, code, key);
     return key;
   };
-  const claim = async () => (await call("claim?appointment=1")).json().command;
+  const claim = async () => (await call("claim?appointment=2")).json().command;
   const proof = (remark = "张三13800138000") => JSON.stringify({ account_id: account, conversation_id: cid, remark });
   const receipt = (cmd: {id:string;lease_token:string}, payload: object) => call("receipts", { command_id: cmd.id, lease_token: cmd.lease_token, ...payload });
   beforeEach(async () => {
@@ -117,10 +117,15 @@ describe("confirmed appointment remark then group notice", () => {
   ])("Agent handles $query with $evidence context without relying on a model confirmation flag",async({query,evidence,confirmed})=>{
     vi.stubEnv("AGENT_LLM_API_KEY","local-test-placeholder");
     await configure({position_id:position});
-    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({interview_time_text:"每天14:00-16:00"}),position);
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
+      interview_time_text:"每天14:00-16:00", interview_points:[
+        {name:"东门",address:"工厂东门集合点",lng:113.3,lat:23.1},
+        {name:"西门",address:"工厂西门集合点",lng:113.4,lat:23.2},
+      ],
+    }),position);
     app.db.prepare(`INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time)
       VALUES (?,?,'张三','13800138000',?,'14:00')`).run(cid,position,interviewDate);
-    const prompt=`面试安排是${interviewDate} 14:00，你确定能来吗？`;
+    const prompt=`面试安排是${interviewDate} 14:00 到东门，你确定能来吗？`;
     app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)").run(cid,position,JSON.stringify([
       {role:"agent",reply:{messages:[{type:"text",content:prompt}],interview:{date:interviewDate,time:"14:00",confirmed:false}}},
     ]));
@@ -133,6 +138,8 @@ describe("confirmed appointment remark then group notice", () => {
     })}}]})));
     const chat=()=>app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,payload:{device_code:code,session_key:cid,text:query}});
     const result=await chat(); expect(result.json(),result.body).toMatchObject({ok:true,archive:{interview_confirmed:confirmed}});
+    expect(app.db.prepare("SELECT interview_point,interview_address FROM agent_archive WHERE session_key=?").get(cid))
+      .toMatchObject({interview_point:confirmed ? "东门" : "",interview_address:confirmed ? "工厂东门集合点" : ""});
     expect(Boolean(await claim())).toBe(confirmed);
     const memory=JSON.parse(String(app.db.prepare("SELECT context_json FROM agent_session WHERE session_key=?").get(cid)?.context_json));
     expect(memory.at(-1).reply.interview.confirmed).toBe(confirmed);
@@ -221,6 +228,7 @@ describe("confirmed appointment remark then group notice", () => {
     queueAppointmentDispatch(app.db,code,cid);
     expect(app.db.prepare("SELECT COUNT(*) n FROM appointment_dispatch").get()).toMatchObject({n:1});
     expect((await call("claim")).json().command).toBeNull();
+    expect((await call("claim?appointment=1")).json().command).toBeNull();
     expect((await call("claim?only=appointment_remark")).json().command).toBeNull();
     const cmd = await claim(); expect(cmd.kind).toBe("appointment_remark");
     expect((await call("appointment-check",{command_id:cmd.id,lease_token:cmd.lease_token})).json().ok).toBe(true);
@@ -237,7 +245,7 @@ describe("confirmed appointment remark then group notice", () => {
     // 私聊通知走 appointment_notice，发给客户本人，正文用面试通知模板。
     const notice = await claim();
     expect(notice).toMatchObject({kind:"appointment_notice",contact_id:cid,appointment_account_id:account,appointment_conversation_id:cid});
-    expect(notice.content).toBe(`张三你好，面试安排：${interviewDate} 14:00，地点：。到了请出示身份证，找不到请联系招聘老师。`);
+    expect(notice.content).toBe(`张三你好，面试安排：${interviewDate} 14:00，地点：待招聘老师确认。到了请出示身份证，找不到请联系招聘老师。`);
     // 私聊通知不能是模拟回执，且 message_id 必须对应该私聊会话。
     expect((await receipt(notice,{status:"succeeded",message_id:"simulated:1",simulated:true})).statusCode).toBe(422);
     expect((await receipt(notice,{status:"succeeded",message_id:"R:wrong:1"})).statusCode).toBe(422);
@@ -254,6 +262,75 @@ describe("confirmed appointment remark then group notice", () => {
     expect(listed.json().items.find((item:{session_key:string})=>item.session_key===cid)).toMatchObject({
       notify_status:"sent",group_chat:"报名群",appointment_dispatch:{verified:true,remark:"张三13800138000"},
     });
+  });
+
+  it.each(["sent", "card-retry", "takeover", "unknown-text"])("delivers the private notice and location independently: %s", async (scenario) => {
+    const location = { name: "东门", address: "工厂东门集合点", lng: 113.3, lat: 23.1 };
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_points',json(?)) WHERE id=?")
+      .run(JSON.stringify([location]),position);
+    archive();
+    expect(queueAppointmentDispatch(app.db,code,cid)).toBe(true);
+    const remark = await claim();
+    expect((await receipt(remark,{status:"succeeded",message_id:proof()})).statusCode).toBe(200);
+    const group = (await call("claim")).json().command;
+    expect(group.kind).toBe("group-notify");
+    const claimLegacy = async () => (await call("claim?appointment=1")).json().command;
+    expect(await claimLegacy()).toBeNull();
+    const notice = await claim();
+    expect(notice).toMatchObject({kind:"appointment_notice",contact_id:cid,appointment_remark:"张三13800138000"});
+    expect(notice.content).toContain("工厂东门集合点");
+    expect(await claim()).toBeNull();
+    if (scenario === "unknown-text") {
+      expect((await receipt(notice,{status:"unknown"})).statusCode).toBe(200);
+      expect(appointmentDispatchState(app.db,code,cid)).toMatchObject({status:"unknown",text_status:"unknown",location_status:"waiting_text"});
+      expect(await claim()).toBeNull();
+    }
+    expect((await receipt(notice,{status:"succeeded",message_id:`${cid}:1`})).statusCode).toBe(200);
+    expect((await receipt(notice,{status:"succeeded",message_id:`${cid}:1`})).statusCode).toBe(200);
+    expect(appointmentDispatchState(app.db,code,cid)).toMatchObject({status:"location_pending"});
+    expect(await claimLegacy()).toBeNull();
+    expect(await claim()).toBeNull();
+    app.db.prepare("UPDATE bridge_commands SET retry_at=0 WHERE after_command_id=?").run(notice.id);
+    let card = await claim();
+    expect(card).toMatchObject({kind:"appointment_location",contact_id:cid,after_command_id:notice.id,attachment:{kind:"location",location}});
+    const retryCard = () => app.inject({method:"POST",url:`/api/v1/agent/devices/${code}/queue/${card.id}/retry`,headers:admin});
+    if (scenario === "takeover") {
+      app.db.prepare("UPDATE agent_conversations SET takeover=1 WHERE device_code=? AND external_conversation_id=?").run(code,cid);
+      expect((await call("appointment-check",{command_id:card.id,lease_token:card.lease_token})).json()).toEqual({ok:false});
+      expect((await receipt(card,{status:"failed",error:"未开始发送"})).statusCode).toBe(200);
+      expect((await retryCard()).statusCode).toBe(409);
+      expect(appointmentDispatchState(app.db,code,cid)).toMatchObject({status:"location_failed",text_status:"succeeded",location_status:"failed"});
+      return;
+    }
+    if (scenario === "card-retry") {
+      expect((await receipt(card,{status:"failed",error:"企微窗口未就绪，素材未发送"})).statusCode).toBe(200);
+      expect(appointmentDispatchState(app.db,code,cid)).toMatchObject({status:"location_failed",text_status:"succeeded",location_status:"failed"});
+      expect((await retryCard()).statusCode).toBe(200);
+      const retry = await claim();
+      expect(retry).toMatchObject({id:card.id,kind:"appointment_location"});
+      card = retry;
+    }
+    expect((await receipt(card,{status:"succeeded",message_id:"S:wrong:2"})).statusCode).toBe(422);
+    expect((await receipt(card,{status:"succeeded",message_id:`${cid}:1`})).statusCode).toBe(409);
+    if (scenario === "card-retry") bridge.observeOutbound(code,`${cid}:2`,cid,"[位置]", "小张");
+    expect((await receipt(card,{status:"succeeded",message_id:`${cid}:2`})).statusCode).toBe(200);
+    if (scenario !== "card-retry") bridge.observeOutbound(code,`${cid}:2`,cid,"[位置]", "小张");
+    expect(app.db.prepare("SELECT content FROM agent_messages WHERE device_code=? AND customer_id=? AND direction='outbound' ORDER BY id")
+      .all(code,notice.customer_id)).toEqual([{content:notice.content},{content:"[位置卡] 东门"}]);
+    expect(appointmentDispatchState(app.db,code,cid)).toMatchObject({status:"sent",text_status:"succeeded",location_status:"succeeded"});
+    expect(await claim()).toBeNull();
+  });
+
+  it("sends the template without an empty address or a guessed location when the point is ambiguous", async () => {
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_points',json(?)) WHERE id=?")
+      .run(JSON.stringify(["东门", {name:"西门",address:"西门集合点",lng:113.3,lat:23.1}]),position);
+    archive();
+    queueAppointmentDispatch(app.db,code,cid);
+    expect((await receipt(await claim(),{status:"succeeded",message_id:proof()})).statusCode).toBe(200);
+    const notice = await claim();
+    expect(notice.content).toContain("地点：待招聘老师确认");
+    expect(appointmentDispatchState(app.db,code,cid)).toMatchObject({text_status:"claimed",location_status:"not_configured"});
+    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE kind='appointment_location'").get()).toMatchObject({n:0});
   });
 
   it("requires confirmation, complete identity and valid rendered length", () => {

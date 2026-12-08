@@ -38,7 +38,7 @@
               </div>
               <div class="item-meta">
                 {{ item.customer_nickname || '-' }} · {{ item.device_code || '-' }} ·
-                {{ statusText(item.notify_status) }}
+                  {{ statusText(item.notify_status, Boolean(item.appointment_dispatch)) }}
               </div>
             </div>
           </div>
@@ -86,11 +86,17 @@
               <div class="k">登记通知</div>
               <div class="v">
                 <span class="pill" :class="`pill-${statusKey(selected.notify_status).replace(/_/g, '-')}`">
-                  {{ statusText(selected.notify_status) }}
+                  {{ statusText(selected.notify_status, Boolean(selected.appointment_dispatch)) }}
                 </span>
                 <p v-if="selected.notify_detail" class="arch-hint">{{ selected.notify_detail.replace('设备绑定群聊', '微信账号的「接待设置」') }}</p>
                 <p v-if="selected.appointment_dispatch" class="arch-hint">{{ selected.appointment_dispatch.verified ? '已核验备注' : '计划备注' }}：{{ selected.appointment_dispatch.remark }}</p>
               </div>
+              <template v-if="selected.appointment_dispatch?.text_status">
+                <div class="k">私聊确认</div>
+                <div class="v">{{ deliveryText(selected.appointment_dispatch.text_status) }}</div>
+                <div class="k">定位卡</div>
+                <div class="v">{{ deliveryText(selected.appointment_dispatch.location_status) }}</div>
+              </template>
               <div class="k">改备注后群通知</div>
               <div class="v">
                 <span class="pill" :class="`pill-${(selected.appointment_dispatch?.group_status || 'absent').replace(/_/g, '-')}`">
@@ -241,7 +247,7 @@ interface ArchiveItem {
   arrival_status?: string
   notify_status?: string
   notify_detail?: string
-  appointment_dispatch?: { remark: string; verified: boolean; group_status?: string }
+  appointment_dispatch?: { remark: string; verified: boolean; group_status?: string; text_status?: string; location_status?: string }
   updated_at?: string
   has_conversation?: boolean
 }
@@ -322,7 +328,10 @@ const STATUS_TEXT: Record<string, string> = {
   pending: '待推送',
   remark_pending: '等待修改并核验备注',
   remark_verified: '备注已核验',
-  notice_pending: '备注已核验，等待发群',
+  notice_pending: '等待发送面试确认',
+  location_pending: '确认已发，定位卡待发',
+  location_failed: '确认已发，定位卡失败',
+  location_unknown: '确认已发，定位卡待核对',
 }
 
 function statusKey(status?: string): string {
@@ -330,8 +339,24 @@ function statusKey(status?: string): string {
   return Object.hasOwn(STATUS_TEXT, key) ? key : 'pending'
 }
 
-function statusText(status?: string): string {
+function statusText(status?: string, appointment = false): string {
+  if (appointment && status === 'sent') return '面试确认已发'
   return STATUS_TEXT[statusKey(status)] || String(status || '待推送')
+}
+
+const DELIVERY_TEXT: Record<string, string> = {
+  queued: '待发送',
+  claimed: '发送中',
+  succeeded: '已发送',
+  failed: '发送失败',
+  unknown: '发送结果待核对',
+  absent: '尚未生成',
+  not_configured: '未匹配到可用定位',
+  waiting_text: '等待确认文字发送成功',
+}
+
+function deliveryText(status?: string): string {
+  return DELIVERY_TEXT[status || 'absent'] || '发送结果待核对'
 }
 
 // 群通知与私聊通知是两条独立指令，单独展示群消息的发送状态。

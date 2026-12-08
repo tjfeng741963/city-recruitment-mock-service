@@ -1468,6 +1468,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const archive = sessionKey
         ? mergeArchive(samePositionArchive ?? null, replyPayload.capture, replyPayload.interview)
         : null;
+      let confirmedPoint: { name: string; address: string } | undefined;
       // Registration does not depend on the opt-in remark and group workflow.
       if (archive && consentEnabled) {
         // A client may batch the acknowledgement and the requested contact
@@ -1509,6 +1510,13 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         archive.interview_confirmed = resolveAppointmentConsent({ query: consentText, pending, scheduleComplete,
           modelConfirmed, previousConfirmed, scheduleChanged: changed });
         if (!keepBooking && (interviewTimeChanged || replyPayload.handoff || replyPayload.done)) archive.interview_confirmed = false;
+        if (archive.interview_confirmed && !previousConfirmed && pending && invitation) {
+          const offered = invitation.deliveredText;
+          const points = normalizeInterviewPoints(normalizePositionFacts(safeJson(row?.data_json)).interview_points);
+          const matched = points.filter(point => offered.includes(point.name.normalize("NFKC"))
+            || (point.address && offered.includes(point.address.normalize("NFKC"))));
+          if (matched.length === 1) confirmedPoint = matched[0];
+        }
         const recheck = Boolean(directAppointment && !pending && !previousConfirmed && invitation && (signal === "ack" || signal === "accept")
           && (!replyPayload.interview.date && !replyPayload.interview.time || stamp === appointmentTime(invitation.date, invitation.time)));
         const invalidConfirmation = modelConfirmed && (scheduleComplete || changed || dispatchEnabled);
@@ -1544,12 +1552,16 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       if (sessionKey && archive) {
         db.prepare(
           `INSERT INTO agent_archive(session_key, position_id, name, phone, city,
-             interview_date, interview_time, interview_confirmed, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+             interview_date, interview_time, interview_confirmed, interview_point, interview_address, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
            ON CONFLICT(session_key) DO UPDATE SET
              name=excluded.name, phone=excluded.phone, city=excluded.city,
-             interview_point=CASE WHEN agent_archive.position_id=excluded.position_id THEN agent_archive.interview_point ELSE '' END,
-             interview_address=CASE WHEN agent_archive.position_id=excluded.position_id THEN agent_archive.interview_address ELSE '' END,
+             interview_point=CASE WHEN excluded.interview_point<>'' THEN excluded.interview_point
+               WHEN agent_archive.position_id=excluded.position_id AND agent_archive.interview_date=excluded.interview_date
+                 AND agent_archive.interview_time=excluded.interview_time THEN agent_archive.interview_point ELSE '' END,
+             interview_address=CASE WHEN excluded.interview_point<>'' THEN excluded.interview_address
+               WHEN agent_archive.position_id=excluded.position_id AND agent_archive.interview_date=excluded.interview_date
+                 AND agent_archive.interview_time=excluded.interview_time THEN agent_archive.interview_address ELSE '' END,
              position_id=excluded.position_id,
              interview_date=excluded.interview_date, interview_time=excluded.interview_time,
              interview_confirmed=excluded.interview_confirmed, updated_at=CURRENT_TIMESTAMP`,
@@ -1562,6 +1574,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           archive.interview_date,
           archive.interview_time,
           archive.interview_confirmed ? 1 : 0,
+          confirmedPoint?.name ?? "",
+          confirmedPoint?.address ?? "",
         );
         if (deviceCode && archive.interview_confirmed && !samePositionArchive?.interview_confirmed) noteAppointmentConfirmation(db, deviceCode, sessionKey);
         const notified = db.prepare("SELECT group_notified FROM agent_archive WHERE session_key=?")

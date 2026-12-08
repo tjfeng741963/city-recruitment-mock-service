@@ -2,6 +2,9 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { ensureGroupConversation, resolveDeviceInviteGroup } from "../../shared/invite-group.js";
 import { isDirectRecipient } from "../messaging/recipient-binding.js";
+import { interviewLocation } from "../../shared/interview-location.js";
+import { accountPaused } from "./reply-owner.js";
+import { appointmentTime } from "./appointment-consent.js";
 import { archiveNoticeCompany, buildArchiveNoticeLine, cleanGroupNoticeText, currentGroupTemplate, DEFAULT_GROUP_TEMPLATE } from "./archive-notify.js";
 
 const DEFAULT_TEMPLATE = "{姓名}{手机号}";
@@ -81,6 +84,22 @@ function source(db: DatabaseSync, key: string) {
     position: Number(row.position_id), device: String(row.dify_device_code ?? ""), account: String(row.dify_account_id ?? ""),
     conversation: String(row.dify_external_session || key) };
 }
+function noticeLocation(db: DatabaseSync, key: string, position: number, address: string) {
+  const archive = db.prepare("SELECT interview_point FROM agent_archive WHERE session_key=?").get(key);
+  const row = db.prepare("SELECT data_json FROM service_positions WHERE id=?").get(position);
+  const points = parse(row?.data_json).interview_points;
+  if (!Array.isArray(points)) return null;
+  const name = String(archive?.interview_point ?? "").trim().normalize("NFC");
+  const matching = points.filter(point => {
+    const pointName = String(typeof point === "string" ? point : point?.name ?? "").trim().normalize("NFC");
+    const pointAddress = String(point?.address ?? "").trim();
+    return (!name || name === pointName) && (!address || address === pointAddress);
+  });
+  const parsed = matching.length === 1 ? interviewLocation(matching[0]) : null;
+  return parsed ? { name: parsed.name, address: parsed.address, lng: parsed.lng, lat: parsed.lat } : null;
+}
+
+const appointmentLocationKey = (taskId: string) => `appointment-location:${taskId}`;
 type Task = { id: string; device_code: string; account_id: string; archive_key: string; conversation_id: string; group_id: string; remark: string;
   notice: string; source_json: string; config_json: string; remark_command_id: string; notice_command_id: string | null; verified_at: number | null; created_at: number };
 export function noteAppointmentConfirmation(db: DatabaseSync, code: string, key: string): void {
@@ -124,7 +143,11 @@ export function queueAppointmentDispatch(db: DatabaseSync, code: string, key: st
   return true;
 }
 function readTask(db: DatabaseSync, code: string, command: string): Task | undefined {
-  return db.prepare("SELECT * FROM appointment_dispatch WHERE device_code=? AND (remark_command_id=? OR notice_command_id=?)").get(code, command, command) as Task | undefined;
+  return db.prepare(`SELECT a.* FROM appointment_dispatch a WHERE a.device_code=? AND (
+    a.remark_command_id=? OR a.notice_command_id=? OR EXISTS (
+      SELECT 1 FROM bridge_commands c WHERE c.id=? AND c.device_code=a.device_code
+        AND c.kind='appointment_location' AND c.after_command_id=a.notice_command_id AND c.idempotency_key='appointment-location:'||a.id
+    ))`).get(code, command, command, command) as Task | undefined;
 }
 function validTask(db: DatabaseSync, task: Task): boolean {
   const settings = appointmentSettings(db, task.device_code);
@@ -142,11 +165,27 @@ function validTask(db: DatabaseSync, task: Task): boolean {
 export function appointmentCommandValid(db: DatabaseSync, code: string, command: string): boolean {
   const task = readTask(db, code, command);
   const duplicate = task && db.prepare("SELECT 1 FROM recipient_bindings WHERE remark=? AND NOT(device_code=? AND account_id=? AND conversation_id=?)").get(task.remark, code, task.account_id, task.conversation_id);
-  return Boolean(task && !duplicate && validTask(db, task) && (task.remark_command_id === command || task.verified_at));
+  if (!task || duplicate || !validTask(db, task) || !(task.remark_command_id === command || task.verified_at)
+      || accountPaused(db,code)) return false;
+  const src = source(db, task.archive_key)!;
+  if (!(appointmentTime(src.date, src.time) > Date.now())) return false;
+  if (task.remark_command_id === command) return true;
+  const binding = db.prepare("SELECT remark,status FROM recipient_bindings WHERE device_code=? AND account_id=? AND conversation_id=?")
+    .get(code, task.account_id, task.conversation_id);
+  if (binding && (binding.remark !== task.remark || binding.status !== "verified")) return false;
+  if (command !== task.notice_command_id && !db.prepare("SELECT 1 FROM bridge_commands WHERE id=? AND status='succeeded' AND simulated=0")
+    .get(task.notice_command_id)) return false;
+  const card = db.prepare("SELECT contact_id, attachment_json FROM bridge_commands WHERE device_code=? AND idempotency_key=?")
+    .get(code, appointmentLocationKey(task.id));
+  if (!card) return command === task.notice_command_id;
+  const snapshot = parse(card.attachment_json);
+  const current = noticeLocation(db, task.archive_key, src.position, src.address);
+  return card.contact_id === task.conversation_id && snapshot.account_id === task.account_id
+    && current !== null && JSON.stringify(snapshot.location) === JSON.stringify(current);
 }
 export function authorizeAppointment(db: DatabaseSync, code: string, command: string, lease: string) {
   const row = db.prepare("SELECT kind,status,lease_token,lease_until FROM bridge_commands WHERE device_code=? AND id=?").get(code, command);
-  return { ok: Boolean(row && ["appointment_remark", "appointment_notice"].includes(String(row.kind)) && row.status === "claimed"
+  return { ok: Boolean(row && ["appointment_remark", "appointment_notice", "appointment_location"].includes(String(row.kind)) && row.status === "claimed"
     && row.lease_token === lease && Number(row.lease_until) > Date.now() && appointmentCommandValid(db, code, command)) };
 }
 /** Called only for a device-authenticated successful remark receipt, backed by target readback. */
@@ -157,7 +196,8 @@ export function completeAppointmentRemark(db: DatabaseSync, code: string, comman
   // Even when configuration changed during input, preserve the verified new
   // search name. Only notification creation requires the task to remain valid.
   if (db.prepare("SELECT account_id FROM bridge_devices WHERE device_code=?").get(code)?.account_id !== task.account_id) return false;
-  const canNotify = validTask(db, task);
+  const src = source(db, task.archive_key);
+  const canNotify = src && appointmentTime(src.date, src.time) > Date.now() && validTask(db, task);
   // Keep the search binding aligned, or the normal reply guard would reject the new name.
   const duplicate = db.prepare("SELECT 1 FROM recipient_bindings WHERE remark=? AND NOT(device_code=? AND account_id=? AND conversation_id=?)").get(task.remark, code, task.account_id, task.conversation_id);
   if (duplicate) return false;
@@ -166,25 +206,34 @@ export function completeAppointmentRemark(db: DatabaseSync, code: string, comman
   db.prepare("UPDATE agent_conversations SET nickname=?,updated_at=CURRENT_TIMESTAMP WHERE device_code=? AND external_conversation_id=?").run(task.remark, code, task.conversation_id);
   db.prepare("UPDATE agent_archive SET remark=? WHERE session_key=?").run(task.remark, task.archive_key);
   db.prepare("UPDATE appointment_dispatch SET verified_at=? WHERE id=?").run(Date.now(), task.id);
-  if (!canNotify) return true;
-  const settings = appointmentSettings(db, code), src = source(db, task.archive_key)!;
-  const values: Record<string, string> = { 姓名: src.name, 手机号: src.phone, 城市: src.city, 面试日期: src.date, 面试时间: src.time, 面试地址: src.address };
+  if (!canNotify || !src) return true;
+  const settings = appointmentSettings(db, code);
+  const location = noticeLocation(db, task.archive_key, src.position, src.address);
+  const values: Record<string, string> = { 姓名: src.name, 手机号: src.phone, 城市: src.city, 面试日期: src.date, 面试时间: src.time,
+    面试地址: src.address || location?.address || "待招聘老师确认" };
   const noticeText = renderTemplate(settings.noticeTemplate, values) || task.notice || task.remark;
+  if ([...noticeText].length > NOTICE_LIMIT || CONTROL.test(noticeText)) return true;
   const privateChat = db.prepare("SELECT customer_id FROM agent_conversations WHERE device_code=? AND external_conversation_id=?").get(code, task.conversation_id) as { customer_id: number } | undefined;
   if (!privateChat) return true;
   const group = resolveDeviceInviteGroup(db, code, task.group_id)!;
   const groupCustomer = ensureGroupConversation(db, code, group.conv_id, group.name);
   const notice = randomUUID(), now = Date.now();
-  // 通道 A：私聊发给本人，正文是完整面试安排；定位卡由客户端按岗位配置附带。
+  // 私聊两条独立指令，文字确认后才允许领取卡片。
   db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,kind,created_at) VALUES (?,?,?,?,?,?,'appointment_notice',?)`)
     .run(notice, code, Number(privateChat.customer_id), task.conversation_id, noticeText, `appointment-notice:${task.id}`, now);
+  if (location) {
+    db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,kind,created_at,attachment_json,after_command_id)
+      VALUES (?,?,?,?,?,?,'appointment_location',?,?,?)`).run(randomUUID(),code,Number(privateChat.customer_id),
+      task.conversation_id,`[位置卡] ${location.name}`,appointmentLocationKey(task.id),now,
+      JSON.stringify({kind:"location",account_id:task.account_id,location}),notice);
+  }
   // 通道 B：报名群只报「这个人要面试」，用群模板且不带定位卡；
   // 群绑定失效时由 device-bridge 按退避重试，不在这里判死。
   const groupKey = `group-notify:${task.archive_key}`;
   if (!db.prepare("SELECT 1 FROM bridge_commands WHERE device_code=? AND idempotency_key=?").get(code, groupKey)) {
     const groupContent = settings.groupTemplate === DEFAULT_GROUP_TEMPLATE
       ? buildArchiveNoticeLine(db, {name: src.name, phone: src.phone, positionId: src.position, interviewDate: src.date, interviewTime: src.time})
-      : groupNoticeText(settings.groupTemplate, {...values, 公司: archiveNoticeCompany(db, src.position)}, "confirmed");
+      : groupNoticeText(settings.groupTemplate, {...values, 面试地址: src.address, 公司: archiveNoticeCompany(db, src.position)}, "confirmed");
     db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,kind,created_at) VALUES (?,?,?,?,?,?,'group-notify',?)`)
       .run(randomUUID(), code, groupCustomer, group.conv_id, groupContent, groupKey, now);
   }
@@ -199,6 +248,17 @@ export function appointmentDispatchState(db: DatabaseSync, code: string, key: st
   if (status === "claimed" && Number(command?.lease_until) <= Date.now()) status = "unknown";
   if (status === "queued" || status === "claimed") status = task.verified_at ? "notice_pending" : "remark_pending";
   if (status === "succeeded") status = command?.simulated ? "unknown" : task.verified_at && task.notice_command_id ? "sent" : "remark_verified";
+  const location = db.prepare("SELECT status,error,lease_until FROM bridge_commands WHERE device_code=? AND idempotency_key=?")
+    .get(code,appointmentLocationKey(task.id));
+  const state = (row: { status?: unknown; lease_until?: unknown } | undefined) =>
+    row?.status === "claimed" && Number(row.lease_until) <= Date.now() ? "unknown" : String(row?.status ?? "unknown");
+  const textStatus = task.notice_command_id ? state(command) : "absent";
+  const locationStatus = !task.notice_command_id ? "absent" : !location ? "not_configured"
+    : location.status === "queued" && textStatus !== "succeeded" ? "waiting_text" : state(location);
+  if (status === "sent" && location) {
+    if (locationStatus === "queued" || locationStatus === "claimed") status = "location_pending";
+    else if (locationStatus !== "succeeded") status = `location_${locationStatus}`;
+  }
   // 私聊通知的 status 只看 notice_command_id，群通知是另一条指令；
   // 单独回传群通知状态，登记页才看得到群消息的待重发/失败。
   const group = db.prepare("SELECT status,retry_count FROM bridge_commands WHERE device_code=? AND idempotency_key=?")
@@ -211,5 +271,6 @@ export function appointmentDispatchState(db: DatabaseSync, code: string, key: st
     else if (raw === "queued") groupStatus = Number(group.retry_count ?? 0) > 0 ? "retrying" : "queued";
     else groupStatus = "queued"; // claimed/unknown 都还没确定送达，按待发送展示
   }
-  return { status, remark: task.remark, notice: task.notice, group_id: task.group_id, verified: Boolean(task.verified_at), group_status: groupStatus, detail: String(command?.error ?? "") };
+  return { status, remark: task.remark, notice: task.notice, group_id: task.group_id, verified: Boolean(task.verified_at),
+    group_status: groupStatus, text_status: textStatus, location_status: locationStatus, detail: String(command?.error || location?.error || "") };
 }

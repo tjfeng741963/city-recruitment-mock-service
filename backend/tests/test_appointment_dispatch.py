@@ -135,8 +135,8 @@ def test_booking_receipt_failure_does_not_pause_other_automatic_replies(setup):
     action.assert_called_once()
 
 
-@pytest.mark.parametrize("change", ["none", "account", "remark", "authorization", "group"])
-def test_appointment_notice_sends_only_when_remark_account_authorization_and_group_all_match(setup, monkeypatch, change):
+@pytest.mark.parametrize("change", ["none", "account", "remark", "authorization", "group", "wrong_chat"])
+def test_appointment_notice_checks_remark_separately_and_targets_the_private_chat(setup, monkeypatch, change):
     """预约通知的授权闸门：备注、账号、授权接口、群归属任一不对就不发。
 
     2026-12 起 appointment_notice 装的是私聊通知全文（可能上百字），不能再拿
@@ -145,29 +145,74 @@ def test_appointment_notice_sends_only_when_remark_account_authorization_and_gro
     """
     agent,store,bridge,command,current,action=setup
     text = "【图片:x】张三13800138000"
-    current["remark"] = text
-    command.update(kind="appointment_notice",contact_id="R:registration",nickname="报名群",content=text,
-                   appointment_account_id=ACCOUNT,appointment_conversation_id=CID,appointment_remark=text)
-    monkeypatch.setattr(agent,"_session_index",lambda _: {"报名群":"R:registration"})
+    current["remark"] = DESIRED
+    command.update(kind="appointment_notice",contact_id="R:registration" if change in {"group","wrong_chat"} else CID,
+                   nickname="小张",content=text,
+                   appointment_account_id=ACCOUNT,appointment_conversation_id=CID,appointment_remark=DESIRED)
+    monkeypatch.setattr(agent,"_session_index",lambda _: {"小张":CID})
     monkeypatch.setattr(agent,"_group_source_stamp",lambda _: None)
     monkeypatch.setattr(agent,"_group_conversations",lambda *args: [] if change=="group" else [{"id":"R:registration","name":"报名群"}])
     monkeypatch.setattr(agent,"_outbound_snapshot",lambda *args,**kwargs: {})
     monkeypatch.setattr(agent.compat,"wait_clipboard_writable",lambda **kwargs: True)
-    send = MagicMock(return_value=("sent","verified","R:registration:123"))
+    send = MagicMock(return_value=("sent","verified",f"{CID}:123"))
     monkeypatch.setattr(agent,"_send_text",send)
     if change=="account": store.self_id=lambda: "other"
     if change=="remark": current["remark"]="人工更正后的备注"
     if change=="authorization": bridge._request.return_value={"ok":False}
     agent.pump_commands(store,{"cooldown":0},bridge=bridge,wecom_state="online")
     if change=="none":
-        assert send.call_args.args==(store,"报名群","R:registration",text)
-        assert bridge.receipt.call_args.args[2:]==("succeeded","R:registration:123")
+        assert send.call_args.args==(store,"小张",CID,text)
+        assert bridge.receipt.call_args.args[2:]==("succeeded",f"{CID}:123")
     else:
         send.assert_not_called()
         assert bridge.receipt.call_args.args[2]=="failed"
     agent.core_send.split_media_marks.assert_not_called()
     agent.core_send.paste_media.assert_not_called()
     action.assert_not_called()
+
+
+@pytest.mark.parametrize("scenario", ["sent", "wrong_account", "wrong_chat", "revoked_before_enter", "missing_readback"])
+def test_appointment_location_uses_private_card_path_and_requires_readback(setup, monkeypatch, tmp_path, scenario):
+    agent, store, bridge, command, current, _ = setup
+    current["remark"] = DESIRED
+    store.data_dir = tmp_path
+    monkeypatch.setattr(agent, "find_data_dir", lambda: tmp_path)
+    card = {"name": "东门", "address": "东门集合点", "lng": 113.3, "lat": 23.1}
+    command.update(kind="appointment_location", contact_id=CID if scenario != "wrong_chat" else "R:other",
+                   nickname="小张", content="[位置卡] 东门", appointment_account_id=ACCOUNT,
+                   appointment_conversation_id=CID, appointment_remark=DESIRED,
+                   attachment={"kind": "location", "account_id": ACCOUNT if scenario != "wrong_account" else "wrong", "location": card})
+    proof = (CID, "verified")
+    monkeypatch.setattr(agent, "_recipient_proof", proof)
+    monkeypatch.setattr(agent, "_recipient_unchanged", lambda *_: True)
+    monkeypatch.setattr(agent.compat, "wait_clipboard_writable", lambda **_kwargs: True)
+    open_chat = MagicMock(return_value=("ready", "", ""))
+    monkeypatch.setattr(agent, "_send_text", open_chat)
+    monkeypatch.setattr(agent, "_location_outbound", MagicMock(side_effect=[{}, {"456": b"card"}] if scenario == "sent" else [{}, {}, {}, {}, {}]))
+    monkeypatch.setattr(agent, "_matching_location", lambda body, expected: body == b"card" and expected == card)
+    monkeypatch.setattr(agent.time, "sleep", lambda _: None)
+
+    def send_card(_store, cid, lng, lat, address, name, *, authorize, authorize_enter, log):
+        assert (cid, lng, lat, address, name) == (CID, 113.3, 23.1, "东门集合点", "东门")
+        assert authorize()
+        if scenario == "revoked_before_enter":
+            bridge._request.return_value = {"ok": False}
+        return authorize_enter(), ""
+
+    native = MagicMock(side_effect=send_card)
+    monkeypatch.setattr(agent, "_send_location_to_recipient", native)
+    agent.pump_commands(store, {"cooldown": 0}, bridge=bridge, wecom_state="online")
+    if scenario == "sent":
+        assert bridge.receipt.call_args.args[2:] == ("succeeded", f"{CID}:456")
+    elif scenario in {"revoked_before_enter", "missing_readback"}:
+        assert bridge.receipt.call_args.args[2] == "unknown"
+    else:
+        assert bridge.receipt.call_args.args[2] == "failed"
+        native.assert_not_called()
+        open_chat.assert_not_called()
+        return
+    native.assert_called_once()
+    assert open_chat.call_args.kwargs["open_only"] is True
 
 
 def test_dry_mode_never_claims_or_changes_remark(setup):

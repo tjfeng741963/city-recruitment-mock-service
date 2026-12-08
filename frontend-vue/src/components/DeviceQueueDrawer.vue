@@ -259,6 +259,7 @@ const KIND_LABELS: Record<string, string> = {
   recontact: '复聊',
   appointment_remark: '预约备注',
   appointment_notice: '面试通知',
+  appointment_location: '面试定位卡',
   set_remark: '改备注',
   refresh_login_qr: '刷二维码',
   'group-notify': '通知群',

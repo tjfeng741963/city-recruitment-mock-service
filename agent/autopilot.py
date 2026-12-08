@@ -2750,13 +2750,17 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     special_name = cid.startswith("S:") and _needs_exact_recipient_heading(store, peer, name if name != cid else "")
     if (special_name or require_recipient) and not peer:
         return "blocked", _RECIPIENT_BLOCKED, ""
-    strict_search = _recipient_binding_enabled or open_only or special_name or route == "manual_attachment"
-    managed = _recipient_binding_enabled and remote_cfg.recipient_binding_account_active(account)
+    private_notice = route == "appointment_notice"
+    if private_notice and authorize is None:
+        return "blocked", _RECIPIENT_BLOCKED, ""
+    use_binding_cache = _recipient_binding_enabled and not private_notice
+    strict_search = _recipient_binding_enabled or open_only or special_name or private_notice or route == "manual_attachment"
+    managed = use_binding_cache and remote_cfg.recipient_binding_account_active(account)
     binding = remote_cfg.recipient_bindings(account).get(cid) if managed else None
     guard = _recipient_guard_enabled(cid) or require_recipient or special_name
-    if _recipient_binding_enabled and guard and not managed:
+    if use_binding_cache and guard and not managed:
         return "blocked", _RECIPIENT_BLOCKED, ""
-    if guard and _recipient_binding_enabled:
+    if guard and use_binding_cache:
         name, report = _resolve_recipient(store, cid, binding)
         if report and managed and (not binding or report != binding["status"]):
             _queue_recipient_report(account, cid, report, binding["remark"] if binding else "")
@@ -2782,7 +2786,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     started = monotonic()
     attempt_id = uuid4().hex
     if route != "manual" and not open_only:
-        readback_before = _outbound_snapshot(store, cid)
+        readback_before = (_outbound_snapshot(store, cid, include_type_zero=True) if private_notice
+                           else _outbound_snapshot(store, cid))
 
     def event(phase: str, **fields: object) -> None:
         log("wecom_send", scope="send", route=route, phase=phase, attempt_id=attempt_id,
@@ -2791,11 +2796,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     def recipient_still_current() -> bool:
         return bool(
             account and _recipient_account(store) == account
-            and (not _recipient_binding_enabled or (
+            and (not use_binding_cache or (
                 remote_cfg.recipient_binding_account_active(account)
                 and remote_cfg.recipient_bindings(account).get(cid) == binding
             ))
-            and (_recipient_binding_enabled or _local_recipient_term(store, cid) == name)
+            and (use_binding_cache or _local_recipient_term(store, cid) == name)
             and heading and _recipient_heading() == heading
         )
 
@@ -2896,7 +2901,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             if not heading:
                 raise _RecipientUnverified("heading_capture")
             # A stable frame alone does not identify the search result.
-            if picker_open or special_name or route in ("opening_card_recovery", "manual_attachment"):
+            if picker_open or special_name or private_notice or route in ("opening_card_recovery", "manual_attachment"):
                 if not _verified_recipient_heading(heading, name, store, account, cid):
                     raise _RecipientUnverified("heading_identity_unverified")
             elif _recipient_ocr_enabled:
@@ -2997,9 +3002,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     elif not target_match and route != "manual":
         status, reason = "unknown", "target_conversation_missing"
         detail = "已执行发送，企微库未确认目标会话，请核对实际落点"
-        if (route in ("opening", "auto", "recontact") and send_enter_dispatched and readback_before is not None
+        if ((private_notice or route in ("opening", "auto", "recontact")) and send_enter_dispatched and readback_before is not None
                 and account and _recipient_account(store) == account):
-            after = _outbound_snapshot(store, cid, fragmented_only=True)
+            after = (_outbound_snapshot(store, cid, fragmented_only=True, include_type_zero=True) if private_notice
+                     else _outbound_snapshot(store, cid, fragmented_only=True))
             normalized = _normalize_outbound_text(body)
             new_outbound = {mid: text for mid, text in (after or {}).items()
                             if mid not in readback_before}
@@ -3012,7 +3018,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             elif len(new_outbound) > 1:
                 reason = "target_message_ambiguous"
     else:
-        after = _outbound_snapshot(store, cid)
+        after = (_outbound_snapshot(store, cid, include_type_zero=True) if private_notice else _outbound_snapshot(store, cid))
         normalized = _normalize_outbound_text(body)
         candidates = [mid for mid, text in (after or {}).items()
                       if readback_before is not None and mid not in readback_before and text == normalized]
@@ -5395,7 +5401,7 @@ def _fragmented_outbound_text(data: object) -> str | None:
 
 
 def _outbound_snapshot(store: Store, contact_id: str, *,
-                       fragmented_only: bool = False) -> dict[str, str] | None:
+                       fragmented_only: bool = False, include_type_zero: bool = False) -> dict[str, str] | None:
     """Read the decrypted database, preserving the difference between empty and unreadable."""
     try:
         me = store.self_id()
@@ -5404,10 +5410,11 @@ def _outbound_snapshot(store: Store, contact_id: str, *,
         connection = store._conn("message.db")
         if connection is None:
             return None
+        text_types = "0, 2, 573" if include_type_zero else "2, 573"
         with closing(connection):
             rows = connection.execute(
-                """SELECT message_id, content FROM message_table
-                   WHERE conversation_id=? AND sender_id=? AND content_type IN (2, 573)
+                f"""SELECT message_id, content FROM message_table
+                   WHERE conversation_id=? AND sender_id=? AND content_type IN ({text_types})
                    ORDER BY send_time DESC, message_id DESC LIMIT 100""",
                 (contact_id, me),
             ).fetchall()
@@ -5425,7 +5432,7 @@ def flush_manual_receipts(bridge, *, force: bool = False) -> bool:
     global _last_receipt_retry_at, _last_error
     pending = None
     def blocks(rows):
-        return rows is None or any(item.get("purpose") not in {"appointment_remark", "appointment_notice", "recontact"} for item in rows)
+        return rows is None or any(item.get("purpose") not in {"appointment_remark", "appointment_notice", "appointment_location", "recontact"} for item in rows)
     try:
         server, device = bridge.base_url, bridge.device_code
         pending = rlog.pending_manual_receipts(server, device)
@@ -5461,13 +5468,13 @@ def flush_manual_receipts(bridge, *, force: bool = False) -> bool:
                     log(f"[回执] {_last_error}", level="warning",
                         scope="manual", command_id=item["command_id"])
                     continue
-                if item.get("purpose") not in {"appointment_remark", "appointment_notice", "recontact"}:
+                if item.get("purpose") not in {"appointment_remark", "appointment_notice", "appointment_location", "recontact"}:
                     raise
                 log("[回执] 暂未确认，仅暂停对应自动任务", level="warning", scope="manual", command_id=item["command_id"])
                 if item.get("purpose") == "recontact":
                     break
             except Exception:
-                if item.get("purpose") not in {"appointment_remark", "appointment_notice", "recontact"}:
+                if item.get("purpose") not in {"appointment_remark", "appointment_notice", "appointment_location", "recontact"}:
                     raise
                 log("[回执] 暂未确认，仅暂停对应自动任务", level="warning", scope="manual", command_id=item["command_id"])
                 if item.get("purpose") == "recontact":
@@ -5701,7 +5708,8 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
     return "failed", denial or detail, ""
 
 
-def _execute_manual_attachment(store: Store, cfg: dict, bridge, command: dict, log_fn) -> tuple[str, str, str]:
+def _execute_manual_attachment(store: Store, cfg: dict, bridge, command: dict, log_fn, *,
+                               authorize=None, authorize_enter=None) -> tuple[str, str, str]:
     global _last_reply_at
     attachment = command.get("attachment")
     if not isinstance(attachment, dict):
@@ -5718,7 +5726,7 @@ def _execute_manual_attachment(store: Store, cfg: dict, bridge, command: dict, l
 
     def permitted() -> bool:
         return (command["lease_until"] > time.time() * 1000 and _opening_account_matches(store, account)
-                and desktop_send_ready("health")[0])
+                and desktop_send_ready("health")[0] and (authorize is None or authorize()))
 
     if not name or is_system_conv(cid, name) or not _recipient_other(account, cid) or not permitted():
         return "failed", "企微账号、收件人或发送时效无法确认", ""
@@ -5742,8 +5750,9 @@ def _execute_manual_attachment(store: Store, cfg: dict, bridge, command: dict, l
         if status == "sent" and mid.startswith(cid + ":") and mid[len(cid) + 1:]:
             return "succeeded", "", mid
         return ("failed" if status in ("failed", "blocked") else "unknown"), detail, ""
-    opened, detail, _ = _send_text(store, name, cid, "", route="manual_attachment", log_fn=log_fn,
+    opened, detail, _ = _send_text(store, name, cid, "", route="appointment_notice" if authorize else "manual_attachment", log_fn=log_fn,
                                    authorize=permitted, open_only=True, prepare_draft=True,
+                                   require_recipient=authorize is not None,
                                    retry_missing_heading=card is not None, command_id=command["id"])
     proof = _recipient_proof
     if opened != "ready" or not proof or proof[0] != cid:
@@ -5758,12 +5767,75 @@ def _execute_manual_attachment(store: Store, cfg: dict, bridge, command: dict, l
         before = _location_outbound(store, cid, "")
         if before is None:
             return "failed", "位置卡发送前无法读取目标会话记录", ""
-        status, detail, mid = _send_opening_card(store, cid, card, before, "", same_session, same_session)
+        def can_enter() -> bool:
+            return (authorize_enter is None or authorize_enter()) and same_session()
+
+        status, detail, mid = _send_opening_card(store, cid, card, before, "", same_session, can_enter)
     else:
         status, detail, mid = _send_agent_media_readback(store, cid, media, "manual_image", log_fn, route="manual", authorize=same_session)
     if status == "sent" and mid.startswith(cid + ":") and mid[len(cid) + 1:]:
         return "succeeded", "", mid
     return ("failed" if status in ("failed", "blocked", "deferred") else "unknown"), detail, ""
+
+
+def _execute_appointment_notice(store: Store, cfg: dict, bridge, command: dict, log_fn) -> tuple[str, str, str]:
+    """Run one part of the appointment using a lease and the verified private remark."""
+    global _last_reply_at
+    account = str(command.get("appointment_account_id") or "")
+    cid = str(command.get("contact_id") or "")
+    remark = str(command.get("appointment_remark") or "")
+    peer = _recipient_other(account, cid)
+    if not peer or cid != command.get("appointment_conversation_id") or not remark:
+        return "failed", "预约通知的私聊收件人无法核对", ""
+    code = quote(bridge.device_code, safe="")
+    checked_at = float("-inf")
+
+    def allowed(*, renew: bool = False) -> bool:
+        nonlocal checked_at
+        if (command["lease_until"] <= time.time() * 1000 or str(store.self_id() or "") != account
+                or not desktop_send_ready("health")[0]):
+            return False
+        try:
+            refresh_store(store)
+            names = _recipient_names(store)
+            actual = next((value for value in names[1].get(peer, ()) if value), "") if names else ""
+            if (str(store.self_id() or "") != account or actual != remark
+                    or names[2].get(_recipient_key(remark)) != {peer}):
+                return False
+            if renew or monotonic() - checked_at >= 3:
+                response = bridge._request("POST", f"/api/v1/bridge/devices/{code}/appointment-check",
+                                           {"command_id": command["id"], "lease_token": command["lease_token"]})
+                if response.get("ok") is not True:
+                    return False
+                checked_at = monotonic()
+            return True
+        except Exception:
+            return False
+
+    if not allowed():
+        return "failed", "预约通知授权、企微账号或客户备注无法核对", ""
+    if command["kind"] == "appointment_location":
+        attachment = command.get("attachment")
+        if not isinstance(attachment, dict) or attachment.get("kind") != "location" or attachment.get("account_id") != account:
+            return "failed", "预约定位卡配置或账号无法核对", ""
+        return _execute_manual_attachment(store, cfg, bridge, command, log_fn, authorize=allowed,
+                                          authorize_enter=lambda: allowed(renew=True))
+
+    text = str(command.get("content") or "").strip()
+    if not text:
+        return "failed", "面试通知正文为空", ""
+    wait = cfg["cooldown"] - (time.time() - _last_reply_at)
+    if wait > 0:
+        time.sleep(wait)
+    if not allowed() or not compat.wait_clipboard_writable(timeout=15) or not allowed():
+        return "failed", "企微窗口、授权或剪贴板未就绪，面试通知未发送", ""
+    _last_reply_at = time.time()
+    status, detail, mid = _send_text(store, str(command.get("nickname") or remark), cid, text, route="appointment_notice",
+                                     log_fn=log_fn, require_recipient=True, authorize=lambda: allowed(renew=True),
+                                     authorize_before_paste=allowed, dispatch_guard=allowed, command_id=command["id"])
+    if status == "sent" and mid.startswith(cid + ":") and mid[len(cid) + 1:]:
+        return "succeeded", "", mid
+    return ("failed" if status in {"failed", "blocked"} else "unknown"), detail, ""
 
 
 def _execute_appointment_remark(store, cfg, bridge, command, log_fn):
@@ -5884,7 +5956,7 @@ def pump_commands(
         if not only_kind and isinstance(bridge, agent_client.BridgeClient):
             code = quote(bridge.device_code, safe="")
             defer = "&interview_followup=1" + ("&defer_recontact=1" if _recontact_main_busy() else "")
-            response = bridge._request("POST", f"/api/v1/bridge/devices/{code}/claim?recontact=1&appointment=1{defer}&manual_attachment=1", {})
+            response = bridge._request("POST", f"/api/v1/bridge/devices/{code}/claim?recontact=1&appointment=2{defer}&manual_attachment=1", {})
             command = response.get("command")
         else:
             command = bridge.claim(only=only_kind)
@@ -6000,7 +6072,7 @@ def pump_commands(
 
     try:
         purpose = str(command.get("kind") or "")
-        extra = {"purpose": purpose} if purpose in {"appointment_remark", "appointment_notice", "recontact"} else {}
+        extra = {"purpose": purpose} if purpose in {"appointment_remark", "appointment_notice", "appointment_location", "recontact"} else {}
         if not rlog.begin_manual_command(bridge.base_url, bridge.device_code, cmd_id, lease, **extra):
             mlog(f"[指令] #{cmd_id[:8]} 已有执行记录，本轮不再发送")
             return stats
@@ -6061,6 +6133,15 @@ def pump_commands(
             status, detail, mid = "unknown", f"复聊执行异常（{type(exc).__name__}），请核对实际发送", ""
         if detail:
             mlog(f"复聊发送结果：{detail}", level="warning")
+        receipt(status, mid, error=detail)
+        stats["sent" if status == "succeeded" else "failed"] += 1
+        return stats
+
+    if command.get("kind") in {"appointment_notice", "appointment_location"}:
+        try:
+            status, detail, mid = _execute_appointment_notice(store, cfg, bridge, command, mlog)
+        except Exception as exc:
+            status, detail, mid = "unknown", f"预约通知执行异常（{type(exc).__name__}），请核对实际发送", ""
         receipt(status, mid, error=detail)
         stats["sent" if status == "succeeded" else "failed"] += 1
         return stats
@@ -6146,9 +6227,7 @@ def pump_commands(
     # 媒体标记剥离（G2）：人工指令同样支持【图片:x】/【视频:x】，
     # 剥离后的文本才是真正要发的内容（回读比对也用它）。
     try:
-        # A registration notice is the exact verified remark, including any
-        # punctuation. Template text must never become a media instruction.
-        content, cmd_medias = (content, []) if command.get("kind") == "appointment_notice" else core_send.split_media_marks(content)
+        content, cmd_medias = core_send.split_media_marks(content)
     except Exception:  # noqa: BLE001  测试 stub/异常环境回退：按纯文本发
         content, cmd_medias = content, []
     if not content and cmd_medias:
@@ -6190,24 +6269,6 @@ def pump_commands(
     before = _outbound_snapshot(store, contact_id)
     if stop_if_lease_invalid():
         return stats
-    if command.get("kind") == "appointment_notice":
-        try:
-            account = str(store.self_id() or "")
-            expected = str(command.get("appointment_account_id") or "")
-            refresh_store(store)
-            peer = _recipient_other(expected, str(command.get("appointment_conversation_id") or ""))
-            current = _recipient_names(store)
-            actual_remark = next((value for value in current[1].get(peer, ()) if value), "") if current else ""
-            code = quote(bridge.device_code, safe="")
-            valid = expected and account == expected and str(store.self_id() or "") == expected and actual_remark == content and bridge._request(
-                "POST", f"/api/v1/bridge/devices/{code}/appointment-check",
-                {"command_id": cmd_id, "lease_token": lease}).get("ok") is True
-        except Exception:
-            valid = False
-        if not valid:
-            receipt("failed", error="预约通知授权或当前账号已变化，未发送")
-            stats["failed"] += 1
-            return stats
     if contact_id.startswith("R:") and not verify_group():
         return stats
     if contact_id.startswith("R:") and stop_if_lease_invalid():
