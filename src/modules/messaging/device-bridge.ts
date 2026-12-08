@@ -8,7 +8,7 @@ import { mainReplyBusy, noteRecontactCapability, queueDueRecontact, reconcileRec
 import { optionalRecontact } from "../recontact/recontact-effect.js";
 import { appointmentCommandValid, completeAppointmentRemark } from "../agent/appointment-dispatch.js";
 import { isAssignedCloudAgent } from "../agent/cloud-agent-assignment.js";
-import { interviewLocation } from "../../shared/interview-location.js";
+import { accountPaused } from "../agent/reply-owner.js";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 export class BridgeError extends Error {
@@ -31,45 +31,8 @@ const commandSource = (command: BridgeCommand) => command.idempotency_key.endsWi
   ? command.idempotency_key.slice(0, -6) + ":outbound" : command.idempotency_key + ":outbound";
 const normalizedText = (text: string) => text.replace(/\r\n?/g, "\n").trim();
 const isDifyReminder = (command: BridgeCommand) => command.idempotency_key.startsWith("followup:") && command.idempotency_key.endsWith(":dify");
-const isManualMedia = (command: BridgeCommand) => command.kind === "manual_attachment" && JSON.parse(command.attachment_json ?? "{}").kind !== "text";
-
-/**
- * 面试通知私聊后补发的定位卡坐标（只用于 appointment_notice 的 claim payload）。
- *
- * 坐标的权威来源是岗位 data_json.interview_points —— 与客户问「面试在哪」时
- * 回复的位置卡是同一份数据；position_location 只是知识库的城市级地点，通常
- * 没有面试点坐标，不可靠。按档案里选中的面试点名称/地址精确匹配，只有一个
- * 面试点时直接用；取不到就返回 null，客户端据此不发卡（不影响通知文本）。
- */
-function appointmentNoticeLocation(db: DatabaseSync, archiveKey: string, sourceJson: string) {
-  let position = 0, address = "", point = "";
-  try {
-    const src = JSON.parse(sourceJson || "{}") as Record<string, unknown>;
-    position = Number(src.position ?? 0);
-    address = String(src.address ?? "").trim();
-  } catch { /* source_json 异常时继续用档案兜底 */ }
-  if (!Number.isFinite(position) || position <= 0) return null;
-  try {
-    const row = db.prepare("SELECT interview_point,interview_address FROM agent_archive WHERE session_key=?").get(archiveKey) as
-      { interview_point?: string; interview_address?: string } | undefined;
-    point = String(row?.interview_point ?? "").trim();
-    address = String(row?.interview_address ?? "").trim() || address;
-  } catch { /* 读不到档案就用 source_json 里的地址 */ }
-  let points: unknown[] = [];
-  try {
-    const row = db.prepare("SELECT data_json FROM service_positions WHERE id=?").get(position) as { data_json?: string } | undefined;
-    const data = JSON.parse(String(row?.data_json ?? "{}")) as Record<string, unknown>;
-    points = Array.isArray(data.interview_points) ? data.interview_points : [];
-  } catch { points = []; }
-  const candidates = points.flatMap(item => {
-    const location = interviewLocation(item);
-    return location ? [location] : [];
-  });
-  const matched = candidates.filter(location => (point && location.name === point) || (address && location.address === address));
-  const chosen = matched.length === 1 ? matched[0] : candidates.length === 1 ? candidates[0] : null;
-  return chosen ? { name: chosen.name, address: chosen.address, lng: chosen.lng, lat: chosen.lat } : null;
-}
-
+const isAttachment = (command: BridgeCommand) => command.kind === "manual_attachment" || command.kind === "appointment_location";
+const isManualMedia = (command: BridgeCommand) => isAttachment(command) && JSON.parse(command.attachment_json ?? "{}").kind !== "text";
 
 export class DeviceBridgeStore {
   constructor(private readonly db: DatabaseSync, private readonly now: () => number = Date.now,
@@ -637,23 +600,26 @@ export class DeviceBridgeStore {
     }
     const pending = onlyKind
       ? this.db.prepare(`SELECT c.*, NULL AS reminder_expires_at FROM bridge_commands c
-          WHERE c.device_code=? AND c.status='queued' AND c.kind=? AND c.kind NOT IN ('appointment_remark','appointment_notice','manual_attachment')
+          WHERE c.device_code=? AND c.status='queued' AND c.kind=? AND c.kind NOT IN ('appointment_remark','appointment_notice','appointment_location','manual_attachment')
           AND (c.retry_at IS NULL OR c.retry_at<=?) ORDER BY c.created_at,c.rowid LIMIT 1`)
       : this.db.prepare(`SELECT c.*,r.expires_at AS reminder_expires_at FROM bridge_commands c
           LEFT JOIN dify_interview_reminders r ON r.command_id=c.id
           WHERE c.device_code=? AND c.status='queued' AND (r.command_id IS NULL OR r.due_at<=?)
           AND (c.kind<>'recontact' OR ?=1)
           AND (?=1 OR NOT EXISTS (SELECT 1 FROM recontact_steps s JOIN recontact_jobs j ON j.id=s.job_id WHERE s.command_id=c.id AND j.schedule_json IS NOT NULL))
-          AND (c.kind NOT IN ('appointment_remark','appointment_notice') OR ?=1)
+          AND (c.kind NOT IN ('appointment_remark','appointment_notice','appointment_location') OR ?=1)
+          AND (c.kind<>'appointment_location' OR EXISTS (
+            SELECT 1 FROM bridge_commands p WHERE p.id=c.after_command_id AND p.status='succeeded' AND p.simulated=0))
           AND (c.kind<>'manual_attachment' OR (?=1 AND (c.after_command_id IS NULL OR EXISTS (
             SELECT 1 FROM bridge_commands p WHERE p.id=c.after_command_id AND p.status='succeeded' AND p.simulated=0))))
           AND (c.retry_at IS NULL OR c.retry_at<=?) ORDER BY c.created_at,c.rowid LIMIT 1`);
     type PendingCommand = BridgeCommand & {reminder_expires_at: number | null};
+    const appointmentReady = supportsAppointment && !accountPaused(this.db, code);
     const nextQueued = () =>
-      (onlyKind ? pending.get(code, onlyKind, now) : pending.get(code, now,Number(supportsRecontact && !deferRecontact),Number(supportsInterviewFollowup),Number(supportsAppointment),Number(supportsManualAttachment),now)) as unknown as PendingCommand | undefined;
+      (onlyKind ? pending.get(code, onlyKind, now) : pending.get(code, now,Number(supportsRecontact && !deferRecontact),Number(supportsInterviewFollowup),Number(appointmentReady),Number(supportsManualAttachment),now)) as unknown as PendingCommand | undefined;
     let next = nextQueued();
     while (next) {
-      if (next.kind === "appointment_remark" || next.kind === "appointment_notice") {
+      if (next.kind === "appointment_remark" || next.kind === "appointment_notice" || next.kind === "appointment_location") {
         if (appointmentCommandValid(this.db, code, next.id)) break;
         this.db.prepare("UPDATE bridge_commands SET status='failed',error=? WHERE id=? AND status='queued'")
           .run("预约资料、账号、备注模板或报名群已变化，任务已停止，请人工核对。", next.id);
@@ -735,16 +701,14 @@ export class DeviceBridgeStore {
       .get(code, command.customer_id) as { nickname?: string } | undefined;
     return { ...command, nickname: conversation?.nickname ?? "",
       ...(command.attachment_json ? { attachment: JSON.parse(command.attachment_json) } : {}),
-      ...(command.kind === "appointment_notice" ? (() => {
-        const task = this.db.prepare("SELECT account_id,conversation_id,remark,archive_key,source_json FROM appointment_dispatch WHERE notice_command_id=?")
-          .get(command.id) as { account_id?: string; conversation_id?: string; remark?: string; archive_key?: string; source_json?: string } | undefined;
+      ...(command.kind === "appointment_notice" || command.kind === "appointment_location" ? (() => {
+        const task = this.db.prepare("SELECT account_id,conversation_id,remark FROM appointment_dispatch WHERE notice_command_id=?")
+          .get(command.after_command_id || command.id);
         return {
           appointment_account_id: String(task?.account_id ?? ""),
           appointment_conversation_id: String(task?.conversation_id ?? ""),
           // 备注核对值：客户端拿本机企微备注与它比对，而不是和通知全文比对。
           appointment_remark: String(task?.remark ?? ""),
-          // 私聊通知后补发的定位卡坐标；群通知（group-notify）不带这个字段。
-          appointment_location: appointmentNoticeLocation(this.db, task?.archive_key ?? "", task?.source_json ?? ""),
         };
       })() : {}),
       ...(command.kind === "recontact" ? recontactCommandInfo(this.db,command.id) : {}) };
@@ -783,13 +747,13 @@ export class DeviceBridgeStore {
     // 「Successful receipt requires message_id」422 拒掉，指令留在 claimed，
     // 60 秒租约过期后被标成 failed——看起来备注全失败，其实界面操作成功了。
     const noMessageKind = command.kind === "refresh_login_qr" || command.kind === "set_remark";
-    if (command.kind === "appointment_notice" && status === "succeeded" && simulated) throw new BridgeError("预约通知需要真实群消息回执", 422);
+    if (command.kind === "appointment_notice" && status === "succeeded" && simulated) throw new BridgeError("预约通知需要真实私聊消息回执", 422);
     if (status === "succeeded" && !noMessageKind && !messageId.trim()) throw new BridgeError("Successful receipt requires message_id", 422);
     const groupNotice = command.idempotency_key.startsWith(DIFY_GROUP_NOTIFICATION_PREFIX)
       || command.kind === "appointment_notice"
       || (command.idempotency_key.startsWith("group-notify:") && command.contact_id.startsWith("R:"));
-    if (command.kind === "manual_attachment" && simulated) throw new BridgeError("素材发送需要真实会话回执", 422);
-    if (status === "succeeded" && !simulated && !noMessageKind && (groupNotice || isDifyReminder(command) || command.kind === "recontact" || command.kind === "manual_attachment")) {
+    if (isAttachment(command) && simulated) throw new BridgeError("素材发送需要真实会话回执", 422);
+    if (status === "succeeded" && !simulated && !noMessageKind && (groupNotice || isDifyReminder(command) || command.kind === "recontact" || isAttachment(command))) {
       const prefix = command.contact_id + ":";
       if (!messageId.startsWith(prefix) || !messageId.slice(prefix.length).trim()) {
         throw new BridgeError("Receipt does not match the target conversation", 422);
@@ -841,8 +805,13 @@ export class DeviceBridgeStore {
       if (status === "failed" && command.idempotency_key.startsWith("group-notify:")) {
         this.db.prepare("UPDATE bridge_commands SET error=? WHERE id=?").run(error.slice(0, 500), id);
       }
-      if (command.kind === "appointment_notice") this.db.prepare("UPDATE bridge_commands SET error=? WHERE id=?").run(error.slice(0,500), id);
-      if (command.kind === "manual_attachment") this.db.prepare("UPDATE bridge_commands SET error=? WHERE id=?").run(error.slice(0,500), id);
+      if (command.kind === "appointment_notice" || isAttachment(command)) {
+        this.db.prepare("UPDATE bridge_commands SET error=? WHERE id=?").run(error.slice(0,500), id);
+      }
+      if (command.kind === "appointment_notice" && status === "succeeded" && !simulated) {
+        this.db.prepare("UPDATE bridge_commands SET retry_at=? WHERE after_command_id=? AND kind='appointment_location' AND status='queued'")
+          .run(this.now() + 3000, id);
+      }
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
@@ -860,15 +829,18 @@ export class DeviceBridgeStore {
     if (status === "succeeded") {
       // Reconcile late receipts even after the original HTTP request timed out.
       const delivery = this.db.prepare("SELECT id FROM message_deliveries WHERE event_id=?").get(command.idempotency_key) as { id: number } | undefined;
-      if (!delivery) return;
-      this.db.prepare("UPDATE message_deliveries SET status='succeeded',provider_message_id=?,last_error=NULL,next_retry_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?").run(messageId, delivery.id);
+      if (delivery) {
+        this.db.prepare("UPDATE message_deliveries SET status='succeeded',provider_message_id=?,last_error=NULL,next_retry_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?").run(messageId, delivery.id);
+      } else if (command.kind !== "appointment_notice" && command.kind !== "appointment_location") return;
       const observedTime = observedSource ? this.db.prepare("SELECT created_at FROM agent_messages WHERE source_event_id=?").get(observedSource) as { created_at: string } | undefined : undefined;
       const queuedTime = this.db.prepare("SELECT created_at FROM agent_messages WHERE source_event_id=?").get(sourceEvent) as { created_at: string } | undefined;
       // A delayed HTTP receipt gives no send time. Keep the queued timestamp
       // until observation supplies it, so the receipt cannot promote old text.
-      const stamp = observedTime?.created_at ?? (command.kind === "manual_attachment" ? undefined : queuedTime?.created_at) ?? new Date(this.now()).toISOString();
-      this.db.prepare("INSERT OR IGNORE INTO agent_messages(device_code,customer_id,direction,content,status,created_at,source_event_id) VALUES (?,?,'outbound',?,?,?,?)")
-        .run(code, command.customer_id, command.content, simulated ? "simulated" : "sent", stamp, sourceEvent);
+      const stamp = observedTime?.created_at ?? (isAttachment(command) ? undefined : queuedTime?.created_at) ?? new Date(this.now()).toISOString();
+      const tenant = this.db.prepare("SELECT tenant_id FROM agent_conversations WHERE device_code=? AND customer_id=?")
+        .get(code,command.customer_id)?.tenant_id ?? 1;
+      this.db.prepare("INSERT OR IGNORE INTO agent_messages(device_code,customer_id,direction,content,status,created_at,source_event_id,tenant_id) VALUES (?,?,'outbound',?,?,?,?,?)")
+        .run(code, command.customer_id, command.content, simulated ? "simulated" : "sent", stamp, sourceEvent, tenant);
       this.db.prepare("UPDATE agent_messages SET status=?,created_at=? WHERE source_event_id=?").run(simulated ? "simulated" : "sent", stamp, sourceEvent);
       if (observedSource && observedSource !== sourceEvent) {
         // Preserve the larger id: agent_messages uses INTEGER PRIMARY KEY

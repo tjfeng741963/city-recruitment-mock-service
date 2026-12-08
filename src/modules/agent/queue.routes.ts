@@ -18,7 +18,7 @@ type ListRoute = { Params: { code: string }; Querystring: QueueQuery };
 type RetryRoute = { Params: { code: string; id: string }; Body: Record<string, unknown> };
 
 const STATUSES = ["queued", "claimed", "failed", "unknown"] as const;
-const KINDS = ["message", "recontact", "appointment_remark", "appointment_notice",
+const KINDS = ["message", "recontact", "appointment_remark", "appointment_notice", "appointment_location",
   "set_remark", "refresh_login_qr", "group-notify"] as const;
 const DEFAULT_PAGE_SIZE = 50;
 // 契约要求 status 优先级 claimed > queued > unknown > failed，同状态按入队时间倒序。
@@ -148,7 +148,7 @@ export function registerQueueRoutes(app: FastifyInstance, db: DatabaseSync) {
     if (maybeAlreadySent(String(command.error ?? ""))) {
       return reply.code(409).send({ detail: "该指令可能已经发出，请先到会话里核对实际落点，不要重试" });
     }
-    if ((command.kind === "appointment_remark" || command.kind === "appointment_notice")
+    if ((command.kind === "appointment_remark" || command.kind === "appointment_notice" || command.kind === "appointment_location")
       && !appointmentCommandValid(db, code, id)) {
       return reply.code(409).send({ detail: "预约任务已失效，不能重试" });
     }

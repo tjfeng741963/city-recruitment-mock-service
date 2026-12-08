@@ -281,6 +281,7 @@ def _rich_plain_text(*parts):
     ("foreign_core_cid", "unknown"),
     ("no_final_enter", "unknown"),
     ("invalid_fragment", "unknown"),
+    ("appointment_type_zero", "sent"),
 ])
 def test_guarded_opening_confirms_exact_fragmented_outbound(monkeypatch, case, status):
     agent = load_autopilot()
@@ -309,6 +310,11 @@ def test_guarded_opening_confirms_exact_fragmented_outbound(monkeypatch, case, s
     heading = (1, b"heading")
     monkeypatch.setattr(agent, "_recipient_heading", lambda: heading)
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: "Dark")
+    private_notice = case == "appointment_type_zero"
+    if private_notice:
+        monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1,b"old"),(1,b"new"),(1,b"new")]))
+        monkeypatch.setattr(agent, "_verified_recipient_heading", lambda *_: True)
+        agent._recipient_binding_enabled = True
 
     def send(_store, _name, _body, *, log, **_):
         log("\u6b65\u9aa40 foreground")
@@ -321,7 +327,14 @@ def test_guarded_opening_confirms_exact_fragmented_outbound(monkeypatch, case, s
         return {"ok": True, "conversation_id": "S:self_other" if case == "foreign_core_cid" else ""}
 
     agent.core_send.send.side_effect = send
-    actual, _, outbound_id = agent._send_text(store, "Dark", cid, body, route="opening", log_fn=MagicMock())
+    actual, _, outbound_id = agent._send_text(store, "Dark", cid, body,
+        route="appointment_notice" if private_notice else "opening", log_fn=MagicMock(),
+        authorize=(lambda: True) if private_notice else None)
     assert actual == status
     assert outbound_id == (cid + ":42" if status == "sent" else "")
     agent.core_send.send.assert_called_once()
+    if private_notice:
+        outbound_queries = [call.args for call in c.execute.call_args_list if "message_table" in call.args[0]]
+        assert len(outbound_queries) == 2
+        assert all("content_type IN (0, 2, 573)" in sql and params == (cid, "self")
+                   for sql, params in outbound_queries)

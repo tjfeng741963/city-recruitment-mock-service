@@ -165,5 +165,5 @@ export function recentAgentAppointment(db: DatabaseSync, code: string, session: 
   if (!latest) return;
   const immediate = latest.row === outbounds[0];
   if (!immediate && invitations.some(item => JSON.stringify(item.slot) !== JSON.stringify(latest.slot))) return;
-  return { ...latest.slot, immediate };
+  return { ...latest.slot, immediate, deliveredText: latest.row.content };
 }

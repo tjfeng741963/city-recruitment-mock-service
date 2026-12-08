@@ -28,7 +28,7 @@ describe("appointment notice templates and group retry", () => {
   };
   const proof = JSON.stringify({ account_id: account, conversation_id: cid, remark: "张三13800138000" });
   const completeRemark = async () => {
-    const cmd = (await call("claim?appointment=1")).json().command;
+    const cmd = (await call("claim?appointment=2")).json().command;
     expect(cmd?.kind).toBe("appointment_remark");
     const receipt = await call("receipts", { command_id: cmd.id, lease_token: cmd.lease_token, status: "succeeded", message_id: proof });
     expect(receipt.statusCode, receipt.body).toBe(200);
