@@ -618,6 +618,17 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       if (position && position.status !== "enabled") {
         return { position_id: positionId, persona: "", items: [], opening_version: openingVersion(positionId, []), detail: "岗位已停用" };
       }
+      // 账号级急停（agent_account_controls.paused）必须把开场一起停掉。
+      // 原来急停只拦 POST /api/v1/agent/chat，而固定开场是客户端拿着这份清单
+      // 自己直接发的（不经过 chat），于是「已暂停」的账号仍会在客户第一次来消息时
+      // 把开场广告发出去——急停等于漏了一条最大的发送口。
+      // 这里返回空 items：客户端 brain._refresh_config 用 ok=bool(items) 判定，
+      // 空清单即「没有开场可播」，一条都不发；opening_sent_at 也不会被写，
+      // 恢复后开场照常补发，不会永久丢失。
+      if (accountPaused(db, deviceCode)) {
+        return { position_id: positionId, persona: "", items: [], paused: true,
+          opening_version: openingVersion(positionId, []), detail: "账号已暂停自动回复，开场暂不下发" };
+      }
       const items = request.query.mode === "flow" ? firstFlowSegment(db, positionId) : openingOf(db, positionId).map((item) => {
         const kind = String(item.kind);
         const base = {

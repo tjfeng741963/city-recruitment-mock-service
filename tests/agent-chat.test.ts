@@ -726,6 +726,33 @@ describe("agent chat routes", () => {
     expect(disabled.json()).toMatchObject({ position_id: positionId, persona: "", items: [], detail: "岗位已停用" });
   });
 
+  // 账号级急停（agent_account_controls.paused）只拦 /agent/chat 是不够的：
+  // 固定开场是客户端拿着这份清单自己发的，不经过 chat。这里锁死「急停后一条开场都不下发」。
+  it("stops handing out the opening list while the account is paused", async () => {
+    const deviceCode = "opening-paused-test";
+    app.db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES ('测试设备','enabled',?)")
+      .run(JSON.stringify({ device_code: deviceCode, position_id: positionId }));
+    app.db.prepare("INSERT INTO position_opening(position_id,seq,kind,content) VALUES (?,1,'text','欢迎了解岗位')")
+      .run(positionId);
+
+    const before = await app.inject({ method: "GET", url: `/api/v1/agent/opening?device_code=${deviceCode}`, headers: admin });
+    expect(before.json().items).toHaveLength(1);
+    expect(before.json().paused).toBeUndefined();
+
+    const now = Date.now();
+    app.db.prepare(`INSERT INTO agent_account_controls(device_code,tenant_id,paused,paused_at,resumed_at,updated_by,updated_at)
+      VALUES (?,?,1,?,NULL,'test',?)`).run(deviceCode, 1, now, now);
+
+    const paused = await app.inject({ method: "GET", url: `/api/v1/agent/opening?device_code=${deviceCode}`, headers: admin });
+    expect(paused.json()).toMatchObject({ position_id: positionId, persona: "", items: [], paused: true });
+    expect(paused.json().detail).toContain("已暂停");
+
+    // 恢复后开场清单必须原样回来：急停不能把客户的开场永久吃掉。
+    app.db.prepare("UPDATE agent_account_controls SET paused=0,paused_at=NULL WHERE device_code=?").run(deviceCode);
+    const resumed = await app.inject({ method: "GET", url: `/api/v1/agent/opening?device_code=${deviceCode}`, headers: admin });
+    expect(resumed.json().items).toHaveLength(1);
+  });
+
   it("uses only applicable enabled FAQ knowledge and renders facts in dry QA", async () => {
     const insert = (scope: string, pid: number | null, question: string, answer: string, status = 'enabled') => {
       app.db.prepare("INSERT INTO kb_faq(tenant_id,scope_level,scope_position_id,question,answer,keywords,media,status) VALUES (1,?,?,?,?, '[]','[]',?)")
