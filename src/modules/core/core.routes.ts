@@ -7,6 +7,7 @@ import { prepareFavoriteTitles } from "../../shared/favorite-location.js";
 import { parseDeviceData, resolveDevicePosition } from "../../shared/device-factories.js";
 import { replyModeRow } from "../dify/reply-mode-transition.js";
 import { canAccessCity, cityConstraint, getUserScope, type UserScope } from "../../auth/user-scopes.js";
+import { checkPositionFactory } from "./position-factory.routes.js";
 
 function mergePositionData(raw: string, body: Record<string, unknown>): Record<string, unknown> {
   const object = (value: unknown): Record<string, unknown> =>
@@ -231,22 +232,37 @@ export async function registerCoreRoutes(app: FastifyInstance, db: DatabaseSync)
     const cityRow = db.prepare("SELECT city_name,data_json FROM cities WHERE id=?").get(cityId) as { city_name: string; data_json: string } | undefined;
     const cityData = cityRow ? JSON.parse(cityRow.data_json || "{}") as Record<string, unknown> : {};
     const positionData = normalizePositionFacts(applyCityDefaultsToPosition({ ...cityData, city_name: cityRow?.city_name ?? "" }, request.body ?? {}));
+    const assignment = checkPositionFactory(db, cityId, request.body?.factory_id ?? null);
+    if ("error" in assignment) return reply.code(422).send({ detail: assignment.error });
+    positionData.factory_id = assignment.id;
+    if (!String(positionData.store_name ?? "").trim() && assignment.name) positionData.store_name = assignment.name;
     const favoriteError = prepareFavoriteTitles(positionData);
     if (favoriteError) return reply.code(422).send({ detail: favoriteError });
     const status = positionData.is_active === false ? "disabled" : "enabled";
     const row = db.prepare("INSERT INTO service_positions(position_name,factory_id,city_id,status,data_json) VALUES (?,?,?,?,?) RETURNING *")
-      .get(String(positionData.position_name ?? positionData.name ?? "本地岗位"), typeof positionData.factory_id === "number" ? positionData.factory_id : null, cityId, status, JSON.stringify(positionData)) as Record<string, unknown>;
+      .get(String(positionData.position_name ?? positionData.name ?? "本地岗位"), assignment.id, cityId, status, JSON.stringify(positionData)) as Record<string, unknown>;
     return serializeServicePosition(row);
   });
   app.put<{ Params: { id: string }; Body: Record<string, unknown> }>("/api/v1/service-positions/:id", async (request, reply) => {
     const id = Number(request.params.id);
-    const current = db.prepare("SELECT city_id,data_json FROM service_positions WHERE id=?").get(id) as { city_id: number; data_json: string } | undefined;
+    const current = db.prepare("SELECT city_id,factory_id,data_json FROM service_positions WHERE id=?").get(id) as { city_id: number; factory_id: number | null; data_json: string } | undefined;
     if (!current || denyCityWrite(scopeFor(request.auth!), Number(current.city_id), reply)) return reply.sent ? reply : reply.code(404).send({ detail: "岗位不存在" });
     const body = request.body ?? {};
     const cityId = typeof body.city_id === "number" ? body.city_id : Number(current.city_id);
     if (denyCityWrite(scopeFor(request.auth!), cityId, reply)) return reply;
     const name = body.position_name ?? body.name;
     const positionData = normalizePositionFacts(mergePositionData(current.data_json, body));
+    let factoryId = current.factory_id;
+    const submittedFactoryId = Object.hasOwn(body, "factory_id") ? body.factory_id : factoryId;
+    if (submittedFactoryId !== factoryId || (factoryId !== null && cityId !== current.city_id)) {
+      const assignment = checkPositionFactory(db, cityId, submittedFactoryId);
+      if ("error" in assignment) return reply.code(422).send({ detail: assignment.error });
+      const previousFactory = db.prepare("SELECT factory_name FROM factories WHERE id=?").get(factoryId) as { factory_name: string } | undefined;
+      const storeName = String(positionData.store_name ?? "").trim();
+      if (!storeName || storeName === previousFactory?.factory_name) positionData.store_name = assignment.name;
+      factoryId = assignment.id;
+    }
+    positionData.factory_id = factoryId;
     const nested = body.data_json;
     const updatesPoints = Object.hasOwn(body, "interview_points")
       || (nested !== null && typeof nested === "object" && Object.hasOwn(nested, "interview_points"));
@@ -254,9 +270,9 @@ export async function registerCoreRoutes(app: FastifyInstance, db: DatabaseSync)
     if (favoriteError) return reply.code(422).send({ detail: favoriteError });
     const status = typeof body.is_active === "boolean" ? (body.is_active ? "enabled" : "disabled")
       : typeof body.status === "string" ? body.status : null;
-    const result = db.prepare("UPDATE service_positions SET position_name=COALESCE(?,position_name),factory_id=COALESCE(?,factory_id),city_id=COALESCE(?,city_id),status=COALESCE(?,status),data_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").run(
+    const result = db.prepare("UPDATE service_positions SET position_name=COALESCE(?,position_name),factory_id=?,city_id=COALESCE(?,city_id),status=COALESCE(?,status),data_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").run(
       typeof name === "string" ? name : null,
-      typeof body.factory_id === "number" ? body.factory_id : null,
+      factoryId,
       typeof body.city_id === "number" ? body.city_id : null,
       status, JSON.stringify(positionData), id,
     );

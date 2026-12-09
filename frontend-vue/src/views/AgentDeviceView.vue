@@ -85,7 +85,10 @@
             <el-button v-if="canOpenQr(row) && !isOnline(row)" link type="primary" size="small" @click="openQr(row)">
               扫码登录
             </el-button>
-            <el-button v-else-if="canOpenQr(row)" link type="success" size="small" class="online-mark" @click="openQr(row)" title="查看企微登录状态">客户端已连接</el-button>
+            <div v-else-if="canOpenQr(row)" class="login-state">
+              <span class="online-mark">客户端已连接</span>
+              <el-button link type="primary" size="small" @click="openQr(row)">查看登录状态</el-button>
+            </div>
           </template>
         </el-table-column>
 
@@ -153,9 +156,8 @@
         <el-table-column label="操作" :width="canManageOldCustomers ? 325 : 260" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openEdit(row)">接待设置</el-button>
-            <el-tooltip :content="deviceWorkflowEntry(row).reason || (row.reply_provider === 'dify' ? '进入该账号的 Dify 配置与测试' : '编辑该岗位的话术流程')">
-              <span><el-button link type="primary" :disabled="!deviceWorkflowEntry(row).href" @click="openWorkflow(row)">工作流配置</el-button></span>
-            </el-tooltip>
+            <el-button v-if="deviceWorkflowEntry(row).href && (row.reply_provider !== 'dify' || canSwitchMode)"
+              link type="primary" @click="openWorkflow(row)">{{ deviceWorkflowEntry(row).label }}</el-button>
             <el-button v-if="canManageOldCustomers" link type="primary" @click="openOldCustomers(row)">老客户名单</el-button>
             <el-dropdown trigger="click" @command="(cmd: string) => handleCommand(cmd, row)">
               <el-button link type="primary">更多</el-button>
@@ -1249,9 +1251,11 @@ onUnmounted(() => { clearInterval(devicePoll); latestDeviceRequest += 1 })
 </script>
 
 <style scoped>
-.online-mark {
-  font-size: 12px;
-  color: var(--el-color-success, #12a150);
+.login-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 6px;
 }
 
 .online-mark {

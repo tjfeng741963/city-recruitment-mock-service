@@ -83,15 +83,15 @@
             <span class="muted">{{ formatDateTime(row.updated_at) }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="250" fixed="right">
+        <el-table-column label="操作" width="290" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="router.push(cityPositionsLink(row.id))">查看岗位</el-button>
             <el-button link @click="openEdit(row)">编辑城市</el-button>
+            <el-button link type="primary" @click="openFactories(row)">单位（{{ row.factory_count }}）</el-button>
             <el-dropdown trigger="click" @command="(cmd: string) => onCommand(cmd, row)">
               <el-button link type="primary">更多</el-button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item command="factories">厂区（{{ row.factory_count }}）</el-dropdown-item>
                   <el-dropdown-item command="history">历史记录</el-dropdown-item>
                   <el-dropdown-item command="delete" divided>删除城市</el-dropdown-item>
                 </el-dropdown-menu>
@@ -392,7 +392,6 @@ function openHistory(row: CityRow): void {
 }
 
 async function onCommand(command: string, row: CityRow): Promise<void> {
-  if (command === 'factories') openFactories(row)
   if (command === 'history') openHistory(row)
   if (command === 'delete') await removeCity(row)
 }
@@ -400,7 +399,7 @@ async function onCommand(command: string, row: CityRow): Promise<void> {
 async function removeCity(row: CityRow): Promise<void> {
   try {
     await ElMessageBox.confirm(
-      `确定删除城市「${row.city_name}」吗？城市下若有厂区或岗位将无法删除。`,
+      `确定删除城市「${row.city_name}」吗？城市下若有单位或岗位将无法删除。`,
       '删除确认',
       { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
     )

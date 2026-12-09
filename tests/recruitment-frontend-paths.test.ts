@@ -5,6 +5,18 @@ const source = (path: string) =>
   readFileSync(new URL(`../frontend-vue/src/${path}.vue`, import.meta.url), 'utf8');
 
 describe('日常招聘的前端操作路径', () => {
+  it('直接从城市打开单位列表，岗位只在编辑表单中维护单位归属', () => {
+    expect(source('views/CityView')).toContain('@click="openFactories(row)">单位');
+    expect(source('views/ServicePositionView')).not.toContain('PositionFactoryBindingDialog');
+    expect(source('components/basic/PositionFormDrawer')).toContain('label="所属单位"');
+  });
+  it('独立对话链接也定位到目标账号，登记按账号及客户编号查找', () => {
+    expect(source('views/ConversationView')).toContain('const linkedDevice = route.query.device_code');
+    const archive = source('views/ArchiveView');
+    expect(archive).toContain('item.device_code === linkedDeviceCode');
+    expect(archive).toContain('item.customer_id === linkedCustomerId');
+    expect(archive).toContain('未找到与该会话关联的面试登记');
+  });
   it('在客户列表搜索跨账号历史，保留原本的日期和状态筛选', () => {
     const view = source('views/ConversationView');
     expect(view).toContain('按昵称或备注搜索历史客户');

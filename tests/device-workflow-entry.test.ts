@@ -11,7 +11,7 @@ describe('account workflow navigation', () => {
   });
   it('opens the bound Agent position, never the last visited position', () => {
     expect(deviceWorkflowEntry({device_code:'pc-win-01',reply_provider:'agent',position_id:25}))
-      .toEqual({href:'/recruitment-flow?position_id=25&device_code=pc-win-01',label:'工作流配置',reason:''});
+      .toEqual({href:'/recruitment-flow?position_id=25&device_code=pc-win-01',label:'查看话术流程',reason:''});
     expect(deviceWorkflowEntry({device_code:'new',reply_provider:'agent',position_id:0}).href).toBeNull();
     expect(deviceWorkflowEntry({device_code:'new',reply_provider:'agent',position_id:-3}).href).toBeNull();
   });
@@ -24,6 +24,7 @@ describe('account workflow navigation', () => {
       .toBe('/recruitment-flow?test_engine=dify&device_code=test+%2F%E4%B8%AD%E6%96%87');
     expect(deviceWorkflowEntry({device_code:'dify-1',reply_provider:'dify',position_id:25}).href)
       .toBe('/recruitment-flow?test_engine=dify&device_code=dify-1&position_id=25');
+    expect(deviceWorkflowEntry({device_code:'dify-1',reply_provider:'dify',position_id:25}).label).toBe('接待测试');
   });
   it('does not guess a provider when list data is missing or invalid', () => {
     expect(deviceWorkflowEntry({device_code:'pc',position_id:25}).href).toBeNull();

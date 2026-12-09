@@ -155,10 +155,6 @@ export const positionsApi = {
   remove: (id: number | string) => http.delete<OkResult>(`/api/v1/service-positions/${id}`),
   toggleFeatured: (id: number | string, featured?: boolean) =>
     http.put<ServicePosition>(`/api/v1/service-positions/${id}/toggle-featured`, featured === undefined ? {} : { is_featured: featured }),
-  bindingGet: (id: number | string) =>
-    http.get<Record<string, unknown>>(`/api/v1/service-positions/${id}/factory-binding`),
-  bindingPut: (id: number | string, payload: Record<string, unknown>) =>
-    http.put<Record<string, unknown>>(`/api/v1/service-positions/${id}/factory-binding`, payload),
   personaSummary: () =>
     http.get<{ items?: PositionPersonaSummary[] }>('/api/v1/agent-persona'),
   holidays: (id: number | string) =>

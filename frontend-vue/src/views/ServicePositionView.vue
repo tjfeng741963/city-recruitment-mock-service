@@ -68,7 +68,7 @@
             <el-button link type="primary" size="small" @click="openEdit(row, true)">面试地点</el-button>
           </template>
         </el-table-column>
-        <el-table-column label="工厂" width="120">
+        <el-table-column label="所属单位" width="120">
           <template #default="{ row }">
             <span class="muted">{{ factoryName(row.factory_id) }}</span>
           </template>
@@ -119,7 +119,6 @@
               <el-button link type="primary">更多</el-button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item command="binding">厂区绑定</el-dropdown-item>
                   <el-dropdown-item command="holidays">岗位节假日</el-dropdown-item>
                   <el-dropdown-item command="delete" divided>删除岗位</el-dropdown-item>
                 </el-dropdown-menu>
@@ -149,12 +148,6 @@
       @saved="load"
     />
     <PositionImportDialog v-model="importVisible" @imported="load" />
-    <PositionFactoryBindingDialog
-      v-model="bindingVisible"
-      :position-id="activePositionId"
-      :position-name="activePositionName"
-      @saved="load"
-    />
     <PositionHolidaysDialog
       v-model="holidaysVisible"
       :position-id="activePositionId"
@@ -176,7 +169,6 @@ import type { City, Factory, ServicePosition } from '../api/core'
 import { formatDateTime, toArray } from '../utils/format'
 import PositionFormDrawer from '../components/basic/PositionFormDrawer.vue'
 import PositionImportDialog from '../components/basic/PositionImportDialog.vue'
-import PositionFactoryBindingDialog from '../components/basic/PositionFactoryBindingDialog.vue'
 import PositionHolidaysDialog from '../components/basic/PositionHolidaysDialog.vue'
 
 const router = useRouter()
@@ -225,7 +217,6 @@ const pageSize = ref(20)
 
 const formVisible = ref(false)
 const importVisible = ref(false)
-const bindingVisible = ref(false)
 const holidaysVisible = ref(false)
 const formMode = ref<'create' | 'edit' | 'copy'>('create')
 const focusInterviewPoints = ref(false)
@@ -347,7 +338,6 @@ async function onCommand(command: string, row: PositionRow): Promise<void> {
   if (command === 'delete') return removePosition(row)
   activePositionId.value = row.id
   activePositionName.value = row.position_name
-  if (command === 'binding') bindingVisible.value = true
   if (command === 'holidays') holidaysVisible.value = true
 }
 

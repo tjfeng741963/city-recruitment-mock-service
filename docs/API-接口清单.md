@@ -30,7 +30,7 @@
 | POST | `/api/v1/auth/login` | 无 | 账号密码换 token，body `{username,password}` |
 | GET | `/api/v1/service-positions?page=1&page_size=1000` | 用户 | 岗位列表，前端用它拿岗位 id 与名称 |
 | GET | `/api/v1/service-positions/:id` | 用户 | 岗位详情。显式保存的 `interview_address` 即使没有 `work_address` 也会返回。仅为列表展示从工作地点推导 `address` 时，未设置的 `interview_address` 返回空字符串。 |
-| POST / PUT | `/api/v1/service-positions` / `/api/v1/service-positions/:id` | 用户 | 新增或更新岗位。显式面试地址 `interview_address` 优先于兼容字段 `address` 和 `store_address`。 |
+| POST / PUT | `/api/v1/service-positions` / `/api/v1/service-positions/:id` | 用户 | 新增或更新岗位。选择新的 `factory_id` 时校验单位属于该岗位城市且已启用。更新时传 `factory_id: null` 清除归属，省略该字段则保留。显式面试地址 `interview_address` 优先于兼容字段 `address` 和 `store_address`。 |
 | GET | `/api/v1/position-map/search?q=地点&city=城市` | 管理员或可编辑城市岗位的用户 | 地点搜索，最多返回 6 项 `{name,address,lng,lat}`。以 `lat`、`lng` 替代 `q` 时返回标记附近的参考地址。配置 `REA_AMAP_WEB_KEY` 时搜索高德 Web 服务，未配置时使用 Photon。接口和选点底图使用 WGS84，表单保存时转成岗位和位置卡使用的 GCJ-02。地图服务繁忙或不可用时返回 429 或 503。 |
 
 岗位列表和详情的 `is_active` 反映已保存的岗位启用状态，旧数据同样适用。
@@ -233,7 +233,7 @@ curl -X POST http://127.0.0.1:8080/api/v1/agent-opening \
 
 位置卡发送前可在 `/api/v1/agent/opening/state` 额外传 `card_version`（当前开场配置版本）和 `card_seq`（位置卡序号）。该查询要求请求设备自己的令牌，并返回 `card_permission`。`allow` 允许继续本地收件人核验，`retry` 表示账号暂停或接待来源正在切换，`hold` 表示客户、岗位或位置卡配置已不符合发送条件。开场文字和位置卡各有回执，文字已发仍保留其防重发标记。
 | GET | `/api/v1/agent/archive?session_key=:key` | admin | 查面试档案：姓名 / 电话 / 城市 / 面试日期与时段（模型 JSON 判断结果累积） |
-| GET | `/api/v1/agent/archive/list` | admin | 面试登记清单。`has_conversation` 表示精确关联到一条会话。`group_chat` 显示通知对应的目标。状态包括 `incomplete`（信息未齐）、`no-group`（未绑群）、`group-unavailable`（无法确认目标群）、`not-queued`（登记已确认但通知未入队）、`pending`、`queued`、`claimed`、`sent`、`failed`、`unknown`。群会话匹配且设备回执确认实际发送后显示 `sent`。 |
+| GET | `/api/v1/agent/archive/list` | admin | 面试登记清单。`has_conversation` 表示精确关联到一条会话，此时同时返回字符串 `customer_id`，可与 `device_code` 一起定位原对话。`group_chat` 显示通知对应的目标。状态包括 `incomplete`（信息未齐）、`no-group`（未绑群）、`group-unavailable`（无法确认目标群）、`not-queued`（登记已确认但通知未入队）、`pending`、`queued`、`claimed`、`sent`、`failed`、`unknown`。群会话匹配且设备回执确认实际发送后显示 `sent`。 |
 | POST | `/api/v1/agent/archive/manual` | admin | 手动新建约面试（没走 Agent 对话的客户），绑了群聊自动推送姓名、手机号、公司和预约时间。可选 `position_id`（用于查公司）和 `remark`（用于登记核对）。 |
 | PUT | `/api/v1/agent/archive/:key/arrival` | admin | 到达状态标记，body `{arrival_status: ""/arrived/noshow}` |
 | PUT | `/api/v1/agent/archive/:key/remark` | admin | 更新用于登记核对的备注，body `{remark}`（≤64 字）。 |

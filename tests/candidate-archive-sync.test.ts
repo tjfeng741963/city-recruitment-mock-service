@@ -14,7 +14,7 @@ describe('面试档案同步候选名单',()=>{
    app.db.prepare("UPDATE agent_archive SET name='李四',phone='13300000000',interview_date='2026-11-23' WHERE session_key='sync-session'").run();
    expect((await get()).json().items.find((r:any)=>r.id==='sync-session')).toMatchObject({name:'李四',phone:'13300000000',interview_date:'2026-11-23'});
    const archive=(await app.inject({url:'/api/v1/agent/archive/list',headers})).json().items.find((r:any)=>r.session_key==='sync-session');
-   expect(archive).toMatchObject({name:'李四',phone:'13300000000'});
+   expect(archive).toMatchObject({name:'李四',phone:'13300000000',device_code:'local-device-001',customer_id:'700001'});
  });
  it('persists manual registration and keeps it in both lists without inventing a chat',async()=>{
    const res=await app.inject({method:'POST',url:'/api/v1/agent/archive/manual',headers,payload:{name:'手动客人',phone:'13900000000',interview_date:'2026-11-24',city:'深圳',device_code:'local-device-001'}});
@@ -46,6 +46,7 @@ describe('面试档案同步候选名单',()=>{
    expect((await app.inject({url:'/api/v1/agent/candidates/sync-session/messages',headers})).statusCode).toBe(409);
    const archives=(await app.inject({url:'/api/v1/agent/archive/list',headers})).json().items;
    expect(archives.filter((r:any)=>r.session_key==='sync-session')).toHaveLength(1);
+   expect(archives.find((r:any)=>r.session_key==='sync-session')).not.toHaveProperty('customer_id');
  });
  it('reports reminder delivery receipts for the current interview date instead of counting queued reminders as sent',async()=>{
    app.db.prepare("INSERT INTO agent_conversations(device_code,customer_id,nickname,external_conversation_id) VALUES ('local-device-001',700003,'提醒客户','reminder-session')").run();

@@ -880,6 +880,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         session_key: sessionKey,
         customer_nickname: shared?.nickname || String(row.customer_nickname ?? ""),
         device_code: deviceCode,
+        ...(shared?.has_conversation && { customer_id: shared.customer_id }),
         group_chat: groupChat,
         name: shared?.name || String(row.name ?? ""),
         phone: shared?.phone || String(row.phone ?? ""),

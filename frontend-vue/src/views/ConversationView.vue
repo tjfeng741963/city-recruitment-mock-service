@@ -664,13 +664,13 @@ async function loadDevices(): Promise<void> {
   try {
     const { data } = await devicesApi.list({ my: true, page: 1, page_size: 1000 })
     devices.value = data.items || []
-    if (!activeDevice.value && devices.value.length) {
-      const linkedDevice = returnToRecontact.value ? route.query.device_code : undefined
+    if (!activeDevice.value) {
+      const linkedDevice = route.query.device_code
       const device = typeof linkedDevice === 'string'
         ? devices.value.find(item => item.device_code === linkedDevice)
         : devices.value[0]
       if (!device) {
-        devicesError.value = '该企微账号不可访问'
+        if (typeof linkedDevice === 'string') devicesError.value = '该企微账号不可访问'
         return
       }
       const linkedCustomer = linkedDevice ? route.query.customer_id : undefined
@@ -783,8 +783,10 @@ async function loadConversations(silent = false): Promise<void> {
   const device = activeDevice.value
   if (!device) return
   const request = ++conversationRequest
-  if (!silent) convLoading.value = true
-  convError.value = ''
+  if (!silent) {
+    convLoading.value = true
+    convError.value = ''
+  }
   try {
     const { data } = await conversationsApi.list({
       device_code: device.device_code,
@@ -1045,7 +1047,6 @@ function gotoArchive(): void {
     path: '/archive',
     query: {
       device_code: conversation.device_code,
-      nickname: conversation.nickname || '',
       customer_id: String(conversation.customer_id),
     },
   })

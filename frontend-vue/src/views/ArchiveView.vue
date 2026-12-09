@@ -5,7 +5,7 @@
         <div class="arch-card">
           <div class="card-head" data-onboarding="interview-list">
             <b>面试登记清单（{{ filteredItems.length }} 条）</b>
-            <el-button link type="primary" @click="openManual">手动登记</el-button>
+            <el-button v-if="!linkedConversation" link type="primary" @click="openManual">手动登记</el-button>
           </div>
           <div class="arch-filter">
             <el-select v-model="interviewFilter" size="small" class="arch-filter-select" aria-label="按面试状态筛选">
@@ -17,8 +17,13 @@
             </el-select>
           </div>
           <div v-if="loading" class="arch-empty">加载中…</div>
+          <div v-else-if="loadError" class="arch-empty" role="alert">
+            {{ loadError }}
+            <el-button link type="primary" @click="load">重试</el-button>
+          </div>
           <div v-else-if="!filteredItems.length" class="arch-empty">
             <template v-if="items.length">没有符合该筛选的登记。</template>
+            <template v-else-if="linkedConversation">当前会话暂无关联登记。</template>
             <template v-else>还没有登记记录。Agent 对话收集到客户姓名、电话、面试时间后会自动出现在这里并推送群聊。</template>
           </div>
           <div v-else class="arch-list">
@@ -44,7 +49,7 @@
           </div>
         </div>
 
-        <section v-if="items.length" class="arch-card conversation-coverage" aria-labelledby="coverage-title">
+        <section v-if="items.length && !linkedConversation" class="arch-card conversation-coverage" aria-labelledby="coverage-title">
           <h2 id="coverage-title">对话覆盖</h2>
           <div class="coverage-value"><strong>{{ linkedCount }}</strong><span> / {{ items.length }} 条登记可分析</span></div>
           <progress :value="linkedCount" :max="items.length" aria-label="有对话的登记数"></progress>
@@ -56,6 +61,10 @@
       </div>
 
       <div class="arch-right">
+        <div v-if="linkedConversation" class="archive-navigation">
+          <router-link class="group-settings-link" :to="{ name: 'conversations', query: { device_code: linkedDeviceCode, customer_id: linkedCustomerId } }">返回原对话</router-link>
+          <router-link class="group-settings-link" :to="{ name: 'archive' }">查看全部登记</router-link>
+        </div>
         <div v-if="selected" class="arch-card archive-details">
           <div>
             <b>登记详情</b>
@@ -131,7 +140,7 @@
           </div>
 
         </div>
-        <div v-else class="arch-card arch-empty">选择左侧一条登记查看详情</div>
+        <div v-else class="arch-card arch-empty">{{ loading ? '加载中…' : loadError ? '暂时无法查看登记' : linkedConversation ? '未找到与该会话关联的面试登记' : '选择左侧一条登记查看详情' }}</div>
 
         <section v-if="selected" class="followup-panel" aria-labelledby="followup-title">
           <div class="followup-head">
@@ -235,6 +244,7 @@ interface ArchiveItem {
   session_key: string
   customer_nickname?: string
   device_code?: string
+  customer_id?: string
   group_chat?: string
   name?: string
   phone?: string
@@ -260,6 +270,9 @@ interface DeviceRow {
 }
 
 const route = useRoute()
+const linkedDeviceCode = typeof route.query.device_code === 'string' ? route.query.device_code : ''
+const linkedCustomerId = typeof route.query.customer_id === 'string' ? route.query.customer_id : ''
+const linkedConversation = Boolean(linkedDeviceCode && linkedCustomerId)
 const items = ref<ArchiveItem[]>([])
 const linkedCount = computed(() => items.value.filter(item => item.has_conversation).length)
 
@@ -302,6 +315,7 @@ const selectedDevice = computed(() => devices.value.find(device => device.device
 const followups = reactive(new Map<string, { summary?: ArchiveFollowupSummary; loading?: boolean; error?: string }>())
 const currentFollowup = computed(() => selected.value?.has_conversation ? followups.get(selected.value.session_key) : undefined)
 const loading = ref(false)
+const loadError = ref('')
 const saving = ref(false)
 const manualVisible = ref(false)
 
@@ -374,18 +388,20 @@ function groupStatusText(status?: string): string {
 
 async function load(): Promise<void> {
   loading.value = true
+  loadError.value = ''
   try {
     const { data } = await http.get<{ items?: ArchiveItem[] }>('/api/v1/agent/archive/list')
-    items.value = data.items || []
-    if (!selected.value && items.value.length) {
-      const key = route.query.registration
-      selected.value = (typeof key === 'string' ? items.value.find(item => item.session_key === key) : undefined) || items.value[0]
-    } else if (selected.value) {
-      const fresh = items.value.find((i) => i.session_key === selected.value?.session_key)
-      if (fresh) selected.value = fresh
-    }
+    const records = data.items || []
+    items.value = linkedConversation
+      ? records.filter(item => item.device_code === linkedDeviceCode && item.customer_id === linkedCustomerId)
+      : records
+    const explicitKey = route.query.registration
+    const key = selected.value?.session_key ?? explicitKey
+    selected.value = typeof key === 'string'
+      ? items.value.find(item => item.session_key === key) ?? null
+      : items.value[0] ?? null
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || '面试登记加载失败')
+    loadError.value = error?.response?.status === 403 ? '当前账号无权查看面试登记' : '面试登记加载失败'
   } finally {
     loading.value = false
   }
@@ -808,6 +824,13 @@ onMounted(async () => {
   margin-top: 3px;
   color: var(--el-color-primary);
   text-decoration: underline;
+}
+
+.archive-navigation {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 13px;
 }
 
 .arch-empty {

@@ -10,12 +10,12 @@ export function receptionTestHref(engine: 'agent' | 'dify' | 'choose', context: 
 }
 
 export function deviceWorkflowEntry(device: Device): { href: string | null; label: string; reason: string } {
-  const unavailable = (reason: string) => ({ href: null, label: '工作流配置', reason })
+  const unavailable = (reason: string) => ({ href: null, label: '查看话术流程', reason })
   if (!device.device_code) return unavailable('缺少客户端标识，请先检查账号配置')
   if (device.reply_provider === 'dify') {
     return {
       href: receptionTestHref('dify', { deviceCode: device.device_code, positionId: device.position_id }),
-      label: '工作流配置',
+      label: '接待测试',
       reason: '',
     }
   }
@@ -23,7 +23,7 @@ export function deviceWorkflowEntry(device: Device): { href: string | null; labe
   const id = Number(device.position_id)
   if (!Number.isSafeInteger(id) || id <= 0) return unavailable('请先在接待设置中选择岗位')
   const search = new URLSearchParams({ position_id: String(id), device_code: device.device_code })
-  return { href: '/recruitment-flow?' + search.toString(), label: '工作流配置', reason: '' }
+  return { href: '/recruitment-flow?' + search.toString(), label: '查看话术流程', reason: '' }
 }
 
 // Existing dedicated web preview asset; a real Dify account is still a reception account.

@@ -66,4 +66,18 @@ describe("position factory assignment", () => {
     expect(row.factory_id).toBeNull();
     expect(JSON.parse(row.data_json)).toEqual({ ...original, factory_id: null });
   });
+
+  it("changes and clears the unit using the main position form without losing job details", async () => {
+    const update = (payload: Record<string, unknown>) =>
+      app.inject({ method: "PUT", url: `/api/v1/service-positions/${positionId}`, headers: admin, payload });
+    expect((await update({ factory_id: otherCityFactory })).statusCode).toBe(422);
+    expect((await update({ factory_id: disabledFactory })).statusCode).toBe(422);
+    expect((await update({ factory_id: factoryId, store_name: "" })).json())
+      .toMatchObject({ factory_id: factoryId, store_name: "岗位归属安检厂" });
+    expect((await update({ contact_phone: "123456" })).json()).toMatchObject({ factory_id: factoryId });
+    expect((await update({ factory_id: null, store_name: "岗位归属安检厂" })).statusCode).toBe(200);
+    const row = app.db.prepare("SELECT factory_id,data_json FROM service_positions WHERE id=?").get(positionId) as { factory_id: null; data_json: string };
+    expect(row.factory_id).toBeNull();
+    expect(JSON.parse(row.data_json)).toMatchObject({ store_name: "", interview_points: original.interview_points, custom_field: original.custom_field });
+  });
 });

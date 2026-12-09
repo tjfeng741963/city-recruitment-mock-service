@@ -31,13 +31,14 @@
             </div>
 
             <div class="grid-2">
-              <el-form-item label="绑定工厂">
-                <el-select v-model="form.factory_id" class="full" clearable placeholder="不绑定工厂">
+              <el-form-item label="所属单位">
+                <el-select v-model="form.factory_id" :value-on-clear="null" class="full" clearable placeholder="不绑定单位">
                   <el-option
                     v-for="factory in cityFactories"
                     :key="factory.id"
-                    :label="factory.factory_name"
+                    :label="factory.is_active === false ? factory.factory_name + '（已停用）' : factory.factory_name"
                     :value="factory.id"
+                    :disabled="factory.is_active === false"
                   />
                 </el-select>
               </el-form-item>

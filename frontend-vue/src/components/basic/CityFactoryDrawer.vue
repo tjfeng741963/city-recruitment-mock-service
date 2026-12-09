@@ -1,25 +1,25 @@
 <template>
   <el-drawer
     :model-value="modelValue"
-    :title="`厂区管理 · ${cityName}`"
+    :title="`单位管理 · ${cityName}`"
     size="720px"
     @update:model-value="(v: boolean) => emit('update:modelValue', v)"
     @open="load"
   >
     <div class="drawer-toolbar">
-      <span class="hint">该城市下共 {{ factories.length }} 个厂区</span>
+      <span class="hint">该城市下共 {{ factories.length }} 个单位</span>
       <div class="toolbar-actions">
         <el-button :icon="Refresh" @click="load">刷新</el-button>
-        <el-button type="primary" :icon="Plus" @click="openCreate">新增厂区</el-button>
+        <el-button type="primary" :icon="Plus" @click="openCreate">新增单位</el-button>
       </div>
     </div>
 
     <div class="table-wrapper">
-      <el-table v-loading="loading" :data="factories" row-key="id" empty-text="该城市暂无厂区">
+      <el-table v-loading="loading" :data="factories" row-key="id" empty-text="该城市暂无单位">
         <template #empty>
-          <el-empty description="该城市暂无厂区" />
+          <el-empty description="该城市暂无单位" />
         </template>
-        <el-table-column prop="factory_name" label="厂区名称" min-width="180" />
+        <el-table-column prop="factory_name" label="单位名称" min-width="180" />
         <el-table-column prop="address" label="地址" min-width="180">
           <template #default="{ row }">
             <span class="muted">{{ row.address || '-' }}</span>
@@ -48,23 +48,23 @@
 
     <el-dialog
       v-model="dialogVisible"
-      :title="editingId ? '编辑厂区' : '新增厂区'"
+      :title="editingId ? '编辑单位' : '新增单位'"
       width="460px"
       append-to-body
       :close-on-click-modal="false"
     >
       <el-form ref="formRef" :model="form" :rules="rules" label-width="90px">
-        <el-form-item label="厂区名称" prop="factory_name">
+        <el-form-item label="单位名称" prop="factory_name">
           <el-input v-model="form.factory_name" placeholder="如：深圳地铁安检基地" />
         </el-form-item>
         <el-form-item label="地址">
-          <el-input v-model="form.address" placeholder="厂区详细地址" />
+          <el-input v-model="form.address" placeholder="单位详细地址" />
         </el-form-item>
         <el-form-item label="联系人">
           <el-input v-model="form.contact" placeholder="联系人 / 电话" />
         </el-form-item>
         <el-form-item label="状态">
-          <el-switch v-model="form.is_active" active-text="启用" inactive-text="停用" title="停用后不再推荐该厂区的岗位" />
+          <el-switch v-model="form.is_active" active-text="启用" inactive-text="停用" title="停用后不再推荐该单位的岗位" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -109,7 +109,7 @@ const form = reactive({
   is_active: true,
 })
 
-const rules: FormRules = { factory_name: [{ required: true, message: '请输入厂区名称', trigger: 'blur' }] }
+const rules: FormRules = { factory_name: [{ required: true, message: '请输入单位名称', trigger: 'blur' }] }
 
 const cityName = computed(() => props.cityName || '-')
 
@@ -120,7 +120,7 @@ async function load(): Promise<void> {
     const { data } = await factoriesApi.byCity(props.cityId)
     factories.value = toArray<Factory>(data)
   } catch (error: any) {
-    ElMessage.error(apiErrorMessage(error, '厂区列表加载失败'))
+    ElMessage.error(apiErrorMessage(error, '单位列表加载失败'))
   } finally {
     loading.value = false
   }
@@ -163,10 +163,10 @@ async function save(): Promise<void> {
     }
     if (editingId.value) {
       await factoriesApi.update(editingId.value, payload)
-      ElMessage.success('厂区已保存')
+      ElMessage.success('单位已保存')
     } else {
       await factoriesApi.create(payload)
-      ElMessage.success('厂区已创建')
+      ElMessage.success('单位已创建')
     }
     dialogVisible.value = false
     await load()
@@ -180,7 +180,7 @@ async function save(): Promise<void> {
 
 async function remove(row: Factory): Promise<void> {
   try {
-    await ElMessageBox.confirm(`删除「${row.factory_name}」后无法撤销。请先确认该厂区没有关联岗位。`, '删除确认', {
+    await ElMessageBox.confirm(`删除「${row.factory_name}」后无法撤销。请先确认该单位没有关联岗位。`, '删除确认', {
       type: 'warning',
       confirmButtonText: '删除',
       cancelButtonText: '取消',
@@ -190,7 +190,7 @@ async function remove(row: Factory): Promise<void> {
   }
   try {
     await factoriesApi.remove(row.id)
-    ElMessage.success('厂区已删除')
+    ElMessage.success('单位已删除')
     await load()
     emit('changed')
   } catch (error: any) {
