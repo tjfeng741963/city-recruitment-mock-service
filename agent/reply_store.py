@@ -164,6 +164,16 @@ CREATE TABLE IF NOT EXISTS reply_plans (
   attempted INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
   PRIMARY KEY(account_id,conv_id,message_id)
 );
+CREATE TABLE IF NOT EXISTS reply_deliveries (
+  account_id TEXT NOT NULL, conv_id TEXT NOT NULL, message_id TEXT NOT NULL,
+  identity TEXT NOT NULL, trace_id TEXT NOT NULL, parts_json TEXT NOT NULL,
+  receipts_json TEXT NOT NULL DEFAULT '[]', step INTEGER NOT NULL DEFAULT 0,
+  started_at REAL NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
+  retries INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY(account_id,conv_id,message_id)
+);
+CREATE INDEX IF NOT EXISTS active_reply_deliveries ON reply_deliveries(account_id,active,created_at);
 CREATE TABLE IF NOT EXISTS opening_reviews (
   control_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, conv_id TEXT NOT NULL,
   message_id TEXT NOT NULL, cutoff REAL NOT NULL, operator TEXT NOT NULL,
@@ -242,6 +252,8 @@ def _queue_rounds(con, account: str) -> list[dict]:
         plan = plans.get((cid, target["message_id"])) or {}
         if target["last_step"] == "sending":
             state = "sending"
+        elif target["last_step"] == "delivery-waiting":
+            state = "paused" if override.get("paused") else "waiting"
         elif state in ("pending", "failed"):
             if target["last_step"] == "recipient-blocked":
                 state = "held"
@@ -340,8 +352,14 @@ def apply_queue_control(command: dict, account: str, epoch: str) -> dict:
                     priority = priority or int(time.time() * 1000)
                 if action == "skip":
                     con.execute(f"""UPDATE reply_log AS selected SET status='skipped',last_step='operator-skipped',
-                        error='运营本轮不回复' WHERE conv_id=? AND status IN ('pending','failed') AND id<=?
-                        AND last_step NOT IN ('sending','recipient-blocked') AND {_QUEUE_UNRESOLVED}""", (cid, target["batch_end"]))
+                        error='运营本轮不回复' WHERE conv_id=? AND id<=? AND
+                        ((status IN ('pending','failed') AND last_step NOT IN ('sending','recipient-blocked'))
+                         OR (status='unknown' AND last_step='delivery-waiting'))
+                        AND {_QUEUE_UNRESOLVED}""", (cid, target["batch_end"]))
+                    con.execute("""UPDATE reply_deliveries AS d SET active=0
+                        WHERE account_id=? AND conv_id=? AND active=1 AND started_at=0
+                        AND EXISTS (SELECT 1 FROM reply_log l WHERE l.conv_id=d.conv_id
+                          AND l.message_id=d.message_id AND l.last_step='operator-skipped')""", (account, cid))
                 else:
                     con.execute("""INSERT INTO reply_queue_overrides(account_id,conv_id,version,paused,priority)
                         VALUES (?,?,?,?,?) ON CONFLICT(account_id,conv_id) DO UPDATE SET
@@ -490,10 +508,104 @@ def retry_unsent_plan(cid: str, mid: str) -> None:
                        AND EXISTS (SELECT 1 FROM reply_log WHERE conv_id=? AND message_id=? AND status='failed')""",
                     (time.time() + 30, _queue_account, cid, str(mid), cid, str(mid)))
 
+def stage_reply_delivery(account: str, cid: str, mid: str, identity: str, trace: str,
+                         scene: str, parts: list[dict]) -> bool:
+    if not _queue_direct(account, cid) or not parts or not identity:
+        return False
+    with _welcome_conn() as con:
+        con.execute("BEGIN IMMEDIATE")
+        if not _queue_permitted(con, cid, mid):
+            return False
+        if not con.execute("""INSERT OR IGNORE INTO reply_deliveries
+            (account_id,conv_id,message_id,identity,trace_id,parts_json,created_at)
+            VALUES (?,?,?,?,?,?,?)""", (account, cid, str(mid), identity, trace, json.dumps(parts), time.time())).rowcount:
+            return False
+        con.execute("""UPDATE reply_log SET status='unknown',last_step='delivery-waiting',scene=?,
+            reply_text=?,error='等待发送剩余内容' WHERE conv_id=? AND message_id=?""",
+            (scene, "\n".join(p["body"] for p in parts if p["kind"] == "text"), cid, str(mid)))
+        return True
+
+
+def active_reply_deliveries(account: str) -> list[dict]:
+    with _welcome_conn() as con:
+        rows = con.execute("""SELECT d.*,l.msg_time,l.conv_name,l.in_text,l.dify_turn,l.in_type
+            FROM reply_deliveries d JOIN reply_log l USING(conv_id,message_id)
+            WHERE d.account_id=? AND d.active=1 AND l.status='unknown'
+            ORDER BY d.created_at""", (account,)).fetchall()
+    return [{**dict(row), "parts": json.loads(row["parts_json"]), "receipts": json.loads(row["receipts_json"])}
+            for row in rows]
+
+
+def delivery_paused(account: str, cid: str, mid: str) -> bool:
+    with _welcome_conn() as con:
+        row = con.execute("""SELECT l.*,o.version FROM reply_log l JOIN reply_queue_overrides o ON o.conv_id=l.conv_id
+            WHERE o.account_id=? AND l.conv_id=? AND l.message_id=? AND o.paused=1""",
+            (account, cid, str(mid))).fetchone()
+        return bool(row and row["version"] == _queue_version(row))
+
+
+def begin_delivery_part(account: str, cid: str, mid: str, step: int, now: float) -> bool:
+    with _welcome_conn() as con:
+        changed = con.execute("""UPDATE reply_deliveries SET started_at=?
+            WHERE account_id=? AND conv_id=? AND message_id=? AND active=1 AND step=?
+            AND started_at=0 AND retry_at<=?""", (now, account, cid, str(mid), step, now)).rowcount
+        if changed:
+            con.execute("""UPDATE reply_log SET last_step='sending',error='等待企微回执',replied_at=?
+                WHERE conv_id=? AND message_id=? AND status='unknown'""", (now, cid, str(mid)))
+        return bool(changed)
+
+
+def defer_delivery_part(account: str, cid: str, mid: str, step: int, retry_at: float, reason: str) -> bool:
+    with _welcome_conn() as con:
+        changed = con.execute("""UPDATE reply_deliveries SET started_at=0,retry_at=?,retries=retries+1
+            WHERE account_id=? AND conv_id=? AND message_id=? AND active=1 AND step=? AND started_at>0""",
+            (retry_at, account, cid, str(mid), step)).rowcount
+        if changed:
+            con.execute("""UPDATE reply_log SET last_step='delivery-waiting',error=?
+                WHERE conv_id=? AND message_id=? AND status='unknown'""", (reason, cid, str(mid)))
+        return bool(changed)
+
+
+def confirm_delivery_part(account: str, cid: str, mid: str, step: int, receipt: str) -> bool:
+    if not receipt.startswith(cid + ":") or not receipt[len(cid) + 1:].isdigit():
+        return False
+    with _welcome_conn() as con:
+        con.execute("BEGIN IMMEDIATE")
+        plan = con.execute("""SELECT parts_json,receipts_json FROM reply_deliveries
+            WHERE account_id=? AND conv_id=? AND message_id=? AND active=1 AND step=? AND started_at>0""",
+            (account, cid, str(mid), step)).fetchone()
+        if not plan:
+            return False
+        receipts = json.loads(plan["receipts_json"])
+        if receipt in receipts:
+            return False
+        complete = step + 1 == len(json.loads(plan["parts_json"]))
+        con.execute("""UPDATE reply_deliveries SET step=step+1,receipts_json=?,started_at=0,
+            retry_at=0,retries=0,active=? WHERE account_id=? AND conv_id=? AND message_id=?""",
+            (json.dumps([*receipts, receipt]), int(not complete), account, cid, str(mid)))
+        con.execute("""UPDATE reply_log SET status=?,last_step=?,error=?,replied_at=?
+            WHERE conv_id=? AND message_id=? AND status='unknown'""",
+            ("sent" if complete else "unknown", "sent-confirmed" if complete else "delivery-waiting",
+             None if complete else "已确认部分内容，等待余下步骤", time.time(), cid, str(mid)))
+        return True
+
+
+def close_reply_delivery(account: str, cid: str, mid: str, reason: str, *, superseded: bool = False) -> None:
+    with _welcome_conn() as con:
+        changed = con.execute("""UPDATE reply_deliveries SET active=0
+            WHERE account_id=? AND conv_id=? AND message_id=? AND active=1""",
+            (account, cid, str(mid))).rowcount
+        if changed:
+            con.execute("""UPDATE reply_log SET status=?,last_step=?,error=?
+                WHERE conv_id=? AND message_id=? AND status='unknown'""",
+                ("skipped" if superseded else "unknown", "delivery-replaced" if superseded else "partial",
+                 reason, cid, str(mid)))
+
+
 _RECOVERY_TRIGGER = """
 CREATE TRIGGER IF NOT EXISTS record_reply_recovery_result
 AFTER UPDATE OF status, last_step ON reply_log
-WHEN NEW.last_step <> 'recovery-queued'
+WHEN NEW.last_step NOT IN ('recovery-queued','catchup-queued','delivery-waiting')
 BEGIN
     UPDATE reply_recoveries
     SET outcome=CASE WHEN NEW.last_step='recovery-failed' THEN 'failed' ELSE NEW.status END,
@@ -522,7 +634,7 @@ REVIEWED_TITLE_SHAPE_HOLD = "旧回复未确认是单条纯文本，待核对"
 _REVIEWED_TITLE_RECOVERY = "reviewed-title-recovery-queued"
 _QUEUED_RECOVERY_STEPS = (
     "recovery-queued", "recipient-recovery-queued", "name-recovery-queued", "title-recovery-queued",
-    _REVIEWED_TITLE_RECOVERY, "opening-review-queued",
+    _REVIEWED_TITLE_RECOVERY, "opening-review-queued", "catchup-queued",
 )
 _QUEUED_RECOVERY_STEPS_SQL = ",".join(f"'{step}'" for step in _QUEUED_RECOVERY_STEPS)
 _UNCERTAIN_CONVERSATION_SEND = """EXISTS (
@@ -543,6 +655,49 @@ _SKIP_SUPERSEDED_RECOVERY = f"""UPDATE reply_log AS selected
     WHERE last_step IN ({_QUEUED_RECOVERY_STEPS_SQL})
     AND {_RECOVERY_HAS_NEWER_MESSAGE}"""
 _LEGACY_PARTIAL = re.compile(r"^(?:已确认 [1-9]\d* 段文本，|开场第 \d+ 项未完成，已有 [1-9]\d* 项执行成功：)")
+
+
+_CATCHUP_ELIGIBLE = f"""selected.status='held' AND selected.attempts=0 AND selected.msg_time>=?
+    AND selected.last_step IN ('held','recipient-blocked')
+    AND (selected.error IN ('消息已超过自动恢复时限，请人工核对','该会话开场结果待人工核对',
+                             '发送前无法核对企微当前会话，已保留待回复记录')
+         OR selected.last_step='recipient-blocked')
+    AND ({_HAS_INBOUND_TEXT.format(row="selected")} OR selected.in_type=38)
+    AND NOT {_RECOVERY_HAS_NEWER_MESSAGE}
+    AND NOT {_UNCERTAIN_CONVERSATION_SEND}
+    AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides o WHERE o.account_id=? AND o.conv_id=selected.conv_id AND o.paused=1)
+    AND NOT EXISTS (SELECT 1 FROM welcome_deliveries w WHERE w.conv_id=selected.conv_id AND w.state NOT IN ('sent','cancelled'))
+    AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id)
+    AND NOT EXISTS (SELECT 1 FROM reply_plans p WHERE p.conv_id=selected.conv_id AND p.message_id=selected.message_id
+                    AND p.attempted<>0)
+"""
+
+
+def catchup_candidates(account: str, cutoff: float) -> list[dict]:
+    with _welcome_conn() as con:
+        rows = con.execute(f"""SELECT selected.* FROM reply_log selected WHERE {_CATCHUP_ELIGIBLE}
+            ORDER BY selected.msg_time DESC,selected.id DESC LIMIT 150""", (cutoff, account)).fetchall()
+    return [dict(row) for row in rows if _queue_direct(account, row["conv_id"])]
+
+
+def queue_catchup(account: str, cid: str, mid: str, cutoff: float) -> bool:
+    if not _queue_direct(account, cid) or account != _queue_account:
+        return False
+    with _welcome_conn() as con:
+        con.execute("BEGIN IMMEDIATE")
+        previous = con.execute(f"""SELECT status,error FROM reply_log selected WHERE {_CATCHUP_ELIGIBLE}
+            AND conv_id=? AND message_id=?""", (cutoff, account, cid, str(mid))).fetchone()
+        if not previous:
+            return False
+        now = time.time()
+        con.execute("""UPDATE reply_log SET status='pending',last_step='catchup-queued',error=NULL
+            WHERE conv_id=? AND message_id=?""", (cid, str(mid)))
+        con.execute("""INSERT INTO reply_recoveries
+            (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)
+            VALUES (?,?,?,?,?,?,?)""", (cid, str(mid), "自动补回", "企微原会话最新来信与出站已复核",
+                                      previous["status"], previous["error"], now))
+        return True
+
 
 
 def _conn() -> sqlite3.Connection:
@@ -746,6 +901,7 @@ def init() -> None:
                 con.execute(f"ALTER TABLE reply_log ADD COLUMN {name} {ddl}")
         con.commit()
         _migrate_reply_log_key(con)
+        con.execute("DROP TRIGGER IF EXISTS record_reply_recovery_result")
         con.execute(_RECOVERY_TRIGGER)
         con.commit()
     finally:
@@ -1236,7 +1392,7 @@ def hold_before(cutoff: float) -> int:
             f"""UPDATE reply_log SET status='held',last_step='held',
                error='消息已超过自动恢复时限，请人工核对'
                WHERE status IN ('pending','failed')
-                 AND last_step NOT IN ('recovery-queued','recipient-blocked','opening-review-queued','{_REVIEWED_TITLE_RECOVERY}')
+                 AND last_step NOT IN ('recovery-queued','catchup-queued','recipient-blocked','opening-review-queued','{_REVIEWED_TITLE_RECOVERY}')
                  AND msg_time>0 AND msg_time<?""",
             (cutoff,),
         )

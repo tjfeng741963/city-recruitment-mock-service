@@ -47,6 +47,61 @@ def agent(tmp_path, monkeypatch):
 CFG = {"cooldown": 0, "reply_first": "1", "reply_next": "233", "brain": {"mode": "agent"}}
 
 
+def test_reply_delivery_resumes_card_after_text_without_replaying_text(agent, monkeypatch):
+    account, cid, mid = "self", "S:self_peer", "20"
+    cfg = {**CFG, "target": "all"}
+    now = [1700.0]
+    loc = {"name": "正门", "address": "地址", "lng": 113.2, "lat": 23.8}
+    agent.rlog.queue_context(account, "worker")
+    agent.rlog.record_incoming({"id": mid, "conv_id": cid, "conv_name": "Customer", "text": "发个位置",
+                                "time": 1690, "type": 2})
+    parts = [{"kind":"text", "body":"正门地址"}, {"kind":"location", "card":loc}]
+    assert agent.rlog.stage_reply_delivery(account, cid, mid, "intent", "trace", "Agent", parts)
+    store = MagicMock()
+    rows = [(20, 1690, "peer", 2, "发个位置")]
+    monkeypatch.setattr(agent, "_delivery_history", lambda *args: list(rows))
+    monkeypatch.setattr(agent, "_reply_plan_identity", lambda *_: "intent")
+    monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("agent", "version"))
+    monkeypatch.setattr(agent, "_recipient_term_for_send", lambda *_: "Customer")
+    monkeypatch.setattr(agent, "_recipient_search_term", lambda *_args, **_kwargs: "Customer")
+    monkeypatch.setattr(agent, "time", MagicMock(time=lambda: now[0]))
+    monkeypatch.setattr(agent, "_check_reply_mode", lambda *_: True)
+    send = MagicMock(side_effect=[("sent", "", cid + ":21"), ("ready", "", "")])
+    monkeypatch.setattr(agent, "_send_text", send)
+    monkeypatch.setattr(agent, "_location_outbound", lambda *_: {})
+    send_card = MagicMock(return_value=("sent", "", cid + ":22"))
+    monkeypatch.setattr(agent, "_send_opening_card", send_card)
+
+    assert agent._resume_reply_deliveries(store, cfg, account)
+    assert agent.rlog.active_reply_deliveries(account)[0]["receipts"] == [cid + ":21"]
+    agent.rlog.recover_interrupted_replies()
+    rows.append((21, 1700, account, 2, "正门地址"))
+    now[0] += 30
+    assert agent._resume_reply_deliveries(store, cfg, account)
+    assert [call.args[3] for call in send.call_args_list] == ["正门地址", ""]
+    assert send.call_args.kwargs["open_only"]
+    send_card.assert_called_once()
+    assert agent.rlog.active_reply_deliveries(account) == []
+    agent._brain.log_delivery.assert_called_once()
+
+
+def test_readback_requires_unique_new_matching_outbound(agent):
+    cid = "S:self_peer"
+    prior = (21, 1700, "self", 2, "第一段")
+    new = (22, 1720, "self", 2, "第二段")
+    plan = {"receipts": [cid + ":21"], "started_at": 1720}
+    part = {"kind": "text", "body": "第二段"}
+    rows = [(20, 1690, "peer", 2, "你好"), prior]
+    store = MagicMock()
+    others = store._conn.return_value.execute.return_value
+    others.fetchall.return_value = []
+    assert agent._delivery_readback(store, rows, "self", cid, plan, part) == ""
+    assert agent._delivery_readback(store, rows + [new], "self", cid, plan, part) == cid + ":22"
+    assert agent._delivery_readback(store, rows + [new, (23, 1720, "self", 2, "第二段")], "self", cid, plan, part) == ""
+    others.fetchall.return_value = [(2, "第二段")]
+    assert agent._delivery_readback(store, rows + [new], "self", cid, plan, part) == ""
+
+
 def _status_of(records):
     rows = records.recent(5)
     return {r["message_id"]: r["status"] for r in rows}.get("10")
@@ -319,7 +374,7 @@ def test_guarded_opening_confirms_exact_fragmented_outbound(monkeypatch, case, s
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: "Dark")
     private_notice = case == "appointment_type_zero"
     if private_notice:
-        monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1,b"old"),(1,b"new"),(1,b"new")]))
+        monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"old"), (1, b"new"), (1, b"new"), None]))
         monkeypatch.setattr(agent, "_verified_recipient_heading", lambda *_: True)
         agent._recipient_binding_enabled = True
 

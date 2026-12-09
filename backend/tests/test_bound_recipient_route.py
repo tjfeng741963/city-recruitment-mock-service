@@ -111,7 +111,7 @@ def test_nonpilot_send_uses_only_the_current_peer_unique_remark(
         "Other contact" if change == "wrong_title" else remark
     ))
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(
-        side_effect=[(1, b"before"), (1, b"after"), (1, b"after")],
+        side_effect=[(1, b"before"), (1, b"after"), (1, b"after"), None],
     ))
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
     presses = MagicMock()
@@ -162,7 +162,7 @@ def test_bound_send_checks_both_enters(recipient, monkeypatch, failure):
     monkeypatch.setattr(agent.remote_cfg, "recipient_binding_account_active", lambda me: me == "self")
     monkeypatch.setattr(agent.remote_cfg, "recipient_bindings", lambda me: {cid: route})
     empty, typed = (1, b"empty"), (1, b"search")
-    captures = [empty, empty if failure == "unchanged_search" else typed, typed]
+    captures = [empty, empty if failure == "unchanged_search" else typed, typed, None]
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=captures))
     heading = (1, b"heading")
     final = (2, b"heading") if failure == "focus_changed" else heading
@@ -321,7 +321,7 @@ def test_mixed_title_send_rechecks_live_frame_before_body_paste(recipient, monke
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: "小e")
     monkeypatch.setattr(agent, "_read_native_title_words", lambda *_: ("小e(工作时间09·18点)", [rect]), raising=False)
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(
-        side_effect=[(1, b"before"), (1, b"after"), (1, b"after")],
+        side_effect=[(1, b"before"), (1, b"after"), (1, b"after"), None],
     ))
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
     pressed, pasted = MagicMock(), MagicMock()
@@ -435,7 +435,7 @@ def test_title_failure_never_blocks_or_pauses_the_resident_sender(recipient, mon
     # 标题只显示出短名（认不出 emoji/空格）不再阻断，见
     # docs/收件人核验-OCR路线废弃-20261208.md。
     ("其他人", "梦醒时分", "梦醒时分", "sent"),
-    ("小梦醒时分", "梦醒时分", "😔 梦醒时分 °", "sent"),
+    ("小梦醒时分", "梦醒时分", "", "blocked"),
 ])
 def test_short_special_search_term_never_replaces_full_recipient_proof(
     recipient, monkeypatch, other_nickname, visible_heading, term, status,
@@ -448,7 +448,7 @@ def test_short_special_search_term_never_replaces_full_recipient_proof(
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: visible_heading)
-    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), (1, b"after"), (1, b"after"), None]))
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
     presses = MagicMock()
     monkeypatch.setattr(agent.win, "tap", presses, raising=False)
@@ -463,8 +463,11 @@ def test_short_special_search_term_never_replaces_full_recipient_proof(
 
     agent.core_send.send.side_effect = sender
     assert agent._send_text(store, name, cid, "response", route="auto", log_fn=MagicMock())[0] == status
-    assert agent.core_send.send.call_args.args[1] == term
-    assert presses.call_count == (2 if status == "sent" else 1)
+    if term:
+        assert agent.core_send.send.call_args.args[1] == term
+    else:
+        agent.core_send.send.assert_not_called()
+    assert presses.call_count == (2 if status == "sent" else 0)
 
 
 def test_short_search_does_not_drop_underscores_ignored_by_the_title_guard(recipient):
@@ -473,6 +476,74 @@ def test_short_search_does_not_drop_underscores_ignored_by_the_title_guard(recip
         db.execute("UPDATE external_user_relation_v3 SET real_remarks='' WHERE user_id='one'")
     store.contacts.return_value = {"one": "__Cheryl__"}
     assert agent._recipient_search_term(store, "one", "__Cheryl__") == "__Cheryl__"
+
+
+@pytest.mark.parametrize(("nickname", "other_title", "expected"), [
+    ("␣🍀小林！", "", "小林"),
+    ("🍀•小 林 / 婷婷招聘⭐", "", "婷婷招聘"),
+    ("😔 梦醒时分 °", "梦醒时分招聘", ""),
+    ("0℃", "", ""),
+    (":  )", "", ""),
+])
+def test_search_term_uses_distinctive_native_alias_or_holds(recipient, nickname, other_title, expected):
+    agent, store, path = recipient
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE external_user_relation_v3 SET real_remarks=''")
+    store.contacts.return_value = {"one": nickname, "two": "Other"}
+    store.sessions.return_value = [{"id": "R:competing-search-result", "name": other_title}]
+    assert agent._recipient_search_term(store, "one", nickname) == expected
+
+
+def test_encrypted_peer_session_alias_cannot_shadow_another_contact(recipient, monkeypatch):
+    agent, store, _ = recipient
+    cid = "S:self_encrypted-peer"
+    store.contacts.return_value = {"one": "Tadpole"}
+    store.sessions.return_value = [{"id": cid, "name": "Tadpole"}]
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    status, _, _ = agent._send_text(store, "Tadpole", cid, "response", route="auto", log_fn=MagicMock())
+    assert status == "blocked"
+    agent.core_send.send.assert_not_called()
+
+
+def test_existing_search_frame_vetoes_body_and_stays_retryable_for_other_contacts(recipient, monkeypatch):
+    agent, store, _ = recipient
+    cid = "S:self_one"
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", True)
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent.remote_cfg, "recipient_binding_account_active", lambda _: True)
+    monkeypatch.setattr(agent.remote_cfg, "recipient_bindings", lambda _: {
+        cid: {"status": "verified", "remark": "RCP8K6AXH"},
+    })
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(
+        side_effect=[(1, b"before"), (1, b"search"), (1, b"search"), (1, b"search")]))
+    keyboard = MagicMock()
+    monkeypatch.setattr(agent.win, "tap", keyboard.tap)
+    monkeypatch.setattr(agent.win, "hotkey", keyboard.hotkey)
+
+    def sender(_store, _term, _body, *, expect_id, verify_db, log):
+        log("步骤0 前台就位")
+        agent.win.hotkey("ctrl", "v")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        agent.win.hotkey("ctrl", "a")
+        agent.win.tap("delete")
+        agent.win.hotkey("ctrl", "v")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": expect_id}
+
+    agent.core_send.send.side_effect = sender
+    events = MagicMock()
+    monkeypatch.setattr(agent, "log", events)
+    evidence = {}
+    status, _, _ = agent._send_text(store, "Same", cid, "response", route="auto", log_fn=MagicMock(), evidence=evidence)
+    assert status == "blocked" and evidence.get("unsent")
+    assert any(event.kwargs.get("verification_stage") == "search_did_not_close" for event in events.call_args_list)
+    keyboard.hotkey.assert_called_once_with("ctrl", "v")
+    keyboard.tap.assert_called_once_with("enter")
 
 def test_heading_change_before_send_blocks(recipient, monkeypatch):
     """粘贴正文前标题图变了，说明会话被切走，必须拦下。
@@ -596,7 +667,7 @@ def test_search_enter_requires_chat_before_body(recipient, monkeypatch, foregrou
     agent, store, path = recipient
     with sqlite3.connect(path) as db:
         db.execute("UPDATE external_user_relation_v3 SET real_remarks=''")
-    name = ":  )"
+    name = "小林🌈"
     cid = "S:self_one"
     store.contacts.return_value = {"one": name, "two": "Other"}
     monkeypatch.setattr(agent, "_guard_recipient", True)
@@ -604,7 +675,7 @@ def test_search_enter_requires_chat_before_body(recipient, monkeypatch, foregrou
     monkeypatch.setattr(agent, "_foreground_sample", lambda: {"window_class": foreground})
     monkeypatch.setattr(agent, "_recipient_heading", MagicMock(side_effect=frames))
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: name)
-    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), (1, b"after"), (1, b"after"), None]))
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
     keyboard = MagicMock()
     monkeypatch.setattr(agent.win, "tap", keyboard.tap, raising=False)
@@ -613,7 +684,7 @@ def test_search_enter_requires_chat_before_body(recipient, monkeypatch, foregrou
     monkeypatch.setattr(agent, "log", events)
 
     def sender(_store, term, _text, *, expect_id, verify_db, log):
-        assert term == name and expect_id == cid
+        assert term == "小林" and expect_id == cid
         log("步骤0 前台就位")
         agent.win.hotkey("ctrl", "v")
         agent.win.tap("enter")
@@ -657,7 +728,7 @@ def test_manual_location_only_requires_the_same_window(
     monkeypatch.setattr(agent, "_verified_recipient_heading", verified)
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_foreground_sample", lambda: {"foreground_pid": 8, "window_class": "WeWorkWindow"})
-    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), (1, b"after"), (1, b"after"), None]))
     keyboard = MagicMock()
     monkeypatch.setattr(agent.win, "tap", keyboard.tap)
     monkeypatch.setattr(agent.win, "hotkey", keyboard.hotkey)
@@ -771,7 +842,7 @@ def test_recipient_picker_awaits_the_main_window_without_extra_input(recipient, 
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"remark") if foreground == main else None)
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: "RCP8K6AXH")
-    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), (1, b"after"), (1, b"after"), None]))
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
     keyboard = MagicMock()
     monkeypatch.setattr(agent.win, "tap", keyboard.tap, raising=False)
@@ -801,14 +872,14 @@ def test_recipient_picker_awaits_the_main_window_without_extra_input(recipient, 
     assert keyboard.hotkey.call_count == keyboard.tap.call_count == (2 if confirmed else 1)
 
 
-@pytest.mark.parametrize(("name", "heading", "recognized"), [
-    (":  )", (1, b"title"), ":  )"),
-    (":  )", (1, b"title"), "Other"),
-    ("小 林！", None, ""),
-    ("小林🌈", (1, b"title"), "小林"),
-    ("小林🌈", None, ""),
+@pytest.mark.parametrize(("name", "term", "heading", "recognized"), [
+    ("小林！", "小林", (1, b"title"), "小林"),
+    ("小林！", "小林", (1, b"title"), "Other"),
+    ("小 林！", "小 林！", None, ""),
+    ("小林🌈", "小林", (1, b"title"), "小林"),
+    ("小林🌈", "小林", None, ""),
 ])
-def test_title_reading_never_blocks_a_special_nickname(recipient, monkeypatch, name, heading, recognized):
+def test_title_reading_never_blocks_a_searchable_special_nickname(recipient, monkeypatch, name, term, heading, recognized):
     """核验开着时，特殊昵称也不会因为标题认不出/认错而被拦。
 
     这是 2026-12-08 工厂 8 个会话零回复的直接原因：`🐰`、`🍇`、`C`、
@@ -828,14 +899,14 @@ def test_title_reading_never_blocks_a_special_nickname(recipient, monkeypatch, n
     monkeypatch.setattr(agent, "_recipient_heading", lambda: heading)
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: recognized)
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(
-        side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
+        side_effect=[(1, b"before"), (1, b"after"), (1, b"after"), None]))
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
     keyboard = MagicMock()
     monkeypatch.setattr(agent.win, "tap", keyboard.tap, raising=False)
     monkeypatch.setattr(agent.win, "hotkey", keyboard.hotkey, raising=False)
 
     def sender(_store, search_term, _body, *, expect_id, verify_db, log):
-        assert search_term == name
+        assert search_term == term
         log("步骤0 前台就位")
         agent.win.hotkey("ctrl", "v")
         agent.win.tap("enter")
@@ -864,29 +935,33 @@ def test_recipient_ocr_config_is_an_optional_boolean(recipient, tmp_path):
         agent.load_config(Namespace(), config)
 
 
-@pytest.mark.parametrize("nickname", ["\u3164", "\U0001F347", "阿明（临时）", "Evans_峰"])
-def test_special_nickname_sends_when_the_title_guard_is_off(recipient, monkeypatch, nickname):
-    """特殊昵称只加强核验，不能单独把核验重新打开。
-
-    2026-12-08 线上：昵称含 `_`、`-`、`（）`、emoji 或占位符的客户，在运营关掉
-    `verify_direct_chat_heading` 之后仍然被判 special_name → 强制走
-    `_recipient_heading()`，拿不到绿色外部徽章就 heading_capture 拦死，
-    表现是「知识库有答案也一条都不回」。
-    """
-    agent, store, _ = recipient
+@pytest.mark.parametrize(("nickname", "search", "search_remains", "outcome"), [
+    ("\u3164", "", False, "blocked"),
+    ("\U0001F347", "", False, "blocked"),
+    ("阿明（临时）", "阿明", False, "sent"),
+    ("Evans_峰", "Evans", False, "sent"),
+    ("阿明（临时）", "阿明", True, "blocked"),
+])
+def test_special_nickname_checks_search_without_title_guard(recipient, monkeypatch, nickname, search, search_remains, outcome):
+    agent, store, path = recipient
     cid = "S:self_one"
     store.contacts.return_value["one"] = nickname
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE external_user_relation_v3 SET real_remarks=''")
     monkeypatch.setattr(agent, "_guard_recipient", False)
     monkeypatch.setattr(agent, "_recipient_binding_enabled", False)
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     heading = MagicMock()
     monkeypatch.setattr(agent, "_recipient_heading", heading)
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[
+        (1, b"before"), (1, b"after"), (1, b"after"), (1, b"after") if search_remains else None,
+    ]))
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
     taps = MagicMock()
     monkeypatch.setattr(agent.win, "tap", taps, raising=False)
 
     def desktop_sender(_store, term, _body, *, expect_id, verify_db, log):
-        assert term == nickname
+        assert term == search
         log("步骤0 前台就位")
         agent.win.tap("enter")
         log("步骤1 已回车进入会话")
@@ -896,9 +971,9 @@ def test_special_nickname_sends_when_the_title_guard_is_off(recipient, monkeypat
 
     agent.core_send.send.side_effect = desktop_sender
     result = agent._send_text(store, nickname, cid, "response", route="auto", log_fn=MagicMock())
-    assert result[0] == "sent"
-    assert heading.call_count == 0
-    assert taps.call_count == 2
+    assert result[0] == outcome
+    heading.assert_not_called()
+    assert taps.call_count == (2 if outcome == "sent" else int(search_remains))
 
 
 def test_known_contact_never_consults_the_session_table(recipient, monkeypatch):
@@ -930,7 +1005,7 @@ def test_encrypted_peer_id_falls_back_to_the_session_name(recipient, monkeypatch
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(
-        side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
+        side_effect=[(1, b"before"), (1, b"after"), (1, b"after"), None]))
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
     monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("provider", 7))
     taps = MagicMock()
@@ -980,7 +1055,7 @@ def test_recontact_route_uses_the_session_name_for_an_encrypted_peer(recipient, 
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(
-        side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
+        side_effect=[(1, b"before"), (1, b"after"), (1, b"after"), None]))
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
     monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("provider", 7))
     monkeypatch.setattr(agent.win, "tap", MagicMock(), raising=False)
@@ -1016,7 +1091,7 @@ def test_recontact_route_uses_the_session_name_for_an_encrypted_peer(recipient, 
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(
-        side_effect=[(1, b"before"), (1, b"after"), (1, b"after")]))
+        side_effect=[(1, b"before"), (1, b"after"), (1, b"after"), None]))
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
     monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("provider", 7))
     monkeypatch.setattr(agent.win, "tap", MagicMock(), raising=False)

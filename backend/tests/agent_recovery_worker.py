@@ -34,7 +34,7 @@ def run(folder: Path, phase: str):
         db.execute("CREATE TABLE IF NOT EXISTS external_user_relation_v3 (user_id, real_remarks, remarks)")
     store._conn.side_effect = lambda name: sqlite3.connect(user_db) if name == "user.db" else message_db
 
-    agent._recipient_search_field = MagicMock(side_effect=[(1, b"empty"), (1, b"term"), (1, b"term")])
+    agent._recipient_search_field = MagicMock(side_effect=[(1, b"empty"), (1, b"term"), (1, b"term"), None])
     agent._recipient_heading = MagicMock(return_value=(1, b"heading"))
     agent._recognize_recipient_heading = MagicMock(return_value=NICKNAME)
 

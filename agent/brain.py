@@ -497,7 +497,7 @@ class Brain:
             return False
 
     def chat(self, text: str, session_key: str, *, sent_summary: list[str] | None = None,
-             turn_id: str = "") -> dict[str, Any]:
+             turn_id: str = "", durable_appointment_delivery: bool = False) -> dict[str, Any]:
         """一轮对话，按服务端能力返回旧回复或有序发送计划。
 
         会话记忆在服务端（agent_session 表）：客户端只报 session_key + 这句话，
@@ -510,6 +510,8 @@ class Brain:
             "ordered_reply": True,
             "faq_media": True,
         }
+        if durable_appointment_delivery:
+            payload["durable_appointment_delivery"] = True
         if sent_summary is not None:
             payload["sent_summary"] = [str(item)[:500] for item in sent_summary[:50]]
         if turn_id:

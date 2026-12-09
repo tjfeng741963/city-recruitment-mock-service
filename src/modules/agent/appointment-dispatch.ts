@@ -99,6 +99,22 @@ function noticeLocation(db: DatabaseSync, key: string, position: number, address
   return parsed ? { name: parsed.name, address: parsed.address, lng: parsed.lng, lat: parsed.lat } : null;
 }
 
+/** Build the private confirmation independently of the remark and group workflow. */
+export function privateAppointmentNotice(db: DatabaseSync, code: string, key: string) {
+  const booking = source(db, key);
+  if (!booking?.confirmed || !booking.name || !/^1\d{10}$/.test(booking.phone)
+      || !(appointmentTime(booking.date, booking.time) > Date.now())) return;
+  const { noticeTemplate } = appointmentSettings(db, code);
+  if (!validNoticeTemplate(noticeTemplate)) return;
+  const location = noticeLocation(db, key, booking.position, booking.address);
+  const text = renderTemplate(noticeTemplate, {
+    姓名: booking.name, 手机号: booking.phone, 城市: booking.city, 面试日期: booking.date,
+    面试时间: booking.time, 面试地址: booking.address || location?.address || "待招聘老师确认",
+  });
+  if (!text || [...text].length > NOTICE_LIMIT || CONTROL.test(text)) return;
+  return { text, location, date: booking.date, time: booking.time };
+}
+
 const appointmentLocationKey = (taskId: string) => `appointment-location:${taskId}`;
 type Task = { id: string; device_code: string; account_id: string; archive_key: string; conversation_id: string; group_id: string; remark: string;
   notice: string; source_json: string; config_json: string; remark_command_id: string; notice_command_id: string | null; verified_at: number | null; created_at: number };

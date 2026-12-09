@@ -23,6 +23,67 @@ def add(mid="1", cid=CID, text="你好", stamp=100):
     q.record_incoming({"id":mid,"conv_id":cid,"conv_name":"测试客户","text":text,"type":2,"time":stamp})
 
 
+def test_delivery_steps_survive_restarts_and_confirm_only_once():
+    add()
+    parts = [{"kind": "text", "body": "招聘信息"}, {"kind": "location", "card": {"name": "面试点"}}]
+    assert q.stage_reply_delivery(ACCOUNT, CID, "1", "config", "trace", "Agent", parts)
+    assert q.begin_delivery_part(ACCOUNT, CID, "1", 0, 150)
+    q.init()
+    record, = q.active_reply_deliveries(ACCOUNT)
+    assert (record["step"], record["started_at"], record["receipts"]) == (0, 150, [])
+    assert not q.begin_delivery_part(ACCOUNT, CID, "1", 0, 151)
+    assert q.confirm_delivery_part(ACCOUNT, CID, "1", 0, CID + ":61")
+    assert not q.confirm_delivery_part(ACCOUNT, CID, "1", 0, CID + ":61")
+    assert q.recent(1)[0]["status"] == "unknown"
+    assert q.begin_delivery_part(ACCOUNT, CID, "1", 1, 170)
+    assert q.confirm_delivery_part(ACCOUNT, CID, "1", 1, CID + ":62")
+    assert q.active_reply_deliveries(ACCOUNT) == []
+    assert q.recent(1)[0]["last_step"] == "sent-confirmed"
+
+
+def test_delivery_retry_only_releases_the_current_step():
+    add()
+    parts = [{"kind": "text", "body": "第一段"}, {"kind": "text", "body": "第二段"}]
+    assert q.stage_reply_delivery(ACCOUNT, CID, "1", "config", "trace", "Agent", parts)
+    assert q.begin_delivery_part(ACCOUNT, CID, "1", 0, 150)
+    assert not q.defer_delivery_part(ACCOUNT, CID, "1", 1, 180, "前台暂不可用")
+    assert q.defer_delivery_part(ACCOUNT, CID, "1", 0, 180, "前台暂不可用")
+    record, = q.active_reply_deliveries(ACCOUNT)
+    assert (record["started_at"], record["retry_at"], record["receipts"]) == (0, 180, [])
+    assert not q.begin_delivery_part(ACCOUNT, CID, "1", 0, 179)
+    assert q.begin_delivery_part(ACCOUNT, CID, "1", 0, 180)
+    q.close_reply_delivery(ACCOUNT, CID, "1", "客户发了新的消息", superseded=True)
+    assert q.recent(1)[0]["status"] == "skipped"
+    assert q.active_reply_deliveries(ACCOUNT) == []
+
+
+def test_catchup_queues_only_current_unsent_turn_with_audit():
+    add("10", stamp=100)
+    q.mark_held("10", CID, "消息已超过自动恢复时限，请人工核对")
+    add("11", stamp=120)
+    q.mark_held("11", CID, "消息已超过自动恢复时限，请人工核对")
+    assert [item["message_id"] for item in q.catchup_candidates(ACCOUNT, 90)] == ["11"]
+    assert not q.queue_catchup(ACCOUNT, CID, "10", 90)
+    assert q.queue_catchup(ACCOUNT, CID, "11", 90)
+    assert not q.queue_catchup(ACCOUNT, CID, "11", 90)
+    assert q.hold_before(150) == 0
+    assert q.pending()[0]["last_step"] == "catchup-queued"
+    assert q.recent_reply_recoveries()[0]["operator"] == "自动补回"
+
+
+def test_catchup_cannot_revive_after_uncertain_attempt_or_operator_pause():
+    add("11", stamp=120)
+    pause = cmd()
+    assert q.apply_queue_control(pause, ACCOUNT, EPOCH)["status"] == "applied"
+    q.mark_held("11", CID, "消息已超过自动恢复时限，请人工核对")
+    assert not q.queue_catchup(ACCOUNT, CID, "11", 90)
+    add("20", "S:self_other", stamp=150)
+    q.mark_held("20", "S:self_other", "消息已超过自动恢复时限，请人工核对")
+    add("19", "S:self_other", stamp=149)
+    q.mark_unknown("19", "S:self_other", "发送状态未知")
+    assert q.catchup_candidates(ACCOUNT, 90) == []
+
+
 def cmd(action="pause", **extra):
     row=q.queue_snapshot(ACCOUNT)["items"][0]
     return {"id":str(time.time_ns()),"account_id":ACCOUNT,"epoch":EPOCH,"conv_id":row["conv_id"],

@@ -92,6 +92,60 @@ describe("confirmed appointment remark then group notice", () => {
     expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE kind IN ('appointment_remark','appointment_notice')").get()).toMatchObject({n:0});
   });
 
+  it.each([true, false])("delivers the configured confirmation and card once with remark automation off (registration complete: %s)", async completeRegistration => {
+    vi.stubEnv("AGENT_LLM_API_KEY", "local-test-placeholder");
+    const point = { name:"东门", address:"工厂东门集合点", lng:113.3, lat:23.1 };
+    expect((await configure({
+      position_id:position, appointment_dispatch_enabled:false, group_chat:"",
+      appointment_notice_template:"{姓名}，请于{面试日期} {面试时间}到{面试地址}面试。",
+    })).statusCode).toBe(200);
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
+      interview_time_text:"每天14:00-16:00", interview_points:[point],
+    }), position);
+    app.db.prepare(`INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time)
+      VALUES (?,?,'张三',?,?,'14:00')`).run(cid, position, completeRegistration ? "13800138000" : "", interviewDate);
+    const prompt = `面试安排是${interviewDate} 14:00，你确定能来吗？`;
+    app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)").run(cid,position,JSON.stringify([
+      {role:"agent",reply:{messages:[{type:"text",content:prompt}],interview:{date:interviewDate,time:"14:00",confirmed:false}}},
+    ]));
+    bridge.observeOutbound(code,`${cid}:10`,cid,prompt,"小张");
+    const model = vi.fn(async () => new Response(JSON.stringify({ choices:[{message:{content:JSON.stringify({skip:true,messages:[],interview:{}})}}] })));
+    vi.stubGlobal("fetch", model);
+    const chat = async (query: string, turn: string) => (await app.inject({method:"POST",url:"/api/v1/agent/chat",
+      headers:device,payload:{device_code:code,session_key:cid,text:query,turn_id:turn,ordered_reply:true,durable_appointment_delivery:true}})).json();
+    const first = await chat("好的", "20");
+    if (!completeRegistration) {
+      expect(first).toMatchObject({ok:true,reply:{messages:[{type:"text",content:"麻烦发一下你的手机号，我帮你登记面试。"}]}});
+      expect(first.location_card).toBeUndefined();
+    }
+    const sent = completeRegistration ? first : await chat("13800138000", "21");
+    const invitation = `张三，请于${interviewDate} 14:00到工厂东门集合点面试。`;
+    expect(sent).toMatchObject({ok:true,reply:{skip:false,messages:[{type:"text",content:invitation}]},location_card:point});
+    const retry = completeRegistration ? await chat("好的", "20") : await chat("13800138000", "21");
+    expect(retry).toMatchObject({ok:true,trace_id:sent.trace_id,reply:{messages:[{content:invitation}]},location_card:point});
+    expect(model).toHaveBeenCalledTimes(completeRegistration ? 1 : 2);
+    const receiptPayload = {
+      device_code: code, session_key: cid, status: "sent", message_id: `${cid}:30`,
+    };
+    const deliver = (payload: object) => app.inject({
+      method:"POST",url:`/api/v1/agent/execution-traces/${sent.trace_id}/delivery`,headers:device,payload,
+    });
+    expect((await deliver({ ...receiptPayload, session_key:`S:${account}_another` })).statusCode).toBe(403);
+    if (completeRegistration) {
+      app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_points[0].lng',113.9) WHERE id=?").run(position);
+      expect(await chat("好的", "20")).toMatchObject({ok:false,code:"appointment_confirmation_changed"});
+      app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_points[0].lng',113.3) WHERE id=?").run(position);
+    }
+    expect((await deliver(receiptPayload)).statusCode).toBe(200);
+    const recorded = completeRegistration ? await chat("好的", "20") : await chat("13800138000", "21");
+    expect(recorded).toMatchObject({ok:true,reply:{skip:true,messages:[]}});
+    expect(recorded.location_card).toBeUndefined();
+    const later = await chat("好的", "22");
+    expect(later.reply.messages).not.toContainEqual({type:"text",content:invitation});
+    expect(later.location_card).toBeUndefined();
+    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE kind LIKE 'appointment_%'").get()).toMatchObject({n:0});
+  });
+
   it("validates and round-trips settings, rejects unknown fields and missing group", async () => {
     const listed = await app.inject({url:"/api/v1/agent/devices",headers:admin});
     expect(listed.json().items.find((x:{id:number})=>x.id===deviceId)).toMatchObject({appointment_dispatch_enabled:true,appointment_remark_template:"{姓名}{手机号}"});
