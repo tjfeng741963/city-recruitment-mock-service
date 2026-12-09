@@ -444,8 +444,8 @@ export const agentApi = {
     }),
   logOpening: (payload: Record<string, unknown>) =>
     http.post<OkResult>('/api/v1/agent/opening/log', payload),
-  chat: (payload: Record<string, unknown>) =>
-    http.post<Record<string, unknown>>('/api/v1/agent/chat', payload),
+  chat: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    http.post<Record<string, unknown>>('/api/v1/agent/chat', payload, { signal }),
   difyPreview: (payload: { position_id: number; text: string; dry?: true; session_key?: string }, signal?: AbortSignal) =>
     http.post<{
       ok: boolean

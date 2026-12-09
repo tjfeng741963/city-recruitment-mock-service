@@ -9,11 +9,16 @@
       </el-select>
 
       <div class="hint">仅生成模拟回答，不发给客户。</div>
-      <el-tabs v-model="engine" aria-label="测试引擎">
-        <el-tab-pane label="系统 Agent" name="agent">
-          <PositionQa v-if="visible && engine === 'agent'" :key="testPosition || 0" :position-id="testPosition || 0" />
-        </el-tab-pane>
-        <el-tab-pane label="Dify 工作流" name="dify">
+      <div id="reception-test-line-label" class="line-label">测试线路</div>
+      <el-radio-group v-model="engine" aria-labelledby="reception-test-line-label" :disabled="waitingForAccount">
+        <el-radio-button label="系统 Agent" value="agent" />
+        <el-radio-button label="Dify 工作流" value="dify" />
+      </el-radio-group>
+      <div v-if="waitingForAccount" class="hint" role="status">正在核对微信账号的回复来源…</div>
+      <div v-else-if="!engine" class="hint">请选择要测试的线路。</div>
+      <PositionQa v-else-if="visible && engine === 'agent'" :key="testPosition || 0"
+        v-model:question="question" :position-id="testPosition || 0" />
+      <template v-else-if="engine === 'dify'">
           <form class="test-form" @submit.prevent="preview(true)">
             <el-select v-if="locationPoints.length" aria-label="选择要测试定位的面试点" :model-value="testPoint" :disabled="!!busy"
               placeholder="选择面试点，填入定位测试问题" @change="useLocationPoint">
@@ -36,7 +41,7 @@
               <p><strong>求职者</strong> {{ turn.question }}</p>
               <p v-if="turn.faq" class="hint">采用问答 #{{ turn.faq.id }} · {{ turn.faq.question }}</p>
               <div class="reply">
-                <strong>Dify</strong>
+                <strong>Dify 工作流 · 模拟回答</strong>
                 <ReplyMessagesPreview :messages="turn.messages" />
                 <p v-if="turn.location">随后发送企微位置卡 · {{ turn.location.name }} · {{ turn.location.address }}</p>
               </div>
@@ -47,8 +52,11 @@
             <p class="hint">{{ evidenceSummary }}</p>
             <pre>{{ evidence }}</pre>
           </details>
-        </el-tab-pane>
-      </el-tabs>
+      </template>
+
+      <p v-if="confirmedEngine && engine && confirmedEngine !== engine" class="hint" role="status">
+        当前是对比测试，此微信账号的回复来源仍为{{ confirmedEngine === 'agent' ? '系统 Agent' : 'Dify 工作流' }}。
+      </p>
 
       <details :open="!!initialDevice" class="account-settings">
         <summary>账号回复来源</summary>
@@ -58,8 +66,8 @@
             :label="(device.name || device.device_code) + ' · ' + device.device_code" />
         </el-select>
         <el-alert v-if="accountError" :title="accountError" type="error" :closable="false" show-icon />
-        <p v-if="selectedDevice?.reply_provider" class="hint">
-          已确认来源 {{ selectedDevice.reply_provider === 'dify' ? 'Dify 工作流' : '系统 Agent' }}。
+        <p v-if="confirmedEngine" class="hint">
+          已确认来源 {{ confirmedEngine === 'dify' ? 'Dify 工作流' : '系统 Agent' }}。
         </p>
         <router-link to="/agent-devices">前往微信账号列表</router-link>
       </details>
@@ -81,11 +89,11 @@ const props = defineProps<{
   positionId: number
   positions: ServicePosition[]
   positionsLoading: boolean
-  initialEngine: Engine
+  initialEngine?: Engine
   initialDevice: string
 }>()
 
-const engine = ref<Engine>(props.initialEngine)
+const engine = ref<Engine | undefined>(props.initialDevice ? undefined : props.initialEngine)
 const testPosition = ref<number | undefined>(props.initialDevice ? undefined : props.positionId || undefined)
 const question = ref('')
 const testPoint = ref<string>()
@@ -97,7 +105,7 @@ const testError = ref('')
 const testNotice = ref('')
 const locationNotice = ref('')
 const busy = ref<'answer' | 'evidence'>()
-const canPreview = computed(() => !!testPosition.value && !!question.value.trim() && !busy.value && !props.positionsLoading)
+const canPreview = computed(() => engine.value === 'dify' && !!testPosition.value && !!question.value.trim() && !busy.value && !props.positionsLoading)
 let previewRequest: AbortController | undefined
 let session = newTestSession()
 
@@ -179,20 +187,27 @@ const deviceCode = ref<string | undefined>()
 const accountError = ref('')
 const accountsLoading = ref(false)
 const selectedDevice = computed(() => devices.value.find(device => device.device_code === deviceCode.value))
+const confirmedEngine = computed(() => {
+  const provider = selectedDevice.value?.reply_provider
+  return provider === 'agent' || provider === 'dify' ? provider : undefined
+})
+const waitingForAccount = computed(() => Boolean(props.initialDevice && accountsLoading.value))
 
 async function loadAccounts(): Promise<void> {
   accountsLoading.value = true
   accountError.value = ''
   try {
-    const { data } = await devicesApi.list()
+    const { data } = await devicesApi.list({ page: 1, page_size: 1000 })
     devices.value = data.items
-    if (!props.initialDevice || deviceCode.value) return
+    if (!props.initialDevice) return
     const device = data.items.find(item => item.device_code === props.initialDevice)
     if (!device) {
       accountError.value = '指定账号不存在或无权访问，请重新选择。'
       return
     }
     deviceCode.value = device.device_code
+    engine.value = confirmedEngine.value
+    if (!engine.value) accountError.value = '此账号的回复来源尚未确认，请选择要测试的线路。'
   } catch (error) {
     accountError.value = errorText(error, '读取微信账号失败')
   } finally {
@@ -201,10 +216,8 @@ async function loadAccounts(): Promise<void> {
 }
 
 let initialPositionResolved = false
-watch([devices, () => props.positions, () => props.positionsLoading], ([accounts, positions, loading]) => {
-  if (!props.initialDevice || initialPositionResolved || loading || !positions.length) return
-  const device = accounts.find(item => item.device_code === props.initialDevice)
-  if (!device) return
+watch([selectedDevice, () => props.positions, () => props.positionsLoading, accountsLoading], ([device, positions, loading, loadingAccounts]) => {
+  if (!props.initialDevice || device?.device_code !== props.initialDevice || initialPositionResolved || loading || loadingAccounts || !positions.length) return
   initialPositionResolved = true
   const boundPosition = positions.find(position => position.id === Number(device.position_id))
   if (boundPosition) testPosition.value = boundPosition.id
@@ -215,7 +228,15 @@ watch(() => props.positionId, id => {
 })
 watch([testPosition, engine], resetTest)
 watch(visible, open => {
-  if (open && !accountsLoading.value) void loadAccounts()
+  if (open && !accountsLoading.value) {
+    if (props.initialDevice) {
+      deviceCode.value = undefined
+      engine.value = undefined
+      testPosition.value = undefined
+      initialPositionResolved = false
+    }
+    void loadAccounts()
+  }
   if (!open) resetTest()
 }, { immediate: true })
 onBeforeUnmount(() => previewRequest?.abort())
@@ -223,6 +244,7 @@ onBeforeUnmount(() => previewRequest?.abort())
 
 <style scoped>
 .test-panel,.test-form { display: grid; gap: 10px; }
+.line-label { font-weight: 600; }
 .hint { color: var(--el-text-color-secondary); font-size: 13px; line-height: 1.6; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .actions .el-button { margin-left: 0; }

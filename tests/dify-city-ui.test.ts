@@ -18,7 +18,7 @@ describe('city settings and recruitment entry points',()=>{
   const knowledge=readFileSync('frontend-vue/src/views/KnowledgeView.vue','utf8');
   expect(position).toContain('Dify 城市默认值');
   expect(position).toContain('Dify · 岗位优先');
-  expect(knowledge).toContain("receptionTestHref('dify', { positionId })");
+  expect(knowledge).toContain("receptionTestHref('choose', { positionId })");
   expect(knowledge).not.toContain('<PositionQa');
  });
 });

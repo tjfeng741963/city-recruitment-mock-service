@@ -440,8 +440,9 @@
       </div>
     </template>
     <ReceptionTestDrawer v-if="auth.user?.role === 'admin'" v-model="testVisible"
-      :position-id="positionId" :positions="positions" :positions-loading="positionsLoading"
-      :initial-engine="route.query.test_engine === 'dify' ? 'dify' : 'agent'"
+      :position-id="testEntry === 'choose' && !route.query.position_id ? 0 : positionId"
+      :positions="positions" :positions-loading="positionsLoading"
+      :initial-engine="testEntry === 'choose' ? undefined : testEntry === 'dify' ? 'dify' : 'agent'"
       :initial-device="typeof route.query.device_code === 'string' ? route.query.device_code : ''" />
     <PositionAgentDrawer v-model="agentDrawerVisible" :position="currentPosition" :initial-tab="agentDrawerTab" @changed="refreshOpeningContext" />
     <PositionFormDrawer v-model="locationDrawerVisible" mode="edit"
@@ -514,7 +515,8 @@ const exitFullscreenButton = ref<{ $el: HTMLElement } | null>(null)
 const inspectorWidth = ref(360)
 const viewMode = ref<'runtime' | 'edit'>(route.query.edit === '1' ? 'edit' : 'runtime')
 const runtimeDetails = ref(false)
-const testVisible = ref(route.query.test_engine === 'dify' || route.query.test_engine === 'agent')
+const testEntry = route.query.test_engine
+const testVisible = ref(testEntry === 'dify' || testEntry === 'agent' || testEntry === 'choose')
 const savedFlow = ref<AgentFlow | null>(null)
 const legacyOpenings = ref<LegacyOpening[]>([])
 const savedOpeningTexts = computed(() => legacyOpenings.value.filter(opening =>

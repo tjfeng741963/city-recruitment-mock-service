@@ -5,7 +5,7 @@
         <h2 class="page-title">问答知识库</h2>
       </div>
       <div class="header-actions">
-        <el-button v-if="auth.user?.role === 'admin'" @click="router.push(receptionTestHref('dify', { positionId }))">到画布测试</el-button>
+        <el-button v-if="auth.user?.role === 'admin'" @click="router.push(receptionTestHref('choose', { positionId }))">到画布测试</el-button>
         <el-button :icon="Files" @click="templateVisible = true">模板包</el-button>
         <el-button v-if="false" :icon="Promotion" @click="publishVisible = true">发布</el-button>
         <el-button v-if="false" :icon="Clock" @click="historyVisible = true">发布历史</el-button>
