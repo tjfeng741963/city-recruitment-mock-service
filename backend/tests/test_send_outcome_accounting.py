@@ -312,7 +312,7 @@ def test_guarded_opening_confirms_exact_fragmented_outbound(monkeypatch, case, s
         rows.append((43, "Another message"))
     c.execute.return_value.fetchall.side_effect = [
         rows if case == "previous_id" else [],
-        rows,
+        rows if case == "appointment_type_zero" else [(mid, payload, cid) for mid, payload in rows],
     ]
     heading = (1, b"heading")
     monkeypatch.setattr(agent, "_recipient_heading", lambda: heading)
