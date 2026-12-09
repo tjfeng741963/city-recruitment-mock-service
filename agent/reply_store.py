@@ -574,6 +574,71 @@ def stage_opening_card(cid: str, seq: int, version: str, text_id: str, due_at: f
                        VALUES (?,?,?,?,?,?,?)""", (cid, seq, version, text_id, trigger_id, time.time(), due_at))
 
 
+def unconfirmed_opening_attempts() -> list[dict]:
+    with _welcome_conn() as con:
+        return [dict(row) for row in con.execute(
+            """SELECT * FROM reply_log WHERE scene='开场' AND status='unknown'
+               AND last_step='unknown' AND COALESCE(reply_text,'')<>''
+               AND (error LIKE '%已执行发送，企微库未确认目标会话%'
+                    OR error LIKE '%未回读到目标会话中唯一的新消息%')
+               ORDER BY replied_at DESC""")]
+
+
+def record_opening_evidence(cid: str, text_id: str, trigger_id: str, seq: int, body: str,
+                            cards: list[tuple], *, resolve_attempt: bool = False,
+                            reply_id: str = "") -> bool:
+    """Commit the text receipt and its dependent cards before routing another reply."""
+    with _welcome_conn() as con:
+        con.execute("BEGIN IMMEDIATE")
+        if resolve_attempt:
+            change = con.execute(
+                """UPDATE reply_log SET status='sent',last_step='sent-confirmed',error=NULL
+                   WHERE conv_id=? AND message_id=? AND scene='开场'
+                     AND status='unknown' AND last_step='unknown'""", (cid, trigger_id))
+            if not change.rowcount:
+                return False
+        con.execute(
+            """INSERT OR IGNORE INTO reply_log
+               (message_id,conv_id,msg_time,scene,reply_text,status,last_step,created_at,replied_at)
+               VALUES (?,?,0,'开场',?,'sent','sent-confirmed',?,?)""",
+            (f"opening:{seq}:{text_id}", cid, body, time.time(), time.time()))
+        for card_seq, version, due, state, card_id in cards:
+            con.execute(
+                """INSERT INTO opening_cards
+                   (conv_id,seq,version,text_id,trigger_id,created_at,retry_at,state,message_id)
+                   VALUES (?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(conv_id,seq,version) DO UPDATE SET
+                     state='sent',message_id=excluded.message_id,error=''
+                   WHERE excluded.state='sent' AND opening_cards.state IN ('ready','unknown','held')""",
+                (cid, card_seq, version, text_id, trigger_id, time.time(), due, state, card_id))
+        if reply_id:
+            con.execute(
+                """UPDATE reply_log SET status='pending',last_step='opening-confirmed',error=NULL,replied_at=NULL
+                   WHERE conv_id=? AND message_id=? AND status='held' AND last_step='held'
+                     AND error='该会话开场结果待人工核对'""", (cid, reply_id))
+        return True
+
+
+def opening_texts(cid: str) -> list[str]:
+    with _welcome_conn() as con:
+        return [row[0] for row in con.execute(
+            """SELECT reply_text FROM reply_log
+               WHERE conv_id=? AND status='sent' AND scene='开场'
+                 AND message_id LIKE 'opening:%' AND COALESCE(reply_text,'')<>''
+               GROUP BY reply_text ORDER BY min(id) LIMIT 20""", (cid,))]
+
+
+def opening_held_question(cid: str) -> dict | None:
+    with _welcome_conn() as con:
+        row = con.execute(
+            f"""SELECT * FROM reply_log AS selected WHERE conv_id=? AND
+                {_HAS_INBOUND_TEXT.format(row="selected")} ORDER BY msg_time DESC,id DESC LIMIT 1""",
+            (cid,)).fetchone()
+        if row and row["status"] == "held" and row["error"] == "该会话开场结果待人工核对":
+            return dict(row)
+        return None
+
+
 def pending_opening_cards(now: float) -> list[dict]:
     with _welcome_conn() as con:
         return [dict(row) for row in con.execute(
@@ -983,7 +1048,7 @@ def has_history(conv_id: str, exclude_message_id: str = "") -> bool:
     con = _conn()
     try:
         return con.execute(
-            "SELECT 1 FROM reply_log WHERE conv_id=? AND message_id<>?"
+            "SELECT 1 FROM reply_log WHERE conv_id=? AND message_id<>? AND message_id NOT LIKE 'opening:%'"
             " AND NOT (status='skipped' AND COALESCE(error,'') LIKE '同会话合并%')"
             " LIMIT 1",
             (str(conv_id), str(exclude_message_id)),
@@ -1578,7 +1643,7 @@ def recent(limit: int = 10) -> list[dict]:
     con = _conn()
     try:
         rows = con.execute(
-            "SELECT * FROM reply_log ORDER BY id DESC LIMIT ?", (limit,)
+            "SELECT * FROM reply_log WHERE message_id NOT LIKE 'opening:%' ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
         return [dict(r) for r in rows]
     finally:

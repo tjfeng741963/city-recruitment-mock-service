@@ -193,3 +193,38 @@ def test_automatic_sends_also_require_unique_new_target_row(database, route, new
 
     assert status == ("sent" if new_rows == 1 else "unknown")
     assert bool(message_id) is (new_rows == 1)
+
+
+@pytest.mark.parametrize("case", ["same-chat", "competing-chat", "wrong-chat"])
+def test_opening_confirms_complete_fragmented_text_after_unguarded_send(database, case):
+    agent = load_autopilot()
+    cid = COMMAND["contact_id"]
+    text = "招聘内容包含多段\n第二段有班次和位置说明"
+    timestamp = int(agent.time.time())
+    parts = text.splitlines(keepends=True)
+
+    def field(tag, payload):
+        return bytes((tag, len(payload))) + payload
+
+    payload = b"".join(field(10, b"\x08\x00" + field(18, field(10, p.encode()))) for p in parts)
+    with closing(sqlite3.connect(database.path)) as con, con:
+        con.execute("INSERT INTO message_table VALUES (101,?,?,?,2,?)",
+                    (cid, ACCOUNT_ID, timestamp - 60, payload))
+
+    def sender(*args, **kwargs):
+        with closing(sqlite3.connect(database.path)) as con, con:
+            other = f"S:{ACCOUNT_ID}_other"
+            if case != "wrong-chat":
+                con.execute("INSERT INTO message_table VALUES (102,?,?,?,2,?)",
+                            (cid, ACCOUNT_ID, timestamp, payload))
+            if case != "same-chat":
+                con.execute("INSERT INTO message_table VALUES (103,?,?,?,2,?)",
+                            (other, ACCOUNT_ID, timestamp, payload))
+        kwargs["log"]("步骤4 已回车发送")
+        return {"ok": True, "conversation_id": "", "detail": "未回读"}
+
+    agent.core_send.send.side_effect = sender
+    outcome, _, message_id = agent._send_text(database.store, COMMAND["nickname"], cid, text,
+                                              route="opening", log_fn=MagicMock())
+    assert (outcome, message_id) == (("sent", f"{cid}:102") if case == "same-chat" else ("unknown", ""))
+    agent.core_send.send.assert_called_once()

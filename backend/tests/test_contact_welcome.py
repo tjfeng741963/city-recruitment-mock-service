@@ -270,7 +270,7 @@ def test_unverified_opening_only_holds_its_contact(agent, store, monkeypatch, pi
     monkeypatch.setattr(agent, "_send_text", attempt)
     agent.desktop_send_ready.side_effect = lambda _route: (not picker, "")
     agent.drain(store, CFG)
-    first = read(agent.rlog.DB_PATH, "SELECT status,last_step FROM reply_log WHERE conv_id=?", ("S:own_first",))
+    first = read(agent.rlog.DB_PATH, "SELECT status,last_step FROM reply_log WHERE conv_id=? AND message_id NOT LIKE 'opening:%'", ("S:own_first",))
     assert first == ([('held', 'held')] if blocked_part == 1 else [('unknown', 'partial')])
     if blocked_part == 2:
         agent._brain.log_receipt.assert_any_call("S:own_first", 1, "text", "sent")
@@ -702,3 +702,87 @@ def test_contact_opening_uncertainty_survives_restart_and_new_inbound_without_re
     agent.drain(store, CFG)
     assert agent.core_send.send.call_count == expected
     assert "S:own_new" not in agent._load_greeted()
+
+
+@pytest.mark.parametrize("card_already_sent", [False, True])
+def test_existing_opening_only_restores_missing_card_and_answers_question(agent, store, monkeypatch, card_already_sent):
+    path = location_messages(agent, store)
+    now = int(agent.time.time())
+    with sqlite3.connect(path) as con:
+        con.execute("UPDATE message_table SET send_time=?,content='Recruiting' WHERE message_id=10", (now - 120,))
+        if card_already_sent:
+            con.execute("INSERT INTO message_table VALUES (11,?,?,?,6,?)",
+                        (CID, "own", now - 119, location_body(agent, CARD)))
+    # Run the actual history decoder against the local SQLite rows.
+    monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
+    agent._brain.opening.return_value = {"ok": True, "position_id": 33, "version": "a" * 64, "items": [
+        {"seq": 1, "kind": "text", "content": "Recruiting", "delay_ms": 0},
+        {"seq": 2, "kind": "location", "location": CARD, "delay_ms": 0},
+    ]}
+    agent._brain.chat.return_value = {"ok": True, "reply": "You can interview tomorrow."}
+    agent.rlog.record_incoming({"id": "12", "conv_id": CID, "conv_name": "New customer",
+                               "text": "Can I interview today?", "type": 2, "time": now - 10})
+
+    agent.drain(store, CFG)
+
+    assert [call.args[2] for call in agent.core_send.send.call_args_list] == ["You can interview tomorrow."]
+    assert read(agent.rlog.DB_PATH, "SELECT state,message_id FROM opening_cards") == (
+        [("sent", f"{CID}:11")] if card_already_sent else [("ready", "")])
+
+
+def test_confirmed_unknown_opening_restores_held_question(agent, store, monkeypatch):
+    path = location_messages(agent, store)
+    now = int(agent.time.time())
+    with sqlite3.connect(path) as con:
+        con.execute("UPDATE message_table SET send_time=?,content='Recruiting' WHERE message_id=10", (now - 30,))
+    monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
+    agent._brain.opening.return_value = {"ok": True, "position_id": 33, "version": "a" * 64, "items": [
+        {"seq": 1, "kind": "text", "content": "Recruiting", "delay_ms": 0},
+    ]}
+    agent._brain.chat.return_value = {"ok": True, "reply": "Shift answer"}
+    add(store, "new", "Customer")
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    agent.rlog.queue_context("own", "active")
+    agent.rlog.record_incoming({"id": "9", "conv_id": CID, "conv_name": "Customer",
+                               "text": "Hello", "type": 2, "time": now - 40})
+    agent.rlog.mark_unknown("9", CID, "已执行发送，企微库未确认目标会话，请核对实际落点", "开场", "Recruiting")
+    with sqlite3.connect(agent.rlog.DB_PATH) as con:
+        con.execute("UPDATE reply_log SET replied_at=? WHERE message_id='9'", (now - 29,))
+    agent.rlog.record_incoming({"id": "11", "conv_id": CID, "conv_name": "Customer",
+                               "text": "Is this a day shift?", "type": 2, "time": now - 10})
+    agent.rlog.mark_held("11", CID, "该会话开场结果待人工核对")
+
+    agent.drain(store, CFG)
+
+    assert read(agent.rlog.DB_PATH, "SELECT message_id,status FROM reply_log WHERE message_id NOT LIKE 'opening:%' ORDER BY id"
+                ) == [("9", "sent"), ("11", "sent")]
+    assert [call.args[2] for call in agent.core_send.send.call_args_list] == ["Shift answer"]
+
+
+
+def test_successful_fixed_opening_has_durable_text_receipt_even_without_a_card(agent, store):
+    baseline(agent, store)
+    add(store, "new", "New customer")
+    agent._brain.opening.return_value = {"ok": True, "items": [
+        {"seq": 1, "kind": "text", "content": "Recruiting", "delay_ms": 0},
+    ]}
+    assert agent.scan_added_contacts(store, CFG) == 1
+    agent.drain(store, CFG)
+
+    restarted = load_reply_store(agent.rlog.DB_PATH)
+    assert restarted.opening_sent(CID)
+
+
+def test_unreadable_history_does_not_replay_fixed_opening_for_a_known_conversation(agent, store, monkeypatch):
+    store.sessions.return_value = [{"id": CID, "name": "Customer"}]
+    agent._brain.opening.return_value = {"ok": True, "items": [
+        {"seq": 1, "kind": "text", "content": "Recruiting", "delay_ms": 0},
+    ]}
+    agent._brain.chat.return_value = {"ok": True, "reply": "Answer"}
+    monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
+    agent.rlog.record_incoming({"id": "12", "conv_id": CID, "conv_name": "Customer",
+                               "text": "Can I interview today?", "type": 2, "time": int(agent.time.time()) - 10})
+
+    agent.drain(store, CFG)
+
+    assert [call.args[2] for call in agent.core_send.send.call_args_list] == ["Answer"]

@@ -62,7 +62,7 @@ def load_autopilot(*, mock_send_window=True):
 
 def stub_text_readback(agent, monkeypatch):
     """Give orchestration tests deterministic outgoing rows for simulated sends."""
-    def snapshot(store, cid):
+    def snapshot(store, cid, **_):
         return {
             str(index): call.args[2]
             for index, call in enumerate(agent.core_send.send.call_args_list, start=1)
