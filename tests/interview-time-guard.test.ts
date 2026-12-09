@@ -59,6 +59,13 @@ describe("enforceInterviewTime", () => {
     expect(reply.messages[0].content).toBe("上午9点半到厂");
   });
 
+  it("同一条回复保留工作班次，仅修正面试时间", () => {
+    const reply = { messages: [{ type: "text",
+      content: "早班 08:00–20:00、夜班 20:00–08:00，面试下午12点半到厂。" }], interview: {} };
+    expect(enforceInterviewTime(reply, facts).changed).toBe(true);
+    expect(reply.messages[0].content).toBe("早班 08:00–20:00、夜班 20:00–08:00，面试9点到11点到厂。");
+  });
+
   it("档案里的时间越界时改成配置值", () => {
     const reply = { messages: [], interview: { time: "12:00", confirmed: true } };
     const result = enforceInterviewTime(reply, facts);

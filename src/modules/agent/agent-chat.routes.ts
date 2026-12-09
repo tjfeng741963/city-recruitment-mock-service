@@ -70,6 +70,7 @@ import { parseOpeningLocation } from "../../shared/opening-location.js";
  */
 
 const ADMIN_REQUIRED = { detail: "Admin access required" } as const;
+const SHIFT_QUESTION = /长白班|两班倒|早班|白班|晚班|夜班|班次|倒班|轮班|上班时间|下班时间/;
 
 type PositionRow = {
   id: number;
@@ -180,6 +181,13 @@ function chooseAgentLocation(question: string, facts: Record<string, unknown>, p
   const previousWasInterview = interviewLocationRequest.test(previousQuestion);
   if (otherLocationRequest.test(previousQuestion)) return {};
   if (previousWasWork && !previousWasInterview) return { ...atWork(), direct: Boolean(workAddress) };
+  if (!previousWasInterview) {
+    if (work) return { location: work, direct: true };
+    if (points.length === 1) {
+      const interview = atInterview(points).location;
+      if (interview) return { location: interview, direct: true };
+    }
+  }
   if (workAddress && points.length && !previousWasInterview) return { clarify: clarifyKind };
   if (points.length > 1) {
     const previousPoints = points.filter(point => previousQuestion.includes(point.name));
@@ -1226,6 +1234,10 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     // 编排：system(人设+今天日期+事实+话术库+规则) + 开场序列 + 全量历史 + 当前这句
     // （DeepSeek 无状态多轮拼接；上下文归服务端持有）
     const knowledge = positionKnowledge(db, positionId, facts);
+    const normalizedQuestion = normalizeFaqUtterance(input);
+    const shiftAnswers = SHIFT_QUESTION.test(normalizedQuestion) ? knowledge.filter(item =>
+      item.scope === "position" && normalizeFaqUtterance(item.question) === normalizedQuestion) : [];
+    const confirmedShiftAnswer = shiftAnswers.length === 1 ? shiftAnswers[0].answer : "";
     const faqMatch = (body.faq_media === true && body.ordered_reply === true) || body.preview === true || body.dry === true
       ? faqMediaForQuestion(db, positionId, input, knowledge) : undefined;
     // 会话备注（企微里改过就取最新值）：智能体称呼客户用，不自己编名字。
@@ -1320,7 +1332,9 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const binding = device?.account_id
         ? { accountId: device.account_id, modeGeneration: replyModeRow(db, deviceCode)?.generation ?? "" }
         : undefined;
-      const result = await complete(messages, { db });
+      const result = confirmedShiftAnswer
+        ? { content: JSON.stringify({ messages: [{ type: "text", content: confirmedShiftAnswer }] }), model: "", usage: null, latency_ms: 0 }
+        : await complete(messages, { db });
       if (oldReplyPaused()) {
         saveTrace("failed", oldCustomerPaused);
         return { ...oldCustomerPaused, trace_id: traceId, evidence };
@@ -1371,7 +1385,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         // 面试时间护栏：模型回传的 interview.time 与文案里的时间点都必须落在
         // 事实卡 interview_time 内，越界就按配置改写（见 interview-time-guard）。
         const declaredTime = replyPayload.interview?.time || "";
-        const timeGuard = enforceInterviewTime(replyPayload, facts);
+        const timeGuard = confirmedShiftAnswer ? { changed: false, reason: "" } : enforceInterviewTime(replyPayload, facts);
         interviewTimeChanged = timeGuard.changed;
         if (interviewTimeChanged) {
           request.log.warn({

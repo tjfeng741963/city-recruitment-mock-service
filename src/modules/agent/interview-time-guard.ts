@@ -102,6 +102,7 @@ function label(points: number[]): string {
 /** 文案里的时间片段：`下午12点-12点半` 这种区间整体匹配，避免替换两次。 */
 const TIME_SPAN =
   /(?:上午|早上|中午|下午|晚上)?\s*\d{1,2}\s*(?:[:：]\s*\d{2}|点(?:半|\d{1,2}分)?)(?:\s*[-–~至到]\s*(?:上午|早上|中午|下午|晚上)?\s*\d{1,2}\s*(?:[:：]\s*\d{2}|点(?:半|\d{1,2}分)?))?/g;
+const SHIFT_PREFIX = /(?:早班|晚班|夜班|长白班|白班|中班|上班时间|下班时间|工作时间)\s*(?:是|为|从|在|[:：])?\s*$/;
 
 /** 允许误差：半小时以内算同一时段（「9点」和「9:30」不打架）。 */
 const TOLERANCE_MINUTES = 30;
@@ -128,7 +129,8 @@ export function enforceInterviewTime(
   for (const message of reply.messages) {
     if (message.type !== "text" || !message.content) continue;
     let hit = false;
-    const next = message.content.replace(TIME_SPAN, (raw) => {
+    const next = message.content.replace(TIME_SPAN, (raw, offset: number, content: string) => {
+      if (SHIFT_PREFIX.test(content.slice(Math.max(0, offset - 18), offset))) return raw;
       const minutes = pointToMinutes(raw.replace(/\s+/g, ""));
       if (minutes !== null) {
         if (allowed.some((point) => Math.abs(point - minutes) <= TOLERANCE_MINUTES)) return raw;

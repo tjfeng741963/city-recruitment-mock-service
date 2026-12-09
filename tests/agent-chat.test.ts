@@ -255,7 +255,7 @@ describe("agent chat routes", () => {
   });
 
   it.each([
-    { workCoordinates: "23.1,113.4", previous: "", expected: undefined, lng: undefined },
+    { workCoordinates: "23.1,113.4", previous: "", expected: "岗位工作地点", lng: 113.4 },
     { workCoordinates: "", previous: "", expected: undefined, lng: undefined },
     { workCoordinates: "23.1,113.4", previous: "公司在哪？", expected: "岗位工作地点", lng: 113.4 },
     { workCoordinates: "", previous: "公司在哪？", expected: undefined, lng: undefined },
@@ -295,6 +295,43 @@ describe("agent chat routes", () => {
     const result = (await fixture.chat()).json();
     expect(result.location_card).toBeUndefined();
     expect(result.reply).toMatchObject({ skip: false, messages: [{ type: "text", content: "上班地址" }] });
+  });
+
+  it("uses the sole configured location card for 发个位置 without asking which location", async () => {
+    const fixture = recontactFixture("发个位置");
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
+      work_address: "上班地址",
+      interview_points: [{ name: "万宝正门", address: "面试集合地址", lat: 23.2, lng: 113.5 }],
+    }), positionId);
+    mockAgentReply({ messages: [{ type: "text", content: "你要上班地点还是面试集合点？" }] });
+    const result = (await fixture.chat()).json();
+    expect(result.location_card).toEqual({ name: "万宝正门", address: "面试集合地址", lat: 23.2, lng: 113.5 });
+    expect(result.reply.messages).toEqual([{ type: "text", content: "万宝正门：面试集合地址" }]);
+  });
+
+  it("prefers the available work card for a bare location request when both cards exist", async () => {
+    const fixture = recontactFixture("发个位置");
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
+      work_address: "上班地址", work_coordinates: "23.1,113.4",
+      interview_points: [{ name: "万宝正门", address: "面试集合地址", lat: 23.2, lng: 113.5 }],
+    }), positionId);
+    mockAgentReply({ skip: true });
+    const result = (await fixture.chat()).json();
+    expect(result.location_card).toMatchObject({ name: "岗位工作地点", address: "上班地址", lng: 113.4 });
+    expect(result.reply.messages[0].content).toBe("岗位工作地点：上班地址");
+  });
+
+  it("uses the confirmed shift FAQ verbatim without converting its times to the interview slot", async () => {
+    const fixture = recontactFixture("长白班还是两班倒？");
+    const answer = "目前确认的班次时间是早班 08:00–20:00、夜班 20:00–08:00。是否能安排固定长白班，以现场确认为准。";
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_time',?) WHERE id=?")
+      .run("周一 下午12点-12点半准时到", positionId);
+    app.db.prepare("INSERT INTO kb_faq(question,answer,status,scope_level,scope_position_id) VALUES (?,?,'enabled','position',?)")
+      .run("长白班还是两班倒？", answer, positionId);
+    const model = mockAgentReply({ messages: [{ type: "text", content: "可以选长白班，早班 09:00–18:00。" }] });
+    const result = (await fixture.chat()).json();
+    expect(result.reply.messages).toEqual([{ type: "text", content: answer }]);
+    expect(model).not.toHaveBeenCalled();
   });
 
   it("sends the manually saved location and accompanying text without a captured favorite", async () => {
