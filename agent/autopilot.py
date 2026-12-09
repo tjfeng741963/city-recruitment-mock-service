@@ -2068,23 +2068,51 @@ def _local_recipient_term(store: Store, cid: str, names=None) -> str:
     return _resolve_recipient(store, cid, None, names)[0] if names is not None else ""
 
 
-def _recipient_search_term(store: Store, peer: str, name: str) -> str:
-    """Use a unique inner word for search; the full name remains the send guard."""
-    word = re.fullmatch(r"[\W_]*([^\W_]{4,})[\W_]*", name)
-    if not word or word[1] == name or not any(char.isalpha() for char in word[1]):
-        return name
-    key = _recipient_key(word[1])
-    if not key or key == _recipient_key(name):
-        return name
-    names = _recipient_names(store, allow_missing_remarks=True)
+def _recipient_search_key(name: str) -> str:
+    return "".join(char for char in _recipient_key(name)
+                   if char.isalnum() and char not in "\u115f\u1160\u3164\uffa0")
+
+
+def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool = False,
+                           names=None) -> str:
+    """Choose a distinctive alias from the recipient's contacts or exact session."""
+    if not peer or not name:
+        return ""
+    if names is None:
+        names = _recipient_names(store, allow_missing_remarks=True)
     if not names:
-        return name
-    contacts, remarks, owners = names
-    if contacts.get(peer, "").strip() != name or any(remarks.get(peer, ())):
-        return name
-    if any(key in alias and peers - {peer} for alias, peers in owners.items()):
-        return name
-    return word[1]
+        return ""
+    _, remarks, owners = names
+    account = _recipient_account(store)
+    try:
+        sessions = store.sessions(limit=-1, with_names=False)
+    except (OSError, sqlite3.Error, AttributeError, TypeError):
+        return ""
+    session_aliases = [(str(session.get("name") or ""), _recipient_other(account, cid) or cid)
+                       for session in sessions if (cid := str(session.get("id") or ""))
+                       and session.get("name") != cid]
+    key = _recipient_key(name)
+    if peer not in owners.get(key, ()) and not any(
+        owner == peer and _recipient_key(alias) == key for alias, owner in session_aliases
+    ):
+        return ""
+    rivals = {_recipient_search_key(alias) for alias, peers in owners.items() if peers - {peer}}
+    rivals.update(_recipient_search_key(alias) for alias, owner in session_aliases if owner != peer)
+
+    terms = [name]
+    punctuation = any(not (char.isalnum() or char == " ") or char in "\u115f\u1160\u3164\uffa0"
+                      for char in name)
+    if not preserve and not any(remarks.get(peer, ())) and (punctuation or "  " in name):
+        words = re.findall(r"[^\W_\u115f\u1160\u3164\uffa0]+", name)
+        terms[:0] = [word for word in sorted(words, key=len, reverse=True)
+                     if _recipient_key(word) != key]
+    for term in terms:
+        search = _recipient_search_key(term)
+        if not _opening_recovery_term_safe(search) or not any(char.isalpha() for char in search):
+            continue
+        if not any(search in rival for rival in rivals):
+            return term
+    return ""
 
 
 def _queue_recipient_report(account: str, cid: str, status: str, remark: str = "") -> None:
@@ -2170,11 +2198,15 @@ def _recover_missing_direct_names(store: Store, cfg: dict, account: str) -> None
     unavailable = remote_cfg.takeover_sessions() | remote_cfg.abandoned_sessions()
     for cid in candidates:
         peer = _recipient_other(account, cid)
-        name = _local_recipient_term(store, cid, names)
-        row = rlog.recipient_blocked(cid, title_retry=True)
-        if not name or cid in unavailable or not row:
+        if cid in unavailable or not peer:
             continue
-        nickname = str(names[0].get(peer) or "")
+        name = _local_recipient_term(store, cid, names) or _conversation_peer_name(store, cid)
+        if not _recipient_search_term(store, peer, name, names=names):
+            continue
+        row = rlog.recipient_blocked(cid, title_retry=True)
+        if not row:
+            continue
+        nickname = str(names[0].get(peer) or name)
         if not match_target({"conv_id": cid, "conv_name": nickname}, cfg["target"]):
             continue
         local_remark = name == next((value for value in names[1].get(peer, ()) if value), None)
@@ -2207,7 +2239,8 @@ def _recovered_name_still_safe(store: Store, account: str, cid: str, row: dict, 
         refresh_store(store)
     except (OSError, RuntimeError, sqlite3.Error):
         return False
-    if _recipient_account(store) != account or _local_recipient_term(store, cid) != name:
+    if (_recipient_account(store) != account or _recipient_term_for_send(store, cid) != name
+            or not _recipient_search_term(store, _recipient_other(account, cid), name)):
         return False
     if reviewed:
         requested_at = float(row.get("reviewed_title_requested_at") or 0)
@@ -2248,8 +2281,9 @@ def _refresh_recipient_recoveries(store: Store) -> None:
         if not name or not binding or binding["status"] != "verified":
             continue
         blocked = rlog.recipient_blocked(cid)
-        if blocked and blocked["msg_time"] >= now - RECOVERY_REPLY_MAX_AGE:
-            outbound = _latest_recipient_outbound(store, account, cid)
+        if (blocked and blocked["msg_time"] >= now - RECOVERY_REPLY_MAX_AGE
+                and _recipient_search_term(store, _recipient_other(account, cid), name, preserve=True, names=names)):
+            outbound = _missing_name_recovery_history(store, account, cid, blocked)
             rlog.restore_recipient_blocked(
                 cid, blocked["message_id"], conv_name=name,
                 cutoff=now - RECOVERY_REPLY_MAX_AGE, outbound_at=outbound,
@@ -2798,12 +2832,6 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     account = _recipient_account(store)
     peer = _recipient_other(account, cid)
     guard = _recipient_guard_enabled(cid) or require_recipient
-    # 特殊昵称只决定「搜索用短词」，与「是否核验」彻底解耦。
-    # 2026-12-08 线上：昵称带 `_`、`-`、`（）`、`+`、emoji 或空格都会被判成特殊名，
-    # 一旦它顺带把核验打开，这些客户就走 heading_capture → 拦死，
-    # 表现是「知识库明明有答案却一条都不回」。
-    # 注意不能反过来把 special_name 判成 False：`:2784` 靠它把搜索词降级成短词，
-    # 否则拿 `😔 梦醒时分 °` 这种带 emoji 和空格的全名去搜，企微搜不到。
     special_name = cid.startswith("S:") and _needs_exact_recipient_heading(
         store, peer, name if name != cid else "")
     if (special_name or require_recipient) and not peer:
@@ -2812,6 +2840,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     if private_notice and authorize is None:
         return "blocked", _RECIPIENT_BLOCKED, ""
     use_binding_cache = _recipient_binding_enabled and not private_notice
+    use_native_search = bool(peer and (guard or special_name or not _recipient_ocr_enabled))
+    search_guard = guard or (special_name and not _recipient_ocr_enabled)
     strict_search = _recipient_binding_enabled or open_only or special_name or private_notice or route == "manual_attachment"
     managed = use_binding_cache and remote_cfg.recipient_binding_account_active(account)
     binding = remote_cfg.recipient_bindings(account).get(cid) if managed else None
@@ -2831,17 +2861,27 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         name = name or _conversation_peer_name(store, cid)
         if not name:
             return "blocked", _RECIPIENT_BLOCKED, ""
-    elif guard:
+    elif use_native_search or guard:
         name = _recipient_term_for_send(store, cid)
         if not name:
             log("wecom_send", level="warning", scope="send", route=route, phase="result",
                 reason_code="recipient_alias_unverified", outcome="blocked", sender_pid=os.getpid(), **context)
             return "blocked", _RECIPIENT_BLOCKED, ""
-    search_name = _recipient_search_term(store, peer, name) if special_name and not binding else name
-    if recovery_term and (search_name != recovery_term or not _opening_recovery_term_safe(search_name)):
+    search_name = (_recipient_search_term(store, peer, name, preserve=bool(binding))
+                   if use_native_search else name)
+    if not search_name:
+        if not binding and peer:
+            _queue_recipient_report(account, cid, "conflict")
+        if evidence is not None:
+            evidence["unsent"] = True
+        log("wecom_send", scope="send", route=route, phase="result", outcome="blocked",
+            reason_code="recipient_alias_unverified", **context)
+        return "blocked", _RECIPIENT_BLOCKED, ""
+    if recovery_term and (name != recovery_term or not _opening_recovery_term_safe(search_name)):
         return "blocked", _RECIPIENT_BLOCKED, ""
     heading = None
     search_before = None
+    search_enter_frame = None
     search_pid = None
     phase = "start"
     send_enter_verified = False
@@ -2866,6 +2906,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         # 关键是 `heading` 为 None（截不到标题）时必须放行——原来写成
         # `heading and ...`，截不到标题会让这里恒为 False，等于把拦截从
         # heading_capture 挪到「回车前授权」，客户照样发不出去。
+        if search_pid:
+            foreground = _foreground_sample()
+            if (foreground.get("foreground_pid") != search_pid
+                    or foreground.get("window_class", "").casefold() != "weworkwindow"):
+                return False
         return bool(
             account and _recipient_account(store) == account
             and (not use_binding_cache or (
@@ -2877,7 +2922,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         )
 
     def authorize_enter() -> bool:
-        nonlocal send_enter_verified
+        nonlocal send_enter_verified, search_enter_frame
         if phase == "send":
             permitted = authorize is None or authorize()
             if not permitted and route == "recontact" and evidence is not None:
@@ -2902,7 +2947,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             return False
         if open_only and authorize is not None and not authorize():
             return False
-        return _recipient_search_field() == search
+        if _recipient_search_field() != search:
+            return False
+        search_enter_frame = search
+        return True
 
     def authorize_body_paste() -> bool:
         if prepare_draft and phase != "search":
@@ -2916,7 +2964,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         )
 
     def on_step(message: str) -> None:
-        nonlocal heading, search_before, search_pid, phase, send_enter_dispatched, core_step, sent_after
+        nonlocal heading, search_before, search_enter_frame, search_pid, phase, send_enter_dispatched, core_step, sent_after
         # The core's start message contains the entire body. Keep only the
         # structured start event and avoid the clipboard hint in step 3.
         if message.startswith("开始发送 ->"):
@@ -2926,12 +2974,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             core_step = max(core_step, int(step[-1]))
         if step in ("步骤0", "步骤3") and dispatch_guard is not None and not dispatch_guard():
             raise _ReplyRoundChanged()
-        if guard and step == "步骤0":
+        if search_guard and step == "步骤0":
             heading = None
             phase = "search"
+            search_enter_frame = None
             search_pid = _foreground_sample().get("foreground_pid")
             search_before = _recipient_search_field() if strict_search else None
-        if guard and step == "步骤1":
+        if search_guard and step == "步骤1":
             phase = "chat"
             foreground = _foreground_sample()
             picker_open = _is_recipient_picker(foreground)
@@ -2952,7 +3001,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                         raise _RecipientUnverified("foreground_changed_after_search")
                 else:
                     raise _RecipientUnverified("recipient_picker_open")
-            if retry_missing_heading:
+            if search_enter_frame is not None and _recipient_search_field() == search_enter_frame:
+                raise _RecipientUnverified("search_did_not_close")
+            if guard and retry_missing_heading:
                 # Search already proved which main window was used. Allow its
                 # header to finish rendering without repeating any input.
                 hwnd = search_before[0] if search_before else 0
@@ -2968,9 +3019,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                         raise _RecipientUnverified("foreground_changed_after_search")
                     if heading:
                         break
-            else:
+            elif guard:
                 heading = _recipient_heading()
-            if not heading:
+            if guard and not heading:
                 # 2026-12-08 产品决定：标题识别整条路线不再参与发送判定。
                 # 见 docs/收件人核验-OCR路线废弃-20261208.md。真实昵称里的 emoji、
                 # 结尾 `.`、`℃`、U+3164 占位符让「绿色徽章 + 文字边界」这套像素判据
@@ -2988,7 +3039,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             if (authorize is not None and not authorize()) or not recipient_still_current():
                 raise _RecipientUnverified("changed_after_preparation")
             raise _ExistingComposerPrepared()
-        if guard and step == "步骤3":
+        if search_guard and step == "步骤3":
             phase = "send"
             # 只挡「标题帧真的换了」——同一窗口的像素比对，不认字。
             # heading 为 None 表示这一轮压根没截到标题，必须静默放行，
@@ -3019,7 +3070,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
               duration_ms=int((monotonic() - started) * 1000))
         return "blocked", detail, ""
     try:
-        with _check_recipient_at_enter(guard, authorize_enter, before_paste=authorize_body_paste):
+        with _check_recipient_at_enter(search_guard, authorize_enter, before_paste=authorize_body_paste):
             if open_only:
                 # Attachment sends reuse the standard composer cleanup, stopping before any text paste.
                 result = core_send.send(store, search_name, search_name, expect_id=cid, dry=not prepare_draft,
@@ -3036,6 +3087,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return "blocked", "来信、账号或回复配置已变化，停止旧回复", ""
     except _RecipientUnverified as exc:
         stage = str(exc) or phase
+        if evidence is not None and not send_enter_verified and core_step < 4:
+            evidence["unsent"] = True
         event("result", level="warning", outcome="blocked", reason_code="recipient_unverified",
               verification_stage=stage, duration_ms=int((monotonic() - started) * 1000))
         detail = _RECIPIENT_BLOCKED
@@ -3553,6 +3606,42 @@ def _matching_location(body: bytes, card: dict) -> bool:
     return isinstance(body, bytes) and body.startswith(prefix) and body[len(prefix):len(prefix)+1] in (b"", b"\x29")
 
 
+def _matching_historical_location(body: bytes, card: dict) -> bool:
+    if _matching_location(body, card):
+        return True
+    coords = b"\x09" + struct.pack("<d", card["lng"]) + b"\x11" + struct.pack("<d", card["lat"])
+    if not isinstance(body, bytes) or not body.startswith(coords):
+        return False
+    offset = len(coords)
+    for key, tag in (("address", 0x1a), ("name", 0x22)):
+        if offset >= len(body) or body[offset] != tag:
+            return False
+        offset += 1
+        length = 0
+        for shift in range(0, 21, 7):
+            if offset >= len(body):
+                return False
+            byte = body[offset]
+            offset += 1
+            length |= (byte & 0x7f) << shift
+            if byte < 0x80:
+                break
+        else:
+            return False
+        if not length or offset + length > len(body):
+            return False
+        try:
+            saved = body[offset:offset + length].decode("utf-8")
+        except UnicodeError:
+            return False
+        punctuation = str.maketrans("", "", "()、,，")
+        if unicodedata.normalize("NFKC", saved).translate(punctuation) != unicodedata.normalize(
+                "NFKC", card[key]).translate(punctuation):
+            return False
+        offset += length
+    return body[offset:offset + 1] in (b"", b"\x29")
+
+
 def _opening_account_matches(store: Store, account: str) -> bool:
     try:
         current = find_data_dir()
@@ -3637,10 +3726,11 @@ def _report_opening_card(cid: str, seq: int, status: str, detail: str, message_i
                         session_key=cid, detail=detail, message_id=message_id)
 
 
-def _opening_card_matches(cid: str, card: dict, outbound: dict[str, bytes]) -> list[str]:
+def _opening_card_matches(cid: str, card: dict, outbound: dict[str, bytes], *, historical=False) -> list[str]:
     used = rlog.opening_card_evidence(cid)
+    matches = _matching_historical_location if historical else _matching_location
     return [f"{cid}:{mid}" for mid, body in outbound.items()
-            if f"{cid}:{mid}" not in used and _matching_location(body, card)]
+            if f"{cid}:{mid}" not in used and matches(body, card)]
 
 
 def _attempt_opening_card(store: Store, cid: str, seq: int, version: str, text_id: str, card: dict,
@@ -3653,7 +3743,7 @@ def _attempt_opening_card(store: Store, cid: str, seq: int, version: str, text_i
         before = _location_outbound(store, cid, text_id)
     except Exception:
         before = None
-    matches = _opening_card_matches(cid, card, before or {})
+    matches = _opening_card_matches(cid, card, before or {}, historical=True)
     if len(matches) == 1:
         status, detail, message_id = "sent", "目标会话已有该位置卡", matches[0]
     elif matches:
@@ -3716,8 +3806,9 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
         if not _opening_account_matches(store, account):
             return
         binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
-        name = _resolve_recipient(store, cid, binding)[0] if binding else _local_recipient_term(store, cid)
-        if not _opening_recovery_term_safe(name) or not match_target({"conv_id": cid, "conv_name": name}, cfg["target"]):
+        name = _resolve_recipient(store, cid, binding)[0] if binding else _recipient_term_for_send(store, cid)
+        if (not match_target({"conv_id": cid, "conv_name": name}, cfg["target"])
+                or not _recipient_search_term(store, peer, name, preserve=bool(binding))):
             rlog.defer_opening_card(cid, seq, version, hold=False, detail="等待可核对的联系人")
             continue
         if _sequence_block_reason(cid, cfg, source, store, name):
@@ -4232,7 +4323,7 @@ def _opening_card_entries(opening: dict, index: int, cooldown: float,
         if not card:
             continue
         matches = [f"{cid}:{mid}" for mid, _, kind, content in (history or ())
-                   if kind in (6, 48) and _matching_location(content, card)]
+                   if kind in (6, 48) and _matching_historical_location(content, card)]
         card_id = matches[0] if len(matches) == 1 else ""
         if not matches and not allow_missing:
             continue
@@ -4246,7 +4337,10 @@ def _record_historical_opening(cid: str, greeted: set[str], opening: dict, histo
     mid, stamp = match
     text_id = f"{cid}:{mid}"
     item = opening["items"][0]
-    cards = _opening_card_entries(opening, 0, cooldown, history=history, cid=cid,
+    prior = _opening_text_match(history, item["content"], until=stamp)
+    oldest = min((timestamp, int(message_id)) for message_id, timestamp in (prior or [match]))
+    after_opening = [row for row in history if (row[1], int(row[0])) > oldest]
+    cards = _opening_card_entries(opening, 0, cooldown, history=after_opening, cid=cid,
                                   allow_missing=time.time() - stamp <= RECOVERY_REPLY_MAX_AGE and len(history) < 500)
     if not rlog.record_opening_evidence(cid, text_id, trigger_id, int(item["seq"]), item["content"], cards,
                                         resolve_attempt=attempt, reply_id=reply_id):
@@ -4443,6 +4537,221 @@ def _hold_expired_replies() -> int:
     return rlog.hold_before(time.time() - RECOVERY_REPLY_MAX_AGE)
 
 
+def _reply_delivery_parts(parts, card, medias, ordered_plan):
+    if medias or ordered_plan or (len(parts) < 2 and card is None):
+        return []
+    if any(not isinstance(body, str) or not body.strip() or core_send.split_media_marks(body)[1] for body in parts):
+        return []
+    point = _location_value(card)
+    if card is not None and not point:
+        return []
+    return [{"kind": "text", "body": body} for body in parts] + (
+        [{"kind": "location", "card": point}] if point else [])
+
+
+def _delivery_history(store, account, cid, mid, stamp):
+    peer = _recipient_other(account, cid)
+    if not peer or not str(mid).isdigit() or not stamp:
+        return None
+    try:
+        if not _opening_account_matches(store, account):
+            return None
+        current_signature = wal_signature(store.data_dir)
+        if getattr(store, "_delivery_signature", None) != current_signature:
+            refresh_store(store)
+            if wal_signature(store.data_dir) != current_signature:
+                return None
+            store._delivery_signature = current_signature
+        db = store._conn("message.db")
+        if db is None:
+            return None
+        with closing(db):
+            rows = db.execute("""SELECT message_id,send_time,CAST(sender_id AS TEXT),content_type,content
+                FROM message_table WHERE conversation_id=? AND (send_time,message_id)>=(?,?)
+                AND content_type<>1011 ORDER BY send_time,message_id LIMIT 101""",
+                (cid, stamp, int(mid))).fetchall()
+        if not rows or len(rows) >= 101 or str(rows[0][0]) != str(mid) or rows[0][2] != peer:
+            return None
+        return rows
+    except (OSError, RuntimeError, TypeError, ValueError, AttributeError, sqlite3.Error):
+        return None
+
+
+def _delivery_part_matches(part, kind, content):
+    if part["kind"] == "location":
+        return kind in (6, 48) and _matching_location(content, part["card"])
+    return kind in (0, 2, 573) and _opening_outbound_text(content) == _normalize_outbound_text(part["body"])
+
+
+def _delivery_readback(store, rows, account, cid, plan, part):
+    latest = rows[1:]
+    receipts = set(plan["receipts"])
+    unseen = [r for r in latest if r[2] == account and f"{cid}:{r[0]}" not in receipts]
+    started = plan["started_at"]
+    if not started or len(unseen) != 1:
+        return ""
+    mid, stamp, _, kind, content = unseen[0]
+    if not math.floor(started) <= stamp <= started + 90 or not _delivery_part_matches(part, kind, content):
+        return ""
+    # A competing identical outbox record makes the attempt's destination
+    # uncertain. Use the same refreshed store used for the target's history.
+    try:
+        db = store._conn("message.db")
+        if db is None:
+            return ""
+        with closing(db):
+            other_rows = db.execute("""SELECT content_type,content FROM message_table
+                WHERE conversation_id<>? AND CAST(sender_id AS TEXT)=?
+                AND send_time BETWEEN ? AND ? AND content_type IN (0,2,6,48,573) LIMIT 101""",
+                (cid, account, math.floor(started), math.ceil(started + 90))).fetchall()
+        if len(other_rows) >= 101 or any(_delivery_part_matches(part, kind, body) for kind, body in other_rows):
+            return ""
+    except (OSError, RuntimeError, ValueError, AttributeError, sqlite3.Error):
+        return ""
+    return f"{cid}:{mid}"
+
+
+def _resume_reply_deliveries(store, cfg, account):
+    global _last_reply_at
+    if _reply_source_identity()[0] != "agent":
+        return False
+    for plan in rlog.active_reply_deliveries(account):
+        now = time.time()
+        cid, mid = plan["conv_id"], plan["message_id"]
+        hint = str(plan["dify_turn"] or _inbound_hint(plan))
+        authorized = plan["identity"] == _reply_plan_identity(cfg, hint, account)
+        if not plan["started_at"] and now < plan["retry_at"]:
+            continue
+        rows = _delivery_history(store, account, cid, mid, plan["msg_time"])
+        index = plan["step"]
+        part = plan["parts"][index]
+        if rows is not None and plan["started_at"]:
+            receipt = _delivery_readback(store, rows, account, cid, plan, part)
+            if receipt:
+                if rlog.confirm_delivery_part(account, cid, mid, index, receipt) and index + 1 == len(plan["parts"]):
+                    _brain.log_delivery(plan["trace_id"], "sent", session_key=cid,
+                                        detail="企微已确认全部回复步骤", message_id=receipt)
+                continue
+        if rows is not None and not plan["started_at"] and any(
+                sender == _recipient_other(account, cid) for _, _, sender, _, _ in rows[1:]):
+            rlog.close_reply_delivery(account, cid, mid, "收到新来信，旧回复的未发部分停止", superseded=True)
+            continue
+        if plan["started_at"]:
+            if now - plan["started_at"] > 120:
+                rlog.close_reply_delivery(account, cid, mid, "本次发送未取得唯一企微回执，已保留步骤")
+            continue
+        if not authorized or now - plan["created_at"] > RECOVERY_REPLY_MAX_AGE or plan["retries"] >= 3:
+            rlog.close_reply_delivery(account, cid, mid, "回复步骤超过恢复时限或发送条件已变化")
+            continue
+        if (rows is None or cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions()
+                or rlog.delivery_paused(account, cid, mid)):
+            continue
+
+        def history_is_current(current):
+            return current is not None and all(m[2] == account for m in current[1:]) and [
+                f"{cid}:{m[0]}" for m in current[1:]] == plan["receipts"]
+
+        def still_current():
+            if (cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions()
+                    or rlog.delivery_paused(account, cid, mid)
+                    or _reply_plan_identity(cfg, hint, account) != plan["identity"]):
+                return False
+            return history_is_current(_delivery_history(store, account, cid, mid, plan["msg_time"]))
+
+        if not history_is_current(rows):
+            rlog.close_reply_delivery(account, cid, mid, "企微已出现其他消息，旧回复停止", superseded=True)
+            continue
+        binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
+        if binding and binding.get("status") != "verified":
+            continue
+        term = (_resolve_recipient(store, cid, binding)[0] if binding else _recipient_term_for_send(store, cid))
+        if (not term or is_system_conv(cid, term)
+                or not match_target({"conv_id": cid, "conv_name": term}, cfg["target"])
+                or not _recipient_search_term(store, _recipient_other(account, cid), term, preserve=bool(binding))):
+            continue
+        if now - _last_reply_at < max(_LOCATION_MIN_GAP, float(cfg.get("cooldown") or 0)):
+            continue
+        if not _check_reply_mode("online") or not desktop_send_ready("health")[0] or not compat.wait_clipboard_writable(timeout=15):
+            return False
+        evidence = {}
+        if not rlog.begin_delivery_part(account, cid, mid, index, time.time()):
+            continue
+
+        _last_reply_at = time.time()
+        try:
+            if part["kind"] == "text":
+                status, detail, receipt = _send_text(
+                    store, term, cid, part["body"], route="auto", log_fn=log, require_recipient=True,
+                    authorize=lambda: still_current() and _check_reply_mode("online"),
+                    authorize_before_paste=still_current, dispatch_guard=still_current,
+                    evidence=evidence, message_id=mid, part=index + 1, parts=len(plan["parts"]))
+            else:
+                opened, detail, _ = _send_text(store, term, cid, "", route="reply_card_recovery", log_fn=log,
+                                               open_only=True, authorize=still_current)
+                if opened != "ready":
+                    status, receipt = "deferred", ""
+                else:
+                    before = _location_outbound(store, cid, "")
+                    if before is None:
+                        status, detail, receipt = "deferred", "位置卡发送前无法读取企微历史", ""
+                    else:
+                        status, detail, receipt = _send_opening_card(
+                            store, cid, part["card"], before, "", still_current,
+                            lambda: still_current() and _check_reply_mode("online"))
+            if status == "sent":
+                if rlog.confirm_delivery_part(account, cid, mid, index, receipt) and index + 1 == len(plan["parts"]):
+                    _brain.log_delivery(plan["trace_id"], "sent", session_key=cid, detail=detail, message_id=receipt)
+            elif evidence.get("unsent") or status == "deferred" or (
+                    part["kind"] == "location" and status == "blocked"):
+                rlog.defer_delivery_part(account, cid, mid, index, time.time() + 30, detail)
+            else:
+                _brain.log_delivery(plan["trace_id"], "unknown", session_key=cid, detail=detail)
+        except Exception as exc:
+            log("reply_delivery_interrupted", level="warning", scope="send", message_id=mid,
+                part=index + 1, exception_type=type(exc).__name__)
+        return True
+    return False
+
+
+def _catchup_still_unanswered(store, account, row):
+    history = _delivery_history(store, account, row["conv_id"], row["message_id"], row["msg_time"])
+    if history is None or len(history) != 1:
+        return False
+    _, _, _, kind, raw = history[0]
+    if kind == 38 and row["in_type"] == 38:
+        return bool(raw)
+    expected = _normalize_outbound_text(row["in_text"] or "")
+    if not expected or kind not in (0, 2, 573):
+        return False
+    return expected in (_opening_outbound_text(raw), _normalize_outbound_text(_pb_text(raw) or ""))
+
+
+def _restore_catchup(store, cfg, account):
+    cutoff = time.time() - 24 * 3600
+    for row in rlog.catchup_candidates(account, cutoff):
+        cid, mid = row["conv_id"], row["message_id"]
+        if cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions():
+            continue
+        if _recipient_binding_enabled and not remote_cfg.recipient_binding_account_active(account):
+            return
+        binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
+        if binding and binding.get("status") != "verified":
+            continue
+        name = (_resolve_recipient(store, cid, binding)[0] if binding else
+                _local_recipient_term(store, cid) or _conversation_peer_name(store, cid))
+        if (not name or is_system_conv(cid, name)
+                or not match_target({"conv_id": cid, "conv_name": name}, cfg["target"])
+                or not _recipient_search_term(store, _recipient_other(account, cid), name, preserve=bool(binding))
+                or not _catchup_still_unanswered(store, account, row)):
+            continue
+        flow = _flow_store().get(cid)
+        if flow and flow["phase"] not in ("expired", "followup_sent", "replied"):
+            continue
+        if rlog.queue_catchup(account, cid, mid, cutoff):
+            log("reply_catchup_queued", scope="queue", conv_id=cid, message_id=mid)
+            break
+
+
 def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "online") -> dict:
     """按消息时间正序处理 pending + failed。
 
@@ -4485,6 +4794,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         _resume_opening_cards(store, cfg, account)
         if _last_reply_at != before_card:
             return stats
+        if cfg.get("_reply_mode_enabled") and _resume_reply_deliveries(store, cfg, account):
+            return stats
     managed = bool(_recipient_binding_enabled and account and remote_cfg.recipient_binding_account_active(account))
     bindings = remote_cfg.recipient_bindings(account) if managed else {}
     if managed:
@@ -4492,6 +4803,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
     elif not dry and not _recipient_binding_enabled and _guard_recipient:
         _recover_missing_direct_names(store, cfg, account)
     items = rlog.pending(include_failed=True)
+    if not items and account and cfg.get("_reply_mode_enabled") and _reply_source_identity()[0] == "agent":
+        _restore_catchup(store, cfg, account)
+        items = rlog.pending(include_failed=True)
     # 每个会话选一条作为回复目标：优先「有文本」的最新一条。
     # 企业微信在加好友、撤回、系统提示时会插入 type=1011 之类的空文本记录，
     # 它们时间更晚；若只按时间取最新，真正要回的文本就被挤掉，知识库拿到
@@ -4572,6 +4886,11 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         trace = it.get("trace_id") or ""
         batch = by_session[cid]
         recovery_step = it.get("last_step")
+        catchup = recovery_step == "catchup-queued"
+        if catchup and not _catchup_still_unanswered(store, account, it):
+            rlog.mark_held(mid, cid, "补发前无法确认最新来信及出站，保留待核对")
+            stats["blocked"] += 1
+            continue
         reviewed_opening = recovery_step == "opening-review-queued"
         opening_review = rlog.opening_review(account, cid, mid) if reviewed_opening else None
         reviewed_title_recovery = recovery_step == "reviewed-title-recovery-queued"
@@ -4760,7 +5079,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         if guarded_opening_reply and _reader_can_reconcile_opening(store, account, cid):
             chosen_binding = bindings.get(cid)
             confirmed_term = (_resolve_recipient(store, cid, chosen_binding)[0] if chosen_binding
-                              else _local_recipient_term(store, cid))
+                              else _recipient_term_for_send(store, cid))
         if guarded_opening_reply and (not _opening_recovery_term_safe(confirmed_term)
                                       or not (it.get("in_text") or "").strip()):
             rlog.mark_held(mid, cid, "该会话开场结果待人工核对")
@@ -4836,6 +5155,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     first_contact = False
                 elif first_contact and (history is None or len(history) >= 500):
                     first_contact = str(mid).startswith("contact-added:") and history is None
+        if catchup and first_contact and not _catchup_still_unanswered(store, account, it):
+            rlog.mark_held(mid, cid, "开始补回开场前无法确认最新来信及出站")
+            stats["blocked"] += 1
+            continue
         if flow is not None and not dry and not guarded_opening_reply and flow_state is not None and (
             (flow_row is None and first_contact) or
             (flow_row is not None and flow_row.get("phase") in ("idle", "running", "awaiting", "followup_due", "held"))
@@ -5019,7 +5342,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                     capture_recipient=bool(opening_version and any(
                                         after.get("kind") == "location" for after in ores["items"][index + 1:])),
                                     dispatch_guard=(lambda: _reviewed_opening_ready(store, account, cid, it, opening_review))
-                                    if reviewed_opening and not sent_items else None,
+                                    if reviewed_opening and not sent_items else (
+                                        lambda: _catchup_still_unanswered(store, account, it)
+                                    ) if catchup and not sent_items else None,
                                 )
                                 if status == "sent":
                                     opening_target_verified = True
@@ -5226,7 +5551,11 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 agent_card = None
                 dify_plan: list = []
                 faq_media_plan = False
-                if not hint and not dry:
+                if not hint and it.get("in_type") == 38 and not dry:
+                    chat_source = _reply_source_identity()
+                    res = {"ok": True, "reply": "收到你的消息了，方便用文字告诉我你想了解什么吗？",
+                           "scene": "Agent"}
+                elif not hint and not dry:
                     res = {"ok": False, "detail": f"消息没有文本（type={it['in_type']}）"}
                 elif hint:
                     # 会话记忆在服务端：只报 session_key（会话 id）+ 这句话。
@@ -5237,6 +5566,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         silent_s=round(now_ts - float(span.get("newest") or 0), 1))
                     chat_kwargs = {"turn_id": str(mid)}
                     chat_source = _reply_source_identity()
+                    if (not dry and cfg.get("_reply_mode_enabled") and chat_source[0] == "agent"
+                            and not guarded_opening_reply and not reviewed_title_recovery):
+                        chat_kwargs["durable_appointment_delivery"] = True
                     plan_identity = _reply_plan_identity(cfg, hint, account)
                     if not dry and not rlog.queue_generating(cid, mid):
                         stats["blocked"] += 1
@@ -5320,6 +5652,18 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             text = body
             parts = [text]
             agent_card = None
+
+        if (not dry and cfg.get("_reply_mode_enabled") and plan_identity and chat_source and chat_source[0] == "agent"
+                and not guarded_opening_reply and not reviewed_title_recovery):
+            delivery_parts = _reply_delivery_parts(parts, agent_card, agent_medias, dify_plan)
+            if delivery_parts and _recipient_other(account, cid) and str(mid).isdigit():
+                if rlog.stage_reply_delivery(account, cid, mid, plan_identity, agent_trace_id, scene, delivery_parts):
+                    if _resume_reply_deliveries(store, cfg, account):
+                        return stats
+                    stats["deferred"] += 1
+                else:
+                    stats["blocked"] += 1
+                continue
 
         # 冷却按“距上次企微键鼠操作”计算，与成败无关（见 _consecutive_send_failures
         # 处的注释）；连续失败再把间隔拉长，最多 4 倍 cooldown。
@@ -5432,6 +5776,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             try:
                 if not recovering:
                     refresh_store(store)
+                    if catchup and not opening_claimed and not _catchup_still_unanswered(store, account, it):
+                        return False
                     if opening_recovery:
                         later_outbound = _opening_history(store, account, cid, since=float(it["msg_time"]))
                         if later_outbound is None or any(

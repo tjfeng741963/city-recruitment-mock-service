@@ -28,6 +28,7 @@ class WeComSnapshot:
         self.account = ACCOUNT
         self.names = {PEER: "Asky"}
         self.recent_rows = []
+        self.session_rows = [{"id": CID, "name": ""}]
         self.conversation_rows = []
         with closing(self._conn("user.db")) as conn, conn:
             conn.execute("CREATE TABLE external_user_relation_v3(user_id,real_remarks,remarks)")
@@ -57,8 +58,8 @@ class WeComSnapshot:
     def contacts(self):
         return dict(self.names)
 
-    def sessions(self, with_names=True):
-        return [{"id": CID, "name": ""}]
+    def sessions(self, limit=200, with_names=True):
+        return self.session_rows if limit < 0 else self.session_rows[:limit]
 
     def recent(self, limit=60):
         return self.recent_rows[-limit:]
@@ -210,7 +211,8 @@ def test_drain_sends_configured_first_opening_once_after_safe_name_recovery(clie
 
 @pytest.mark.parametrize(
     "guard",
-    ["outbound", "newer-inbound", "ambiguous-name", "stale", "wrong-account", "attempted", "outside-scope"],
+    ["outbound", "newer-inbound", "ambiguous-name", "group-collision", "symbol-only",
+     "stale", "wrong-account", "attempted", "outside-scope"],
 )
 def test_recovery_leaves_unsafe_or_out_of_scope_skips_untouched(client, guard):
     agent, store, ledger = client
@@ -225,6 +227,10 @@ def test_recovery_leaves_unsafe_or_out_of_scope_skips_untouched(client, guard):
         store.add(message(2, stamp))
     elif guard == "ambiguous-name":
         store.names["unrelated_contact"] = "Asky"
+    elif guard == "group-collision":
+        store.session_rows.append({"id": "R:team", "name": "Asky招聘"})
+    elif guard == "symbol-only":
+        store.names[PEER] = ":  )"
     elif guard == "wrong-account":
         store.account = "somebody_else"
     elif guard == "attempted":

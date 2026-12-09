@@ -1,7 +1,7 @@
 import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js";
 import { archiveCandidates, type InterviewState } from './archive-candidates.js';
 import { buildArchiveNoticeLine } from './archive-notify.js';
-import { appointmentSettings, appointmentDispatchState, noteAppointmentConfirmation, queueAppointmentDispatch } from './appointment-dispatch.js';
+import { appointmentSettings, appointmentDispatchState, noteAppointmentConfirmation, privateAppointmentNotice, queueAppointmentDispatch } from './appointment-dispatch.js';
 import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, isUnrelatedAppointmentQuestion, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
 import { followupChatLines, generateFollowupSummary } from "./archive-followup-summary.js";
 import { recruitmentCandidates, candidateConversation } from './recruitment-candidates.js';
@@ -566,6 +566,17 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         .get(traceId) as { device_code: string; contact_id: string } | undefined;
       if (agentAnchor && (!ownsReceiptDevice || agentAnchor.device_code !== deviceCode || agentAnchor.contact_id !== sessionKey)) {
         return reply.code(403).send({ detail: "回执与复聊触发记录的设备或会话不匹配" });
+      }
+      const appointment = db.prepare(`SELECT device_code,session_key,reply_json,delivery_status
+        FROM agent_execution_trace WHERE trace_id=?`).get(traceId);
+      const appointmentPlan = safeJson(String(appointment?.reply_json || "")).appointment_delivery as
+        { account_id?: string } | undefined;
+      if (appointmentPlan && (!ownsReceiptDevice || appointment?.device_code !== deviceCode || appointment.session_key !== sessionKey
+        || db.prepare("SELECT account_id FROM bridge_devices WHERE device_code=?").get(deviceCode)?.account_id !== appointmentPlan.account_id)) {
+        return reply.code(403).send({ detail: "回执与面试确认的设备、账号或会话不匹配" });
+      }
+      if (appointmentPlan && appointment?.delivery_status === "sent" && status !== "sent") {
+        return reply.code(409).send({ detail: "面试确认文字已有发送回执" });
       }
       const updated = updateExecutionTraceDelivery(db, traceId, {
         status: status as "sent" | "failed" | "unknown" | "skipped",
@@ -1270,6 +1281,11 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       phone_received: Boolean(contact.phone || savedContact?.phone),
     } : undefined;
     const turnId = text(body.turn_id);
+    const confirmationIdentity = directAppointment && device && hasDeviceConversation && !isAdmin(request)
+      && body.dry !== true && body.ordered_reply === true && body.durable_appointment_delivery === true
+      && /^\d{1,40}$/.test(turnId)
+      ? { turn_id: turnId, account_id: device.account_id, generation: replyModeRow(db, deviceCode)?.generation ?? "" }
+      : undefined;
     const recentPrompts: string[] = [];
     for (const item of history.slice(-MAX_HISTORY_ENTRIES)) {
       if (item.role === "customer" && !isUnrelatedAppointmentQuestion(item.text || "")
@@ -1314,6 +1330,34 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         reply: extra.reply && typeof extra.reply === "object" ? extra.reply as Record<string, unknown> : {},
       });
 
+    function previousPrivateConfirmation() {
+      if (!confirmationIdentity) return;
+      const previous = db.prepare(`SELECT trace_id,request_text,reply_json,delivery_status FROM agent_execution_trace
+        WHERE session_key=? AND device_code=? AND position_id=? AND status='succeeded'
+          AND json_extract(CASE WHEN json_valid(reply_json) THEN reply_json ELSE '{}' END,'$.appointment_delivery.turn_id')=?
+          AND json_extract(CASE WHEN json_valid(reply_json) THEN reply_json ELSE '{}' END,'$.appointment_delivery.account_id')=?
+        ORDER BY created_at DESC LIMIT 1`).get(sessionKey, deviceCode, positionId, turnId, confirmationIdentity.account_id);
+      if (!previous) return;
+      const cached = safeJson(String(previous.reply_json));
+      const plan = cached.appointment_delivery as NonNullable<ReturnType<typeof privateAppointmentNotice>> & typeof confirmationIdentity;
+      const current = privateAppointmentNotice(db, deviceCode, sessionKey);
+      if (previous.request_text !== input || plan.generation !== confirmationIdentity.generation
+          || current?.text !== plan.text || current.date !== plan.date || current.time !== plan.time
+          || JSON.stringify(current.location) !== JSON.stringify(plan.location)
+          || !["", "sent"].includes(String(previous.delivery_status))) {
+        return { ok: false, code: "appointment_confirmation_changed", error: "已登记的面试通知或发送状态已变化，请核对" };
+      }
+      const reply = { ...cached };
+      delete reply.appointment_delivery;
+      return {
+        ok: true, trace_id: previous.trace_id, session_key: sessionKey,
+        reply: previous.delivery_status === "sent" ? { ...reply, skip: true, messages: [] } : reply,
+        ...(previous.delivery_status === "" && plan.location ? { location_card: plan.location } : {}),
+      };
+    }
+    const cachedConfirmation = previousPrivateConfirmation();
+    if (cachedConfirmation) return cachedConfirmation;
+
     // dry：只回拼好的 prompt，不调模型、不写会话。调试台用它确认
     // 「人设 + 事实 + 话术库 + 开场 + 历史」有没有喂对。
     if (body.dry === true) {
@@ -1335,6 +1379,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       };
     }
 
+    let confirmationTransaction = false;
     try {
       const binding = device?.account_id
         ? { accountId: device.account_id, modeGeneration: replyModeRow(db, deviceCode)?.generation ?? "" }
@@ -1357,6 +1402,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         saveTrace("failed", { code: "agent_binding_changed", error });
         return { ok: false, code: "agent_binding_changed", error, trace_id: traceId, evidence };
       }
+      const concurrentConfirmation = previousPrivateConfirmation();
+      if (concurrentConfirmation) return concurrentConfirmation;
       // JSON 解析失败单独一档：带着耗时与 token 返回，调试台能看到
       // 「模型花了多少毫秒、烧了多少 token 才吐出这段不合格的输出」。
       let parsed: Record<string, unknown>;
@@ -1582,6 +1629,15 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           replyPayload.skip = false;
         }
       }
+      const firstCompleteConfirmation = confirmationIdentity && !appointmentSettings(db, deviceCode).enabled
+        && !accountPaused(db, deviceCode) && archive?.interview_confirmed
+        && !replyPayload.handoff && !replyPayload.done && !(samePositionArchive?.interview_confirmed
+          && samePositionArchive.name && /^1\d{10}$/.test(samePositionArchive.phone));
+      let confirmationDelivery: ReturnType<typeof privateAppointmentNotice>;
+      if (firstCompleteConfirmation) {
+        db.exec("SAVEPOINT private_appointment_reply");
+        confirmationTransaction = true;
+      }
       if (sessionKey && archive) {
         db.prepare(
           `INSERT INTO agent_archive(session_key, position_id, name, phone, city,
@@ -1610,6 +1666,13 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           confirmedPoint?.name ?? "",
           confirmedPoint?.address ?? "",
         );
+        if (firstCompleteConfirmation) {
+          confirmationDelivery = privateAppointmentNotice(db, deviceCode, sessionKey);
+          if (confirmationDelivery) {
+            replyPayload.messages = [{ type: "text", content: confirmationDelivery.text }];
+            replyPayload.skip = false;
+          }
+        }
         if (deviceCode && archive.interview_confirmed && !samePositionArchive?.interview_confirmed) noteAppointmentConfirmation(db, deviceCode, sessionKey);
         const notified = db.prepare("SELECT group_notified FROM agent_archive WHERE session_key=?")
           .get(sessionKey) as { group_notified: number };
@@ -1671,7 +1734,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
              context_json=excluded.context_json, updated_at=CURRENT_TIMESTAMP`,
         ).run(sessionKey, positionId, JSON.stringify(nextEntries));
       }
-      const finalReply = orderedReply && orderedReply.skip === replyPayload.skip
+      const finalReply = !confirmationDelivery && orderedReply && orderedReply.skip === replyPayload.skip
         && JSON.stringify(orderedReply.messages[0]) === JSON.stringify(replyPayload.messages[0])
         ? { ...replyPayload, messages: orderedReply.messages, faq: orderedReply.faq, delays_before_ms: orderedReply.delays_before_ms }
         : replyPayload;
@@ -1679,8 +1742,16 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         model: result.model,
         usage: result.usage,
         latency_ms: result.latency_ms,
-        reply: followup ? { ...finalReply, followup } : finalReply,
+        reply: {
+          ...finalReply,
+          ...(followup && !confirmationDelivery && { followup }),
+          ...(confirmationDelivery && { appointment_delivery: { ...confirmationDelivery, ...confirmationIdentity } }),
+        },
       });
+      if (confirmationTransaction) {
+        db.exec("RELEASE private_appointment_reply");
+        confirmationTransaction = false;
+      }
       optionalRecontact(db,()=>{
         const modelMarkedConfirmed = (parsed.interview as { confirmed?: unknown } | undefined)?.confirmed === true;
         const verifiedLocationStage = binding && (followup?.needed || !followup)
@@ -1699,6 +1770,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
             provider: "agent", turnId: text(body.turn_id), stage: recontactStage, binding, question:input });
         }
       },error=>request.log.warn({event:"agent_recontact_anchor_failed",traceId,err:error},"自动复聊触发记录写入失败"));
+      const outgoingLocation = confirmationDelivery ? confirmationDelivery.location : locationCard;
       return {
         ok: true,
         trace_id: traceId,
@@ -1712,9 +1784,10 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         latency_ms: result.latency_ms,
         scripts: scripts.map((script) => script.id + " " + script.title),
         messages,
-        ...(locationCard && { location_card: locationCard }),
+        ...(outgoingLocation && { location_card: outgoingLocation }),
       };
     } catch (error) {
+      if (confirmationTransaction) db.exec("ROLLBACK TO private_appointment_reply; RELEASE private_appointment_reply");
       const failure = error as Error & { code?: string };
       saveTrace("failed", { code: failure.code || "agent_error", error: failure.message });
       return {

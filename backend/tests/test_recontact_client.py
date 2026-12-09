@@ -19,6 +19,7 @@ def setup(tmp_path, monkeypatch):
     agent.rlog = load_reply_store(tmp_path / "reply_log.db")
     store = MagicMock()
     store.self_id.return_value = "self"
+    store.contacts.return_value = {"candidate": "嘉宝"}
     store.data_dir = tmp_path
     monkeypatch.setattr(agent, "find_data_dir", MagicMock(return_value=tmp_path))
     monkeypatch.setattr(agent, "_recontact_scan_inbound", MagicMock(return_value=True))
@@ -210,7 +211,7 @@ def test_media_can_open_the_verified_chat_without_sending_navigation_text(setup,
     search = (1, b"typed-search")
     old_chat = (1, b"old-chat", b"")
     expected_chat = (1, b"expected-chat", b"")
-    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), search, search]))
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), search, search, None]))
     heading = iter((old_chat,))
     monkeypatch.setattr(agent, "_recipient_heading", lambda: next(heading, expected_chat))
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda frame, _: (

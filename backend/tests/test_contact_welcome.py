@@ -91,6 +91,16 @@ CARD = {"lng": 113.3, "lat": 23.1, "name": "正门", "address": "园区正门"}
 CID = "S:own_new"
 
 
+def test_historical_card_can_match_same_coordinates_with_legacy_punctuation(agent):
+    card = {**CARD, "address": "万宝北28号,36号", "name": "松下万宝(广州)-正门"}
+    legacy = {**card, "address": "万宝北28号、36号", "name": "松下万宝广州-正门"}
+    raw = location_body(agent, legacy)
+    assert agent._matching_historical_location(raw, card)
+    assert not agent._matching_location(raw, card)
+    assert not agent._matching_historical_location(raw, {**card, "lng": card["lng"] + 0.001})
+    assert not agent._matching_historical_location(raw, {**card, "name": "松下万宝广州-西门"})
+
+
 def location_body(agent, card):
     address, name = card["address"].encode(), card["name"].encode()
     return (b"\x09" + struct.pack("<d", card["lng"]) + b"\x11" + struct.pack("<d", card["lat"])
@@ -706,6 +716,7 @@ def test_contact_opening_uncertainty_survives_restart_and_new_inbound_without_re
 
 @pytest.mark.parametrize("card_already_sent", [False, True])
 def test_existing_opening_only_restores_missing_card_and_answers_question(agent, store, monkeypatch, card_already_sent):
+    add(store, "new", "New customer")
     path = location_messages(agent, store)
     now = int(agent.time.time())
     with sqlite3.connect(path) as con:

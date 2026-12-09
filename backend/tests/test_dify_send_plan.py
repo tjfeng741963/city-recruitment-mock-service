@@ -119,6 +119,7 @@ def test_faq_text_builds_recipient_proof_even_without_optional_desktop_guard(mon
     store.self_id.return_value = "self"
     cid = "S:self_contact"
     heading = (7, b"contact")
+    store.contacts.return_value = {"contact": "收件人"}
     monkeypatch.setattr(agent, "_resolve_recipient", lambda *_: ("收件人", ""))
     monkeypatch.setattr(agent, "_recipient_heading", lambda: heading)
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: "收件人")
