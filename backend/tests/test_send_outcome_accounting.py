@@ -88,11 +88,18 @@ def test_success_resets_backoff_counter(agent):
         "id": 11, "conv_id": "S:customer2", "conv_name": "Customer",
         "text": "hi", "type": 2, "time": 200,
     })
-    # 第二轮会把上一轮 failed 的第 10 条一起补发（既有行为），两条都成功
+    # 第二轮会把上一轮 failed 的第 10 条补发；但每轮只允许真正发出 1 条
+    # （连发第 2 条会让企微退回登录页，2026-12-09 三次实测），
+    # 所以第 11 条要留到第三轮。
     stats = agent.drain(MagicMock(), CFG)
-    assert stats["sent"] == 2
+    assert stats["sent"] == 1
     assert agent._consecutive_send_failures == 0
     assert _status_of(agent.rlog) == "sent"
+    assert [row["message_id"] for row in agent.rlog.pending(include_failed=True)] == ["11"]
+
+    stats = agent.drain(MagicMock(), CFG)
+    assert stats["sent"] == 1
+    assert agent.rlog.pending(include_failed=True) == []
 
 
 def test_brain_failure_still_blocks_input(agent):

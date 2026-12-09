@@ -4291,6 +4291,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
     """按消息时间正序处理 pending + failed。
 
     同一会话每轮只回复一次。Dify 保留合并的消息正文，Agent 留用最新一条。
+    每轮最多真正发出 1 条：连发第 2 条会触发企微退回登录页（见 round_baseline）。
 
     `wecom_state != "online"` 时**一条都不发**，直接返回：
     窗口被隐藏/退回登录页还继续点，就是 11-02 被强退的原因。
@@ -4374,7 +4375,22 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
     _stale_after = SEND_STALL_SECONDS * 10
     for _key in [k for k, (first_at, _) in _send_stall.items() if time.monotonic() - first_at > _stale_after]:
         _send_stall.pop(_key, None)
+    # 一轮只发一条：2026-12-09 实测「连续发出第 2 条 → 企微退回登录页」
+    # 三次全中（09:21 #739/#740、10:15 #747/#748、13:39 #765/#766），
+    # 与 AGENTS.md 记的 11-04 事故同一模式（发 2 条 → 退回登录页）。
+    # 所以一轮里**只要真的投递过一条，立刻让出**，其余会话留给下一轮。
+    #
+    # 判据用「本轮已投递数」而不是 _last_reply_at：后者在按键前就更新，
+    # 被收件人核验拦下、根本没按键的轮次也会推进它，用它会让后面本该发的
+    # 客户被误判成"已发"而整轮饿死。sent/unknown/failed 三个计数才代表
+    # 真的动过企微窗口（unknown = 已回车但回读没确认，failed = 按键后失败）。
+    delivered_baseline = 0
     while remaining:
+        delivered = stats["sent"] + stats["unknown"] + stats["failed"]
+        if delivered > delivered_baseline:
+            log(f"[队列] 本轮已投递 1 条，其余 {len(remaining)} 个会话留到下一轮"
+                f"（连发第 2 条会触发企微退回登录页）", scope="queue")
+            break
         # Yield between complete rounds, never interrupt a desktop action sequence.
         if time.time() - started_at >= max(20.0, float(cfg.get("interval") or 20)):
             break
