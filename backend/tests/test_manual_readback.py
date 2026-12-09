@@ -196,11 +196,13 @@ def test_automatic_sends_also_require_unique_new_target_row(database, route, new
 
 
 @pytest.mark.parametrize("case", ["same-chat", "competing-chat", "wrong-chat"])
-def test_opening_confirms_complete_fragmented_text_after_unguarded_send(database, case):
+def test_opening_confirms_complete_fragmented_text_after_unguarded_send(database, case, monkeypatch):
     agent = load_autopilot()
     cid = COMMAND["contact_id"]
     text = "招聘内容包含多段\n第二段有班次和位置说明"
-    timestamp = int(agent.time.time())
+    timestamp = 1_796_825_000
+    # Position the new rows inside the same send window on every runner.
+    monkeypatch.setattr(agent.time, "time", lambda: timestamp + 0.25)
     parts = text.splitlines(keepends=True)
 
     def field(tag, payload):
