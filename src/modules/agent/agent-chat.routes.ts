@@ -71,6 +71,13 @@ import { parseOpeningLocation } from "../../shared/opening-location.js";
 
 const ADMIN_REQUIRED = { detail: "Admin access required" } as const;
 const SHIFT_QUESTION = /长白班|两班倒|早班|白班|晚班|夜班|班次|倒班|轮班|上班时间|下班时间/;
+const SHIFT_ALTERNATIVES = /^(?:是\s*)?(长白班|白班|两班倒|早班|晚班|夜班)\s*(?:还是|或者)\s*(长白班|白班|两班倒|早班|晚班|夜班)$/;
+
+function shiftQuestionKey(question: string): string {
+  const normalized = normalizeFaqUtterance(question);
+  const alternatives = SHIFT_ALTERNATIVES.exec(normalized);
+  return alternatives ? alternatives.slice(1).sort().join("还是") : normalized;
+}
 
 type PositionRow = {
   id: number;
@@ -1234,9 +1241,9 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     // 编排：system(人设+今天日期+事实+话术库+规则) + 开场序列 + 全量历史 + 当前这句
     // （DeepSeek 无状态多轮拼接；上下文归服务端持有）
     const knowledge = positionKnowledge(db, positionId, facts);
-    const normalizedQuestion = normalizeFaqUtterance(input);
+    const normalizedQuestion = shiftQuestionKey(input);
     const shiftAnswers = SHIFT_QUESTION.test(normalizedQuestion) ? knowledge.filter(item =>
-      item.scope === "position" && normalizeFaqUtterance(item.question) === normalizedQuestion) : [];
+      item.scope === "position" && shiftQuestionKey(item.question) === normalizedQuestion) : [];
     const confirmedShiftAnswer = shiftAnswers.length === 1 ? shiftAnswers[0].answer : "";
     const faqMatch = (body.faq_media === true && body.ordered_reply === true) || body.preview === true || body.dry === true
       ? faqMediaForQuestion(db, positionId, input, knowledge) : undefined;

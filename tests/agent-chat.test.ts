@@ -321,8 +321,8 @@ describe("agent chat routes", () => {
     expect(result.reply.messages[0].content).toBe("岗位工作地点：上班地址");
   });
 
-  it("uses the confirmed shift FAQ verbatim without converting its times to the interview slot", async () => {
-    const fixture = recontactFixture("长白班还是两班倒？");
+  it.each(["长白班还是两班倒？", "是两班倒还是长白班"])("uses the confirmed shift FAQ verbatim for %s", async (question) => {
+    const fixture = recontactFixture(question);
     const answer = "目前确认的班次时间是早班 08:00–20:00、夜班 20:00–08:00。是否能安排固定长白班，以现场确认为准。";
     app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_time',?) WHERE id=?")
       .run("周一 下午12点-12点半准时到", positionId);
