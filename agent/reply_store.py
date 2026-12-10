@@ -657,17 +657,28 @@ _SKIP_SUPERSEDED_RECOVERY = f"""UPDATE reply_log AS selected
 _LEGACY_PARTIAL = re.compile(r"^(?:已确认 [1-9]\d* 段文本，|开场第 \d+ 项未完成，已有 [1-9]\d* 项执行成功：)")
 
 
+# Older clients left these rows in a generic hold before touching the composer.
+# A previously finished hold can be reconsidered once the current native lookup
+# yields a unique alias. Ambiguous or started sends are never eligible here.
+_LEGACY_SHORT_SEARCH_HOLD = """COALESCE(selected.error, '') IN (
+    '搜索词过短（1 个 ASCII 字符），企微搜索会命中多个联系人，改人工处理',
+    '搜索词过短（2 个 ASCII 字符），企微搜索会命中多个联系人，改人工处理'
+)"""
+_CATCHUP_OPERATOR = "自动补回"
+
 _CATCHUP_ELIGIBLE = f"""selected.status='held' AND selected.attempts=0 AND selected.msg_time>=?
     AND selected.last_step IN ('held','recipient-blocked')
     AND (selected.error IN ('消息已超过自动恢复时限，请人工核对','该会话开场结果待人工核对',
                              '发送前无法核对企微当前会话，已保留待回复记录')
-         OR selected.last_step='recipient-blocked')
+         OR selected.last_step='recipient-blocked' OR {_LEGACY_SHORT_SEARCH_HOLD})
     AND ({_HAS_INBOUND_TEXT.format(row="selected")} OR selected.in_type=38)
     AND NOT {_RECOVERY_HAS_NEWER_MESSAGE}
     AND NOT {_UNCERTAIN_CONVERSATION_SEND}
     AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides o WHERE o.account_id=? AND o.conv_id=selected.conv_id AND o.paused=1)
     AND NOT EXISTS (SELECT 1 FROM welcome_deliveries w WHERE w.conv_id=selected.conv_id AND w.state NOT IN ('sent','cancelled'))
-    AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id)
+    AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id
+        AND NOT ({_LEGACY_SHORT_SEARCH_HOLD} AND r.operator<>'{_CATCHUP_OPERATOR}' AND r.finished_at IS NOT NULL
+                 AND COALESCE(r.outcome,'')='held' AND COALESCE(r.outcome_error,'')=selected.error))
     AND NOT EXISTS (SELECT 1 FROM reply_plans p WHERE p.conv_id=selected.conv_id AND p.message_id=selected.message_id
                     AND p.attempted<>0)
 """
@@ -694,7 +705,7 @@ def queue_catchup(account: str, cid: str, mid: str, cutoff: float) -> bool:
             WHERE conv_id=? AND message_id=?""", (cid, str(mid)))
         con.execute("""INSERT INTO reply_recoveries
             (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)
-            VALUES (?,?,?,?,?,?,?)""", (cid, str(mid), "自动补回", "企微原会话最新来信与出站已复核",
+            VALUES (?,?,?,?,?,?,?)""", (cid, str(mid), _CATCHUP_OPERATOR, "企微原会话最新来信与出站已复核",
                                       previous["status"], previous["error"], now))
         return True
 

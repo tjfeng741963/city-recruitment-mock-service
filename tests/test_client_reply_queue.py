@@ -71,6 +71,32 @@ def test_catchup_queues_only_current_unsent_turn_with_audit():
     assert q.recent_reply_recoveries()[0]["operator"] == "自动补回"
 
 
+def test_catchup_can_recheck_a_finished_pre_send_search_failure():
+    add("11", stamp=120)
+    q.mark_held("11", CID, "搜索词过短（2 个 ASCII 字符），企微搜索会命中多个联系人，改人工处理")
+    assert q.queue_reply_recovery(CID, "11", reason="旧版补回", operator="operator") == "queued"
+    q.mark_held("11", CID, "搜索词过短（2 个 ASCII 字符），企微搜索会命中多个联系人，改人工处理")
+    assert q.recent_reply_recoveries()[0]["outcome"] == "held"
+
+    assert [row["message_id"] for row in q.catchup_candidates(ACCOUNT, 90)] == ["11"]
+    assert q.queue_catchup(ACCOUNT, CID, "11", 90)
+    assert q.pending()[0]["last_step"] == "catchup-queued"
+
+    q.mark_held("11", CID, "发送前无法核对企微当前会话，已保留待回复记录")
+    assert q.catchup_candidates(ACCOUNT, 90) == []
+
+
+def test_catchup_cannot_revive_legacy_search_hold_after_unknown_delivery():
+    add("11", stamp=120)
+    q.mark_held("11", CID, "搜索词过短（2 个 ASCII 字符），企微搜索会命中多个联系人，改人工处理")
+    assert q.queue_reply_recovery(CID, "11", reason="旧版补回", operator="operator") == "queued"
+    q.mark_unknown("11", CID, "发送结果不明")
+    q.mark_held("11", CID, "搜索词过短（2 个 ASCII 字符），企微搜索会命中多个联系人，改人工处理")
+
+    assert q.catchup_candidates(ACCOUNT, 90) == []
+    assert not q.queue_catchup(ACCOUNT, CID, "11", 90)
+
+
 def test_catchup_cannot_revive_after_uncertain_attempt_or_operator_pause():
     add("11", stamp=120)
     pause = cmd()

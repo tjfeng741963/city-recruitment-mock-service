@@ -102,6 +102,37 @@ def test_readback_requires_unique_new_matching_outbound(agent):
     assert agent._delivery_readback(store, rows + [new], "self", cid, plan, part) == ""
 
 
+def test_legacy_search_recovery_waits_for_unique_alias_and_original_inbound(agent, monkeypatch):
+    account, cid, mid = "self", "S:self_peer", "20"
+    config = {**CFG, "target": "all"}
+    agent.rlog.queue_context(account, "worker")
+    agent.rlog.record_incoming({"id": mid, "conv_id": cid, "conv_name": "Z.", "text": "岗位还有吗",
+                                "time": agent.time.time(), "type": 2})
+    agent.rlog.mark_held(mid, cid, "搜索词过短（2 个 ASCII 字符），企微搜索会命中多个联系人，改人工处理")
+    store = MagicMock()
+    store.self_id.return_value = account
+    name = MagicMock(return_value="Z.")
+    search = MagicMock(return_value="")
+    unanswered = MagicMock(return_value=False)
+    monkeypatch.setattr(agent, "_local_recipient_term", name)
+    monkeypatch.setattr(agent, "_recipient_search_term", search)
+    monkeypatch.setattr(agent, "_catchup_still_unanswered", unanswered)
+    monkeypatch.setattr(agent, "_flow_store", dict)
+
+    agent._restore_catchup(store, config, account)
+    assert not agent.rlog.pending()
+    unanswered.assert_not_called()
+
+    name.return_value = search.return_value = "VerifiedRemark"
+    agent._restore_catchup(store, config, account)
+    assert not agent.rlog.pending()
+
+    unanswered.return_value = True
+    agent._restore_catchup(store, config, account)
+    assert [row["message_id"] for row in agent.rlog.pending()] == [mid]
+    agent.core_send.send.assert_not_called()
+
+
 def _status_of(records):
     rows = records.recent(5)
     return {r["message_id"]: r["status"] for r in rows}.get("10")
