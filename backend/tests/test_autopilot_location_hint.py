@@ -7,6 +7,7 @@ store 只对文本类型（2/573）提取正文，定位消息的 in_text 恒为
 from __future__ import annotations
 
 import importlib.util
+import sqlite3
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -72,3 +73,62 @@ def test_location_is_recorded_and_yields_a_hint_end_to_end(agent):
     row = agent.rlog.pending()[0]
     assert (row["message_id"], row["in_type"], row["in_text"]) == ("1", 48, "")
     assert agent._inbound_hint(row)
+
+
+@pytest.mark.parametrize("kind,shape,expected", [
+    (2, "plain", "👍"),
+    (573, "plain", "🙂"),
+    (0, "fragment", "👍"),
+    (0, "fragment", "好的"),
+    (0, "fragment", "OK"),
+    (29, "plain", ""),
+    (1011, "plain", ""),
+    (2, "truncated", ""),
+])
+def test_scan_recovers_only_verified_text(agent, tmp_path, kind, shape, expected):
+    path = tmp_path / "messages.db"
+    glyph = (expected or "👍").encode("utf-8")
+
+    def field(tag, body):
+        return bytes((tag, len(body))) + body
+
+    plain = field(0x0A, glyph)
+    content = {
+        "plain": plain,
+        "fragment": field(0x0A, b"\x08\x00" + field(0x12, plain)),
+        "truncated": plain[:-1],
+    }[shape]
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE message_table(conversation_id TEXT, message_id INTEGER, content_type INTEGER, content BLOB)")
+        db.execute("INSERT INTO message_table VALUES ('S:customer', 1, ?, ?)", (kind, content))
+    store = MagicMock()
+    store.recent.return_value = [inbound(kind=kind)]
+    store._conn.side_effect = lambda name: sqlite3.connect(path) if name == "message.db" else None
+    assert agent.scan(store, {"target": "all"}) == 1
+    row = agent.rlog.pending()[0]
+    assert row["in_text"] == expected
+    assert agent._inbound_hint(row) == expected
+    agent.core_send.send.assert_not_called()
+
+
+def test_unread_scan_prefers_recovered_emoji_to_an_older_text(agent, tmp_path):
+    path = tmp_path / "messages.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE message_table(conversation_id TEXT, message_id INTEGER, server_id INTEGER, content_type INTEGER, content BLOB)")
+        db.execute("INSERT INTO message_table VALUES ('S:customer', 2, 102, 2, ?)", (b"\x0a\x04" + "👍".encode("utf-8"),))
+        db.execute("CREATE TABLE unread_conversation_table(conversation_id TEXT, begin_cursor INTEGER, current_cursor INTEGER, unread_count INTEGER)")
+        db.execute("INSERT INTO unread_conversation_table VALUES ('S:customer', 101, 102, 2)")
+
+    def connect(_name):
+        db = sqlite3.connect(path)
+        db.row_factory = sqlite3.Row
+        return db
+
+    store = MagicMock()
+    store._conn.side_effect = connect
+    store.self_id.return_value = "self"
+    store.sessions.return_value = [{"id": "S:customer", "name": "Customer"}]
+    store.messages.return_value = [inbound(1, "旧消息", 2), inbound(2, "", 2)]
+    assert agent.scan_unread(store, {"target": "all"}) == 1
+    row, = agent.rlog.pending()
+    assert (row["message_id"], row["in_text"]) == ("2", "👍")
