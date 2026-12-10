@@ -1,5 +1,6 @@
 import { describe,expect,it } from "vitest";
-import { appointmentConsentSignal, appointmentSlotFromPrompt, isAppointmentConfirmationPrompt, resolveAppointmentConsent } from "../src/modules/agent/appointment-consent.js";
+import { DatabaseSync } from "node:sqlite";
+import { appointmentConsentSignal, appointmentSlotFromPrompt, interpretAppointmentConsent, isAppointmentConfirmationPrompt, resolveAppointmentConsent } from "../src/modules/agent/appointment-consent.js";
 
 const resolve = (query:string,over:Partial<Parameters<typeof resolveAppointmentConsent>[0]>={}) => resolveAppointmentConsent({
   query,pending:true,scheduleComplete:true,modelConfirmed:false,previousConfirmed:false,scheduleChanged:false,...over,
@@ -31,6 +32,15 @@ describe("contextual appointment consent",()=>{
   it("does not confirm incomplete or changed arrangements through a short acknowledgement",()=>{
     expect(resolve("好的",{scheduleComplete:false})).toBe(false);
     expect(resolve("好的",{pending:false,previousConfirmed:true,scheduleChanged:true})).toBe(false);
+  });
+  it.each(["🙂", "😕", "👎", "👍 👎"])("returns an unconfirmed signal without model inference for %s", async query => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      expect(await interpretAppointmentConsent(db, query, { date: "2026-12-11", time: "12:00" }))
+        .toEqual({ signal: "other", uncertain: false });
+    } finally {
+      db.close();
+    }
   });
   it("distinguishes an appointment review from acknowledgement of salary",()=>{
     expect(isAppointmentConfirmationPrompt("面试安排是12月1日下午两点，这样可以吗？")).toBe(true);

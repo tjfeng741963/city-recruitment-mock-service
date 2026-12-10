@@ -555,6 +555,47 @@ def _inbound_hint(item: dict) -> str:
     return _INBOUND_HINTS.get(kind, "")
 
 
+def _decode_unreadable_text(raw: object, kind: int) -> str:
+    """Read short type-0 text and Emoji-only text missed by the normal reader."""
+    if kind not in (0, 2, 573):
+        return ""
+    if isinstance(raw, str):
+        value = raw
+    else:
+        if not isinstance(raw, (bytes, bytearray)) or len(raw) > 256:
+            return ""
+        value = _fragmented_outbound_text(raw, single=True)
+        # Legacy plain text field. Require a complete field, never scan media bytes.
+        if value is None and kind in (2, 573):
+            if len(raw) < 3 or raw[0] != 0x0A or raw[1] >= 0x80 or raw[1] != len(raw) - 2:
+                return ""
+            try:
+                value = raw[2:].decode("utf-8")
+            except UnicodeDecodeError:
+                return ""
+    value = (value or "").strip()
+    if kind == 0 and len(value) <= 32 and any(char.isalnum() for char in value):
+        return value
+    return value if re.fullmatch(
+        r"[\U0001F170-\U0001FAFF\u2600-\u27BF][\U0001F170-\U0001FAFF\u2600-\u27BF\uFE0E\uFE0F\u200D ]{0,31}", value
+    ) else ""
+
+
+def _recover_inbound_text(connection, cid: str, message: dict) -> str:
+    current = str(message.get("text") or "")
+    kind = message.get("type")
+    if current.strip() or kind not in (0, 2, 573) or not str(message.get("id") or "").isdigit():
+        return current
+    try:
+        row = connection.execute(
+            "SELECT content FROM message_table WHERE conversation_id=? AND message_id=? AND content_type=?",
+            (cid, int(message["id"]), kind),
+        ).fetchone()
+        return _decode_unreadable_text(row[0], kind) if row else ""
+    except (sqlite3.Error, OverflowError, AttributeError):
+        return ""
+
+
 # ── 企微状态自检（只读探测，绝不激活窗口）─────────────────────────────────────
 def _wxwork_pids() -> set[int]:
     """进程探测：tasklist 查 WXWork.exe 的 pid。
@@ -1606,13 +1647,26 @@ def _needs_direct_name(cid: str, name: object) -> bool:
     return cid.startswith("S:") and str(name or "").strip() in ("", cid)
 
 
+def _scan_recent_inbounds(store: Store) -> list[dict]:
+    inbounds = [message for message in store.recent(limit=60) if not message.get("is_self")]
+    undecoded = [message for message in inbounds if str(message.get("conv_id") or "").startswith("S:")
+                 and not (message.get("text") or "").strip() and message.get("type") in (0, 2, 573)]
+    if undecoded:
+        connection = store._conn("message.db")
+        if connection is not None:
+            try:
+                for message in undecoded:
+                    message["text"] = _recover_inbound_text(connection, message["conv_id"], message)
+            finally:
+                connection.close()
+    return inbounds
+
+
 def scan(store: Store, cfg: dict) -> int:
     """把新的对方消息登记进 reply_log。返回新增条数。"""
     added = 0
     names = None
-    for m in store.recent(limit=60):
-        if m.get("is_self"):
-            continue
+    for m in _scan_recent_inbounds(store):
         cid = m.get("conv_id") or ""
         if not cid:
             continue
@@ -1698,15 +1752,18 @@ def scan_unread(store: Store, cfg: dict) -> int:
                 unmatched_count += 1
                 continue
 
+            if cid.startswith("S:"):
+                for message in incoming[-60:]:
+                    message["text"] = _recover_inbound_text(message_db, cid, message)
             # Match drain(): prefer the newest readable text to system/non-text
             # records that can follow a customer's message in the unread cursor.
             readable = [message for message in incoming if str(message.get("text") or "").strip()]
             candidates = readable or incoming
-            latest = max(
-                candidates,
-                key=lambda message: (
-                    id_order.get(str(message.get("id")), -1),
-                    int(message.get("time") or 0), inbound.index(message),
+            _, latest = max(
+                enumerate(candidates),
+                key=lambda pair: (
+                    id_order.get(str(pair[1].get("id")), -1),
+                    int(pair[1].get("time") or 0), pair[0],
                 ),
             )
             selected_count += 1
@@ -5803,6 +5860,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             # "零成本"立即打下一个会话（2026-11-16 掉登录事故的操作模式）。
             _last_reply_at = time.time()
             status, detail = "failed", "未发送"
+            text_receipt = ""
             if faq_media_plan:
                 status, detail, confirmed_parts = _send_faq_plan(
                     store, cfg, confirmed_term or name, cid, dify_plan, lambda msg: log(f"    {msg}", scope="send", message_id=mid, trace_id=trace),
@@ -5821,7 +5879,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 except Exception:  # noqa: BLE001
                     body, medias = raw_part, []
                 if body:
-                    status, detail, _ = _send_text(
+                    status, detail, text_receipt = _send_text(
                         store, confirmed_term or name, cid, body, route="auto",
                         require_recipient=bool(confirmed_term), recovery_term=confirmed_term,
                         log_fn=lambda s: log(f"    {s}", scope="send", message_id=mid, trace_id=trace),
@@ -5875,7 +5933,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             elif status == "sent":
                 rlog.mark_sent(mid, cid, scene, text, duration_ms=duration_ms, verified=True)
                 if _brain is not None:
-                    _brain.log_delivery(agent_trace_id, "sent", session_key=cid, detail=detail)
+                    _brain.log_delivery(agent_trace_id, "sent", session_key=cid, detail=detail,
+                                        message_id=text_receipt if len(parts) == 1 else "")
                 text_recorded = True
 
                 _consecutive_send_failures = 0

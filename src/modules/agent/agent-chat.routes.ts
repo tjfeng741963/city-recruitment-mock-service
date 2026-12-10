@@ -2,7 +2,7 @@ import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js
 import { archiveCandidates, type InterviewState } from './archive-candidates.js';
 import { buildArchiveNoticeLine } from './archive-notify.js';
 import { appointmentSettings, appointmentDispatchState, noteAppointmentConfirmation, privateAppointmentNotice, queueAppointmentDispatch } from './appointment-dispatch.js';
-import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, isUnrelatedAppointmentQuestion, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
+import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, isEmojiOnly, isUnrelatedAppointmentQuestion, latestRecruitmentOutbound, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
 import { followupChatLines, generateFollowupSummary } from "./archive-followup-summary.js";
 import { recruitmentCandidates, candidateConversation } from './recruitment-candidates.js';
 import { randomUUID } from "node:crypto";
@@ -51,6 +51,7 @@ import {
 import { devicePositionId } from "../../shared/device-factories.js";
 import { openingVersion } from "../../shared/opening-version.js";
 import { parseOpeningLocation } from "../../shared/opening-location.js";
+import { recruitmentAcknowledgement, recruitmentAckReply } from "./recruitment-acknowledgement.js";
 
 /**
  * Agent 会话接口 + 调试台的后端（迁移 038 的消费侧）。
@@ -1298,6 +1299,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     }
     const recentInvitation = () => consentEnabled ? recentAgentAppointment(db, deviceCode, sessionKey, turnId, recentPrompts) : undefined;
     const activeInvitation = recentInvitation();
+    const recentCustomerTurns = history.filter(item => item.role === "customer").reverse();
+    const previousQuestion = recentCustomerTurns[0]?.text || "";
     const draftSlot = consentDraft && !consentDraft.interview_confirmed
       && appointmentTime(String(consentDraft.interview_date || ""), String(consentDraft.interview_time || "")) > Date.now()
       ? { date: String(consentDraft.interview_date), time: String(consentDraft.interview_time) } : undefined;
@@ -1384,8 +1387,23 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const binding = device?.account_id
         ? { accountId: device.account_id, modeGeneration: replyModeRow(db, deviceCode)?.generation ?? "" }
         : undefined;
-      const result = confirmedShiftAnswer
-        ? { content: JSON.stringify({ messages: [{ type: "text", content: confirmedShiftAnswer }] }), model: "", usage: null, latency_ms: 0 }
+      const acknowledgement = directAppointment && hasDeviceConversation && !activeInvitation && !consentDraft?.interview_confirmed
+        ? recruitmentAcknowledgement(input) : undefined;
+      const getRecruitmentContext = () => [...recentCustomerTurns, ...sessionEntries.filter(item => item.role === "customer").reverse()]
+        .filter(item => item.text && item.text !== "[媒体]" && !recruitmentAcknowledgement(item.text))
+        .sort((a, b) => (Date.parse(b.at || "") || 0) - (Date.parse(a.at || "") || 0))[0]?.text || "";
+      const recruitingReply = acknowledgement && recruitmentAckReply({
+        acknowledgement,
+        latestOutbound: latestRecruitmentOutbound(db, deviceCode, sessionKey, turnId),
+        opening,
+        previousQuestion: getRecruitmentContext(),
+        name: registrationContact?.name ?? "",
+        phoneReceived: registrationContact?.phone_received ?? false,
+      });
+      const preparedText = confirmedShiftAnswer || recruitingReply;
+      const result = preparedText || acknowledgement
+        ? { content: JSON.stringify({ skip: !preparedText, messages: preparedText ? [{ type: "text", content: preparedText }] : [] }),
+            model: "", usage: null, latency_ms: 0 }
         : await complete(messages, { db });
       if (oldReplyPaused()) {
         saveTrace("failed", oldCustomerPaused);
@@ -1500,7 +1518,6 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         replyPayload.messages = resolved;
       }
 
-      const previousQuestion = [...history].reverse().find(item => item.role === "customer")?.text || "";
       const locationChoice = !replyPayload.handoff && !replyPayload.done
         ? chooseAgentLocation(input, safeJson(positionRow(db, positionId)?.data_json ?? ""), previousQuestion) : {};
       const { location, clarify, address, direct } = locationChoice;
@@ -1560,6 +1577,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const previousConfirmed = Boolean(samePositionArchive?.interview_confirmed);
         const signal = appointmentConsentSignal(consentText);
         const modelConfirmed = replyPayload.interview.confirmed === true;
+        const ambiguousEmoji = signal === "other" && isEmojiOnly(consentText);
         const invitation = recentInvitation();
         const proposed = !replyPayload.skip && !replyPayload.handoff && !replyPayload.done
           ? replyPayload.messages.flatMap(message => {
@@ -1588,7 +1606,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const pending = Boolean(invitation?.immediate && stamp === appointmentTime(invitation.date, invitation.time));
         const changed = Boolean(samePositionArchive && (archive.interview_date !== samePositionArchive.interview_date || archive.interview_time !== samePositionArchive.interview_time));
         archive.interview_confirmed = resolveAppointmentConsent({ query: consentText, pending, scheduleComplete,
-          modelConfirmed, previousConfirmed, scheduleChanged: changed });
+          modelConfirmed: modelConfirmed && !ambiguousEmoji, previousConfirmed, scheduleChanged: changed });
         if (!keepBooking && (interviewTimeChanged || replyPayload.handoff || replyPayload.done)) archive.interview_confirmed = false;
         if (archive.interview_confirmed && !previousConfirmed && pending && invitation) {
           const offered = invitation.deliveredText;
@@ -1600,7 +1618,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const recheck = Boolean(directAppointment && !pending && !previousConfirmed && invitation && (signal === "ack" || signal === "accept")
           && (!replyPayload.interview.date && !replyPayload.interview.time || stamp === appointmentTime(invitation.date, invitation.time)));
         const invalidConfirmation = modelConfirmed && (scheduleComplete || changed || dispatchEnabled);
-        if (!archive.interview_confirmed && (invalidConfirmation || recheck) && !replyPayload.handoff && !replyPayload.done) {
+        if (!archive.interview_confirmed && (invalidConfirmation || recheck || (pending && ambiguousEmoji))
+            && !replyPayload.handoff && !replyPayload.done) {
           if (signal === "ack" && !pending && !changed && !interviewTimeChanged && !recheck) { replyPayload.skip = true; replyPayload.messages = []; }
           else if (!locationCard && !clarify && !address) {
             const missingContact = [!archive.name && "姓名", !archive.phone && "手机号"].filter(Boolean).join("和");

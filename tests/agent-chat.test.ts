@@ -193,7 +193,7 @@ describe("agent chat routes", () => {
     bridge.observeOutbound(fixture.code, `${fixture.contact}:clarify`, fixture.contact, clarify.reply.messages[0].content, "测试候选人");
 
     mockAgentReply({ skip: true });
-    const confirmed = (await fixture.chat({ text: "好的", turn_id: "459" })).json();
+    const confirmed = (await fixture.chat({ text: "👍🏽", turn_id: "459" })).json();
     expect(confirmed.archive.interview_confirmed).toBe(true);
     expect(confirmed.reply.messages[0].content).toContain("姓名和手机号");
 
@@ -252,6 +252,150 @@ describe("agent chat routes", () => {
     const result = (await fixture.chat()).json();
     expect(result.archive.interview_confirmed).toBe(false);
     expect(result.reply.skip).toBe(true);
+  });
+
+  function observeRecruitmentText(fixture: ReturnType<typeof recontactFixture>, content: string, messageId = "455") {
+    new DeviceBridgeStore(app.db).observeOutbound(fixture.code, `${fixture.contact}:${messageId}`, fixture.contact,
+      content, "测试候选人", new Date(Date.now() - 60_000).toISOString());
+  }
+
+  it.each(["好的", "好", "行", "ＯＫ！", "👍🏽", "🙂", "[微笑]"])(
+    "continues a delivered job introduction when the candidate only replies %j",
+    async input => {
+      const fixture = recontactFixture(input);
+      observeRecruitmentText(fixture, "你好呀～我这边是空调器厂的招聘，主要做零件组装。想了解啥都可以问我哈～", "454");
+      observeRecruitmentText(fixture, "[位置]");
+      mockAgentReply({ skip: true });
+      const result = (await fixture.chat()).json();
+      expect(result.reply).toMatchObject({
+        skip: false,
+        messages: [{ type: "text", content: "你有意向报名这个岗位吗？我可以帮你登记面试。" }],
+      });
+      expect(result.archive.interview_confirmed).toBe(false);
+      expect(result.location_card).toBeUndefined();
+    },
+  );
+
+  it("continues after a delivered answer about the job", async () => {
+    const fixture = recontactFixture("行");
+    observeRecruitmentText(fixture, "是两班倒，早班08:00–20:00，夜班20:00–08:00。");
+    const model = mockAgentReply({ skip: true });
+    const result = (await fixture.chat()).json();
+    expect(result.reply).toMatchObject({ skip: false, messages: [{ type: "text", content: expect.stringContaining("有意向报名") }] });
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it("requests only missing registration details after a positive answer to a delivered sign-up question", async () => {
+    const fixture = recontactFixture("OK");
+    observeRecruitmentText(fixture, "你愿意报名吗？");
+    app.db.prepare("INSERT INTO agent_archive(session_key,position_id,name) VALUES (?,?,?)")
+      .run(fixture.contact, positionId, "张小明");
+    mockAgentReply({ skip: true });
+    const result = (await fixture.chat()).json();
+    expect(result.reply).toMatchObject({
+      skip: false,
+      messages: [{ type: "text", content: "麻烦发一下你的手机号，我帮你登记面试。" }],
+    });
+    expect(result.archive.interview_confirmed).toBe(false);
+  });
+
+  it.each([
+    ["🙂", "你有意向报名这个岗位吗？我可以帮你登记面试。", "你是想报名面试吗？有意向的话，我可以帮你登记。"],
+    ["好的", "麻烦发一下你的姓名和手机号，我帮你登记面试。", "方便时把你的姓名和手机号发给我，我帮你登记面试。"],
+  ])("clarifies the next step once when the customer replies %j", async (question, outbound, expected) => {
+    const fixture = recontactFixture(question);
+    observeRecruitmentText(fixture, outbound);
+    mockAgentReply({ skip: true });
+    const result = (await fixture.chat()).json();
+    expect(result.reply).toMatchObject({ skip: false, messages: [{ type: "text", content: expected }] });
+    expect(result.archive.interview_confirmed).toBe(false);
+  });
+
+  it.each([
+    ["👍", "面试已安排，记得带上身份证。", "455"],
+    ["🙂", "你是想报名面试吗？有意向的话，我可以帮你登记。", "455"],
+    ["好的", "方便时把你的姓名和手机号发给我，我帮你登记面试。", "455"],
+    ["👎", "工厂招聘装配工，早班08:00–20:00。", "455"],
+    ["好，我再考虑一下", "工厂招聘装配工，早班08:00–20:00。", "455"],
+    ["谢谢，再见", "工厂招聘装配工，早班08:00–20:00。", "455"],
+    ["OK", "工厂招聘装配工，早班08:00–20:00。", "457"],
+  ])("keeps a skipped reply outside the relevant recruiting step (%j after %j)", async (input, content, outboundId) => {
+    const fixture = recontactFixture(input);
+    observeRecruitmentText(fixture, content, outboundId);
+    mockAgentReply({ skip: true });
+    expect((await fixture.chat()).json()).toMatchObject({ ok: true, reply: { skip: true, messages: [] } });
+  });
+
+  it.each(["我不想报名", "我不感兴趣", "谢谢再见"])(
+    "does not revive recruitment after %j and consecutive acknowledgements", async decline => {
+      const fixture = recontactFixture(decline);
+      observeRecruitmentText(fixture, "工厂招聘装配工，早班08:00–20:00。");
+      fixture.recordInbound("457", "好的");
+      fixture.recordInbound("458", "好的");
+      const model = mockAgentReply({ messages: [{ type: "text", content: "报名吗？" }] });
+      expect((await fixture.chat({ text: "好的", turn_id: "458" })).json()).toMatchObject({
+        ok: true, reply: { skip: true, messages: [] },
+      });
+      expect(model).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects a later outbound when the current inbound event has not synced", async () => {
+    const fixture = recontactFixture("OK");
+    observeRecruitmentText(fixture, "工厂招聘装配工，早班08:00–20:00。");
+    const model = mockAgentReply({ messages: [{ type: "text", content: "报名吗？" }] });
+    expect((await fixture.chat({ turn_id: "454" })).json()).toMatchObject({ ok: true, reply: { skip: true, messages: [] } });
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it("recognizes a confirmed legacy opening recorded as a media placeholder", async () => {
+    const fixture = recontactFixture("好的");
+    observeRecruitmentText(fixture, "[媒体]");
+    app.db.prepare("INSERT INTO agent_execution_trace(trace_id,session_key,device_code,engine,stage,status,reply_json,delivery_status,delivery_message_id,delivery_at) VALUES (?,?,?,'agent','固定开场第 1 条','succeeded',?,'sent',?,CURRENT_TIMESTAMP)")
+      .run("opening-receipt", fixture.contact, fixture.code, JSON.stringify({ kind: "text" }), fixture.contact + ":455");
+    const model = mockAgentReply({ skip: true });
+    expect((await fixture.chat()).json()).toMatchObject({
+      ok: true, reply: { skip: false, messages: [{ type: "text", content: expect.stringContaining("有意向报名") }] },
+    });
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it("uses the last confirmed reply before message sync catches up", async () => {
+    const fixture = recontactFixture("好");
+    observeRecruitmentText(fixture, "这里是工厂招聘，主要做装配。");
+    const first = (await fixture.chat()).json();
+    expect(first.reply.skip).toBe(false);
+    app.db.prepare("UPDATE agent_execution_trace SET delivery_status='sent', delivery_message_id=?, delivery_at=CURRENT_TIMESTAMP WHERE trace_id=?")
+      .run(fixture.contact + ":457", first.trace_id);
+    fixture.recordInbound("458", "OK");
+    const second = (await fixture.chat({ text: "OK", turn_id: "458" })).json();
+    expect(second.reply.messages[0].content).toBe("麻烦发一下你的姓名和手机号，我帮你登记面试。");
+  });
+
+  it("keeps a locally read refusal when sync only has a media placeholder", async () => {
+    const fixture = recontactFixture("之前想了解岗位");
+    observeRecruitmentText(fixture, "这里是工厂招聘，主要做装配。");
+    fixture.recordInbound("457", "[媒体]");
+    mockAgentReply({ skip: true, done: true });
+    await fixture.chat({ text: "我不感兴趣", turn_id: "457" });
+    fixture.recordInbound("458", "好的");
+    expect((await fixture.chat({ text: "好的", turn_id: "458" })).json()).toMatchObject({
+      ok: true, reply: { skip: true, messages: [] },
+    });
+  });
+
+  it.each(["🙂", "🙂 🙂", "😕", "👎"])("does not book a delivered concrete appointment from %j", async emoji => {
+    const fixture = recontactFixture("想来面试");
+    const date = new Date(Date.now() + 86_400_000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const prompt = "面试安排是" + date + " 12:00，你能到厂面试吗？";
+    mockAgentReply({ messages: [{ type: "text", content: prompt }] });
+    await fixture.chat();
+    observeRecruitmentText(fixture, prompt, "457");
+    fixture.recordInbound("458", emoji);
+    mockAgentReply({ skip: true, interview: { date, time: "12:00", confirmed: true } });
+    const result = (await fixture.chat({ text: emoji, turn_id: "458" })).json();
+    expect(result.archive.interview_confirmed).toBe(false);
+    expect(result.reply.messages[0].content).toContain("确定能来");
   });
 
   it.each([
@@ -457,7 +601,7 @@ describe("agent chat routes", () => {
       payload: { position_id: positionId, text: "公司在哪？", preview: true } });
     expect(preview.json()).toMatchObject({ ok: true, preview: true });
     expect((await fixture.chat({ dry: true })).json()).toMatchObject({ ok: true, dry: true });
-    expect(model).toHaveBeenCalledTimes(2);
+    expect(model).toHaveBeenCalledTimes(1);
     expect(anchors()).toEqual([]);
     expect(jobs()).toEqual([]);
   });
