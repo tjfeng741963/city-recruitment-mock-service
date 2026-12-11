@@ -81,6 +81,7 @@ export interface RecontactJob {
   nickname: string
   position_id: number
   source: string
+  stage?: string
   status: string
   revision: number
   editable: boolean
@@ -101,8 +102,11 @@ export interface RecontactJob {
 type RecontactFilters = { position_id?: number; device_code?: string }
 
 const base = '/api/v1/recontact'
+export interface InterviewReminder {enabled:boolean;send_minute:number;template:string}
 
 export const recontactApi = {
+  interviewReminder: (position: number) => http.get<{item:InterviewReminder}>(`${base}/interview-reminders/${position}`),
+  saveInterviewReminder: (position: number, reminder: InterviewReminder) => http.put<{item:InterviewReminder}>(`${base}/interview-reminders/${position}`,reminder),
   options: () => http.get<RecontactOptions>(`${base}/options`),
   setAccountEnabled: (code: string, enabled: boolean) =>
     http.put<{ enabled: boolean }>(`${base}/devices/${encodeURIComponent(code)}`, { enabled }),

@@ -65,9 +65,17 @@ describe("appointment notice templates and group retry", () => {
       .toBe("面试通知模板必须包含 {姓名}");
     expect(validateAppointmentSettings(app.db, { ...base, appointment_group_template: "{手机号} 报名" }))
       .toBe("报名群模板必须包含 {姓名}");
-    // 控制字符单独报「单行文字」，不要和缺占位符混为一谈。
-    expect(validateAppointmentSettings(app.db, { ...base, appointment_notice_template: "{姓名}\n面试" }))
-      .toBe("面试通知模板须为500字内单行文字");
+    expect(validateAppointmentSettings(app.db, { ...base, appointment_notice_template: "{姓名}\u0000面试" }))
+      .toBe("面试通知模板包含无效字段、控制字符或超过500字");
+  });
+
+  it('saves pasted multiline templates and queues their exact rendered text', async () => {
+    const template='{姓名}你好\n面试日期：{面试日期}\n时间：{面试时间}\n地址：{面试地址}';
+    const saved=await configure({appointment_notice_template:template});
+    expect(saved.statusCode,saved.body).toBe(200);
+    archive(cid,1);queueAppointmentDispatch(app.db,code,cid);await completeRemark();
+    expect(app.db.prepare("SELECT content FROM bridge_commands WHERE kind='appointment_notice'").get()?.content)
+      .toBe(`张三你好\n面试日期：${interviewDate}\n时间：14:00\n地址：广州市天河区测试路1号`);
   });
 
   it("renders every supported placeholder", () => {

@@ -379,16 +379,6 @@ function toFaqPayload(draft: KnowledgeDraft): Record<string, unknown> {
   }
 }
 
-function toNativePayload(draft: KnowledgeDraft): Record<string, unknown> {
-  return {
-    question: draft.question.trim(),
-    answer: draft.answer.trim(),
-    keywords: draft.keywords,
-    sort_order: draft.sort_order,
-    is_active: draft.status !== 'disabled',
-  }
-}
-
 export async function createKnowledgeItem(draft: KnowledgeDraft): Promise<KnowledgeItem> {
   const { data } = await http.post<Record<string, unknown>>('/api/v1/kb-faqs', toFaqPayload(draft))
   activeSource = 'kb_faq'
@@ -398,19 +388,12 @@ export async function createKnowledgeItem(draft: KnowledgeDraft): Promise<Knowle
 export async function updateKnowledgeItem(
   id: number | string,
   draft: KnowledgeDraft,
-  source: KnowledgeSource = activeSource,
+  _source: KnowledgeSource = activeSource,
 ): Promise<KnowledgeItem> {
-  if (source === 'kb_faq') {
-    const { data } = await http.put<Record<string, unknown>>(`/api/v1/kb-faqs/${id}`, toFaqPayload(draft))
-    return mapFaqRow(data ?? {})
-  }
-
-  const { data } = await http.put<Record<string, unknown>>(`/api/v1/knowledge/${id}`, toNativePayload(draft))
-  if (data && data.id !== undefined) return mapKnowledgeRow(data)
-
+  // Both lists refer to kb_faq IDs. Use its validated writer for classification and scope.
   activeSource = 'kb_faq'
-  const { data: faqData } = await http.put<Record<string, unknown>>(`/api/v1/kb-faqs/${id}`, toFaqPayload(draft))
-  return mapFaqRow(faqData ?? {})
+  const { data } = await http.put<Record<string, unknown>>(`/api/v1/kb-faqs/${id}`, toFaqPayload(draft))
+  return mapFaqRow(data ?? {})
 }
 
 export async function removeKnowledgeItem(

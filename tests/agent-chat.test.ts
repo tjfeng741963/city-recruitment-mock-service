@@ -203,6 +203,37 @@ describe("agent chat routes", () => {
     expect(missingPhone.reply.messages[0].content).not.toContain("姓名");
   });
 
+  it('accepts an explicit attendance commitment after a separate answer and preserves it through shift questions', async () => {
+    const fixture = recontactFixture('我想来面试');
+    const bridge = new DeviceBridgeStore(app.db);
+    const date = new Date(Date.now() + 86400000).toLocaleDateString('sv-SE', {timeZone:'Asia/Shanghai'});
+    const prompt = `面试安排是${date} 12:00，你能到厂面试吗？`;
+    mockAgentReply({messages:[{type:'text',content:prompt}]});
+    await fixture.chat();
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:450`, fixture.contact, prompt, '测试候选人');
+    const answer = '目前确认的早班是08:00–20:00。';
+    mockAgentReply({messages:[{type:'text',content:answer}]});
+    await fixture.chat({text:'上班几点',turn_id:'457'});
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:451`, fixture.contact, answer, '测试候选人');
+    mockAgentReply({skip:true});
+    const confirmed = (await fixture.chat({text:'我确定来啊\n下星期一',turn_id:'458'})).json();
+    expect(confirmed.archive.interview_confirmed).toBe(true);
+    mockAgentReply({messages:[{type:'text',content:'费用按岗位资料确认。'}],interview:{confirmed:false}});
+    const later = (await fixture.chat({text:'没有任何费用吧',turn_id:'459'})).json();
+    expect(later.archive).toMatchObject({interview_date:date,interview_time:'12:00',interview_confirmed:true});
+    expect(later.reply.messages.some((m:{content:string})=>m.content.includes('确定能来'))).toBe(false);
+  });
+  it('keeps the pending interview slot when the model mistakes a shift time for the booking',async()=>{
+    const fixture=recontactFixture('我想来面试');
+    const date=new Date(Date.now()+86400000).toLocaleDateString('sv-SE',{timeZone:'Asia/Shanghai'});
+    const prompt=`面试安排是${date} 12:00，你能到厂面试吗？`;
+    mockAgentReply({messages:[{type:'text',content:prompt}]});await fixture.chat();
+    new DeviceBridgeStore(app.db).observeOutbound(fixture.code,`${fixture.contact}:450`,fixture.contact,prompt,'测试候选人');
+    mockAgentReply({skip:true,interview:{date,time:'08:00',confirmed:false}});
+    const result=(await fixture.chat({text:'确定\n确定那个工时8:00到20：00不加班就可以了',turn_id:'457'})).json();
+    expect(result.archive).toMatchObject({interview_date:date,interview_time:'12:00',interview_confirmed:true});
+  });
+
   it.each([
     ["好的\n张小明\n13800138000", true],
     ["好的\n张小明\n13800138000\n我不一定能来", false],

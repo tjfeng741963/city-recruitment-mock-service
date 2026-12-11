@@ -76,7 +76,7 @@
         </div>
       </el-form-item>
 
-      <el-row v-if="legacyScope || copySource" :gutter="12">
+      <el-row :gutter="12">
         <el-col :span="12">
           <el-form-item label="分类">
             <el-select v-model="form.vertical_id" clearable placeholder="全部分类" class="w-full" @change="onVerticalChange">

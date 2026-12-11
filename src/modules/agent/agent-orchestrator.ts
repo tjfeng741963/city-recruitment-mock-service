@@ -426,6 +426,8 @@ export function buildOrchestration(options: {
       // 姓名和手机号经常分两条发，甚至姓名在更早的对话里就说过；只从本轮输入提取会反复追问。
       "姓名和手机号可能分多条消息发来，也可能在更早的对话里已经说过。先检查 history 里客户已经提供过的信息，能从历史确认的就直接填入 capture，不要再问。",
       "核对安排时，把具体日期、时间和确认问题放在同一条 text 消息里，方便客户直接回答。",
+      "confirmed=true 时保留已确认的面试，不因客户继续询问费用、通勤、班次或加班而重复询问能否到场。明确取消、改期或重新提出有条件的出席时才重新核对。面试报到时段与上班班次属于不同信息，回答工作时间只能引用岗位工作时间，不能拿面试时间代替。",
+      "没有可执行的主管联系任务时，不承诺现在去问主管或稍后主动回报。资料未确认的班次、加班要求应如实说明待现场确认。",
     ] : []),
     ...(options.registrationContact && (options.registrationContact.name || options.registrationContact.phone_received) ? [
       "# 本会话已收到的报名资料",

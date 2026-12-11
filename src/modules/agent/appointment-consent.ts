@@ -15,9 +15,15 @@ export function isEmojiOnly(input: string): boolean {
 
 /** Negative/conditional clauses outrank a positive word in the same message. */
 export function appointmentConsentSignal(raw: string): ConsentSignal {
+  // A separately sent attendance answer can be batched with a later shift question.
+  const lines = raw.split(/[\r\n，,。]+/u).map(line => line.trim()).filter(Boolean);
+  if (lines.length > 1) {
+    const attendance = lines.filter(line => !isUnrelatedAppointmentQuestion(line));
+    if (attendance.length < lines.length) return appointmentConsentSignal(attendance.join(" "));
+  }
   const text = normalize(raw);
   if (/不是不|并非不|不一定|不确定|没确定|还没定|可能|也许|大概|应该|尽量|争取|看情况|看时间|要看|还得看|不保证|不敢保证|说不准|暂定|有空|如果|要是|再看看|考虑|再说|到时候再|回头|晚点|等.{0,16}(?:确定|再|有空)/.test(text)) return "tentative";
-  if (/不去|不来|去不了|来不了|不能去|不能来|不参加|不面试|取消|撤销|没空|没时间|不方便|不用.{0,4}(?:报名|登记|安排)|不要.{0,4}(?:报名|登记|安排)/.test(text)) return "decline";
+  if (/不去|不来|去不了|来不了|不能去|不能来|不参加|不面试|取消|撤销|没空|没时间|不方便|算了|别安排|不报名|不接受|不用.{0,4}(?:报名|登记|安排)|不要.{0,4}(?:报名|登记|安排)/.test(text)) return "decline";
   const clauses = text.split(/[，,。！!；;\n]+/);
   if (clauses.some(clause => !question.test(clause) && /确认(?:报名|登记|面试)|同意.{0,4}(?:报名|安排)|确定.{0,6}(?:去|来|面试)|(?:我|到时|那天).{0,12}(?:会|准时|一定|就).{0,6}(?:去|来|到)|(?:过去|过来|来面试|去面试)|(?:明天|到时|现场|面试点)见|(?:这样|就按这个|按这个).{0,4}定|(?:帮我|给我|那就|就)(?:约|定|安排|登记)/.test(clause))) return "accept";
   if (question.test(text)) return "question";
@@ -125,8 +131,9 @@ export function appointmentSlotFromPrompt(prompt: string, day: string, configure
 }
 
 export function isUnrelatedAppointmentQuestion(query: string): boolean {
-  return /工资|薪资|待遇|住宿|宿舍|工时|班次|社保|保险/.test(query)
-    && !/面试|到场|到厂|报名|改约|取消|不去|不来|去不了|来不了|不能去|不能来|不参加/.test(query);
+  if (/如果|要是|只要|的话/.test(query) && !question.test(query)) return false;
+  return /工资|薪资|待遇|住宿|宿舍|工时|班次|社保|保险|加班|费用|收费|上班时间|工作时间/.test(query)
+    && !/面试|到场|到厂|到位|报名|改约|取消|不去|不来|去不了|来不了|不能去|不能来|不参加|[才就][去来]|考虑|再说|看情况|再看看|不一定|再定|再决定|算了|别安排|不接受/.test(query);
 }
 
 export function resolveAppointmentConsent(input: {

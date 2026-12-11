@@ -3,6 +3,13 @@ import { describe, expect, it } from 'vitest';
 import { navigationForRole, positionLink, activeNavigationPath, cityPositionsLink } from '../frontend-vue/src/layouts/navigation.js';
 
 describe('招聘导航', () => {
+  it('keeps manually opened groups stable when navigating between pages', () => {
+    const layout = readFileSync(new URL('../frontend-vue/src/layouts/MainLayout.vue', import.meta.url), 'utf8');
+    expect(layout).not.toContain('unique-opened');
+    expect(layout).toContain('@open="handleGroupOpen"');
+    expect(layout).toContain('@close="handleGroupClose"');
+    expect(layout).not.toContain('const defaultOpeneds = computed(');
+  });
   it('groups real tasks and keeps the two core windows accessible', () => {
     const groups = navigationForRole('admin');
     expect(groups.map(group => group.label)).toEqual(['首页', '日常招聘', '招聘资料', 'AI 接待', '账号与设置']);

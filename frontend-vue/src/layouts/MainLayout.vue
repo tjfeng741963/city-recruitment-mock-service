@@ -17,7 +17,8 @@
         :default-openeds="defaultOpeneds"
         class="sidebar-menu"
         router
-        unique-opened
+        @open="handleGroupOpen"
+        @close="handleGroupClose"
         @select="handleMenuSelect"
       >
         <template v-for="group in navigation" :key="group.key">
@@ -278,10 +279,13 @@ const onNarrowChange = (event: MediaQueryListEvent): void => {
 const initial = computed(() => (auth.user?.username || 'L').slice(0, 1).toUpperCase())
 const navPath = computed(() => activeNavigationPath(route.path))
 
-/** 打开当前所在分组 */
-const defaultOpeneds = computed(() => {
-  return navigation.value.filter(group => group.items.some(item => item.path === navPath.value)).map(group => group.key)
-})
+const defaultOpeneds = ref(navigation.value.filter(group => group.items.some(item => item.path === navPath.value)).map(group => group.key))
+function handleGroupOpen(key: string): void {
+  if (!collapsed.value && !defaultOpeneds.value.includes(key)) defaultOpeneds.value = [...defaultOpeneds.value, key]
+}
+function handleGroupClose(key: string): void {
+  if (!collapsed.value) defaultOpeneds.value = defaultOpeneds.value.filter(value => value !== key)
+}
 
 onMounted(() => {
   narrowQuery.addEventListener('change', onNarrowChange)
