@@ -86,6 +86,14 @@ def test_new_main_backlog_vetoes_the_final_authorization(setup, monkeypatch):
     assert authorize() is False
 
 
+def test_local_waiting_main_reply_defers_recontact_after_claim(setup, monkeypatch):
+    agent, store, bridge, command = setup
+    monkeypatch.setattr(agent.rlog, "queue_contact_state", lambda _cid: "waiting")
+    assert agent.pump_commands(store, {"cooldown": 0}, bridge=bridge)["failed"] == 1
+    assert_receipt(bridge, "failed", reason="recontact-deferred:normal_reply")
+    agent._send_text.assert_not_called()
+
+
 def test_followup_receipt_timeout_is_isolated_and_never_replays_ui(setup):
     agent, store, bridge, command = setup
     original = bridge._request.side_effect

@@ -130,6 +130,29 @@ describe("recontact device delivery", () => {
     expect(db.prepare("SELECT COUNT(*) AS n FROM agent_messages WHERE direction='outbound'").get()?.n).toBe(1);
   });
 
+  it.each(["sending", "waiting"])("preserves a delivered follow-up trigger during the old %s snapshot", (state) => {
+    now = Date.now();
+    bridge.heartbeat(code, "online", "account");
+    db.prepare("INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json) VALUES (9,'interview_invite',1,30,540,1260,?)")
+      .run(JSON.stringify([{kind:"text",value:"你方便来面试吗？",delay_ms:0}]));
+    const eventId = bridge.inboundEvent(code, `${cid}:456`, cid, "好的，先了解一下");
+    db.prepare("INSERT INTO agent_messages(device_code,customer_id,direction,content,status,source_event_id,created_at) VALUES (?,?,'inbound','好的，先了解一下','received',?,?)")
+      .run(code,customerId,eventId,new Date(now).toISOString());
+    expect(markRecontactAnchor(db,{traceId:"race",deviceCode:code,sessionKey:cid,positionId:9,turnId:"456",
+      provider:"agent",stage:"interview_invite",binding:{accountId:"account",modeGeneration:""}})).toBe(true);
+    db.prepare("INSERT INTO client_reply_queue(device_code,account_id,epoch,sequence,observed_at,received_at,total,executable,items_json) VALUES (?,'account','test',1,?,?,1,1,?)")
+      .run(code,now,now,JSON.stringify([{conv_id:cid,state}]));
+    finishRecontactAnchor(db,"race",code,cid,now);
+    expect(db.prepare("SELECT consumed FROM recontact_anchors WHERE trace_id='race'").get()?.consumed).toBe(0);
+    expect(db.prepare("SELECT count(*) n FROM recontact_jobs").get()?.n).toBe(0);
+    now += 21_000;
+    db.prepare("UPDATE client_reply_queue SET items_json='[]',total=0,executable=0,observed_at=?,received_at=? WHERE device_code=?")
+      .run(now,now,code);
+    bridge.claim(code,"",true);
+    bridge.claim(code,"",true);
+    expect(db.prepare("SELECT count(*) n FROM recontact_jobs").get()?.n).toBe(1);
+  });
+
   it.each(["complete", "inbound", "failed", "missing-address", "disabled", "fair-retry"] as const)(
     "runs two automatic rounds from confirmed delivery and handles %s", scenario => {
       const clock = vi.spyOn(Date, "now").mockImplementation(() => now);

@@ -102,6 +102,44 @@ def test_readback_requires_unique_new_matching_outbound(agent):
     assert agent._delivery_readback(store, rows + [new], "self", cid, plan, part) == ""
 
 
+def test_catchup_opening_receipt_does_not_supersede_its_own_answer(agent, monkeypatch):
+    account, cid, mid = "self", "S:self_peer", "20"
+    now = 1700.0
+    trigger = {"id": mid, "conv_id": cid, "conv_name": "Customer", "text": "有兼职吗",
+               "time": now - 10, "type": 2}
+    agent.rlog.queue_context(account, "worker")
+    agent.rlog.record_incoming(trigger)
+    agent.rlog.mark_held(mid, cid, agent.rlog.LEGACY_SEND_STALLED)
+    assert agent.rlog.queue_catchup(account, cid, mid, now - 20)
+    assert agent.rlog.begin_reply_attempt(mid, cid, "开场")
+    agent.rlog.record_opening_evidence(cid, cid + ":21", mid, 1, "开场", [])
+    assert agent.rlog.reopen_for_reply(mid, cid, catchup=True)
+    assert agent.rlog.recent_reply_recoveries()[0]["finished_at"] is None
+
+    store = MagicMock()
+    rows = [(20, now - 10, "peer", 2, "有兼职吗"), (21, now - 5, account, 2, "开场")]
+    monkeypatch.setattr(agent, "_delivery_history", lambda *_: rows.copy())
+    monkeypatch.setattr(agent, "_reply_plan_identity", lambda *_: "intent")
+    monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("agent", "version"))
+    monkeypatch.setattr(agent, "_recipient_term_for_send", lambda *_: "Customer")
+    monkeypatch.setattr(agent, "_recipient_search_term", lambda *_args, **_kwargs: "Customer")
+    monkeypatch.setattr(agent, "_check_reply_mode", lambda *_: True)
+    monkeypatch.setattr(agent, "time", MagicMock(time=lambda: now))
+    monkeypatch.setattr(agent.rlog.time, "time", lambda: now)
+    assert agent.rlog.stage_reply_delivery(account, cid, mid, "intent", "trace", "Agent",
+                                          [{"kind":"text", "body":"可以了解这个岗位"}])
+
+    def send(*args, **kwargs):
+        assert kwargs["dispatch_guard"]()
+        return "sent", "已回读", cid + ":22"
+
+    send_text = MagicMock(side_effect=send)
+    monkeypatch.setattr(agent, "_send_text", send_text)
+    assert agent._resume_reply_deliveries(store, {**CFG, "target":"all"}, account)
+    send_text.assert_called_once()
+    assert agent.rlog.recent_reply_recoveries()[0]["outcome"] == "sent"
+
+
 def test_legacy_search_recovery_waits_for_unique_alias_and_original_inbound(agent, monkeypatch):
     account, cid, mid = "self", "S:self_peer", "20"
     config = {**CFG, "target": "all"}
@@ -136,6 +174,39 @@ def test_legacy_search_recovery_waits_for_unique_alias_and_original_inbound(agen
 def _status_of(records):
     rows = records.recent(5)
     return {r["message_id"]: r["status"] for r in rows}.get("10")
+
+
+def test_waiting_for_opening_configuration_does_not_count_as_retry(agent, monkeypatch):
+    store = MagicMock()
+    agent._brain.opening.return_value = {"ok": False, "pending": True}
+    tick = [10.0]
+    monkeypatch.setattr(agent.time, "monotonic", lambda: tick[0])
+    agent.drain(store, CFG)
+    tick[0] += 65
+    agent.drain(store, CFG)
+    assert _status_of(agent.rlog) == "pending"
+    agent.core_send.send.assert_not_called()
+
+
+def test_desktop_lost_after_round_preflight_leaves_inbound_pending(agent, monkeypatch):
+    monkeypatch.setattr(agent, "desktop_send_ready",
+                        lambda route: (True, "") if route == "health" else (False, "企微窗口未就绪"))
+    with monkeypatch.context() as patch:
+        patch.setattr(agent, "_opening_needed", lambda *_args: False)
+        for _ in range(4):
+            agent.drain(MagicMock(), CFG)
+    row = next(row for row in agent.rlog.recent(5) if row["message_id"] == "10")
+    assert (row["status"], row["attempts"]) == ("pending", 0)
+    agent.core_send.send.assert_not_called()
+
+
+def test_actual_send_failures_still_stop_after_three_attempts(agent, monkeypatch):
+    monkeypatch.setattr(agent, "_opening_needed", lambda *_args: False)
+    agent.core_send.send.return_value = {"ok": False, "detail": "抢不到前台，已中止"}
+    for _ in range(4):
+        agent.drain(MagicMock(), CFG)
+    assert _status_of(agent.rlog) == "held"
+    assert agent.core_send.send.call_count == 3
 
 
 def test_send_failure_consumes_cooldown_and_counts_backoff(agent):
