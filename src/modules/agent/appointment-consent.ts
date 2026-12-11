@@ -132,7 +132,7 @@ export function appointmentSlotFromPrompt(prompt: string, day: string, configure
 
 export function isUnrelatedAppointmentQuestion(query: string): boolean {
   if (/如果|要是|只要|的话/.test(query) && !question.test(query)) return false;
-  return /工资|薪资|待遇|住宿|宿舍|工时|班次|社保|保险|加班|费用|收费|上班时间|工作时间/.test(query)
+  return /工资|薪资|待遇|住宿|宿舍|工时|班次|社保|保险|加班|费用|收费|上班时间|工作时间|通勤|交通|公交|地铁|末班|赶车|班车|路程|住得远|来回|回家|接送|路费/.test(query)
     && !/面试|到场|到厂|到位|报名|改约|取消|不去|不来|去不了|来不了|不能去|不能来|不参加|[才就][去来]|考虑|再说|看情况|再看看|不一定|再定|再决定|算了|别安排|不接受/.test(query);
 }
 
