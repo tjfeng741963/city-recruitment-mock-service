@@ -482,6 +482,9 @@ def test_short_search_does_not_drop_underscores_ignored_by_the_title_guard(recip
     ("␣🍀小林！", "", "小林"),
     ("🍀•小 林 / 婷婷招聘⭐", "", "婷婷招聘"),
     ("😔 梦醒时分 °", "梦醒时分招聘", ""),
+    ("郑启江 Andy", "", "Andy"),
+    ("郑启江 Andy", "Andy招聘", "郑启江"),
+    ("郑启江 Andy", "Andy招聘 郑启江同城", ""),
     ("0℃", "", ""),
     (":  )", "", ""),
 ])
@@ -492,6 +495,13 @@ def test_search_term_uses_distinctive_native_alias_or_holds(recipient, nickname,
     store.contacts.return_value = {"one": nickname, "two": "Other"}
     store.sessions.return_value = [{"id": "R:competing-search-result", "name": other_title}]
     assert agent._recipient_search_term(store, "one", nickname) == expected
+
+
+def test_verified_remark_with_space_keeps_its_exact_value(recipient):
+    agent, store, path = recipient
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE external_user_relation_v3 SET real_remarks='张三 13800138000' WHERE user_id='one'")
+    assert agent._recipient_search_term(store, "one", "张三 13800138000", preserve=True) == "张三 13800138000"
 
 
 def test_encrypted_peer_session_alias_cannot_shadow_another_contact(recipient, monkeypatch):

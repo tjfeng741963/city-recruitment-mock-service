@@ -457,10 +457,13 @@ def queue_claim_flow(cid: str, mid: str) -> bool:
 
 
 def queue_contact_blocked(cid: str) -> bool:
+    return queue_contact_state(cid) in ("paused", "held", "unknown", "sending", "waiting")
+
+
+def queue_contact_state(cid: str) -> str:
     con = _conn()
     try:
-        return any(row["conv_id"] == cid and row["state"] in ("paused", "held", "unknown", "sending", "waiting")
-                   for row in _queue_rounds(con, _queue_account))
+        return next((row["state"] for row in _queue_rounds(con, _queue_account) if row["conv_id"] == cid), "")
     finally:
         con.close()
 
@@ -528,7 +531,9 @@ def stage_reply_delivery(account: str, cid: str, mid: str, identity: str, trace:
 
 def active_reply_deliveries(account: str) -> list[dict]:
     with _welcome_conn() as con:
-        rows = con.execute("""SELECT d.*,l.msg_time,l.conv_name,l.in_text,l.dify_turn,l.in_type
+        rows = con.execute("""SELECT d.*,l.msg_time,l.conv_name,l.in_text,l.dify_turn,l.in_type,
+                    EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=d.conv_id AND r.message_id=d.message_id
+                      AND r.finished_at IS NULL AND r.operator='自动补回') AS catchup
             FROM reply_deliveries d JOIN reply_log l USING(conv_id,message_id)
             WHERE d.account_id=? AND d.active=1 AND l.status='unknown'
             ORDER BY d.created_at""", (account,)).fetchall()
@@ -555,11 +560,12 @@ def begin_delivery_part(account: str, cid: str, mid: str, step: int, now: float)
         return bool(changed)
 
 
-def defer_delivery_part(account: str, cid: str, mid: str, step: int, retry_at: float, reason: str) -> bool:
+def defer_delivery_part(account: str, cid: str, mid: str, step: int, retry_at: float, reason: str,
+                        *, count_failure: bool = True) -> bool:
     with _welcome_conn() as con:
-        changed = con.execute("""UPDATE reply_deliveries SET started_at=0,retry_at=?,retries=retries+1
+        changed = con.execute("""UPDATE reply_deliveries SET started_at=0,retry_at=?,retries=retries+?
             WHERE account_id=? AND conv_id=? AND message_id=? AND active=1 AND step=? AND started_at>0""",
-            (retry_at, account, cid, str(mid), step)).rowcount
+            (retry_at, int(count_failure), account, cid, str(mid), step)).rowcount
         if changed:
             con.execute("""UPDATE reply_log SET last_step='delivery-waiting',error=?
                 WHERE conv_id=? AND message_id=? AND status='unknown'""", (reason, cid, str(mid)))
@@ -605,7 +611,9 @@ def close_reply_delivery(account: str, cid: str, mid: str, reason: str, *, super
 _RECOVERY_TRIGGER = """
 CREATE TRIGGER IF NOT EXISTS record_reply_recovery_result
 AFTER UPDATE OF status, last_step ON reply_log
-WHEN NEW.last_step NOT IN ('recovery-queued','catchup-queued','delivery-waiting')
+WHEN NEW.last_step NOT IN ('recovery-queued','recipient-recovery-queued','name-recovery-queued','title-recovery-queued',
+                           'reviewed-title-recovery-queued','opening-review-queued','catchup-queued',
+                           'opening-confirmed','reopen-after-opening','catchup-after-opening','delivery-waiting')
 BEGIN
     UPDATE reply_recoveries
     SET outcome=CASE WHEN NEW.last_step='recovery-failed' THEN 'failed' ELSE NEW.status END,
@@ -634,7 +642,7 @@ REVIEWED_TITLE_SHAPE_HOLD = "旧回复未确认是单条纯文本，待核对"
 _REVIEWED_TITLE_RECOVERY = "reviewed-title-recovery-queued"
 _QUEUED_RECOVERY_STEPS = (
     "recovery-queued", "recipient-recovery-queued", "name-recovery-queued", "title-recovery-queued",
-    _REVIEWED_TITLE_RECOVERY, "opening-review-queued", "catchup-queued",
+    _REVIEWED_TITLE_RECOVERY, "opening-review-queued", "catchup-queued", "catchup-after-opening",
 )
 _QUEUED_RECOVERY_STEPS_SQL = ",".join(f"'{step}'" for step in _QUEUED_RECOVERY_STEPS)
 _UNCERTAIN_CONVERSATION_SEND = """EXISTS (
@@ -665,11 +673,12 @@ _LEGACY_SHORT_SEARCH_HOLD = """COALESCE(selected.error, '') IN (
     '搜索词过短（2 个 ASCII 字符），企微搜索会命中多个联系人，改人工处理'
 )"""
 _CATCHUP_OPERATOR = "自动补回"
+LEGACY_SEND_STALLED = "一分钟内多次尝试仍未发出，已标记异常，待人工核对"
 
 _CATCHUP_ELIGIBLE = f"""selected.status='held' AND selected.attempts=0 AND selected.msg_time>=?
     AND selected.last_step IN ('held','recipient-blocked')
     AND (selected.error IN ('消息已超过自动恢复时限，请人工核对','该会话开场结果待人工核对',
-                             '发送前无法核对企微当前会话，已保留待回复记录')
+                             '发送前无法核对企微当前会话，已保留待回复记录','{LEGACY_SEND_STALLED}')
          OR selected.last_step='recipient-blocked' OR {_LEGACY_SHORT_SEARCH_HOLD})
     AND ({_HAS_INBOUND_TEXT.format(row="selected")} OR selected.in_type=38)
     AND NOT {_RECOVERY_HAS_NEWER_MESSAGE}
@@ -828,6 +837,18 @@ def opening_card_evidence(cid: str) -> set[str]:
     with _welcome_conn() as con:
         return {row[0] for row in con.execute(
             "SELECT message_id FROM opening_cards WHERE conv_id=? AND state='sent'", (cid,))}
+
+
+def confirmed_opening_outbounds(cid: str) -> set[str]:
+    with _welcome_conn() as con:
+        texts = {receipt for row in con.execute(
+            """SELECT message_id FROM reply_log WHERE conv_id=? AND scene='开场'
+               AND status='sent' AND last_step='sent-confirmed' AND message_id LIKE 'opening:%'""",
+            (cid,)) if (receipt := row[0].split(":", 2)[-1]).startswith(cid + ":")
+            and receipt[len(cid) + 1:].isdigit()}
+        cards = {row[0] for row in con.execute(
+            "SELECT message_id FROM opening_cards WHERE conv_id=? AND state='sent'", (cid,))}
+        return texts | cards
 
 
 def reconcile_opening_card(cid: str, seq: int, version: str, state: str, detail: str, message_id: str = "") -> None:
@@ -1251,7 +1272,19 @@ def begin_reply_attempt(message_id: str, conv_id: str, scene: str, reply_text: s
         con.close()
 
 
-def reopen_for_reply(message_id: str, conv_id: str) -> bool:
+def defer_reply_attempt(message_id: str, conv_id: str, previous_step: str | None) -> None:
+    """Release a journal reservation after a definitive pre-send veto."""
+    with _welcome_conn() as con:
+        con.execute("BEGIN IMMEDIATE")
+        changed = con.execute("""UPDATE reply_log SET status='pending',last_step=?,error=NULL,replied_at=NULL
+            WHERE conv_id=? AND message_id=? AND status='unknown' AND last_step='sending'""",
+            (previous_step or "created", conv_id, str(message_id))).rowcount
+        if changed:
+            con.execute("""UPDATE reply_plans SET attempted=0,retry_at=? WHERE account_id=? AND conv_id=? AND message_id=?""",
+                        (time.time() + 20, _queue_account, conv_id, str(message_id)))
+
+
+def reopen_for_reply(message_id: str, conv_id: str, *, catchup: bool = False) -> bool:
     """把被开场「占位」的记录复位成 pending，让同一条消息能继续走正常回复。
 
     开场发送前会调 begin_reply_attempt(mid, ...)，把这条记录先置成
@@ -1263,9 +1296,9 @@ def reopen_for_reply(message_id: str, conv_id: str) -> bool:
     con = _conn()
     try:
         cur = con.execute(
-            "UPDATE reply_log SET status='pending', error=NULL, last_step='reopen-after-opening'"
+            "UPDATE reply_log SET status='pending', error=NULL, last_step=?"
             " WHERE conv_id=? AND message_id=? AND status IN ('unknown','skipped')",
-            (str(conv_id), str(message_id)),
+            ("catchup-after-opening" if catchup else "reopen-after-opening", str(conv_id), str(message_id)),
         )
         con.commit()
         return cur.rowcount == 1

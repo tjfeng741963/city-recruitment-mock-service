@@ -57,6 +57,17 @@ def test_delivery_retry_only_releases_the_current_step():
     assert q.active_reply_deliveries(ACCOUNT) == []
 
 
+def test_delivery_preflight_wait_does_not_spend_retry_budget():
+    add()
+    parts = [{"kind": "text", "body": "回复"}]
+    assert q.stage_reply_delivery(ACCOUNT, CID, "1", "config", "trace", "Agent", parts)
+    for tick in (150, 180, 210, 240):
+        assert q.begin_delivery_part(ACCOUNT, CID, "1", 0, tick)
+        assert q.defer_delivery_part(ACCOUNT, CID, "1", 0, tick + 30, "桌面暂不可用", count_failure=False)
+    record, = q.active_reply_deliveries(ACCOUNT)
+    assert (record["retries"], record["started_at"], record["retry_at"]) == (0, 0, 270)
+
+
 def test_catchup_queues_only_current_unsent_turn_with_audit():
     add("10", stamp=100)
     q.mark_held("10", CID, "消息已超过自动恢复时限，请人工核对")
@@ -94,6 +105,15 @@ def test_catchup_cannot_revive_legacy_search_hold_after_unknown_delivery():
     q.mark_held("11", CID, "搜索词过短（2 个 ASCII 字符），企微搜索会命中多个联系人，改人工处理")
 
     assert q.catchup_candidates(ACCOUNT, 90) == []
+    assert not q.queue_catchup(ACCOUNT, CID, "11", 90)
+
+
+def test_old_stall_without_send_attempt_can_be_rechecked():
+    add("11", stamp=120)
+    q.mark_held("11", CID, "一分钟内多次尝试仍未发出，已标记异常，待人工核对")
+    assert [row["message_id"] for row in q.catchup_candidates(ACCOUNT, 90)] == ["11"]
+    assert q.queue_catchup(ACCOUNT, CID, "11", 90)
+    q.mark_held("11", CID, "一分钟内多次尝试仍未发出，已标记异常，待人工核对")
     assert not q.queue_catchup(ACCOUNT, CID, "11", 90)
 
 

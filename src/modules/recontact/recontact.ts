@@ -48,6 +48,7 @@ const SEND_END = 21 * 60;
 const ANCHOR_RECOVERY_MS = DAY;
 const INTERVIEW_CYCLE_MS = 14 * DAY;
 const OUTBOUND_PROOF_GRACE_MS = 5 * 60_000;
+const WAITING_ON_REPLY = "优先处理正常回复";
 const lowIntent = /^(?:我)?(?:不考虑了|暂时不考虑|暂时不去|不去(?:了)?|不接受|接受不了|不参加面试|先不面试|不感兴趣|再考虑一下|我再想想|暂时没兴趣|等我有需要再联系)[。！!\s]*$/u;
 const renewedInterest = /(?:现在可以|我想去|可以面试|还可以安排|重新安排|继续了解|我考虑好了|有时间了)/u;
 const interviewInvitationQuestion = /(?:要不要|愿不愿意|想不想|能不能|方便|可以约|想约|要约).{0,14}(?:参加|来|去)?面试|(?:来|去)面试.{0,8}(?:吗|方便|可以)/u;
@@ -213,8 +214,8 @@ export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Da
   const latestText = latest?.content.trim() ?? "";
   const queue=db.prepare("SELECT items_json FROM client_reply_queue WHERE device_code=? AND account_id=? AND received_at>=? AND observed_at>=?")
     .get(device_code,account_id,now-60_000,now-90_000);
-  const localHold=queue && (JSON.parse(String(queue.items_json)) as Array<{conv_id:string;state:string}>)
-    .some(item=>item.conv_id===contact_id && ["paused","held","unknown","sending","waiting"].includes(item.state));
+  const localState=queue && (JSON.parse(String(queue.items_json)) as Array<{conv_id:string;state:string}>)
+    .find(item=>item.conv_id===contact_id)?.state;
   const low = lowIntent.test(latestText);
   const tentative = appointmentConsentSignal(latestText) === "tentative";
   const intent = optOut ? "do_not_contact" : low || invitation?.stage === "declined" ? "low" : "unclassified";
@@ -226,7 +227,6 @@ export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Da
   else if (replyModePending(db,device_code)) reason = "回复模式正在切换";
   else if (!allowed.includes(position_id) || !selectedPosition(db,position_id,tenant_id)) reason = "岗位已变更或停用";
   else if (row.takeover) reason = "人工已接管";
-  else if (localHold) reason = "该客户本轮已暂停或待核对";
   else if (optOut) reason = "候选人要求不再联系";
   else if (row.recruit_status === "disqualified" || row.state === "abandoned") reason = "候选人已拒绝或结束";
   else if (source === "auto" && intent === "low" && !(allowTentative && tentative)) reason = "候选人意愿较低，仅可人工选择复聊";
@@ -239,6 +239,8 @@ export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Da
   else if (!recontactDeviceStatus(db,device_code,now).enabled) reason = "此账号的复聊未启用";
   else if (source === "auto" && accountPaused(db,device_code)) reason = "账号 AI 已暂停";
   else if (days > 0 && !(now - stamp(last_contact_at) >= days * DAY)) reason = "最近联系时间未达到筛选条件";
+  else if (localState === "paused" || localState === "held" || localState === "unknown") reason = "该客户本轮已暂停或待核对";
+  else if (localState === "sending" || localState === "waiting") reason = WAITING_ON_REPLY;
   return {id:conversationId,customer_id,nickname,position_id,device_code,tenant_id,account_id,contact_id:contact_id ?? "",
     provider,mode_generation,baseline_inbound_id:latest?.id ?? 0,inbound_at:latest ? stamp(latest.created_at) : 0,last_contact_at,reason,
     intent, intent_evidence: String(optOut ? (optOut.device_code === device_code ? optOut.content : "") : (low ? latestText : "")).slice(0, 160)};
@@ -603,12 +605,13 @@ function prepareRecontactAnchors(db:DatabaseSync,device:string,now:number) {
   const defer = db.prepare("UPDATE recontact_anchors SET retry_at=? WHERE trace_id=? AND consumed=0");
   for (const a of anchors) {
     const target=recontactTarget(db,a.conversation_id,0,now,"auto",Boolean(a.cycle_id));
-    if (target && legacyWait(db,target)) {
+    const sameContext = target && target.account_id===a.account_id && target.provider===a.provider
+      && target.position_id===a.position_id && target.mode_generation===a.mode_generation && target.baseline_inbound_id===a.inbound_id;
+    if (sameContext && (target.reason === WAITING_ON_REPLY || (!target.reason && legacyWait(db,target)))) {
       defer.run(now + 20_000,a.trace_id);
       continue;
     }
-    const valid = target && !target.reason && target.account_id===a.account_id && target.provider===a.provider
-      && target.position_id===a.position_id && target.mode_generation===a.mode_generation && target.baseline_inbound_id===a.inbound_id;
+    const valid = sameContext && !target.reason;
     const rule = valid ? ruleOf(db,target.position_id,a.stage) : undefined;
     const second = rule?.second_round_json ? JSON.parse(rule.second_round_json) as RecontactRound : undefined;
     const schedule = valid && rule?.schedule_json ? parseInterviewSchedule(JSON.parse(rule.schedule_json)) : undefined;
@@ -690,8 +693,9 @@ function currentReason(db:DatabaseSync,job:Job,now:number): string {
   if (!target || target.account_id !== job.account_id || target.contact_id !== job.contact_id || target.tenant_id !== job.tenant_id
     || target.provider !== job.provider || target.mode_generation !== job.mode_generation || target.position_id !== job.position_id)
     return "账号、岗位或回复模式已切换";
-  if (target.reason) return target.reason;
+  if (target.reason && target.reason !== WAITING_ON_REPLY) return target.reason;
   if (target.baseline_inbound_id !== job.baseline_inbound_id) return "候选人已回复";
+  if (target.reason) return target.reason;
   if (legacyWait(db,target,job.source==="auto")) return "原画布仍在跟进该会话";
   return "";
 }
@@ -719,7 +723,7 @@ export function cancelInvalidRecontacts(db:DatabaseSync,filters:{device?:string;
     let reason:string;
     try { reason=currentReason(db,row,now); }
     catch { reason="复聊数据异常，任务已停止"; }
-    if (!reason) continue;
+    if (!reason || reason === WAITING_ON_REPLY) continue;
     closeStoppedCycle(db,row,reason);
     const inFlight=db.prepare(`SELECT 1 FROM recontact_steps s JOIN bridge_commands b ON b.id=s.command_id
       WHERE s.job_id=? AND s.status IN ('queued','unknown') AND b.status IN ('claimed','unknown','succeeded')`).get(row.id);
@@ -775,7 +779,7 @@ export function reconcileRecontact(db:DatabaseSync,device?:string,now=Date.now()
       if (job.cycle_id) db.prepare("UPDATE recontact_interview_cycles SET attempts=MAX(0,attempts-1) WHERE id=?").run(job.cycle_id);
       db.prepare("UPDATE recontact_steps SET status='pending',command_id=NULL,reason='' WHERE job_id=? AND seq=?").run(job.id,row.seq);
       const invalid=currentReason(db,job,now);
-      if (invalid) cancelJob(db,job,invalid);
+      if (invalid && invalid !== WAITING_ON_REPLY) cancelJob(db,job,invalid);
       else db.prepare("UPDATE recontact_jobs SET status='scheduled',due_at=?,reason=? WHERE id=?")
         .run(now+30_000,row.error.endsWith("normal_reply")?"正常回复优先，等待发送":"等待客户端读取最新来信",job.id);
       continue;
@@ -799,7 +803,7 @@ export function reconcileRecontact(db:DatabaseSync,device?:string,now=Date.now()
       advance(db,job,row.seq,confirmedAt);
     } else {
       const invalidated = status === "failed" ? currentReason(db,job,now) : "";
-      if (invalidated) cancelJob(db,job,invalidated);
+      if (invalidated && invalidated !== WAITING_ON_REPLY) cancelJob(db,job,invalidated);
       else db.prepare("UPDATE recontact_jobs SET status=?,reason=? WHERE id=?").run(status,reason,row.id);
     }
   }
@@ -823,6 +827,7 @@ export function queueDueRecontact(db:DatabaseSync,device:string,now:number,suppo
   for (const job of jobs) {
     if (job.schedule_json && !supportsInterviewFollowup) continue;
     const reason = currentReason(db,job,now);
+    if (reason === WAITING_ON_REPLY) continue;
     if (reason) { cancelJob(db,job,reason); continue; }
     const {start,end}=timing(db,job);
     let step = jobSteps(db,job.id).find(s => s.status === "pending");
@@ -1001,7 +1006,8 @@ function applyReview(db:DatabaseSync,id:number,scope:UserScope,resolution:"sent"
   if (!step || (resolution==="sent" && step.status!=="unknown")) return false;
   const target=recontactTarget(db,job.conversation_id,0,now,job.source,Boolean(job.schedule_json));
   if (target && activeJob(db,target,job.id)) return false;
-  const reason=currentReason(db,job,now);
+  const current=currentReason(db,job,now);
+  const reason=current === WAITING_ON_REPLY ? "" : current;
   if (resolution==="sent") {
     if (job.cycle_id) db.prepare("UPDATE recontact_interview_cycles SET last_sent_at=? WHERE id=?").run(now,job.cycle_id);
     db.prepare("UPDATE recontact_steps SET status='sent',reason='人工核对已发送',confirmed_at=? WHERE job_id=? AND seq=?").run(now,id,step.seq);

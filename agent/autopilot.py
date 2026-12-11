@@ -291,8 +291,15 @@ _last_contact_scan_error_at = 0.0
 # 排不上。客户在企微里等一分钟已经够久，超过就把这条标记成异常交人工，队列继续
 # 处理下一个。恢复类任务（人工核对后的重试）不套用这个上限，避免把人工流程截断。
 SEND_STALL_SECONDS = 60.0
-SEND_STALLED = "一分钟内多次尝试仍未发出，已标记异常，待人工核对"
-_send_stall: dict[tuple[str, str], tuple[float, int]] = {}
+SEND_STALL_MAX_FAILURES = 3
+SEND_STALLED = "多次实际发送失败，已保留待核对"
+_send_stall: dict[tuple[str, str, str], tuple[float, int, float]] = {}
+
+
+def _record_failed_send(key: tuple[str, str, str], started: float) -> None:
+    now = time.monotonic()
+    duration, tries, _ = _send_stall.get(key, (0.0, 0, now))
+    _send_stall[key] = (duration + max(0.0, now - started), tries + 1, now)
 
 # ── 桥接心跳（Node 桥 4222，与主心跳同一周期、同一线程触发）──────────────────
 # 桥只认 online/offline/scanning。映射要保守：只有确认 online 才报 online，
@@ -2156,13 +2163,22 @@ def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool
     rivals = {_recipient_search_key(alias) for alias, peers in owners.items() if peers - {peer}}
     rivals.update(_recipient_search_key(alias) for alias, owner in session_aliases if owner != peer)
 
-    terms = [name]
+    # Mixed CJK and Latin aliases each return the same person in WeCom's
+    # tokenized search, which can open the group picker instead of a chat.
+    separated = (any(char.isspace() for char in name) and
+                 bool(re.search(r"[\u3400-\u9fff]", name) and re.search(r"[A-Za-z]", name)))
+    words = re.findall(r"[^\W_\u115f\u1160\u3164\uffa0]+", name)
+    pieces = [word for word in sorted(words, key=len, reverse=True)
+              if _recipient_key(word) != key and _opening_recovery_term_safe(_recipient_search_key(word))]
+    # A multi-token search can open WeCom's group picker. Leave verified
+    # remarks and decorative spacing with no useful token on their old path.
+    has_remark = any(remarks.get(peer, ()))
+    split_search = not preserve and not has_remark and separated and bool(pieces)
+    terms = [] if split_search else [name]
     punctuation = any(not (char.isalnum() or char == " ") or char in "\u115f\u1160\u3164\uffa0"
                       for char in name)
-    if not preserve and not any(remarks.get(peer, ())) and (punctuation or "  " in name):
-        words = re.findall(r"[^\W_\u115f\u1160\u3164\uffa0]+", name)
-        terms[:0] = [word for word in sorted(words, key=len, reverse=True)
-                     if _recipient_key(word) != key]
+    if split_search or (not preserve and punctuation and not has_remark):
+        terms[:0] = pieces
     for term in terms:
         search = _recipient_search_key(term)
         if not _opening_recovery_term_safe(search) or not any(char.isalpha() for char in search):
@@ -3123,6 +3139,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     if not ready:
         if evidence is not None:
             evidence["unsent"] = True
+            evidence["deferred"] = "desktop"
         event("result", level="warning", outcome="blocked", reason_code="send_window_unavailable",
               duration_ms=int((monotonic() - started) * 1000))
         return "blocked", detail, ""
@@ -3141,6 +3158,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     except _ReplyRoundChanged:
         if evidence is not None:
             evidence["unsent"] = True
+            evidence["deferred"] = "round_changed"
         return "blocked", "来信、账号或回复配置已变化，停止旧回复", ""
     except _RecipientUnverified as exc:
         stage = str(exc) or phase
@@ -4640,6 +4658,13 @@ def _delivery_part_matches(part, kind, content):
     return kind in (0, 2, 573) and _opening_outbound_text(content) == _normalize_outbound_text(part["body"])
 
 
+def _exclude_confirmed_opening(rows, account, cid):
+    if rows is None or len(rows) <= 1:
+        return rows
+    receipts = rlog.confirmed_opening_outbounds(cid)
+    return rows[:1] + [row for row in rows[1:] if row[2] != account or f"{cid}:{row[0]}" not in receipts]
+
+
 def _delivery_readback(store, rows, account, cid, plan, part):
     latest = rows[1:]
     receipts = set(plan["receipts"])
@@ -4679,7 +4704,11 @@ def _resume_reply_deliveries(store, cfg, account):
         authorized = plan["identity"] == _reply_plan_identity(cfg, hint, account)
         if not plan["started_at"] and now < plan["retry_at"]:
             continue
-        rows = _delivery_history(store, account, cid, mid, plan["msg_time"])
+        def current_history():
+            history = _delivery_history(store, account, cid, mid, plan["msg_time"])
+            return _exclude_confirmed_opening(history, account, cid) if plan.get("catchup") else history
+
+        rows = current_history()
         index = plan["step"]
         part = plan["parts"][index]
         if rows is not None and plan["started_at"]:
@@ -4713,7 +4742,7 @@ def _resume_reply_deliveries(store, cfg, account):
                     or rlog.delivery_paused(account, cid, mid)
                     or _reply_plan_identity(cfg, hint, account) != plan["identity"]):
                 return False
-            return history_is_current(_delivery_history(store, account, cid, mid, plan["msg_time"]))
+            return history_is_current(current_history())
 
         if not history_is_current(rows):
             rlog.close_reply_delivery(account, cid, mid, "企微已出现其他消息，旧回复停止", superseded=True)
@@ -4760,7 +4789,8 @@ def _resume_reply_deliveries(store, cfg, account):
                     _brain.log_delivery(plan["trace_id"], "sent", session_key=cid, detail=detail, message_id=receipt)
             elif evidence.get("unsent") or status == "deferred" or (
                     part["kind"] == "location" and status == "blocked"):
-                rlog.defer_delivery_part(account, cid, mid, index, time.time() + 30, detail)
+                rlog.defer_delivery_part(account, cid, mid, index, time.time() + 30, detail,
+                                         count_failure=not (evidence.get("deferred") or status == "deferred"))
             else:
                 _brain.log_delivery(plan["trace_id"], "unknown", session_key=cid, detail=detail)
         except Exception as exc:
@@ -4770,8 +4800,10 @@ def _resume_reply_deliveries(store, cfg, account):
     return False
 
 
-def _catchup_still_unanswered(store, account, row):
+def _catchup_still_unanswered(store, account, row, *, after_opening=False):
     history = _delivery_history(store, account, row["conv_id"], row["message_id"], row["msg_time"])
+    if after_opening:
+        history = _exclude_confirmed_opening(history, account, row["conv_id"])
     if history is None or len(history) != 1:
         return False
     _, _, _, kind, raw = history[0]
@@ -4904,7 +4936,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
     remaining = list(newest.values())
     # 卡死计时只对当前队列有意义：离开队列很久的条目直接丢弃，避免字典无限增长。
     _stale_after = SEND_STALL_SECONDS * 10
-    for _key in [k for k, (first_at, _) in _send_stall.items() if time.monotonic() - first_at > _stale_after]:
+    for _key in [k for k, (_, _, last_at) in _send_stall.items() if time.monotonic() - last_at > _stale_after]:
         _send_stall.pop(_key, None)
     # 一轮只发一条：2026-12-09 实测「连续发出第 2 条 → 企微退回登录页」
     # 三次全中（09:21 #739/#740、10:15 #747/#748、13:39 #765/#766），
@@ -4943,8 +4975,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         trace = it.get("trace_id") or ""
         batch = by_session[cid]
         recovery_step = it.get("last_step")
+        reopening = recovery_step == "catchup-after-opening"
         catchup = recovery_step == "catchup-queued"
-        if catchup and not _catchup_still_unanswered(store, account, it):
+        if (catchup or reopening) and not _catchup_still_unanswered(store, account, it, after_opening=reopening):
             rlog.mark_held(mid, cid, "补发前无法确认最新来信及出站，保留待核对")
             stats["blocked"] += 1
             continue
@@ -4956,29 +4989,24 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             title_recovery and it.get("scene") != "开场"
         )
         # ── 单条卡死上限：一分钟还没发出去就交人工，别把队列堵住 ──────────
-        # 只统计「同一条来信」的尝试次数；换了新来信就是新的一轮，重新计时。
+        # 只计入已调用发送流程且明确失败的尝试。合并、冷却、配置和桌面等待不计时。
         # 两类不参与：
         #   · 人工核对后的恢复任务——否则会把刚修好的重试又截断；
         #   · recipient-blocked——必须保留这个 last_step，客户加了唯一备注后
         #     才能被自动恢复流程捡回来，而且它们本身几乎不耗时。
-        stall_key = (cid, str(mid))
-        track_stall = (recovery_step != "recipient-blocked" and not recovering
+        stall_key = (account, cid, str(mid))
+        track_stall = (not dry and not catchup and not reopening and recovery_step != "recipient-blocked" and not recovering
                        and not reviewed_opening)
         stall = _send_stall.get(stall_key) if track_stall else None
         if stall is not None:
-            first_at, tries = stall
-            waited = time.monotonic() - first_at
-            if waited > SEND_STALL_SECONDS:
+            elapsed, tries, _ = stall
+            if tries >= SEND_STALL_MAX_FAILURES or elapsed >= SEND_STALL_SECONDS:
                 _send_stall.pop(stall_key, None)
-                if not dry:
-                    rlog.mark_held(mid, cid, SEND_STALLED)
-                stats["failed"] += 1
+                rlog.mark_held(mid, cid, SEND_STALLED, it.get("scene"))
+                stats["blocked"] += 1
                 log("send_stalled", level="warning", scope="queue", conv_id=cid, message_id=mid,
-                    attempts=tries, stalled_s=round(waited, 1))
+                    attempts=tries, elapsed_send_s=round(elapsed, 1))
                 continue
-        if track_stall:
-            _send_stall[stall_key] = (stall[0] if stall else time.monotonic(),
-                                      (stall[1] if stall else 0) + 1)
         preview = (it["in_text"] or "").strip()[:20].replace("\n", " ") or f"[type={it['in_type']}]"
         # ── 发送前复核：本条是不是已经被同会话的新消息取代 ──────────────
         # 每轮只合并「取快照那一刻」的待回复。客户连发的两条隔着 20 秒扫描
@@ -5392,10 +5420,12 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                         return stats
                                     opening_claimed = True
                                 _last_reply_at = time.time()
+                                opening_evidence = {}
                                 status, detail, outgoing_id = _send_text(
                                     store, name, cid, item["content"], route="opening",
                                     log_fn=lambda s: log(f"    {s}"), part=seq,
                                     message_id=mid, trace_id=trace,
+                                    evidence=opening_evidence,
                                     capture_recipient=bool(opening_version and any(
                                         after.get("kind") == "location" for after in ores["items"][index + 1:])),
                                     dispatch_guard=(lambda: _reviewed_opening_ready(store, account, cid, it, opening_review))
@@ -5404,6 +5434,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                     ) if catchup and not sent_items else None,
                                 )
                                 if status == "sent":
+                                    _send_stall.pop(stall_key, None)
                                     opening_target_verified = True
                                     opening_text_id = outgoing_id
                                     cards = _opening_card_entries(ores, index, float(cfg["cooldown"]))
@@ -5430,6 +5461,11 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                         stats["unknown"] += 1
                                         log("wecom_send_hold", level="warning", scope="send", route="opening",
                                             message_id=mid, trace_id=trace, part=seq, completed_items=sent_items)
+                                    elif status == "blocked" and opening_evidence.get("deferred") and (
+                                            not reviewed_opening or opening_evidence["deferred"] == "desktop"):
+                                        rlog.defer_reply_attempt(mid, cid, recovery_step)
+                                        stats["deferred"] += 1
+                                        return stats
                                     elif status == "blocked" and not reviewed_opening:
                                         if detail == _RECIPIENT_BLOCKED:
                                             rlog.mark_held(mid, cid, detail, "开场")
@@ -5571,7 +5607,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         # 补发而不是欢迎语，必须继续走 Agent 回答，否则客户问的
                         # 「明天带行李过去吗」会被直接标成 skipped。
                         try:
-                            reissued = reviewed_opening or bool(rlog.has_history(cid, mid))
+                            reissued = reviewed_opening or catchup or bool(rlog.has_history(cid, mid))
                         except Exception as exc:  # noqa: BLE001 查库失败按首次接触处理
                             reissued = False
                             log("opening_history_check_failed", level="warning", scope="flow",
@@ -5586,7 +5622,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         if reissued:
                             log(f"[开场] {name} 判定为补发开场（会话此前已有记录），继续回答客户这句",
                                 scope="flow", message_id=mid)
-                            if not dry and not rlog.reopen_for_reply(mid, cid):
+                            if not dry and not rlog.reopen_for_reply(mid, cid, catchup=catchup):
                                 log("[开场] 补发后复位待回复失败，本条转人工核对",
                                     level="warning", scope="flow", message_id=mid)
                                 stats["blocked"] += 1
@@ -5594,6 +5630,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                             # 开场已落库并记过 greeted，这里复位成普通回复；
                             # 后续异常按 Agent 回复记，不再按开场记。
                             opening_claimed = False
+                            reopening = catchup
                         else:
                             if not dry:
                                 rlog.mark_skipped(mid, cid, "开场已播完，等客户下一条")
@@ -5769,14 +5806,11 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
 
         # 按键之前先确认剪贴板可写，避免 Ctrl+F 打开搜索框后才卡住
         if not compat.wait_clipboard_writable(timeout=15):
-            rlog.mark_failed(mid, cid, "剪贴板被占用超过 15 秒", scene, text)
-            if _brain is not None:
-                _brain.log_delivery(agent_trace_id, "failed", session_key=cid, detail="剪贴板被占用超过 15 秒")
             _last_error = "剪贴板被占用超过 15 秒"
-            stats["failed"] += 1
+            stats["deferred"] += 1
             log("    跳过：剪贴板被占用（向日葵同步？）", level="warning",
                 scope="send", message_id=mid, trace_id=trace)
-            continue
+            break
 
         if recovered_name and not opening_claimed and not _recovered_name_still_safe(store, account, cid, it, name):
             rlog.mark_held(mid, cid, "入站或出站记录发生变化，等待核对")
@@ -5833,8 +5867,12 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             try:
                 if not recovering:
                     refresh_store(store)
-                    if catchup and not opening_claimed and not _catchup_still_unanswered(store, account, it):
-                        return False
+                    if not opening_claimed:
+                        if reopening:
+                            if not _catchup_still_unanswered(store, account, it, after_opening=True):
+                                return False
+                        elif catchup and not _catchup_still_unanswered(store, account, it):
+                            return False
                     if opening_recovery:
                         later_outbound = _opening_history(store, account, cid, since=float(it["msg_time"]))
                         if later_outbound is None or any(
@@ -5859,6 +5897,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             # 冷却在按键前更新：无论成败，这次键鼠操作都算数——失败不再
             # "零成本"立即打下一个会话（2026-11-16 掉登录事故的操作模式）。
             _last_reply_at = time.time()
+            attempt_started = time.monotonic()
             status, detail = "failed", "未发送"
             text_receipt = ""
             if faq_media_plan:
@@ -5989,10 +6028,16 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         level="info" if ok_card else "warning",
                         scope="media", message_id=mid, trace_id=trace)
             else:
+                if status == "blocked" and send_evidence.get("deferred") and not confirmed_parts:
+                    rlog.defer_reply_attempt(mid, cid, "catchup-after-opening" if reopening else recovery_step)
+                    stats["deferred"] += 1
+                    continue
                 if status == "blocked" and detail == _RECIPIENT_BLOCKED:
                     rlog.mark_held(mid, cid, detail, scene)
                 else:
                     rlog.mark_failed(mid, cid, detail, scene, text)
+                    if track_stall and status == "failed":
+                        _record_failed_send(stall_key, attempt_started)
                     if send_evidence.get("unsent") and not confirmed_parts:
                         rlog.retry_unsent_plan(cid, mid)
                 if _brain is not None:
@@ -6293,8 +6338,9 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
             denial = "复聊指令已过期"
         elif reason := normal_reply_reason():
             denial = reason
-        elif rlog.queue_contact_blocked(cid):
-            denial = "该客户本轮已暂停或待核对"
+        elif (state := rlog.queue_contact_state(cid)) in ("sending", "waiting", "paused", "held", "unknown"):
+            denial = ("recontact-deferred:normal_reply" if state in ("sending", "waiting")
+                      else "该客户本轮已暂停或待核对")
         elif not active_account_matches():
             denial = "本机企微登录账号已切换或无法核对"
         elif cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions():
