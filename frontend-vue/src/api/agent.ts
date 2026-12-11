@@ -240,13 +240,13 @@ export const conversationsApi = {
       takeover,
     }),
   restart: (customerId: number | string, deviceCode: string) =>
-    http.put<Record<string, unknown>>(`/api/v1/agent/conversations/${customerId}/restart`, null, {
+    http.put<Record<string, unknown>>(`/api/v1/agent/conversations/${customerId}/restart`, {}, {
       params: { device_code: deviceCode },
     }),
   resetDisqualified: (customerId: number | string, deviceCode: string) =>
     http.put<Record<string, unknown>>(
       `/api/v1/agent/conversations/${customerId}/reset-disqualified`,
-      null,
+      {},
       { params: { device_code: deviceCode } },
     ),
   manualReply: (payload: Record<string, unknown>) =>

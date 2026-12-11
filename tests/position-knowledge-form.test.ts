@@ -2,11 +2,17 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
-const post=vi.hoisted(()=>vi.fn(async (_url:string,payload:Record<string,unknown>)=>({data:{id:42,...payload}})));
-vi.mock('../frontend-vue/src/api/http',()=>({default:{post}}));
-import { createKnowledgeItem } from '../frontend-vue/src/api/knowledge.js';
+const {post,put}=vi.hoisted(()=>({post:vi.fn(async (_url:string,payload:Record<string,unknown>)=>({data:{id:42,...payload}})),put:vi.fn(async (_url:string,payload:Record<string,unknown>)=>({data:{id:42,...payload}}))}));
+vi.mock('../frontend-vue/src/api/http',()=>({default:{post,put}}));
+import { createKnowledgeItem, updateKnowledgeItem } from '../frontend-vue/src/api/knowledge.js';
 
 describe('岗位知识新增',()=>{
+  it('persists classification through the authoritative FAQ writer for legacy list rows', async () => {
+    const updated = await updateKnowledgeItem(42, {question:'班次',answer:'早班',keywords:[],vertical_id:9,
+      scope_level:'position',scope_position_id:28,scope_location_id:null,scope_employer_id:null,status:'enabled',sort_order:0}, 'knowledge');
+    expect(put).toHaveBeenLastCalledWith('/api/v1/kb-faqs/42', expect.objectContaining({vertical_id:9,scope_position_id:28}));
+    expect(updated.vertical_id).toBe(9);
+  });
   it('copies a row into the create dialog without writing or changing the original', async () => {
     const view = readFileSync(new URL('../frontend-vue/src/views/KnowledgeView.vue', import.meta.url), 'utf8');
     expect(view).toContain('@click="openCopy(row)">复制</el-button>');
@@ -38,7 +44,7 @@ describe('岗位知识新增',()=>{
     source.scope_position_id = null;
     runInNewContext(script + '\nreset()', { props, form, keywordInput: { value: '' } });
     expect(form).toMatchObject({ applicability: undefined });
-    expect(dialog).toContain('v-if="legacyScope || copySource"');
+    expect(dialog).not.toContain('v-if="legacyScope || copySource"');
   });
   it('sets the scope in the dialog before submitting and opens without a page-level selection', () => {
     const read = (path: string) => readFileSync(new URL(`../frontend-vue/src/${path}`, import.meta.url), 'utf8');

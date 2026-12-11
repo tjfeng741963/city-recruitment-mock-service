@@ -281,9 +281,9 @@
           <div class="form-hint">开启后，确认面试且姓名手机号齐全时，先修改并核验企微备注，再向上方报名群发送该备注。替代原报名通知，不补发历史登记。</div>
         </el-form-item>
         <el-form-item v-if="form.appointment_dispatch_enabled" label="企微备注格式">
-          <el-input v-model="form.appointment_remark_template" :maxlength="120" show-word-limit placeholder="{姓名}{手机号}" />
+          <TemplateEditor v-model="form.appointment_remark_template" :maxlength="120" label="企微备注格式"
+            single-line :required="['姓名','手机号']" :preview="templatePreview(form.appointment_remark_template)" />
           <div class="form-hint">模板最多 120 字；占位符替换成真实内容后，企微备注最多 32 字。</div>
-          <div class="form-hint">预览：{{ templatePreview(form.appointment_remark_template) }}</div>
           <div
             v-if="remarkPreviewLength(form.appointment_remark_template) > 32"
             class="form-hint is-error"
@@ -293,28 +293,15 @@
           </div>
         </el-form-item>
         <el-form-item v-if="form.appointment_dispatch_enabled" label="面试通知模板（私聊）">
-          <el-input
-            v-model="form.appointment_notice_template"
-            type="textarea"
-            :rows="3"
-            :maxlength="500"
-            show-word-limit
-            placeholder="{姓名}你好，面试安排：{面试日期} {面试时间}，地点：{面试地址}。"
-          />
-          <div class="form-hint">必须包含{姓名}；支持{手机号}、{城市}、{面试日期}、{面试时间}、{面试地址}。最多 500 字。</div>
-          <div class="form-hint">预览：{{ templatePreview(form.appointment_notice_template) }}</div>
+          <TemplateEditor v-model="form.appointment_notice_template" :maxlength="500" label="面试通知模板"
+            :preview="templatePreview(form.appointment_notice_template)">
+            <div class="template-location" role="status">{{ templateLocationStatus }}</div>
+          </TemplateEditor>
         </el-form-item>
         <el-form-item v-if="form.appointment_dispatch_enabled" label="报名群消息模板">
-          <el-input
-            v-model="form.appointment_group_template"
-            type="textarea"
-            :rows="2"
-            :maxlength="200"
-            show-word-limit
-            :placeholder="DEFAULT_GROUP_TEMPLATE"
-          />
-          <div class="form-hint">必须包含{姓名}；支持{手机号}、{公司}、{城市}、{面试日期}、{面试时间}、{面试地址}。最多 200 字。</div>
-          <div class="form-hint">预览：{{ templatePreview(form.appointment_group_template, true) }}</div>
+          <TemplateEditor v-model="form.appointment_group_template" :maxlength="200" label="报名群消息模板" :rows="2"
+            :fields="['姓名','手机号','公司','城市','面试日期','面试时间','面试地址']"
+            :preview="templatePreview(form.appointment_group_template, true)" />
           <div class="form-hint">面试通知发到本人私聊并附定位卡；报名群消息只发文字，不发定位卡。</div>
         </el-form-item>
       </el-form>
@@ -454,6 +441,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh, Search } from '@element-plus/icons-vue'
 import { devicesApi, type AgentDeviceItem, type CloudAgentMachine, type DeviceGroup, type LoginQrResult } from '../api/agent'
 import { positionsApi } from '../api/core'
+import TemplateEditor from '../components/TemplateEditor.vue'
 import type { Factory, ServicePosition } from '../api/types'
 import { formatDateTime } from '../utils/format'
 import {
@@ -694,19 +682,31 @@ const TEMPLATE_PREVIEW_VALUES: Record<string, string> = {
   手机号: '13800138000',
   公司: '示例公司',
   城市: '广州',
-  面试日期: '2026-12-01',
+  面试日期: new Date(Date.now()+86400000).toLocaleDateString('sv-SE',{timeZone:'Asia/Shanghai'}),
   面试时间: '14:00',
   面试地址: '广州市天河区示例路 1 号',
 }
 
 function templatePreview(template: string, group = false): string {
+  const position=positionOptions.value.find(item=>item.id===form.position_id)
+  const points=Array.isArray(position?.interview_points) ? position.interview_points : []
+  const example: Record<string,string>={...TEMPLATE_PREVIEW_VALUES, 公司:String(position?.position_name||'示例公司'),
+    面试地址:String(points.length===1 ? points[0].address||TEMPLATE_PREVIEW_VALUES.面试地址 : TEMPLATE_PREVIEW_VALUES.面试地址)}
   const text = String(template || '').replace(
     /\{(姓名|手机号|公司|城市|面试日期|面试时间|面试地址)\}/g,
     (_, key: string) => group && template === DEFAULT_GROUP_TEMPLATE && key === '面试日期'
-      ? '12/1' : TEMPLATE_PREVIEW_VALUES[key] ?? '',
+      ? `${Number(example.面试日期.slice(5,7))}/${Number(example.面试日期.slice(8))}` : example[key as keyof typeof example] ?? '',
   )
   return text.trim() || '（模板为空）'
 }
+
+const templateLocationStatus=computed(()=>{
+  const position=positionOptions.value.find(item=>item.id===form.position_id)
+  const points=Array.isArray(position?.interview_points) ? position.interview_points : []
+  const mapped=points.filter(point=>point.name && point.address && Number(point.lng) && Number(point.lat))
+  return mapped.length===1 ? `随私聊通知发送定位卡 · ${mapped[0].name}`
+    : mapped.length>1 ? '随私聊通知发送本次预约已选面试点的定位卡' : '面试点尚缺坐标，请在岗位中配置后发送定位卡'
+})
 
 // 备注上限卡的是「占位符替换成真实内容后」的长度（与后端入队判定一致），
 // 不是模板本身的字数，所以这里按预览值渲染后再数字数。

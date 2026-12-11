@@ -7,6 +7,8 @@ import { flowLocationOptions, WORK_LOCATION_KEY } from "../../shared/flow-locati
 import { difyMediaName, type MediaKind } from "../../shared/media-assets.js";
 import { replyModeRow } from "../dify/reply-mode-transition.js";
 import { parseInterviewSchedule } from "./interview-schedule.js";
+import { interviewReminderRule } from "./interview-reminder.js";
+import { validNoticeTemplate } from "../agent/appointment-dispatch.js";
 import {
   boundPositions, cancelInvalidRecontacts, manageRecontactJob, parseRecontactParts, queueRecontactBatch, recontactDeviceStatus, recontactJobs, recontactPendingReason,
   recontactPositions, recontactTarget, recontactTargets, recontactTenant, resolveRecontactParts, reviewRecontactJob, setRecontactDevice, stopPendingSecondRounds,
@@ -121,6 +123,26 @@ function sameTarget(current: RecontactTarget, previewed: RecontactTarget) {
 }
 
 export function registerRecontactRoutes(app: FastifyInstance, db: DatabaseSync) {
+  app.get<{Params:{position_id:string}}>(`${PREFIX}/interview-reminders/:position_id`, async request => {
+    const scope=scopeFor(db,request);
+    const position=positionFor(db,scope,request.params.position_id);
+    return {item:interviewReminderRule(db,position)};
+  });
+  app.put<{Params:{position_id:string}}>(`${PREFIX}/interview-reminders/:position_id`, async request => {
+    const scope=scopeFor(db,request);
+    if(!scope.isAdmin) throw new RecontactRequestError(403,'仅管理员可编辑面试提醒');
+    const position=positionFor(db,scope,request.params.position_id);
+    const draft=object(request.body);
+    if(typeof draft.enabled!=='boolean') throw new RecontactRequestError(422,'启停状态无效');
+    const minute=integer(draft.send_minute,540,1259,'提醒时间');
+    if(!validNoticeTemplate(draft.template)) throw new RecontactRequestError(422,'提醒话术须包含姓名，最多500字，请通过字段按钮插入日期和时间');
+    db.prepare(`INSERT INTO interview_reminder_rules(position_id,enabled,send_minute,template) VALUES(?,?,?,?)
+      ON CONFLICT(position_id) DO UPDATE SET enabled=excluded.enabled,send_minute=excluded.send_minute,template=excluded.template,updated_at=CURRENT_TIMESTAMP`)
+      .run(position,Number(draft.enabled),minute,draft.template.trim());
+    // Pending content refreshes on the next authenticated device poll. Disabling vetoes leased commands immediately.
+    if(!draft.enabled) cancelInvalidRecontacts(db,{positionId:position});
+    return {item:interviewReminderRule(db,position)};
+  });
   const templateById = (templateId: number) => db.prepare("SELECT id,position_id,name,parts_json FROM recontact_templates WHERE id=?")
     .get(templateId) as TemplateRow | undefined;
   const accessibleTarget = (scope: UserScope, allowedPositions: Set<number>, conversationId: number, days: number) => {

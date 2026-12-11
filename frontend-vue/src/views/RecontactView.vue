@@ -49,6 +49,21 @@
                 </div>
                 <p v-if="rule.schedule && !options.devices.some(d => d.position_ids?.includes(rule.position_id) && d.interview_followup_ready && (!deviceCode || d.code === deviceCode))" class="form-note">等待客户端更新并上线，定时面试跟进暂不会发送。</p>
               </article>
+              <article v-if="reminder" class="rule-card">
+                <div class="rule-heading">
+                  <h3>面试前提醒</h3>
+                  <el-switch v-model="reminder.enabled" :disabled="!options.can_edit_rules" active-text="启用" />
+                </div>
+                <p class="form-note">已确认面试且姓名、手机号齐全的客户，在面试前一天提醒一次。北京时间09:00–21:00内发送。</p>
+                <label class="inline-control">面试前一天
+                  <el-time-select v-model="reminderAt" start="09:00" end="20:30" step="00:30" :clearable="false"
+                    :disabled="!options.can_edit_rules" aria-label="面试前一天提醒时间" />
+                </label>
+                <TemplateEditor v-model="reminder.template" :maxlength="500" label="面试前提醒话术"
+                  :disabled="!options.can_edit_rules" :preview="reminderPreview" />
+                <p v-if="reminderError" class="form-note is-error" role="alert">{{ reminderError }}</p>
+                <el-button v-if="options.can_edit_rules" type="primary" :loading="reminderSaving" @click="saveReminder">保存面试前提醒</el-button>
+              </article>
             </template>
           </div>
         </el-tab-pane>
@@ -150,7 +165,7 @@
               <template #default="{ row }">{{ deviceName(row.device_code) }}</template>
             </el-table-column>
             <el-table-column label="复聊方式" min-width="100">
-              <template #default="{ row }">{{ row.source === 'auto' || row.source === 'automatic' ? 'AI 自动复聊' : '人工选择复聊' }}</template>
+              <template #default="{ row }">{{ row.stage === 'interview_reminder' ? '面试前提醒' : row.source === 'auto' || row.source === 'automatic' ? 'AI 自动复聊' : '人工选择复聊' }}</template>
             </el-table-column>
             <el-table-column label="预计发送" min-width="148">
               <template #default="{ row }">{{ recontactTime(row.due_at) }}</template>
@@ -372,6 +387,8 @@ import { isAxiosError } from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
 import RecontactParts from '../components/recontact/RecontactParts.vue'
+import TemplateEditor from '../components/TemplateEditor.vue'
+import type { InterviewReminder } from '../api/recontact'
 import RecontactWait from '../components/recontact/RecontactWait.vue'
 import {
   accountRecontactAction, asClock, conversationRoute, defaultInterviewSchedule, interviewScheduleError, interviewSchedulePreview, recontactAccountNotice, recontactTime, selectedTemplateIds, toMinute,
@@ -421,7 +438,32 @@ const jobLabels: Record<string, string> = {
 }
 const stepLabels: Record<string, string> = { ...jobLabels, pending: '待发送', queued: '已排队' }
 const rules = ref<RecontactRule[]>([])
-const accountNotice = computed(() => positionId.value && rules.value.some(rule => rule.enabled)
+const reminder = ref<InterviewReminder | null>(null)
+const reminderAt = ref('18:00')
+const reminderSaving = ref(false)
+const reminderError = ref('')
+const reminderPreview = computed(() => reminder.value?.template.replace(/\{([^{}]+)\}/g, (_, key: string) => ({
+  姓名: '张三', 手机号: '13800138000', 城市: '广州',
+  面试日期: new Date(Date.now() + 86400000).toLocaleDateString('sv-SE', {timeZone:'Asia/Shanghai'}),
+  面试时间: '12:00', 面试地址: '此前确认的面试集合点',
+} as Record<string, string>)[key] || `{${key}}`) || '')
+async function saveReminder() {
+  if (!positionId.value || !reminder.value || reminderSaving.value) return
+  const position = positionId.value
+  reminderSaving.value = true
+  reminderError.value = ''
+  try {
+    const [hour, minute] = reminderAt.value.split(':').map(Number)
+    const { data } = await recontactApi.saveInterviewReminder(position, {...reminder.value, send_minute:hour * 60 + minute})
+    if (positionId.value === position) reminder.value = data.item
+    ElMessage.success('面试前提醒已保存')
+  } catch (error) {
+    reminderError.value = errorMessage(error, '保存失败，请重试')
+  } finally {
+    reminderSaving.value = false
+  }
+}
+const accountNotice = computed(() => positionId.value && (rules.value.some(rule => rule.enabled)||reminder.value?.enabled)
   ? recontactAccountNotice(options.value.devices, positionId.value, deviceCode.value)
   : undefined)
 const candidates = ref<RecontactCandidate[]>([])
@@ -513,10 +555,13 @@ async function loadSection() {
   try {
     if (currentTab === 'automatic') {
       rules.value = []
+      reminder.value = null
       if (!currentPosition) return
-      const { data } = await recontactApi.rules(currentPosition)
+      const [{ data }, notice] = await Promise.all([recontactApi.rules(currentPosition),recontactApi.interviewReminder(currentPosition)])
       if (id === requestId) {
         rules.value = defaultRules(currentPosition).map(rule => data.items.find(item => item.stage === rule.stage) || rule)
+        reminder.value=notice.data.item
+        reminderAt.value=asClock(notice.data.item.send_minute)
       }
     } else if (currentTab === 'customers') {
       selected.value = []

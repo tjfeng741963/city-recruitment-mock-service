@@ -15,16 +15,17 @@ const NOTICE_LIMIT = 500;
 const GROUP_LIMIT = 200;
 const FIELDS = ["姓名", "手机号", "城市", "面试日期", "面试时间", "面试地址"];
 const CONTROL = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+const invalidTextControl = (text: string) => CONTROL.test(text.replace(/\r?\n/g, ""));
 const parse = (raw: unknown): Record<string, unknown> => {
   try { const obj: unknown = JSON.parse(String(raw || "{}")); return obj && typeof obj === "object" && !Array.isArray(obj) ? obj as Record<string, unknown> : {}; }
   catch { return {}; }
 };
 function validTextTemplate(raw: unknown, limit: number, fields = FIELDS): raw is string {
-  return typeof raw === "string" && raw.trim().length > 0 && [...raw].length <= limit && !CONTROL.test(raw)
+  return typeof raw === "string" && raw.trim().length > 0 && [...raw].length <= limit && !invalidTextControl(raw)
     && !raw.replace(/\{([^{}]+)\}/g, (_, key: string) => fields.includes(key) ? "" : "{").match(/[{}]/);
 }
 export function validRemarkTemplate(raw: unknown): raw is string {
-  return validTextTemplate(raw, 120) && raw.includes("{姓名}") && raw.includes("{手机号}");
+  return validTextTemplate(raw, 120) && !CONTROL.test(raw) && raw.includes("{姓名}") && raw.includes("{手机号}");
 }
 export function validNoticeTemplate(raw: unknown): raw is string {
   return validTextTemplate(raw, NOTICE_LIMIT) && raw.includes("{姓名}");
@@ -48,11 +49,11 @@ export function validateAppointmentSettings(db: DatabaseSync, data: Record<strin
   // 通知模板和群模板各自独立校验：缺 {姓名} 时运营一眼能看出是哪个模板错了。
   const noticeTemplate = data.appointment_notice_template ?? DEFAULT_NOTICE_TEMPLATE;
   if (typeof noticeTemplate !== "string" || !noticeTemplate.includes("{姓名}")) return "面试通知模板必须包含 {姓名}";
-  if (!validNoticeTemplate(noticeTemplate)) return "面试通知模板须为500字内单行文字";
+  if (!validNoticeTemplate(noticeTemplate)) return "面试通知模板包含无效字段、控制字符或超过500字";
   data.appointment_notice_template = noticeTemplate.trim();
   const groupTemplate = data.appointment_group_template ?? DEFAULT_GROUP_TEMPLATE;
   if (typeof groupTemplate !== "string" || !groupTemplate.includes("{姓名}")) return "报名群模板必须包含 {姓名}";
-  if (!validGroupTemplate(groupTemplate)) return "报名群模板须为200字内单行文字";
+  if (!validGroupTemplate(groupTemplate)) return "报名群模板包含无效字段、控制字符或超过200字";
   data.appointment_group_template = groupTemplate.trim();
   // A caller cannot set the activation boundary; turning on is prospective.
   data.appointment_dispatch_since = previous.appointment_dispatch_since ?? 0;
@@ -111,7 +112,7 @@ export function privateAppointmentNotice(db: DatabaseSync, code: string, key: st
     姓名: booking.name, 手机号: booking.phone, 城市: booking.city, 面试日期: booking.date,
     面试时间: booking.time, 面试地址: booking.address || location?.address || "待招聘老师确认",
   });
-  if (!text || [...text].length > NOTICE_LIMIT || CONTROL.test(text)) return;
+  if (!text || [...text].length > NOTICE_LIMIT || invalidTextControl(text)) return;
   return { text, location, date: booking.date, time: booking.time };
 }
 
@@ -146,7 +147,7 @@ export function queueAppointmentDispatch(db: DatabaseSync, code: string, key: st
   if (!validRemarkTemplate(settings.template) || !remark || [...remark].length > 32 || CONTROL.test(remark)) return true;
   // 通知正文在入队时就渲染并留档：之后运营改模板，也不会改写已发生的通知内容。
   const notice = renderTemplate(settings.noticeTemplate, values);
-  if (!notice || [...notice].length > NOTICE_LIMIT || CONTROL.test(notice)) return true;
+  if (!notice || [...notice].length > NOTICE_LIMIT || invalidTextControl(notice)) return true;
   const id = randomUUID(), command = randomUUID(), now = Date.now();
   db.exec("SAVEPOINT appointment_create");
   try {
@@ -228,7 +229,7 @@ export function completeAppointmentRemark(db: DatabaseSync, code: string, comman
   const values: Record<string, string> = { 姓名: src.name, 手机号: src.phone, 城市: src.city, 面试日期: src.date, 面试时间: src.time,
     面试地址: src.address || location?.address || "待招聘老师确认" };
   const noticeText = renderTemplate(settings.noticeTemplate, values) || task.notice || task.remark;
-  if ([...noticeText].length > NOTICE_LIMIT || CONTROL.test(noticeText)) return true;
+  if ([...noticeText].length > NOTICE_LIMIT || invalidTextControl(noticeText)) return true;
   const privateChat = db.prepare("SELECT customer_id FROM agent_conversations WHERE device_code=? AND external_conversation_id=?").get(code, task.conversation_id) as { customer_id: number } | undefined;
   if (!privateChat) return true;
   const group = resolveDeviceInviteGroup(db, code, task.group_id)!;

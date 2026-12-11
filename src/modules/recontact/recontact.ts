@@ -12,6 +12,7 @@ import { oldCustomerPolicy } from "../agent/old-customers.js";
 import { accountPaused } from "../agent/reply-owner.js";
 import { appointmentConsentSignal, isAppointmentConfirmationPrompt } from "../agent/appointment-consent.js";
 import { parseInterviewSchedule, type InterviewSchedule, interviewRoundTimes } from "./interview-schedule.js";
+import { interviewReminderBooking } from "./interview-reminder.js";
 
 export type RecontactStage = "work_location" | "interview_invite";
 export type RecontactKind = "text" | "image" | "video" | "location";
@@ -30,7 +31,8 @@ export type RecontactTarget = {
 type Job = {
   id: number; tenant_id: number; position_id: number; conversation_id: number; customer_id: number;
   device_code: string; account_id: string; contact_id: string; provider: Provider; mode_generation: string;
-  source: "auto" | "batch"; stage: RecontactStage | ""; baseline_inbound_id: number;
+  source: "auto" | "batch"; stage: RecontactStage | "" | "interview_reminder"; baseline_inbound_id: number;
+  reminder_json: string | null;
   status: string; reason: string; stop_reason: string; due_at: number; created_at: number; revision:number;
   schedule_json: string | null; cycle_id: string | null;
 };
@@ -178,7 +180,7 @@ function stamp(value: string): number {
   return Date.parse(value.includes("T") ? value : value.replace(" ","T") + "Z");
 }
 
-export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Date.now(), source: Job["source"] = "auto", allowTentative=false): RecontactTarget | undefined {
+export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Date.now(), source: Job["source"] = "auto", allowTentative=false, reminder=false): RecontactTarget | undefined {
   const row = db.prepare(`SELECT c.*, d.data_json, d.status AS device_status, b.account_id,
       m.contact_id, b.tenant_id AS device_tenant
     FROM agent_conversations c JOIN agent_devices d ON json_extract(d.data_json,'$.device_code')=c.device_code AND d.tenant_id=c.tenant_id
@@ -232,9 +234,9 @@ export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Da
   else if (source === "auto" && intent === "low" && !(allowTentative && tentative)) reason = "候选人意愿较低，仅可人工选择复聊";
   else if (source === "auto" && (oldCustomerPolicy(db, device_code, contact_id) === "paused"
     || (!allowTentative && oldCustomerPolicy(db, device_code, contact_id) === "allowed"))) reason = "老客户仅可人工选择复聊";
-  else if (["invited","checked_in","registered"].includes(row.recruit_status) || db.prepare(`SELECT 1 FROM agent_archive WHERE interview_confirmed=1 AND
+  else if (["checked_in","registered"].includes(row.recruit_status) || (!reminder && (row.recruit_status === "invited" || db.prepare(`SELECT 1 FROM agent_archive WHERE interview_confirmed=1 AND
     ((dify_device_code=? AND dify_conversation_row_id=? AND dify_account_id=?) OR (dify_device_code='' AND session_key=?)) LIMIT 1`)
-    .get(device_code,id,account_id,contact_id)) reason = "候选人已报名";
+    .get(device_code,id,account_id,contact_id)))) reason = "候选人已报名";
   else if (!latest || !Number.isFinite(stamp(latest.created_at))) reason = "缺少真实来信记录";
   else if (!recontactDeviceStatus(db,device_code,now).enabled) reason = "此账号的复聊未启用";
   else if (source === "auto" && accountPaused(db,device_code)) reason = "账号 AI 已暂停";
@@ -672,7 +674,14 @@ function nextWindow(now:number,start:number,end:number):number {
 
 function currentReason(db:DatabaseSync,job:Job,now:number): string {
   if (job.stop_reason) return job.stop_reason;
-  const target = recontactTarget(db,job.conversation_id,0,now,job.source,Boolean(job.schedule_json));
+  const reminder=job.stage==='interview_reminder';
+  const target = recontactTarget(db,job.conversation_id,0,now,reminder?'auto':job.source,reminder||Boolean(job.schedule_json),reminder);
+  if(reminder) {
+    const booking=interviewReminderBooking(db,job.device_code,job.account_id,job.contact_id,job.position_id,now);
+    const saved=job.reminder_json && JSON.parse(job.reminder_json);
+    if(!booking || booking.key!==saved?.key || booking.text!==saved?.text || booking.due!==saved?.due) return '面试预约或提醒设置已变更';
+    if(now>=booking.expiry) return '已错过面试前一天提醒时段';
+  }
   const schedule = timing(db,job);
   if (!schedule.enabled) return "复聊规则已停用";
   const liveRule=job.source==="auto"?ruleOf(db,job.position_id,job.stage):undefined;
@@ -694,9 +703,9 @@ function currentReason(db:DatabaseSync,job:Job,now:number): string {
     || target.provider !== job.provider || target.mode_generation !== job.mode_generation || target.position_id !== job.position_id)
     return "账号、岗位或回复模式已切换";
   if (target.reason && target.reason !== WAITING_ON_REPLY) return target.reason;
-  if (target.baseline_inbound_id !== job.baseline_inbound_id) return "候选人已回复";
+  if (!reminder && target.baseline_inbound_id !== job.baseline_inbound_id) return "候选人已回复";
   if (target.reason) return target.reason;
-  if (legacyWait(db,target,job.source==="auto")) return "原画布仍在跟进该会话";
+  if (!reminder && legacyWait(db,target,job.source==="auto")) return "原画布仍在跟进该会话";
   return "";
 }
 
@@ -712,11 +721,11 @@ function closeStoppedCycle(db:DatabaseSync,job:Job,reason:string) {
     db.prepare("UPDATE recontact_interview_cycles SET state='closed' WHERE id=?").run(job.cycle_id);
 }
 
-export function cancelInvalidRecontacts(db:DatabaseSync,filters:{device?:string;customerId?:number;positionId?:number;stage?:RecontactStage},now=Date.now()) {
+export function cancelInvalidRecontacts(db:DatabaseSync,filters:{device?:string;customerId?:number;positionId?:number;stage?:Job['stage']},now=Date.now()) {
   const rows=db.prepare(`SELECT j.* FROM recontact_jobs j WHERE
     j.status IN ('scheduled','sending','unknown','paused')
     AND (?='' OR j.device_code=?) AND (?=0 OR j.customer_id=?)
-    AND (?=0 OR j.position_id=?) AND (?='' OR (j.source='auto' AND j.stage=?))`)
+    AND (?=0 OR j.position_id=?) AND (?='' OR j.stage=?)`)
     .all(filters.device??"",filters.device??"",filters.customerId??0,filters.customerId??0,
       filters.positionId??0,filters.positionId??0,filters.stage??"",filters.stage??"") as unknown as Job[];
   for (const row of rows) {
@@ -772,16 +781,30 @@ export function reconcileRecontact(db:DatabaseSync,device?:string,now=Date.now()
     .all(device ?? "",device ?? "") as Array<{id:number;seq:number;status:string;simulated:number;message_id:string;error:string;receipt_at:number|null;contact_id:string}>;
   for (const row of rows) {
     const job=getJob(db,row.id)!;
+    const reminderVeto = job.stage === 'interview_reminder' && [
+      '候选人已回复，复聊停止', '候选人最近一条来信已变化，复聊停止', '面试预约或提醒设置已变更',
+    ].includes(row.error);
     if (row.status === "failed" && !row.message_id && !row.simulated
-      && ["recontact-deferred:normal_reply","recontact-deferred:source_unavailable"].includes(row.error)) {
+      && (reminderVeto || ["recontact-deferred:normal_reply","recontact-deferred:source_unavailable"].includes(row.error))) {
       // An authenticated client reported a definite pre-send veto. Retire this
       // command, retain the original deadline/wording, and refund its reservation.
       if (job.cycle_id) db.prepare("UPDATE recontact_interview_cycles SET attempts=MAX(0,attempts-1) WHERE id=?").run(job.cycle_id);
       db.prepare("UPDATE recontact_steps SET status='pending',command_id=NULL,reason='' WHERE job_id=? AND seq=?").run(job.id,row.seq);
+      if (reminderVeto) {
+        const booking = interviewReminderBooking(db,job.device_code,job.account_id,job.contact_id,job.position_id,now);
+        const saved = job.reminder_json && JSON.parse(job.reminder_json);
+        if (booking && booking.key === saved?.key && (!job.stop_reason || job.stop_reason === '面试预约或提醒设置已变更')) {
+          job.stop_reason = '';
+          job.reminder_json = JSON.stringify(booking);
+          db.prepare("UPDATE recontact_jobs SET stop_reason='',reminder_json=? WHERE id=?").run(job.reminder_json,job.id);
+          db.prepare('UPDATE recontact_steps SET content=?,value=?,payload=? WHERE job_id=? AND seq=?')
+            .run(booking.text,booking.text,booking.text,job.id,row.seq);
+        }
+      }
       const invalid=currentReason(db,job,now);
       if (invalid && invalid !== WAITING_ON_REPLY) cancelJob(db,job,invalid);
       else db.prepare("UPDATE recontact_jobs SET status='scheduled',due_at=?,reason=? WHERE id=?")
-        .run(now+30_000,row.error.endsWith("normal_reply")?"正常回复优先，等待发送":"等待客户端读取最新来信",job.id);
+        .run(Math.max(now+30_000,job.reminder_json ? JSON.parse(job.reminder_json).due : 0),row.error.endsWith("normal_reply")?"正常回复优先，等待发送":"等待客户端读取最新来信",job.id);
       continue;
     }
     const sent = row.status === "succeeded" && !row.simulated && row.message_id.startsWith(row.contact_id+":") && row.message_id.length>row.contact_id.length+1;
@@ -816,9 +839,57 @@ export function mainReplyBusy(db:DatabaseSync,device:string,now:number) {
   return Boolean(db.prepare("SELECT 1 FROM device_pending_snapshot WHERE device_code=? AND captured_at>=? LIMIT 1").get(device,now-60_000));
 }
 
+function prepareInterviewReminders(db:DatabaseSync,device:string,now:number) {
+  // Refresh only wholly unclaimed plans. A changed booking releases its old slot immediately.
+  const pending=db.prepare(`SELECT * FROM recontact_jobs WHERE device_code=? AND stage='interview_reminder' AND status='scheduled'`)
+    .all(device) as unknown as Job[];
+  for(const job of pending) {
+    const booking=interviewReminderBooking(db,device,job.account_id,job.contact_id,job.position_id,now);
+    const saved=job.reminder_json && JSON.parse(job.reminder_json);
+    if (!booking || booking.key !== saved?.key
+      || (booking.text === saved?.text && booking.due === saved?.due)
+      || db.prepare("SELECT 1 FROM recontact_steps WHERE job_id=? AND (status<>'pending' OR command_id IS NOT NULL)").get(job.id)) continue;
+    db.prepare('UPDATE recontact_jobs SET reminder_json=?,due_at=? WHERE id=?').run(JSON.stringify(booking),booking.due,job.id);
+    db.prepare('UPDATE recontact_steps SET content=?,value=?,payload=?,due_at=? WHERE job_id=?')
+      .run(booking.text,booking.text,booking.text,booking.due,job.id);
+  }
+  cancelInvalidRecontacts(db,{device,stage:'interview_reminder'},now);
+  const conversations=db.prepare(`SELECT c.id FROM agent_conversations c JOIN bridge_devices b ON b.device_code=c.device_code
+    WHERE c.device_code=? AND c.tenant_id=b.tenant_id AND c.external_conversation_id<>''
+      AND EXISTS (SELECT 1 FROM agent_archive a JOIN interview_reminder_rules r ON r.position_id=a.position_id
+        WHERE r.enabled=1 AND a.interview_confirmed=1 AND a.arrival_status=''
+          AND a.interview_date>=date(?/1000,'unixepoch','+8 hours')
+          AND ((a.dify_device_code=c.device_code AND a.dify_account_id=b.account_id AND a.dify_external_session=c.external_conversation_id)
+            OR (a.dify_device_code='' AND a.session_key=c.external_conversation_id)))`).all(device,now);
+  for(const row of conversations) {
+    const target=recontactTarget(db,Number(row.id),0,now,'auto',true,true);
+    if(!target || (target.reason && target.reason!==WAITING_ON_REPLY)) continue;
+    const booking=interviewReminderBooking(db,device,target.account_id,target.contact_id,target.position_id,now);
+    if(!booking || now>=booking.expiry) continue;
+    const origin='reminder:'+booking.key;
+    const existing=db.prepare(`SELECT id,status,reason,device_code,conversation_id FROM recontact_jobs WHERE tenant_id=? AND account_id=? AND contact_id=? AND origin_key=?`)
+      .get(target.tenant_id,target.account_id,target.contact_id,origin);
+    if(existing) {
+      if(existing.status==='cancelled' && existing.reason==='面试预约或提醒设置已变更'
+        && existing.device_code === device && existing.conversation_id === target.id
+        && !db.prepare('SELECT 1 FROM recontact_steps WHERE job_id=? AND command_id IS NOT NULL').get(existing.id!)) {
+        db.prepare(`UPDATE recontact_jobs SET status='scheduled',reason='',stop_reason='',reminder_json=?,due_at=?,
+          baseline_inbound_id=?,provider=?,mode_generation=? WHERE id=?`)
+          .run(JSON.stringify(booking),booking.due,target.baseline_inbound_id,target.provider,target.mode_generation,existing.id!);
+        db.prepare("UPDATE recontact_steps SET status='pending',reason='',content=?,value=?,payload=?,due_at=? WHERE job_id=?")
+          .run(booking.text,booking.text,booking.text,booking.due,existing.id!);
+      }
+      continue;
+    }
+    const id=enqueueJob(db,target,[{kind:'text',value:booking.text,delay_ms:0}],origin,'batch','interview_reminder',booking.due,now);
+    if(id) db.prepare('UPDATE recontact_jobs SET reminder_json=? WHERE id=?').run(JSON.stringify(booking),id);
+  }
+}
+
 export function queueDueRecontact(db:DatabaseSync,device:string,now:number,supportsInterviewFollowup=false) {
   saveCanvasAnchors(db,device,now);
   prepareRecontactAnchors(db,device,now);
+  prepareInterviewReminders(db,device,now);
   reconcileRecontact(db,device,now);
   if (mainReplyBusy(db,device,now)) return;
   if (db.prepare("SELECT 1 FROM bridge_commands WHERE device_code=? AND status IN ('claimed','queued') AND kind='recontact' LIMIT 1").get(device)) return;
@@ -829,6 +900,11 @@ export function queueDueRecontact(db:DatabaseSync,device:string,now:number,suppo
     const reason = currentReason(db,job,now);
     if (reason === WAITING_ON_REPLY) continue;
     if (reason) { cancelJob(db,job,reason); continue; }
+    if(job.stage==='interview_reminder') {
+      const target=recontactTarget(db,job.conversation_id,0,now,'auto',true,true);
+      if(!target) continue;
+      db.prepare('UPDATE recontact_jobs SET baseline_inbound_id=? WHERE id=?').run(target.baseline_inbound_id,job.id);
+    }
     const {start,end}=timing(db,job);
     let step = jobSteps(db,job.id).find(s => s.status === "pending");
     if (!step) continue;
@@ -929,7 +1005,7 @@ export function recontactJobs(db:DatabaseSync,scope:UserScope,filters:{positionI
     ORDER BY j.id DESC`).all(tenant,filters.positionId??0,filters.positionId??0,filters.deviceCode??"",filters.deviceCode??"",filters.status??"",filters.status??"",q,q,q) as unknown as Array<Job & { nickname:string }>)
     .filter(row => canAccessDevice(scope,row.device_code) && (!positions || positions.has(row.position_id))).slice(0,250)
     .map(row => ({id:row.id,position_id:row.position_id,conversation_id:row.conversation_id,customer_id:row.customer_id,nickname:row.nickname,
-      device_code:row.device_code,status:row.status,due_at:row.due_at,reason:waitingReason(row),source:row.source,created_at:row.created_at,
+      device_code:row.device_code,status:row.status,due_at:row.due_at,reason:waitingReason(row),source:row.source,stage:row.stage,created_at:row.created_at,
       revision:row.revision,editable:Boolean(row.schedule_json) && ["scheduled","paused"].includes(row.status),
       steps:jobSteps(db,row.id).map(({kind,content,status,reason,due_at,confirmed_at,seq,round,followup_round}) => ({kind,content,status,reason,due_at,confirmed_at,seq,round:followup_round??round}))}));
 }

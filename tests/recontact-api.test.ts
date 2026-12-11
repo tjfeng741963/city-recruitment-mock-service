@@ -47,6 +47,20 @@ describe("recontact management API", () => {
 
   afterEach(async () => { await app?.close(); vi.unstubAllEnvs(); });
 
+  it('round-trips a day-before reminder with validated time and template fields', async () => {
+    const url=base+'/interview-reminders/101';
+    const initial=await app.inject({method:'GET',url,headers:admin});
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json().item).toMatchObject({enabled:false,send_minute:1080});
+    const payload={enabled:true,send_minute:1110,template:'{姓名}，明天{面试时间}记得参加面试。'};
+    const saved=await app.inject({method:'PUT',url,headers:admin,payload});
+    expect(saved.statusCode,saved.body).toBe(200);
+    expect((await app.inject({method:'GET',url,headers:admin})).json().item).toEqual(payload);
+    for(const invalid of [{...payload,send_minute:1400},{...payload,template:'日期{不支持}'},{...payload,enabled:'yes'}]) {
+      expect((await app.inject({method:'PUT',url,headers:admin,payload:invalid})).statusCode).toBe(422);
+    }
+  });
+
   it("round-trips rules and their ordered parts using the configured position", async () => {
     const options = await app.inject({ method: "GET", url: `${base}/options`, headers: admin });
     expect(options.statusCode).toBe(200);

@@ -1611,7 +1611,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
             const slot = message.type === "text" && message.content ? appointmentSlotFromPrompt(message.content, today, interviewHours) : undefined;
             return slot && appointmentTime(slot.date, slot.time) > Date.now() ? [slot] : [];
           }) : [];
-        const keepBooking = previousConfirmed && isUnrelatedAppointmentQuestion(input);
+        const keepBooking = Boolean(samePositionArchive?.interview_date && samePositionArchive.interview_time)
+          && isUnrelatedAppointmentQuestion(input);
         if (keepBooking && samePositionArchive) {
           archive.interview_date = samePositionArchive.interview_date;
           archive.interview_time = samePositionArchive.interview_time;
@@ -1633,7 +1634,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           if (archive.interview_time && !Number.isFinite(appointmentTime(today, archive.interview_time))) archive.interview_time = "";
         }
         const scheduleComplete = stamp > Date.now();
-        const pending = Boolean(invitation?.immediate && stamp === appointmentTime(invitation.date, invitation.time));
+        const pending = Boolean(invitation && (invitation.immediate || signal === "accept")
+          && stamp === appointmentTime(invitation.date, invitation.time));
         const changed = Boolean(samePositionArchive && (archive.interview_date !== samePositionArchive.interview_date || archive.interview_time !== samePositionArchive.interview_time));
         archive.interview_confirmed = resolveAppointmentConsent({ query: consentText, pending, scheduleComplete,
           modelConfirmed: modelConfirmed && !ambiguousEmoji, previousConfirmed, scheduleChanged: changed });

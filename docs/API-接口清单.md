@@ -458,6 +458,9 @@ HTTP 仍是 200——调用方按 `ok` 判断，不要按状态码。模型输�
 
 接口前缀为 `/api/v1/recontact`，管理员及招聘者通过用户令牌访问有权限的岗位和企微会话。
 
+- `GET /api/v1/recontact/interview-reminders/:position_id` 返回 `item`，包含 `enabled`、`send_minute`、`template`。默认面试前一天北京时间18点，开关默认关闭。
+- `PUT /api/v1/recontact/interview-reminders/:position_id` 由管理员保存上述三个字段。提醒时间范围为09点至20点59分，话术最多500字，支持与私聊面试通知相同的变量。已确认且姓名、手机号齐全的当前账号私聊进入原复聊队列，`jobs` 返回 `stage=interview_reminder`。预约变化、人工接管、到面、账号或岗位变化及暂停会撤销未发任务。发送前再次核对预约，提醒最晚于面试前一天21点过期，实际成功依据客户端真实私聊回执。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/options` | 返回岗位、设备、可用素材及该岗位的工作地点、面试点。`can_edit_rules` 标记是否有权编辑自动规则。设备带 `position_ids`、`recontact_enabled`、`recontact_account_ready`。缺少坐标的工作地址标记为 `mappable=false`。 |
