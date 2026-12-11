@@ -233,7 +233,8 @@ curl -X POST http://127.0.0.1:8080/api/v1/agent-opening \
 
 位置卡发送前可在 `/api/v1/agent/opening/state` 额外传 `card_version`（当前开场配置版本）和 `card_seq`（位置卡序号）。该查询要求请求设备自己的令牌，并返回 `card_permission`。`allow` 允许继续本地收件人核验，`retry` 表示账号暂停或接待来源正在切换，`hold` 表示客户、岗位或位置卡配置已不符合发送条件。开场文字和位置卡各有回执，文字已发仍保留其防重发标记。
 | GET | `/api/v1/agent/archive?session_key=:key` | admin | 查面试档案：姓名 / 电话 / 城市 / 面试日期与时段（模型 JSON 判断结果累积） |
-| GET | `/api/v1/agent/archive/list` | admin | 面试登记清单。`has_conversation` 表示精确关联到一条会话，此时同时返回字符串 `customer_id`，可与 `device_code` 一起定位原对话。`group_chat` 显示通知对应的目标。状态包括 `incomplete`（信息未齐）、`no-group`（未绑群）、`group-unavailable`（无法确认目标群）、`not-queued`（登记已确认但通知未入队）、`pending`、`queued`、`claimed`、`sent`、`failed`、`unknown`。群会话匹配且设备回执确认实际发送后显示 `sent`。 |
+| GET | `/api/v1/agent/archive/list` | admin | 面试登记清单。`has_conversation` 表示精确关联到一条会话，此时同时返回字符串 `customer_id`，可与 `device_code` 一起定位原对话。`group_chat` 显示通知对应的目标。状态包括 `incomplete`（信息未齐）、`awaiting-confirmation`（预约未确认，群通知未入队）、`no-group`（未绑群）、`group-unavailable`（无法确认目标群）、`not-queued`（登记已确认但通知未入队）、`pending`、`queued`、`claimed`、`sent`、`failed`、`unknown`。群会话匹配且设备回执确认实际发送后显示 `sent`。 |
+| POST | `/api/v1/agent/archive/:key/recover-group-notice` | admin | 核对原会话已跳过的赴约确认及已发的私聊文字和位置卡。提交 `{device_code,text_command_id,location_command_id}`。当前账号、接待岗位、唯一面试点、预约与回执一致且确认后没有新消息时，在原档案补记确认并创建或返回群通知任务。不会重发私聊或自动改备注。返回 `{command_id,status}`，202 表示已入队或已领取，409 表示证据或状态不匹配。 |
 | POST | `/api/v1/agent/archive/manual` | admin | 手动新建约面试（没走 Agent 对话的客户），绑了群聊自动推送姓名、手机号、公司和预约时间。可选 `position_id`（用于查公司）和 `remark`（用于登记核对）。 |
 | PUT | `/api/v1/agent/archive/:key/arrival` | admin | 到达状态标记，body `{arrival_status: ""/arrived/noshow}` |
 | PUT | `/api/v1/agent/archive/:key/remark` | admin | 更新用于登记核对的备注，body `{remark}`（≤64 字）。 |
@@ -325,7 +326,7 @@ Dify 会话与调用表为 `dify_reply_sessions`、`dify_reply_calls`（迁移 0
 | `ordered_reply` | 否 | Windows 支持 Dify 有序发送时传 `true`。Dify 返回按发送顺序排列的 `reply.messages` 和对应的 `reply.delays_before_ms`。首项为 0，其余是上一条发送确认后到本条的最小等待毫秒数。缺省时兼容旧客户端。 |
 | `turn_id` | 否 | 设备的本轮入站消息 ID，用于核对企微消息顺序。Dify 中连发文本在 `text` 中用换行分隔。相同设备、账号、会话和轮次短时重试时复用已生成的最新发送计划。 |
 
-系统 Agent 单聊发出具体到场邀约后保存待确认时段，以该会话已同步的实际出站消息为确认依据。能核对 `turn_id` 时，发在邀约之前的入站消息不能确认该邀约。旧会话可从可核验的近期邀约恢复唯一时段。「好的」紧跟地点答复时重新询问能否到场，并可同一句请确定能来的候选人提供缺失的姓名或手机号。只有确认赴约并补齐资料后才进入登记通知。自动改备注和群通知仍使用各自配置。
+系统 Agent 单聊发出具体到场邀约后保存待确认时段，以该会话已同步的实际出站消息为确认依据。能核对 `turn_id` 时，发在邀约之前的入站消息不能确认该邀约。旧会话可从可核验的近期邀约恢复唯一时段。已发邀约只含一个明确日期，且时间范围与岗位的唯一配置一致时，按开始时间登记。实际发出的场次有歧义时继续问日期和时间，保留待确认状态。「好的」紧跟地点答复时重新询问能否到场，并可同一句请确定能来的候选人提供缺失的姓名或手机号。只有确认赴约并补齐资料后才进入登记通知。自动改备注和群通知仍使用各自配置。
 
 系统 Agent 识别工作地点、面试集合点和已配置地点的口语问法。地址有对应经纬度时返回 `location_card:{name,address,lng,lat}`，Windows 确认文字回复送达后再发送企微原生位置卡。只有地址时可回复该地址。候选人只说「发个位置」时直接发卡。上一轮明确问上班地点且该地点有坐标时发工作地点卡，否则优先发按岗位配置顺序可用的面试集合点卡，其次发工作地点卡。没有可用坐标时直接回复已配置的地址。
 

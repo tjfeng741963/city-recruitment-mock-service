@@ -338,6 +338,7 @@ const STATUS_TEXT: Record<string, string> = {
   no_group: '未绑群聊',
   group_unavailable: '未确认目标群',
   not_queued: '未发送，待人工处理',
+  awaiting_confirmation: '预约待确认',
   incomplete: '信息未齐',
   pending: '待推送',
   remark_pending: '等待修改并核验备注',

@@ -62,6 +62,94 @@ describe("confirmed appointment remark then group notice", () => {
     expect(app.db.prepare("SELECT COUNT(*) n FROM appointment_dispatch").get()).toMatchObject({n:1});
   });
 
+  it.each([true, false])("handles acknowledgement of a delivered window (matches configuration: %s)", async matching => {
+    vi.stubEnv("AGENT_LLM_API_KEY", "local-test-placeholder");
+    await configure({position_id:position,appointment_dispatch_enabled:false});
+    const point = {name:"正门",address:"工厂正门集合点",lng:113.3,lat:23.1};
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?")
+      .run(JSON.stringify({interview_time:matching?"每天12:00-12:30":"每天13:00-13:30",interview_points:[point]}),position);
+    app.db.prepare("INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time) VALUES (?,?,'张三','13800138000',?,'12:00')")
+      .run(cid,position,interviewDate);
+    const prompt = `最近一场面试是${interviewDate}下午12点到12点半，你看这天方便过来吗？`;
+    app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)")
+      .run(cid,position,JSON.stringify([{role:"agent",reply:{messages:[{type:"text",content:prompt}]}}]));
+    bridge.observeOutbound(code,`${cid}:10`,cid,prompt,"小张");
+    const model = vi.fn(async () => new Response(JSON.stringify({choices:[{message:{content:'{"skip":true}'}}]})));
+    vi.stubGlobal("fetch",model);
+    const chat = () => app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,
+      payload:{device_code:code,session_key:cid,text:"好的，可以",turn_id:"20",ordered_reply:true,durable_appointment_delivery:true}});
+    const result=(await chat()).json();
+    expect(result).toMatchObject({ok:true,archive:{interview_confirmed:matching},reply:{skip:false}});
+    expect(model).not.toHaveBeenCalled();
+    if (matching) {
+      expect(result.location_card).toEqual(point);
+      expect((await chat()).json().trace_id).toBe(result.trace_id);
+    } else expect(result.reply.messages[0].content).toContain("再确认一下");
+    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE idempotency_key=?").get(`group-notify:${cid}`))
+      .toMatchObject({n:matching?1:0});
+    if (!matching) {
+      const listed = await app.inject({url:"/api/v1/agent/archive/list",headers:admin});
+      expect(listed.json().items.find((item:{session_key:string})=>item.session_key===cid))
+        .toMatchObject({notify_status:"awaiting-confirmation"});
+    }
+  });
+
+  it.each(["complete", "no-card-receipt", "new-inbound", "changed-after-queue", "group-written-after-queue"])("recovers only the missing group notification with private delivery evidence (%s)", async scenario => {
+    await configure({position_id:position,appointment_dispatch_enabled:false});
+    const point = {name:"正门",address:"工厂正门集合点",lng:113.3,lat:23.1};
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?")
+      .run(JSON.stringify({interview_time:"每天12:00-12:30",interview_points:[point]}),position);
+    archive(cid, 0);
+    app.db.prepare("UPDATE agent_archive SET interview_time='12:00' WHERE session_key=?").run(cid);
+    const customerId = bridge.contact(code,cid,"小张");
+    const sentAt = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
+    bridge.observeOutbound(code,`${cid}:10`,cid,`面试是${interviewDate} 12:00到12:30，你能到厂面试吗？`,"小张",sentAt(60));
+    const inbound = (id: number, content: string, seconds: number) => {
+      const source = bridge.inboundEvent(code,`${cid}:${id}`,cid,content);
+      app.db.prepare("INSERT INTO agent_messages(device_code,customer_id,direction,content,status,created_at,source_event_id) VALUES (?,?,'inbound',?,'received',?,?)")
+        .run(code,customerId,content,sentAt(seconds),source);
+    };
+    inbound(20,"好的，可以",45);
+    app.db.prepare("INSERT INTO agent_execution_trace(trace_id,session_key,device_code,position_id,engine,status,request_text,reply_json,created_at) VALUES ('skipped-invite',?,?,?,'agent','succeeded','好的，可以','{\"skip\":true}',?)")
+      .run(cid,code,position,sentAt(40));
+    const notice = `张三你好，面试安排：${interviewDate} 12:00，地点：工厂正门集合点。到了请出示身份证，找不到请联系招聘老师。`;
+    const text = bridge.enqueue({deviceCode:code,customerId,content:notice,idempotencyKey:"manual-confirmation"},{
+      attachmentJson:JSON.stringify({kind:"text",account_id:account}),
+    });
+    const card = bridge.enqueue({deviceCode:code,customerId,content:"[位置卡] 正门",idempotencyKey:"manual-card"},{
+      attachmentJson:JSON.stringify({kind:"location",account_id:account,location:point}),afterCommandId:text.id,
+    });
+    const acceptDelivery = (id:string,eventId:string,content:string,seconds:number) => {
+      app.db.prepare("UPDATE bridge_commands SET status='succeeded',message_id=?,receipt_at=? WHERE id=?")
+        .run(eventId,Date.now(),id);
+      bridge.observeOutbound(code,eventId,cid,content,"小张",sentAt(seconds));
+    };
+    acceptDelivery(text.id,`${cid}:30`,notice,30);
+    if (scenario !== "no-card-receipt") acceptDelivery(card.id,`${cid}:31`,"[位置]",25);
+    if (scenario === "new-inbound") inbound(32,"我改天再来",20);
+    const recover = () => app.inject({method:"POST",url:`/api/v1/agent/archive/${encodeURIComponent(cid)}/recover-group-notice`,headers:admin,
+      payload:{device_code:code,text_command_id:text.id,location_command_id:card.id}});
+    const result = await recover();
+    const queued = ["complete","changed-after-queue","group-written-after-queue"].includes(scenario);
+    expect(result.statusCode,result.body).toBe(queued ? 202 : 409);
+    expect(app.db.prepare("SELECT interview_confirmed,group_notified FROM agent_archive WHERE session_key=?").get(cid))
+      .toMatchObject({interview_confirmed:queued ? 1 : 0,group_notified:0});
+    if (!queued) return;
+    expect((await recover()).json().command_id).toBe(result.json().command_id);
+    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands").get()).toMatchObject({n:3});
+    if (scenario !== "complete") {
+      if (scenario === "changed-after-queue") inbound(32,"我改天再来",20);
+      else bridge.observeOutbound(code,"R:registration:33","R:registration","张三 138-0013-8000 松下工厂","报名群",sentAt(10));
+      expect(await claim()).toBeNull();
+      expect(app.db.prepare("SELECT status FROM bridge_commands WHERE id=?").get(result.json().command_id)).toMatchObject({status:"failed"});
+      return;
+    }
+    const group = await claim();
+    expect(group).toMatchObject({id:result.json().command_id,contact_id:"R:registration",content:expect.stringMatching(/^张三13800138000.+12:00$/u)});
+    expect((await receipt(group,{status:"succeeded",message_id:"R:registration:101"})).statusCode).toBe(200);
+    expect(app.db.prepare("SELECT group_notified FROM agent_archive WHERE session_key=?").get(cid)).toMatchObject({group_notified:1});
+  });
+
   it("keeps the appointment automation off when the setting is absent or false, without blocking normal replies", async () => {
     app.db.prepare("UPDATE agent_devices SET data_json=json_remove(data_json,'$.appointment_dispatch_enabled') WHERE id=?").run(deviceId);
     archive();

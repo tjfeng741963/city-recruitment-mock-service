@@ -9,6 +9,7 @@ import { optionalRecontact } from "../recontact/recontact-effect.js";
 import { appointmentCommandValid, completeAppointmentRemark } from "../agent/appointment-dispatch.js";
 import { isAssignedCloudAgent } from "../agent/cloud-agent-assignment.js";
 import { accountPaused } from "../agent/reply-owner.js";
+import { recoveredGroupNoticeIsCurrent } from "../agent/appointment-group-recovery.js";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 export class BridgeError extends Error {
@@ -650,6 +651,14 @@ export class DeviceBridgeStore {
           .get(next.id,code,device?.account_id ?? "",next.contact_id,next.customer_id);
         if (valid) break;
       } else if (next.idempotency_key.startsWith("group-notify:")) {
+        const proof = next.attachment_json && JSON.parse(next.attachment_json);
+        if (proof?.kind === "recovered_group_notice" && !recoveredGroupNoticeIsCurrent(this.db,code,
+            next.idempotency_key.slice("group-notify:".length),device?.account_id ?? "",next.contact_id,proof,next.content)) {
+          this.db.prepare("UPDATE bridge_commands SET status='failed',error=? WHERE id=? AND status='queued'")
+            .run("预约、最新来信或群内登记已变化，补群通知未发送。",next.id);
+          next = nextQueued();
+          continue;
+        }
         const group = resolveDeviceInviteGroup(this.db, code, deviceInviteGroupBinding(this.db, code));
         const switched = this.db.prepare(`SELECT 1 FROM device_events
           WHERE device_code=? AND event_type='account_rebound' AND created_at>=? LIMIT 1`)
