@@ -1,0 +1,166 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { resolveDeviceInviteGroup, deviceInviteGroupBinding, ensureGroupConversation } from "../../shared/invite-group.js";
+import { interviewLocation } from "../../shared/interview-location.js";
+import { normalizePositionFacts } from "../../shared/position-facts.js";
+import { devicePositionId } from "../../shared/device-factories.js";
+import type { DeviceBridgeStore } from "../messaging/device-bridge.js";
+import { isDirectRecipient } from "../messaging/recipient-binding.js";
+import { deviceReplyProvider } from "../dify/dify-reply.js";
+import { replyModePending } from "../dify/reply-mode-transition.js";
+import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime } from "./appointment-consent.js";
+import { appointmentSettings, renderTemplate } from "./appointment-dispatch.js";
+import { buildArchiveNoticeLine } from "./archive-notify.js";
+import { oldCustomerPolicy } from "./old-customers.js";
+import { accountPaused } from "./reply-owner.js";
+
+const sameText = (value: unknown) => String(value ?? "").normalize("NFKC").replace(/\s+/gu, "");
+const appointmentKey = (session: string) => "group-notify:" + session;
+
+function groupAlreadyContainsRegistration(db: DatabaseSync, group: string, phone: string, since: string): boolean {
+  return Boolean(db.prepare(`SELECT 1 FROM agent_messages m JOIN bridge_contacts c USING(device_code,customer_id)
+    WHERE c.contact_id=? AND m.direction='outbound' AND m.status='sent' AND julianday(m.created_at)>=julianday(?)
+      AND instr(replace(replace(m.content,' ',''),'-',''),?)>0 LIMIT 1`).get(group,since,phone));
+}
+
+/** Recover a missed group notice only after matching the already delivered private confirmation pair. */
+export function recoverAppointmentGroupNotice(db: DatabaseSync, bridge: DeviceBridgeStore, code: string, session: string,
+  textId: string, locationId: string) {
+  const blocked = (detail: string) => ({ detail } as const);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = reconcile();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+
+  function reconcile() {
+    const device = bridge.status(code);
+    const booking = db.prepare(`SELECT a.*,c.customer_id,c.takeover,c.recruit_status,c.state,p.data_json
+      FROM agent_archive a JOIN agent_conversations c ON c.external_conversation_id=a.session_key AND c.device_code=?
+      JOIN bridge_contacts b ON b.device_code=c.device_code AND b.customer_id=c.customer_id AND b.contact_id=a.session_key
+      JOIN service_positions p ON p.id=a.position_id AND p.status='enabled'
+      WHERE a.session_key=?`).get(code,session);
+    if (!device || !isDirectRecipient(device.account_id,session) || !booking || booking.state !== "active" || booking.takeover
+      || booking.recruit_status === "disqualified" || booking.arrival_status || deviceReplyProvider(db,code) !== "agent"
+      || replyModePending(db,code) || accountPaused(db,code) || oldCustomerPolicy(db,code,session) === "paused"
+      || devicePositionId(db,code) !== booking.position_id) return blocked("原企微会话、接待岗位或接管状态已变化。");
+    const groupBinding = deviceInviteGroupBinding(db,code);
+    const group = groupBinding.startsWith("R:") && resolveDeviceInviteGroup(db,code,groupBinding);
+    if (!group) return blocked("当前企微账号的报名群无法核对。");
+    const key = appointmentKey(session);
+    const existing = db.prepare(`SELECT id,device_code,status,contact_id,simulated,message_id,receipt_at,attachment_json FROM bridge_commands
+      WHERE idempotency_key=? OR substr(idempotency_key,1,length(?)+1)=?||':' OR idempotency_key IN (
+        SELECT 'dify-group-notify:'||session_key FROM agent_archive WHERE dify_external_session=? AND dify_account_id=?
+      )`).all(key,key,key,session,device.account_id);
+    const [previous] = existing;
+    if (existing.length === 1 && previous.device_code === code && previous.contact_id === group.conv_id && booking.interview_confirmed) {
+      const proof = JSON.parse(String(previous.attachment_json || "{}"));
+      if (proof.kind === "recovered_group_notice" && proof.account_id === device.account_id && proof.text_id === textId && proof.card_id === locationId
+          && (previous.status !== "succeeded" || (!previous.simulated && previous.receipt_at
+            && String(previous.message_id).startsWith(group.conv_id + ":")))) {
+        return { command_id: String(previous.id), status: String(previous.status) } as const;
+      }
+    }
+    const settings = appointmentSettings(db,code);
+    const date = String(booking.interview_date ?? "");
+    const time = String(booking.interview_time ?? "");
+    const name = String(booking.name ?? "").trim();
+    const phone = String(booking.phone ?? "").trim();
+    if (existing.length || booking.group_notified || booking.interview_confirmed || settings.enabled
+      || !name || !/^1[3-9]\d{9}$/u.test(phone) || !(appointmentTime(date,time) > Date.now())) {
+      return blocked("已有通知、预约联动已变更，或档案缺少有效的待确认安排。");
+    }
+
+    const receipts = db.prepare(`SELECT c.id,c.content,c.attachment_json,c.after_command_id,c.message_id,m.id AS observed_id
+      FROM bridge_commands c
+      JOIN bridge_outbound b ON b.device_code=c.device_code AND b.event_id=c.message_id AND b.contact_id=c.contact_id
+      JOIN agent_messages m ON m.device_code=c.device_code AND m.source_event_id=b.source_event_id
+        AND m.customer_id=c.customer_id AND m.direction='outbound' AND m.status='sent'
+      WHERE c.device_code=? AND c.contact_id=? AND c.customer_id=? AND c.id IN (?,?)
+        AND c.kind='manual_attachment' AND c.status='succeeded' AND c.receipt_at IS NOT NULL AND c.simulated=0`)
+      .all(code,session,booking.customer_id as number,textId,locationId);
+    const text = receipts.find(r=>r.id===textId), card = receipts.find(r=>r.id===locationId);
+    if (!text || !card || card.after_command_id !== text.id || text.after_command_id
+      || ![text,card].every(row => String(row.message_id).startsWith(session + ":"))) return blocked("私聊确认文字和定位卡缺少可匹配的出站回执。");
+    const noticeAsset = JSON.parse(String(text.attachment_json || "{}"));
+    const locationAsset = JSON.parse(String(card.attachment_json || "{}"));
+    const allPoints = normalizePositionFacts(JSON.parse(String(booking.data_json || "{}"))).interview_points;
+    const point = Array.isArray(allPoints) && allPoints.length === 1 ? interviewLocation(allPoints[0]) : null;
+    const cardPoint = interviewLocation(locationAsset.location);
+    if (!point || !cardPoint || noticeAsset.kind !== "text" || locationAsset.kind !== "location"
+      || noticeAsset.account_id !== device.account_id || locationAsset.account_id !== device.account_id
+      || point.name !== cardPoint.name || point.address !== cardPoint.address || point.lng !== cardPoint.lng || point.lat !== cardPoint.lat) {
+      return blocked("已发定位卡无法与当前岗位的唯一面试点核对。");
+    }
+
+    const recent = db.prepare(`SELECT id,direction,status,content,created_at,source_event_id,julianday(created_at) AS stamp
+      FROM agent_messages WHERE device_code=? AND customer_id=? ORDER BY julianday(created_at) DESC,id DESC LIMIT 4`)
+      .all(code,booking.customer_id as number);
+    const [latestCard,latestText,inbound,invitation] = recent;
+    if (latestCard?.id !== card.observed_id || latestText?.id !== text.observed_id || inbound?.direction !== "inbound"
+      || inbound.status !== "received" || !String(inbound.source_event_id).startsWith("bridge-inbound:")
+      || invitation?.direction !== "outbound" || invitation.status !== "sent"
+      || Number(invitation.stamp) >= Number(inbound.stamp) || Number(inbound.stamp) >= Number(latestText.stamp)
+      || Number(latestText.stamp) >= Number(latestCard.stamp)
+      || !["accept","ack"].includes(appointmentConsentSignal(String(inbound.content)))) {
+      return blocked("原邀约之后的回复顺序或会话状态已变化，请核对。");
+    }
+    const trace = db.prepare(`SELECT 1 FROM agent_execution_trace WHERE session_key=? AND device_code=? AND position_id=?
+      AND engine='agent' AND status='succeeded' AND delivery_status='' AND request_text=?
+      AND json_extract(reply_json,'$.skip')=1 AND julianday(created_at) BETWEEN ? AND ? LIMIT 1`)
+      .get(session,code,booking.position_id as number,inbound.content as string,inbound.stamp as number,latestText.stamp as number);
+    const delivered = db.prepare("SELECT 1 FROM bridge_outbound WHERE device_code=? AND contact_id=? AND source_event_id=?")
+      .get(code,session,invitation.source_event_id as string);
+    const sent = new Date((Number(invitation.stamp)-2440587.5)*86_400_000);
+    const localDate = sent.toLocaleDateString("sv-SE",{timeZone:"Asia/Shanghai"});
+    const facts = normalizePositionFacts(JSON.parse(String(booking.data_json || "{}")));
+    const slot = appointmentSlotFromPrompt(String(invitation.content),localDate,String(facts.interview_time || facts.interview_time_text || ""));
+    if (!trace || !delivered || slot?.date !== date || appointmentTime(slot.date,slot.time) !== appointmentTime(date,time)) {
+      return blocked("无法核对客户同意的原面试场次或跳过记录。");
+    }
+    const stamp = new Date(date + "T00:00:00Z");
+    const formattedDate = stamp.getUTCMonth()+1 + "月" + stamp.getUTCDate() + "日（周" + "日一二三四五六"[stamp.getUTCDay()] + "）";
+    const values = { 姓名:name, 手机号:phone, 城市:String(booking.city ?? ""), 面试日期:date, 面试时间:time, 面试地址:point.address };
+    const notices = [renderTemplate(settings.noticeTemplate,values),
+      renderTemplate(settings.noticeTemplate,{...values,面试日期:formattedDate,面试地址:point.name+"（"+point.address+"）"})];
+    if (!notices.some(notice=>sameText(notice)===sameText(text.content))
+      || groupAlreadyContainsRegistration(db,group.conv_id,phone,String(invitation.created_at))) {
+      return blocked("私聊正文与当前预约不符，或报名群中已有该手机号的出站记录。");
+    }
+    db.prepare(`UPDATE agent_archive SET interview_confirmed=1,interview_point=?,interview_address=?,updated_at=CURRENT_TIMESTAMP
+      WHERE session_key=? AND interview_confirmed=0`).run(point.name,point.address,session);
+    const customerId = ensureGroupConversation(db,code,group.conv_id,group.name);
+    const id = randomUUID();
+    const content = buildArchiveNoticeLine(db,{name,phone,positionId:Number(booking.position_id),interviewDate:date,interviewTime:time});
+    const proof = JSON.stringify({kind:"recovered_group_notice",account_id:device.account_id,text_id:textId,card_id:locationId,
+      inbound_id:inbound.id,customer_id:booking.customer_id,position_id:booking.position_id,date,time,offer_at:invitation.created_at});
+    db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,created_at,attachment_json)
+      VALUES (?,?,?,?,?,?,?,?)`).run(id,code,customerId,group.conv_id,content,key,Date.now(),proof);
+    return {command_id:id,status:"queued"} as const;
+  }
+}
+
+/** Recheck the recovered booking when the Windows sender actually claims the group notice. */
+export function recoveredGroupNoticeIsCurrent(db: DatabaseSync, code: string, session: string, account: string, group: string,
+  proof: Record<string, unknown>, content: string): boolean {
+  if (proof.kind !== "recovered_group_notice" || proof.account_id !== account || accountPaused(db,code)
+      || !isDirectRecipient(account,session) || deviceReplyProvider(db,code) !== "agent"
+      || oldCustomerPolicy(db,code,session) === "paused" || devicePositionId(db,code) !== proof.position_id) return false;
+  const archive = db.prepare(`SELECT a.name,a.phone,c.customer_id FROM agent_archive a
+    JOIN agent_conversations c ON c.external_conversation_id=a.session_key AND c.device_code=?
+    WHERE a.session_key=? AND a.position_id=? AND a.interview_confirmed=1 AND a.interview_date=? AND a.interview_time=?
+      AND COALESCE(a.arrival_status,'')='' AND c.takeover=0 AND c.state='active' AND c.recruit_status<>'disqualified'`)
+    .get(code,session,Number(proof.position_id),String(proof.date),String(proof.time));
+  if (!archive || archive.customer_id !== proof.customer_id || !(appointmentTime(String(proof.date),String(proof.time)) > Date.now())) return false;
+  const last = db.prepare(`SELECT id FROM agent_messages WHERE device_code=? AND customer_id=? AND direction='inbound'
+    ORDER BY julianday(created_at) DESC,id DESC LIMIT 1`).get(code,Number(archive.customer_id));
+  return last?.id === proof.inbound_id && !groupAlreadyContainsRegistration(db,group,String(archive.phone),String(proof.offer_at))
+    && content === buildArchiveNoticeLine(db,{
+    name:String(archive.name),phone:String(archive.phone),positionId:Number(proof.position_id),
+    interviewDate:String(proof.date),interviewTime:String(proof.time),
+  });
+}

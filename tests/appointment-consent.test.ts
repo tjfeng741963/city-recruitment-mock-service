@@ -57,6 +57,18 @@ describe("contextual appointment consent",()=>{
     expect(appointmentSlotFromPrompt("面试12月7日12点或13点，你可以来吗？", "2026-12-01")).toBeUndefined();
   });
 
+  it("uses the start of a single configured interview range in the delivered invitation", () => {
+    const sent = "咱们这边是每周一下午12点到12点半统一进厂看车间面试的，明天（12月11日周五）暂时没有安排哈～最近的一场就是12月14日周一下午12点到12点半，你看这天方便过来吗？";
+    const configured = "周一 下午12点-12点半准时到";
+    expect(appointmentSlotFromPrompt(sent, "2026-12-10", configured)).toMatchObject({ date: "2026-12-14", time: "12:00" });
+    expect(appointmentSlotFromPrompt(sent, "2026-12-10", "周一 下午12点-13点准时到")).toBeUndefined();
+    expect(appointmentSlotFromPrompt("面试12月14日12点或12点半，你能来吗？", "2026-12-10", configured)).toBeUndefined();
+    expect(appointmentSlotFromPrompt("面试12月14日或12月15日12点到12点半，你能来吗？", "2026-12-10", configured)).toBeUndefined();
+    expect(appointmentSlotFromPrompt("面试在12月14日12点到12点半，或者下午2点到2点半，你能来吗？", "2026-12-10", configured)).toBeUndefined();
+    expect(appointmentSlotFromPrompt("面试在12月14日12点到12点半，下午2点到2点半也可以，你能来吗？", "2026-12-10", configured)).toBeUndefined();
+    expect(appointmentSlotFromPrompt("面试在12月14日周二12点到12点半，你能来吗？", "2026-12-10", configured)).toBeUndefined();
+  });
+
   it("preserves an existing booking during an unrelated question", () => {
     expect(resolve("如果有宿舍，怎么收费？", { previousConfirmed: true })).toBe(true);
     expect(resolve("我可能要先问下社保", { previousConfirmed: true, scheduleChanged: true })).toBe(true);

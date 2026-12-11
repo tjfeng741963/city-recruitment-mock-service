@@ -2,7 +2,7 @@ import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js
 import { archiveCandidates, type InterviewState } from './archive-candidates.js';
 import { buildArchiveNoticeLine } from './archive-notify.js';
 import { appointmentSettings, appointmentDispatchState, noteAppointmentConfirmation, privateAppointmentNotice, queueAppointmentDispatch } from './appointment-dispatch.js';
-import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, isEmojiOnly, isUnrelatedAppointmentQuestion, latestRecruitmentOutbound, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
+import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, isAppointmentConfirmationPrompt, isEmojiOnly, isUnrelatedAppointmentQuestion, latestRecruitmentOutbound, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
 import { followupChatLines, generateFollowupSummary } from "./archive-followup-summary.js";
 import { recruitmentCandidates, candidateConversation } from './recruitment-candidates.js';
 import { randomUUID } from "node:crypto";
@@ -52,6 +52,7 @@ import { devicePositionId } from "../../shared/device-factories.js";
 import { openingVersion } from "../../shared/opening-version.js";
 import { parseOpeningLocation } from "../../shared/opening-location.js";
 import { recruitmentAcknowledgement, recruitmentAckReply } from "./recruitment-acknowledgement.js";
+import { recoverAppointmentGroupNotice } from "./appointment-group-recovery.js";
 
 /**
  * Agent 会话接口 + 调试台的后端（迁移 038 的消费侧）。
@@ -865,7 +866,9 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         groupChat = "";
       }
       // 与推送判定保持一致：电话 + 面试时间齐全即算「可推送」，姓名缺失不再阻断。
-      const complete = Boolean(row.phone && (row.interview_date || row.interview_time));
+      const directArchive = sessionKey.startsWith("S:");
+      const complete = directArchive ? Boolean(row.name && row.phone && row.interview_date && row.interview_time)
+        : Boolean(row.phone && (row.interview_date || row.interview_time));
       let notifyStatus = !complete ? "incomplete" : !groupChat ? "no-group" : "pending";
       let notifyDetail = "";
       if (sessionKey.startsWith("dify:")) {
@@ -895,11 +898,14 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         } else if (notifyStatus === "pending" && (sessionKey.startsWith("manual:") || row.interview_confirmed)) {
           notifyStatus = "not-queued";
           notifyDetail = "这条登记没有进入发送队列，请人工核对后补发。";
+        } else if (notifyStatus === "pending" && directArchive) {
+          notifyStatus = "awaiting-confirmation";
+          notifyDetail = "面试尚未确认，群通知未入队。";
         }
       }
       const appointment = appointmentDispatchState(db, deviceCode, sessionKey);
       if (appointmentSettings(db, deviceCode).enabled || appointment) {
-        notifyStatus = appointment?.status ?? "incomplete";
+        notifyStatus = appointment?.status ?? (complete && !row.interview_confirmed ? "awaiting-confirmation" : "incomplete");
         notifyDetail = appointment?.detail || (!appointment ? "待确认预约、姓名手机号及企微客户身份；手动登记须先关联真实会话。" : "");
         if (appointment) groupChat = resolveDeviceInviteGroup(db, deviceCode, appointment.group_id)?.name || appointment.group_id;
       }
@@ -1014,6 +1020,17 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     } catch {
       return reply.code(502).send({ detail: "AI 摘要生成失败，请重试" });
     }
+  });
+
+  app.post<{ Params: { key: string }; Body: Record<string, unknown> }>("/api/v1/agent/archive/:key/recover-group-notice", async (request, reply) => {
+    if (!isAdmin(request)) return reply.code(403).send(ADMIN_REQUIRED);
+    const body = request.body ?? {};
+    const code = text(body.device_code).trim(), session = request.params.key;
+    const textId = text(body.text_command_id).trim(), locationId = text(body.location_command_id).trim();
+    if (!code || !session || !textId || !locationId || textId === locationId) return reply.code(422).send({detail:"缺少原会话或私聊发送回执。"});
+    const result = recoverAppointmentGroupNotice(db,bridge,code,session,textId,locationId);
+    if ("detail" in result) return reply.code(409).send(result);
+    return reply.code(result.status === "queued" || result.status === "claimed" ? 202 : 200).send(result);
   });
 
   // 面试到达状态：运营在面试登记面板把约定时间到了的客户标记「已到达/爽约」。
@@ -1297,7 +1314,9 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         }
       }
     }
-    const recentInvitation = () => consentEnabled ? recentAgentAppointment(db, deviceCode, sessionKey, turnId, recentPrompts) : undefined;
+    const interviewHours = facts.interview_time || facts.interview_time_text;
+    const recentInvitation = () => consentEnabled && !sessionReset
+      ? recentAgentAppointment(db, deviceCode, sessionKey, turnId, recentPrompts, interviewHours) : undefined;
     const activeInvitation = recentInvitation();
     const recentCustomerTurns = history.filter(item => item.role === "customer").reverse();
     const previousQuestion = recentCustomerTurns[0]?.text || "";
@@ -1392,16 +1411,24 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const getRecruitmentContext = () => [...recentCustomerTurns, ...sessionEntries.filter(item => item.role === "customer").reverse()]
         .filter(item => item.text && item.text !== "[媒体]" && !recruitmentAcknowledgement(item.text))
         .sort((a, b) => (Date.parse(b.at || "") || 0) - (Date.parse(a.at || "") || 0))[0]?.text || "";
+      const latestOutbound = acknowledgement ? latestRecruitmentOutbound(db, deviceCode, sessionKey, turnId) : undefined;
+      const previousRecruitmentMessage = acknowledgement ? getRecruitmentContext() : "";
+      const unresolvedInvitation = acknowledgement && !sessionReset && !activeInvitation && latestOutbound
+        && isAppointmentConfirmationPrompt(latestOutbound.text)
+        && !["decline", "tentative"].includes(appointmentConsentSignal(previousRecruitmentMessage));
       const recruitingReply = acknowledgement && recruitmentAckReply({
         acknowledgement,
-        latestOutbound: latestRecruitmentOutbound(db, deviceCode, sessionKey, turnId),
+        latestOutbound,
         opening,
-        previousQuestion: getRecruitmentContext(),
+        previousQuestion: previousRecruitmentMessage,
         name: registrationContact?.name ?? "",
         phoneReceived: registrationContact?.phone_received ?? false,
       });
-      const preparedText = confirmedShiftAnswer || recruitingReply;
-      const result = preparedText || acknowledgement
+      const preparedText = confirmedShiftAnswer || (unresolvedInvitation
+        ? "我再确认一下面试场次，方便的话请告诉我你能到厂的日期和时间。" : recruitingReply);
+      const confirmsSentSlot = directAppointment && activeInvitation?.immediate
+        && activeInvitation.configuredRange && appointmentConsentSignal(input) === "ack";
+      const result = preparedText || acknowledgement || confirmsSentSlot
         ? { content: JSON.stringify({ skip: !preparedText, messages: preparedText ? [{ type: "text", content: preparedText }] : [] }),
             model: "", usage: null, latency_ms: 0 }
         : await complete(messages, { db });
@@ -1581,13 +1608,16 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const invitation = recentInvitation();
         const proposed = !replyPayload.skip && !replyPayload.handoff && !replyPayload.done
           ? replyPayload.messages.flatMap(message => {
-            const slot = message.type === "text" && message.content ? appointmentSlotFromPrompt(message.content, today) : undefined;
+            const slot = message.type === "text" && message.content ? appointmentSlotFromPrompt(message.content, today, interviewHours) : undefined;
             return slot && appointmentTime(slot.date, slot.time) > Date.now() ? [slot] : [];
           }) : [];
         const keepBooking = previousConfirmed && isUnrelatedAppointmentQuestion(input);
         if (keepBooking && samePositionArchive) {
           archive.interview_date = samePositionArchive.interview_date;
           archive.interview_time = samePositionArchive.interview_time;
+        } else if (invitation?.immediate && invitation.configuredRange && signal === "ack" && !previousConfirmed) {
+          archive.interview_date = invitation.date;
+          archive.interview_time = invitation.time;
         } else if (proposed.length === 1) {
           archive.interview_date = proposed[0].date;
           // Preserve the configured display label when it denotes the corrected time.

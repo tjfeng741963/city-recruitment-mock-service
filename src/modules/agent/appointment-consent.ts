@@ -55,7 +55,7 @@ export function isAppointmentConfirmationPrompt(text: string): boolean {
   return Boolean(attendanceClause(text));
 }
 
-type AppointmentSlot = { date: string; time: string };
+type AppointmentSlot = { date: string; time: string; configuredRange?: true };
 
 const clockText = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
 const localDate = (stamp: number) => new Date(stamp).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
@@ -68,10 +68,7 @@ export function appointmentTime(date: string, time: string): number {
   return Date.parse(`${date}T${clockText(minutes)}:00+08:00`);
 }
 
-/** Read a single slot from the actual invitation text. Relative dates use the day it was sent. */
-export function appointmentSlotFromPrompt(prompt: string, day: string): AppointmentSlot | undefined {
-  const clause = attendanceClause(prompt);
-  if (!clause) return;
+function dateCandidates(clause: string, day: string): Set<string> {
   const dates = new Set<string>();
   for (const match of clause.matchAll(/(?:(\d{4})[-年])?(\d{1,2})[-月](\d{1,2})(?:[日号]|(?=[^\d]|$))/g)) {
     dates.add(`${match[1] || day.slice(0, 4)}-${match[2].padStart(2, "0")}-${match[3].padStart(2, "0")}`);
@@ -80,11 +77,51 @@ export function appointmentSlotFromPrompt(prompt: string, day: string): Appointm
     const offset = ["今天", "明天", "后天"].indexOf(match[0]);
     dates.add(new Date(Date.parse(day + "T00:00:00Z") + offset * 86_400_000).toISOString().slice(0, 10));
   }
+  return dates;
+}
+
+function rangeStart(clause: string, configured: string, date: string): number | undefined {
+  const range = /^(?:每天|每日|(?:每)?(?:星期|周)([日一二三四五六天]))?\s*(.*?)\s*(?:准时到(?:场|厂)?)?[。！!]?$/u.exec(normalize(configured));
+  if (!range) return;
+  const weekdays = "日一二三四五六";
+  if (range[1] && weekdays[new Date(date + "T00:00:00Z").getUTCDay()] !== range[1].replace("天", "日")) return;
+  const separator = /\s*[-–—~至到]\s*/u;
+  const proposed = textPoints(clause);
+  const ends = range[2].split(separator);
+  const [start, end] = ends.map(part => pointToMinutes(part.replace(/\s+/g, "")));
+  if (ends.length !== 2 || start == null || end == null || start >= end || end >= 1440
+      || proposed.length !== 2 || proposed[0].minutes !== start || proposed[1].minutes !== end) return;
+  const rest = clause.slice(clause.indexOf(proposed[0].raw) + proposed[0].raw.length);
+  const next = rest.indexOf(proposed[1].raw);
+  if (next >= 0 && /^[-–—~至到]$/u.test(rest.slice(0, next).trim())) return start;
+}
+
+/** Read one concrete slot, including intervals that match the saved interview hours. */
+export function appointmentSlotFromPrompt(prompt: string, day: string, configured = ""): AppointmentSlot | undefined {
+  let clause = attendanceClause(prompt);
+  if (!clause) return;
+  const questionIndex = normalize(prompt).indexOf(clause);
+  const offer = normalize(prompt).slice(Math.max(0, questionIndex)).split(/[?？]/u, 1)[0];
+  const dayOrTime = /(?:\d{1,2}月|\d{1,2}点|\d{1,2}:\d{2}|今天|明天|后天|(?:星期|周)[日一二三四五六天])/u;
+  if (offer.split(/[,，。]/u).some(part => dayOrTime.test(part) && /或者|或是|二选一|也(?:可以|能|行|可)/u.test(part))) return;
+  // Read the dated offer, excluding undated recurring hours and a separately declined date.
+  const segments = clause.split(/[,，。]/u).flatMap(part =>
+    part.split(/(?=(?:最近(?:的)?一场|下一场)(?:面试)?(?:就是|是|安排在))/u));
+  const dated = segments.filter(part => dateCandidates(part, day).size > 0);
+  if (dated.length) clause = dated.filter(part => !/没有(?:面试|安排)|不安排|不面试/u.test(part)).join(",");
+  const dates = dateCandidates(clause, day);
   const times = new Set(textPoints(clause).map(point => point.minutes));
-  if (dates.size !== 1 || times.size !== 1) return;
+  if (dates.size !== 1) return;
   const date = [...dates][0];
-  const time = clockText([...times][0]);
-  if (Number.isFinite(appointmentTime(date, time))) return { date, time };
+  const weekday = "日一二三四五六"[new Date(date + "T00:00:00Z").getUTCDay()];
+  const declaredWeekday = /(?:\d月\d{1,2}[日号]|\d{4}-\d\d-\d\d)\s*[(（]?\s*(?:周|星期)([日一二三四五六天])/u.exec(clause)?.[1];
+  if (declaredWeekday && declaredWeekday.replace("天", "日") !== weekday) return;
+  const minutes = times.size === 1 ? [...times][0] : rangeStart(clause, configured, date);
+  if (minutes === undefined) return;
+  const time = clockText(minutes);
+  if (Number.isFinite(appointmentTime(date, time))) {
+    return { date, time, ...(times.size !== 1 && { configuredRange: true as const }) };
+  }
 }
 
 export function isUnrelatedAppointmentQuestion(query: string): boolean {
@@ -194,18 +231,18 @@ export function deliveredAppointmentPrompt(db: DatabaseSync, code: string, sessi
   return Boolean(latest && prompts.some(prompt => normalize(prompt) === latest.content));
 }
 
-export function recentAgentAppointment(db: DatabaseSync, code: string, session: string, turnId: string, prompts: string[]) {
+export function recentAgentAppointment(db: DatabaseSync, code: string, session: string, turnId: string, prompts: string[], configured = "") {
   if (!prompts.length) return;
   const candidates = new Set(prompts.map(normalize));
   const outbounds = appointmentOutbounds(db, code, session, turnId);
   const invitations = outbounds.flatMap(row => {
     if (!row.observed || !candidates.has(row.content)) return [];
-    const slot = appointmentSlotFromPrompt(row.content, localDate(row.millis));
+    const slot = appointmentSlotFromPrompt(row.content, localDate(row.millis), configured);
     return slot && appointmentTime(slot.date, slot.time) > Date.now() ? [{ row, slot }] : [];
   });
   const latest = invitations[0];
   if (!latest) return;
   const immediate = latest.row === outbounds[0];
-  if (!immediate && invitations.some(item => JSON.stringify(item.slot) !== JSON.stringify(latest.slot))) return;
+  if (!immediate && invitations.some(item => item.slot.date !== latest.slot.date || item.slot.time !== latest.slot.time)) return;
   return { ...latest.slot, immediate, deliveredText: latest.row.content };
 }
