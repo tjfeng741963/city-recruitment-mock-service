@@ -632,10 +632,19 @@ _RECOVERY_HAS_NEWER_MESSAGE = f"""EXISTS (
 )"""
 _MISSING_NAME_SKIP = """selected.status='skipped' AND selected.last_step='skipped'
         AND selected.error='会话没有可搜索的名字'"""
+_CATCHUP_OPERATOR = "自动补回"
+_CATCHUP_AUDIT_REASON = "企微原会话最新来信与出站已复核"
+LEGACY_SEND_STALLED = "一分钟内多次尝试仍未发出，已标记异常，待人工核对"
+_NO_LEGACY_STALL_RECHECK = f"""NOT EXISTS (
+    SELECT 1 FROM reply_recoveries recovery
+    WHERE recovery.conv_id=selected.conv_id AND recovery.message_id=selected.message_id
+      AND recovery.operator='{_CATCHUP_OPERATOR}' AND recovery.reason='{_CATCHUP_AUDIT_REASON}'
+      AND recovery.previous_error='{LEGACY_SEND_STALLED}'
+)"""
 _RECIPIENT_UNSENT = f"""selected.attempts=0 AND {_HAS_INBOUND_TEXT.format(row="selected")} AND (
     (selected.status IN ('held','failed') AND selected.last_step='recipient-blocked')
     OR ({_MISSING_NAME_SKIP})
-)"""
+) AND {_NO_LEGACY_STALL_RECHECK}"""
 _TITLE_RETRY_OPERATOR = "recipient-title-ocr"
 _TITLE_FAILURE = "发送前无法核对企微当前会话，已保留待回复记录"
 REVIEWED_TITLE_SHAPE_HOLD = "旧回复未确认是单条纯文本，待核对"
@@ -653,6 +662,7 @@ _UNCERTAIN_CONVERSATION_SEND = """EXISTS (
 _TITLE_RECIPIENT_UNSENT = f"""selected.status='held' AND selected.last_step='held'
     AND selected.attempts=0 AND {_HAS_INBOUND_TEXT.format(row="selected")}
     AND selected.error='{_TITLE_FAILURE}'
+    AND {_NO_LEGACY_STALL_RECHECK}
     AND NOT EXISTS (
         SELECT 1 FROM reply_recoveries recovery
         WHERE recovery.conv_id=selected.conv_id AND recovery.message_id=selected.message_id
@@ -672,13 +682,18 @@ _LEGACY_SHORT_SEARCH_HOLD = """COALESCE(selected.error, '') IN (
     '搜索词过短（1 个 ASCII 字符），企微搜索会命中多个联系人，改人工处理',
     '搜索词过短（2 个 ASCII 字符），企微搜索会命中多个联系人，改人工处理'
 )"""
-_CATCHUP_OPERATOR = "自动补回"
-LEGACY_SEND_STALLED = "一分钟内多次尝试仍未发出，已标记异常，待人工核对"
-
+# The old stall timer could finish an automatic catch-up before it reached
+# the composer. Ignore only that transition. A repeat from an already stalled
+# row still counts, and the caller must recheck the private chat before send.
+_LEGACY_CATCHUP_STALL = f"""selected.error='{LEGACY_SEND_STALLED}'
+    AND r.operator='{_CATCHUP_OPERATOR}' AND r.previous_status='held'
+    AND r.reason='{_CATCHUP_AUDIT_REASON}'
+    AND r.previous_error='{_TITLE_FAILURE}' AND r.finished_at IS NOT NULL
+    AND r.outcome='held' AND r.outcome_error='{LEGACY_SEND_STALLED}'"""
 _CATCHUP_ELIGIBLE = f"""selected.status='held' AND selected.attempts=0 AND selected.msg_time>=?
     AND selected.last_step IN ('held','recipient-blocked')
     AND (selected.error IN ('消息已超过自动恢复时限，请人工核对','该会话开场结果待人工核对',
-                             '发送前无法核对企微当前会话，已保留待回复记录','{LEGACY_SEND_STALLED}')
+                             '{_TITLE_FAILURE}','{LEGACY_SEND_STALLED}')
          OR selected.last_step='recipient-blocked' OR {_LEGACY_SHORT_SEARCH_HOLD})
     AND ({_HAS_INBOUND_TEXT.format(row="selected")} OR selected.in_type=38)
     AND NOT {_RECOVERY_HAS_NEWER_MESSAGE}
@@ -686,8 +701,9 @@ _CATCHUP_ELIGIBLE = f"""selected.status='held' AND selected.attempts=0 AND selec
     AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides o WHERE o.account_id=? AND o.conv_id=selected.conv_id AND o.paused=1)
     AND NOT EXISTS (SELECT 1 FROM welcome_deliveries w WHERE w.conv_id=selected.conv_id AND w.state NOT IN ('sent','cancelled'))
     AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id
-        AND NOT ({_LEGACY_SHORT_SEARCH_HOLD} AND r.operator<>'{_CATCHUP_OPERATOR}' AND r.finished_at IS NOT NULL
-                 AND COALESCE(r.outcome,'')='held' AND COALESCE(r.outcome_error,'')=selected.error))
+        AND NOT (({_LEGACY_SHORT_SEARCH_HOLD} AND r.operator<>'{_CATCHUP_OPERATOR}' AND r.finished_at IS NOT NULL
+                  AND COALESCE(r.outcome,'')='held' AND COALESCE(r.outcome_error,'')=selected.error)
+                 OR COALESCE(({_LEGACY_CATCHUP_STALL}),0)))
     AND NOT EXISTS (SELECT 1 FROM reply_plans p WHERE p.conv_id=selected.conv_id AND p.message_id=selected.message_id
                     AND p.attempted<>0)
 """
@@ -714,7 +730,7 @@ def queue_catchup(account: str, cid: str, mid: str, cutoff: float) -> bool:
             WHERE conv_id=? AND message_id=?""", (cid, str(mid)))
         con.execute("""INSERT INTO reply_recoveries
             (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)
-            VALUES (?,?,?,?,?,?,?)""", (cid, str(mid), _CATCHUP_OPERATOR, "企微原会话最新来信与出站已复核",
+                       VALUES (?,?,?,?,?,?,?)""", (cid, str(mid), _CATCHUP_OPERATOR, _CATCHUP_AUDIT_REASON,
                                       previous["status"], previous["error"], now))
         return True
 

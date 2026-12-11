@@ -1,6 +1,7 @@
 """Persisted operator controls without loading Windows or producing desktop input."""
 import sys
 import time
+from uuid import uuid4
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import pytest
@@ -117,6 +118,49 @@ def test_old_stall_without_send_attempt_can_be_rechecked():
     assert not q.queue_catchup(ACCOUNT, CID, "11", 90)
 
 
+def test_old_stall_did_not_consume_a_recovery_that_never_reached_send():
+    add("11", stamp=120)
+    q.mark_held("11", CID, q._TITLE_FAILURE)
+    assert q.queue_catchup(ACCOUNT, CID, "11", 90)
+    q.mark_held("11", CID, q.LEGACY_SEND_STALLED)
+
+    assert [row["message_id"] for row in q.catchup_candidates(ACCOUNT, 90)] == ["11"]
+    assert q.queue_catchup(ACCOUNT, CID, "11", 90)
+    q.mark_held("11", CID, q.LEGACY_SEND_STALLED)
+    assert q.catchup_candidates(ACCOUNT, 90) == []
+
+
+def test_old_stall_recovery_still_requires_an_unanswered_turn():
+    add("11", stamp=120)
+    q.mark_held("11", CID, q._TITLE_FAILURE)
+    assert q.queue_catchup(ACCOUNT, CID, "11", 90)
+    q.mark_held("11", CID, q.LEGACY_SEND_STALLED)
+    add("12", stamp=125)
+
+    assert not q.queue_catchup(ACCOUNT, CID, "11", 90)
+
+
+@pytest.mark.parametrize("failure", ["title", "binding", "missing_name"])
+def test_old_stall_recovery_stops_after_conflicting_recipient_evidence(failure):
+    add("11", stamp=120)
+    q.mark_held("11", CID, q._TITLE_FAILURE)
+    assert q.queue_catchup(ACCOUNT, CID, "11", 90)
+    q.mark_held("11", CID, q.LEGACY_SEND_STALLED)
+    assert q.queue_catchup(ACCOUNT, CID, "11", 90)
+    if failure == "title":
+        q.mark_held("11", CID, q._TITLE_FAILURE)
+    elif failure == "binding":
+        assert q.mark_recipient_blocked("11", CID, q._TITLE_FAILURE)
+    else:
+        q.mark_skipped("11", CID, "会话没有可搜索的名字")
+
+    assert q.recipient_blocked(CID, title_retry=True) is None
+    assert q.recipient_blocked(CID) is None
+    assert not q.restore_recipient_blocked(CID, "11", conv_name="测试客户", cutoff=90,
+                                           outbound_at=0, title_retry=failure == "title",
+                                           missing_name=failure == "missing_name")
+
+
 def test_catchup_cannot_revive_after_uncertain_attempt_or_operator_pause():
     add("11", stamp=120)
     pause = cmd()
@@ -132,7 +176,7 @@ def test_catchup_cannot_revive_after_uncertain_attempt_or_operator_pause():
 
 def cmd(action="pause", **extra):
     row=q.queue_snapshot(ACCOUNT)["items"][0]
-    return {"id":str(time.time_ns()),"account_id":ACCOUNT,"epoch":EPOCH,"conv_id":row["conv_id"],
+    return {"id":str(uuid4()),"account_id":ACCOUNT,"epoch":EPOCH,"conv_id":row["conv_id"],
             "version":row["version"],"action":action,"created_at":time.time()*1000,**extra}
 
 
