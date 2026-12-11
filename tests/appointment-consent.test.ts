@@ -13,12 +13,20 @@ describe("contextual appointment consent",()=>{
     for (const query of ['没有任何费用吧', '如果加班能不能不加', '上班时间还是8点到20点吗']) {
       expect(resolve(query, {previousConfirmed:true,scheduleChanged:true})).toBe(true);
     }
+    for(const query of ['我住得远，每天回家要兼顾家庭','我每天来回两个小时，要赶末班公交','有班车到地铁站吗']) {
+      expect(resolve(query,{previousConfirmed:true,scheduleChanged:true})).toBe(true);
+    }
     expect(resolve('我确定来，如果有空的话')).toBe(false);
     expect(resolve('如果不加班我才去')).toBe(false);
     expect(resolve('好的\n如果要加班的话我再考虑一下')).toBe(false);
     expect(resolve('好的\n如果不加班我就去')).toBe(false);
     for(const query of ['好的\n如果要加班就算了','好的\n如果收费那就算了','好的\n要加班的话先别安排',
       '好的\n要加班就算了','好的\n收费就算了','好的\n加班我不接受']) expect(resolve(query)).toBe(false);
+  });
+  it('preserves a confirmed appointment during commute questions even when the model changes the time', () => {
+    for (const query of ['我住得远，每天回家要兼顾家庭','我每天来回两个小时，要赶末班公交','有班车到地铁站吗']) {
+      expect(resolve(query,{previousConfirmed:true,scheduleChanged:true})).toBe(true);
+    }
   });
   it.each(["好的","好滴","好的好的","可以啊","行的","没问题，谢谢","嗯嗯","OK","👌","收到"])("accepts %s only with a concrete pending arrangement",query=>{
     expect(appointmentConsentSignal(query)).toBe("ack");
