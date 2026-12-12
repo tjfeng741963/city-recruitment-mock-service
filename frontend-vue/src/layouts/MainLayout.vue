@@ -121,6 +121,8 @@ async function handleMenuSelect(path: string, _indexPath: string[], _item: unkno
 }
 // 对齐 theme/sidebar.js：收起状态记忆在 localStorage，窄屏（≤1200px）自动收起
 const NAV_COLLAPSED_KEY = 'rk-nav-collapsed'
+// 展开的分组也只记为显示偏好；展开状态本身由 el-menu 维护，父组件不回写，避免刚合上的分组又被弹开。
+const NAV_OPENED_KEY = 'rk-nav-opened'
 
 const collapsedPreference = ref(readCollapsedPreference())
 const sidebarMenu = ref<MenuInstance>()
@@ -279,12 +281,35 @@ const onNarrowChange = (event: MediaQueryListEvent): void => {
 const initial = computed(() => (auth.user?.username || 'L').slice(0, 1).toUpperCase())
 const navPath = computed(() => activeNavigationPath(route.path))
 
-const defaultOpeneds = ref(navigation.value.filter(group => group.items.some(item => item.path === navPath.value)).map(group => group.key))
+function readOpenedGroups(): string[] {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(NAV_OPENED_KEY) ?? '[]')
+    return Array.isArray(parsed) ? parsed.filter((key): key is string => typeof key === 'string') : []
+  } catch { return [] }
+}
+
+// 只在挂载时算一次：当前页所在分组 + 上次留下的分组。之后交给 el-menu 自己维护，父组件不再写回。
+const knownGroupKeys = new Set(navigation.value.map(group => group.key))
+const defaultOpeneds = [...new Set([
+  ...navigation.value.filter(group => group.items.some(item => item.path === navPath.value)).map(group => group.key),
+  ...readOpenedGroups().filter(key => knownGroupKeys.has(key)),
+])]
+const openedGroupKeys = new Set(defaultOpeneds)
+
+function rememberOpenedGroups(): void {
+  try { localStorage.setItem(NAV_OPENED_KEY, JSON.stringify([...openedGroupKeys])) } catch { /* 记不住偏好不影响本次展开 */ }
+}
+
+// 这两个事件只记录偏好，不改 defaultOpeneds、不触发重渲染；收起时展开的是悬浮层，不记。
 function handleGroupOpen(key: string): void {
-  if (!collapsed.value && !defaultOpeneds.value.includes(key)) defaultOpeneds.value = [...defaultOpeneds.value, key]
+  if (collapsed.value) return
+  openedGroupKeys.add(key)
+  rememberOpenedGroups()
 }
 function handleGroupClose(key: string): void {
-  if (!collapsed.value) defaultOpeneds.value = defaultOpeneds.value.filter(value => value !== key)
+  if (collapsed.value) return
+  openedGroupKeys.delete(key)
+  rememberOpenedGroups()
 }
 
 onMounted(() => {

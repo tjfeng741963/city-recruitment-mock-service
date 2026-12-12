@@ -10,6 +10,17 @@ describe('招聘导航', () => {
     expect(layout).toContain('@close="handleGroupClose"');
     expect(layout).not.toContain('const defaultOpeneds = computed(');
   });
+  it('leaves open state to el-menu instead of writing default-openeds back', () => {
+    const layout = readFileSync(new URL('../frontend-vue/src/layouts/MainLayout.vue', import.meta.url), 'utf8');
+    // 展开/收起分组只记偏好，父组件不再改 defaultOpeneds，否则分组会被重置回弹。
+    const openBody = layout.slice(layout.indexOf('function handleGroupOpen'), layout.indexOf('function handleGroupClose'));
+    const closeBody = layout.slice(layout.indexOf('function handleGroupClose'), layout.indexOf('onMounted('));
+    for (const body of [openBody, closeBody]) expect(body).not.toContain('defaultOpeneds');
+    expect(layout).not.toMatch(/defaultOpeneds\.value\s*=/);
+    // 刷新后恢复上次展开分组靠本地记录，读一次即可。
+    expect(layout).toContain("'rk-nav-opened'");
+    expect(layout).toContain('localStorage.getItem(NAV_OPENED_KEY)');
+  });
   it('groups real tasks and keeps the two core windows accessible', () => {
     const groups = navigationForRole('admin');
     expect(groups.map(group => group.label)).toEqual(['首页', '日常招聘', '招聘资料', 'AI 接待', '账号与设置']);
