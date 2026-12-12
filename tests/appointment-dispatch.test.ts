@@ -209,13 +209,14 @@ describe("confirmed appointment remark then group notice", () => {
     if (!completeRegistration) {
       expect(first).toMatchObject({ok:true,reply:{messages:[{type:"text",content:"麻烦发一下你的手机号，我帮你登记面试。"}]}});
       expect(first.location_card).toBeUndefined();
+      bridge.observeOutbound(code,`${cid}:20`,cid,first.reply.messages[0].content,"小张");
     }
     const sent = completeRegistration ? first : await chat("13800138000", "21");
     const invitation = `张三，请于${interviewDate} 14:00到工厂东门集合点面试。`;
-    expect(sent).toMatchObject({ok:true,reply:{skip:false,messages:[{type:"text",content:invitation}]},location_card:point});
+    expect(sent).toMatchObject({ok:true,reply:{skip:false,messages:[{type:"text",content:invitation}]},location_card:point,appointment_confirmation:true});
     const retry = completeRegistration ? await chat("好的", "20") : await chat("13800138000", "21");
-    expect(retry).toMatchObject({ok:true,trace_id:sent.trace_id,reply:{messages:[{content:invitation}]},location_card:point});
-    expect(model).toHaveBeenCalledTimes(completeRegistration ? 1 : 2);
+    expect(retry).toMatchObject({ok:true,trace_id:sent.trace_id,reply:{messages:[{content:invitation}]},location_card:point,appointment_confirmation:true});
+    expect(model).not.toHaveBeenCalled();
     const receiptPayload = {
       device_code: code, session_key: cid, status: "sent", message_id: `${cid}:30`,
     };
@@ -232,6 +233,7 @@ describe("confirmed appointment remark then group notice", () => {
     const recorded = completeRegistration ? await chat("好的", "20") : await chat("13800138000", "21");
     expect(recorded).toMatchObject({ok:true,reply:{skip:true,messages:[]}});
     expect(recorded.location_card).toBeUndefined();
+    expect(recorded.appointment_confirmation).toBeUndefined();
     const later = await chat("好的", "22");
     expect(later.reply.messages).not.toContainEqual({type:"text",content:invitation});
     expect(later.location_card).toBeUndefined();
@@ -246,6 +248,86 @@ describe("confirmed appointment remark then group notice", () => {
     }
     expect(validRemarkTemplate("{城市}-{姓名}-{手机号}")).toBe(true);
     expect((await configure({group_chat:""})).statusCode).toBe(422);
+  });
+
+  it("checks live private appointment delivery without exposing the booking", async () => {
+    const point = { name:"东门", address:"工厂东门集合点", lng:113.3, lat:23.1 };
+    expect((await configure({ position_id:position, appointment_dispatch_enabled:false, group_chat:"" })).statusCode).toBe(200);
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?")
+      .run(JSON.stringify({interview_time_text:"每天14:00-16:00",interview_points:[point]}),position);
+    archive(cid,0);
+    const prompt = `面试安排是${interviewDate} 14:00，你确定能来吗？`;
+    app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)")
+      .run(cid,position,JSON.stringify([{role:"agent",reply:{messages:[{type:"text",content:prompt}]}}]));
+    bridge.observeOutbound(code,`${cid}:10`,cid,prompt,"小张");
+    const model = vi.fn();
+    vi.stubGlobal("fetch",model);
+    const chat = await app.inject({ method:"POST", url:"/api/v1/agent/chat", headers:device, payload:{
+      device_code:code,session_key:cid,text:"我可以来面试",turn_id:"20",ordered_reply:true,durable_appointment_delivery:true,
+    }});
+    const traceId = chat.json().trace_id;
+    expect(chat.json(),chat.body).toMatchObject({ok:true,location_card:point,appointment_confirmation:true});
+    expect(model).not.toHaveBeenCalled();
+    const check = (headers = device, deviceCode = code, sessionKey = cid, trace = traceId) => app.inject({
+      method:"GET",url:`/api/v1/agent/execution-traces/${trace}/appointment-delivery`,headers,
+      query:{device_code:deviceCode,session_key:sessionKey},
+    });
+    const active = async (value: boolean) => {
+      const response = await check();
+      expect(response.statusCode,response.body).toBe(200);
+      expect(response.json()).toEqual({ok:true,active:value});
+      expect(response.headers["cache-control"]).toBe("no-store");
+    };
+    const untouched = () => app.db.prepare("SELECT * FROM agent_execution_trace WHERE trace_id=?").get(traceId);
+    const before = untouched();
+    await active(true);
+    expect(untouched()).toEqual(before);
+    expect((await check(admin)).statusCode).toBe(403);
+    expect((await check({})).statusCode).toBe(403);
+    expect((await check(device,code,"S:wrong")).json()).toEqual({ok:true,active:false});
+    expect((await check(device,code,"")).json()).toEqual({ok:true,active:false});
+    expect((await check(device,code,cid,"missing-trace")).json()).toEqual({ok:true,active:false});
+    app.db.prepare(`INSERT INTO agent_execution_trace(trace_id,device_code,session_key,position_id,engine,status,reply_json)
+      SELECT 'legacy-trace',device_code,session_key,position_id,engine,status,json_remove(reply_json,'$.appointment_delivery')
+      FROM agent_execution_trace WHERE trace_id=?`).run(traceId);
+    expect((await check(device,code,cid,"legacy-trace")).json()).toEqual({ok:true,active:false});
+    const otherCode = "other-appointment-device";
+    app.db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES ('Other','enabled',?)")
+      .run(JSON.stringify({device_code:otherCode}));
+    const otherPair = await app.inject({method:"POST",url:`/api/v1/bridge/devices/${otherCode}/pair`,headers:admin});
+    expect(otherPair.statusCode,otherPair.body).toBe(200);
+    const other = {authorization:`Bearer ${otherPair.json().device_token}`};
+    expect((await check(other)).statusCode).toBe(403);
+    expect((await check(other,otherCode)).json()).toEqual({ok:true,active:false});
+
+    const longitude = (value: number) => app.db.prepare(
+      "UPDATE service_positions SET data_json=json_set(data_json,'$.interview_points[0].lng',?) WHERE id=?",
+    ).run(value,position);
+    longitude(113.9);
+    await active(false);
+    longitude(point.lng);
+    const confirmed = (value: number) => app.db.prepare("UPDATE agent_archive SET interview_confirmed=? WHERE session_key=?").run(value,cid);
+    confirmed(0);
+    await active(false);
+    confirmed(1);
+    app.db.prepare("UPDATE agent_conversations SET takeover=1 WHERE device_code=? AND external_conversation_id=?").run(code,cid);
+    await active(false);
+    app.db.prepare("UPDATE agent_conversations SET takeover=0 WHERE device_code=? AND external_conversation_id=?").run(code,cid);
+    app.db.prepare("INSERT INTO agent_account_controls(device_code,paused,updated_at) VALUES (?,1,?)").run(code,Date.now());
+    await active(false);
+    app.db.prepare("DELETE FROM agent_account_controls WHERE device_code=?").run(code);
+    app.db.prepare("UPDATE bridge_devices SET account_id='replacement' WHERE device_code=?").run(code);
+    await active(false);
+    app.db.prepare("UPDATE bridge_devices SET account_id=? WHERE device_code=?").run(account,code);
+    app.db.prepare(`INSERT INTO reply_mode_transition(device_code,generation,effective,target,updated_at) VALUES (?,'new-generation','agent','agent',?)
+      ON CONFLICT(device_code) DO UPDATE SET generation=excluded.generation`).run(code,Date.now());
+    await active(false);
+    app.db.prepare("UPDATE reply_mode_transition SET generation='' WHERE device_code=?").run(code);
+    await active(true);
+    app.db.prepare("UPDATE agent_execution_trace SET delivery_status='unknown' WHERE trace_id=?").run(traceId);
+    await active(true);
+    app.db.prepare("UPDATE agent_execution_trace SET delivery_status='sent' WHERE trace_id=?").run(traceId);
+    await active(false);
   });
 
   it.each([

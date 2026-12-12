@@ -34,7 +34,7 @@ import { faqMediaForQuestion, normalizeFaqUtterance } from "./faq-media.js";
 import { difySendDelays } from "../dify/dify-invitation.js";
 import { listExecutionTraces, newExecutionTraceId, readExecutionTrace, writeExecutionTrace } from "./execution-trace.js";
 import { updateExecutionTraceDelivery } from "./execution-trace.js";
-import { finishRecontactAnchor, markRecontactAnchor, newInterviewStage, pendingInterviewStage, twoRoundLocationStage } from "../recontact/recontact.js";
+import { finishRecontactAnchor, markRecontactAnchor, newInterviewStage, pendingInterviewStage, singleRoundWorkLocationStage, twoRoundLocationStage } from "../recontact/recontact.js";
 import { optionalRecontact } from "../recontact/recontact-effect.js";
 import {
   buildOrchestration,
@@ -51,7 +51,7 @@ import {
 import { devicePositionId } from "../../shared/device-factories.js";
 import { openingVersion } from "../../shared/opening-version.js";
 import { parseOpeningLocation } from "../../shared/opening-location.js";
-import { recruitmentAcknowledgement, recruitmentAckReply } from "./recruitment-acknowledgement.js";
+import { acceptsInterviewRegistration, interviewRegistrationDetails, interviewRegistrationReply, recruitmentAcknowledgement, recruitmentAckReply } from "./recruitment-acknowledgement.js";
 import { recoverAppointmentGroupNotice } from "./appointment-group-recovery.js";
 
 /**
@@ -146,6 +146,7 @@ export function asksForLocation(question: string): boolean {
 type AgentLocation = {
   location?: ReturnType<typeof flowLocationOptions>[number];
   address?: string;
+  work?: true;
   clarify?: string;
   direct?: boolean;
 };
@@ -166,7 +167,7 @@ function chooseAgentLocation(question: string, facts: Record<string, unknown>, p
   const clarifyKind = "你要的是上班地点还是面试集合点？";
   const clarifyPoint = `你要哪个面试集合点？${points.map(point => point.name).join("、")}`;
   if (asksWork && asksInterview) return { clarify: clarifyKind };
-  const atWork = () => work ? { location: work } : workAddress ? { address: workAddress } : {};
+  const atWork = (): AgentLocation => work ? { location: work, work: true } : workAddress ? { address: workAddress, work: true } : {};
   const atInterview = (candidates: typeof points) => {
     if (candidates.length !== 1) return {};
     const location = locations.find(item => item.key === candidates[0].name.normalize("NFC"));
@@ -191,7 +192,7 @@ function chooseAgentLocation(question: string, facts: Record<string, unknown>, p
   if (otherLocationRequest.test(previousQuestion)) return {};
   if (previousWasWork && !previousWasInterview) return { ...atWork(), direct: Boolean(workAddress) };
   if (!previousWasInterview) {
-    if (work) return { location: work, direct: true };
+    if (work) return { ...atWork(), direct: true };
     if (points.length === 1) {
       const interview = atInterview(points).location;
       if (interview) return { location: interview, direct: true };
@@ -555,6 +556,46 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     });
     return { items, total: items.length };
   });
+
+  app.get<{ Params: { trace_id: string }; Querystring: { device_code?: string; session_key?: string } }>(
+    "/api/v1/agent/execution-traces/:trace_id/appointment-delivery",
+    async (request, reply) => {
+      reply.header("Cache-Control", "no-store");
+      const deviceCode = text(request.query.device_code).trim();
+      if (!deviceCode || !request.headers.authorization?.startsWith("Bearer ") || !hasDifyDeviceToken(db, request, deviceCode)) {
+        return reply.code(403).send({ detail: "Device token or scope invalid" });
+      }
+      // Same result for a stale/absent plan and any trace outside this device and session.
+      const inactive = { ok: true, active: false } as const;
+      const traceId = text(request.params.trace_id).trim();
+      const sessionKey = text(request.query.session_key).trim();
+      if (!traceId || traceId.length > 120 || !sessionKey || sessionKey.length > 120) return inactive;
+      const trace = db.prepare(`SELECT position_id,reply_json FROM agent_execution_trace
+        WHERE trace_id=? AND device_code=? AND session_key=? AND engine='agent' AND status='succeeded'
+          AND delivery_status IN ('','unknown')`).get(traceId, deviceCode, sessionKey);
+      const plan = safeJson(String(trace?.reply_json || "")).appointment_delivery as
+        (Partial<NonNullable<ReturnType<typeof privateAppointmentNotice>>> & { account_id?: string; generation?: string; turn_id?: string }) | undefined;
+      if (!trace || !plan?.location || !/^\d{1,40}$/u.test(String(plan.turn_id ?? ""))) return inactive;
+      const device = db.prepare("SELECT account_id FROM bridge_devices WHERE device_code=?").get(deviceCode);
+      const account = String(device?.account_id ?? "");
+      const mode = replyModeRow(db, deviceCode);
+      const positionId = Number(trace.position_id);
+      if (!isDirectRecipient(account, sessionKey) || account !== plan.account_id || (mode?.generation ?? "") !== plan.generation
+        || mode?.phase === "waiting" || mode?.phase === "applying" || deviceReplyProvider(db, deviceCode) !== "agent"
+        || positionOfDevice(db, deviceCode) !== positionId || positionRow(db, positionId)?.status !== "enabled"
+        || appointmentSettings(db, deviceCode).enabled || accountPaused(db, deviceCode)
+        || oldCustomerPolicy(db, deviceCode, sessionKey) === "paused") return inactive;
+      const conversations = db.prepare(`SELECT c.state,c.takeover,c.recruit_status,a.arrival_status
+        FROM agent_conversations c JOIN agent_archive a ON a.session_key=c.external_conversation_id
+        WHERE c.device_code=? AND c.external_conversation_id=? AND a.position_id=? LIMIT 2`).all(deviceCode, sessionKey, positionId);
+      const [conversation] = conversations;
+      if (conversations.length !== 1 || conversation.state !== "active" || conversation.takeover
+        || conversation.recruit_status === "disqualified" || conversation.arrival_status) return inactive;
+      const current = privateAppointmentNotice(db, deviceCode, sessionKey);
+      return { ok: true, active: Boolean(current?.location && current.text === plan.text && current.date === plan.date
+        && current.time === plan.time && JSON.stringify(current.location) === JSON.stringify(plan.location)) };
+    },
+  );
 
   app.post<{ Params: { trace_id: string }; Body: Record<string, unknown> }>(
     "/api/v1/agent/execution-traces/:trace_id/delivery",
@@ -1378,7 +1419,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       return {
         ok: true, trace_id: previous.trace_id, session_key: sessionKey,
         reply: previous.delivery_status === "sent" ? { ...reply, skip: true, messages: [] } : reply,
-        ...(previous.delivery_status === "" && plan.location ? { location_card: plan.location } : {}),
+        ...(previous.delivery_status === "" && plan.location ? { location_card: plan.location, appointment_confirmation: true } : {}),
       };
     }
     const cachedConfirmation = previousPrivateConfirmation();
@@ -1415,7 +1456,19 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const getRecruitmentContext = () => [...recentCustomerTurns, ...sessionEntries.filter(item => item.role === "customer").reverse()]
         .filter(item => item.text && item.text !== "[媒体]" && !recruitmentAcknowledgement(item.text))
         .sort((a, b) => (Date.parse(b.at || "") || 0) - (Date.parse(a.at || "") || 0))[0]?.text || "";
-      const latestOutbound = acknowledgement ? latestRecruitmentOutbound(db, deviceCode, sessionKey, turnId) : undefined;
+      const hasRegistrationContext = directAppointment && hasDeviceConversation && !sessionReset;
+      const registrationAlreadyBooked = Boolean(consentDraft?.interview_confirmed
+        && appointmentTime(String(consentDraft.interview_date || ""), String(consentDraft.interview_time || "")) > Date.now());
+      const latestOutbound = acknowledgement || (hasRegistrationContext && (!consentDraft?.interview_confirmed || registrationAlreadyBooked)
+        && (/来|去|参加/u.test(input) || (activeInvitation?.immediate && appointmentConsentSignal(input) === "ack")
+          || !!contact.name || !!contact.phone))
+        ? latestRecruitmentOutbound(db, deviceCode, sessionKey, turnId) : undefined;
+      const acceptsRegistration = hasRegistrationContext && (!consentDraft?.interview_confirmed || registrationAlreadyBooked)
+        && acceptsInterviewRegistration(input, latestOutbound?.text, statedName || contact.name, contact.phone,
+          Boolean(activeInvitation?.immediate && /^\d{1,40}$/.test(turnId)));
+      const submittingDetails = hasRegistrationContext && (registrationAlreadyBooked || (!activeInvitation && !consentDraft?.interview_confirmed))
+        && interviewRegistrationDetails(input, latestOutbound?.text || "", statedName || contact.name, contact.phone);
+      const directRegistration = acceptsRegistration || submittingDetails;
       const previousRecruitmentMessage = acknowledgement ? getRecruitmentContext() : "";
       const unresolvedInvitation = acknowledgement && !sessionReset && !activeInvitation && latestOutbound
         && isAppointmentConfirmationPrompt(latestOutbound.text)
@@ -1428,8 +1481,10 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         name: registrationContact?.name ?? "",
         phoneReceived: registrationContact?.phone_received ?? false,
       });
-      const preparedText = confirmedShiftAnswer || (unresolvedInvitation
-        ? "我再确认一下面试场次，方便的话请告诉我你能到厂的日期和时间。" : recruitingReply);
+      const preparedText = confirmedShiftAnswer || (directRegistration
+        ? ((registrationAlreadyBooked || (acceptsRegistration && activeInvitation)) && registrationContact?.name && registrationContact.phone_received
+          ? "收到，面试信息已登记。" : interviewRegistrationReply(registrationContact?.name ?? "", registrationContact?.phone_received ?? false))
+        : unresolvedInvitation ? "我再确认一下面试场次，方便的话请告诉我你能到厂的日期和时间。" : recruitingReply);
       const confirmsSentSlot = directAppointment && activeInvitation?.immediate
         && activeInvitation.configuredRange && appointmentConsentSignal(input) === "ack";
       const result = preparedText || acknowledgement || confirmsSentSlot
@@ -1606,7 +1661,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           return !value || (value !== replyPayload.capture.name && value !== replyPayload.capture.phone);
         }).join("\n") || input;
         const previousConfirmed = Boolean(samePositionArchive?.interview_confirmed);
-        const signal = appointmentConsentSignal(consentText);
+        const consentQuery = acceptsRegistration && !confirmedShiftAnswer ? "我可以来面试" : consentText;
+        const signal = appointmentConsentSignal(consentQuery);
         const modelConfirmed = replyPayload.interview.confirmed === true;
         const ambiguousEmoji = signal === "other" && isEmojiOnly(consentText);
         const invitation = recentInvitation();
@@ -1641,7 +1697,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const pending = Boolean(invitation && (invitation.immediate || signal === "accept")
           && stamp === appointmentTime(invitation.date, invitation.time));
         const changed = Boolean(samePositionArchive && (archive.interview_date !== samePositionArchive.interview_date || archive.interview_time !== samePositionArchive.interview_time));
-        archive.interview_confirmed = resolveAppointmentConsent({ query: consentText, pending, scheduleComplete,
+        archive.interview_confirmed = resolveAppointmentConsent({ query: consentQuery, pending, scheduleComplete,
           modelConfirmed: modelConfirmed && !ambiguousEmoji, previousConfirmed, scheduleChanged: changed });
         if (!keepBooking && (interviewTimeChanged || replyPayload.handoff || replyPayload.done)) archive.interview_confirmed = false;
         if (archive.interview_confirmed && !previousConfirmed && pending && invitation) {
@@ -1651,7 +1707,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
             || (point.address && offered.includes(point.address.normalize("NFKC"))));
           if (matched.length === 1) confirmedPoint = matched[0];
         }
-        const recheck = Boolean(directAppointment && !pending && !previousConfirmed && invitation && (signal === "ack" || signal === "accept")
+        const recheck = Boolean(!directRegistration && directAppointment && !pending && !previousConfirmed && invitation && (signal === "ack" || signal === "accept")
           && (!replyPayload.interview.date && !replyPayload.interview.time || stamp === appointmentTime(invitation.date, invitation.time)));
         const invalidConfirmation = modelConfirmed && (scheduleComplete || changed || dispatchEnabled);
         if (!archive.interview_confirmed && (invalidConfirmation || recheck || (pending && ambiguousEmoji))
@@ -1810,13 +1866,20 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       }
       optionalRecontact(db,()=>{
         const modelMarkedConfirmed = (parsed.interview as { confirmed?: unknown } | undefined)?.confirmed === true;
+        const bodies = finalReply.messages.filter(item => item.type === "text").map(item => item.content || "");
+        // A legacy Win can acknowledge text before attempting the card. Without
+        // an ordered delivery plan, only trust a configured address in the final text.
+        const serverLocationStage = binding && locationChoice.work
+          ? singleRoundWorkLocationStage(db, positionId, address ?? locationCard?.address ?? "", bodies,
+            Boolean(locationCard && body.durable_appointment_delivery === true && body.ordered_reply === true))
+          : undefined;
         const verifiedLocationStage = binding && (followup?.needed || !followup)
-          ? twoRoundLocationStage(db, positionId, finalReply.messages.filter(item => item.type === "text").map(item => item.content || ""))
+          ? twoRoundLocationStage(db, positionId, bodies)
           : undefined;
         const scheduledInterview = pendingInterviewStage(db,deviceCode,sessionKey,positionId,input)
-          ?? newInterviewStage(db,positionId,finalReply.messages.filter(item=>item.type==="text").map(item=>item.content||""),input);
+          ?? newInterviewStage(db,positionId,bodies,input);
         const recontactStage = scheduledInterview
-          ?? (followup?.needed ? followup.stage : verifiedLocationStage);
+          ?? (followup?.needed ? followup.stage : serverLocationStage ?? verifiedLocationStage);
         if (recontactStage && binding && !clarify && (verifiedLocationStage || (scheduledInterview && orderedReply) || !locationCard || (location?.key === WORK_LOCATION_KEY && recontactStage === "work_location")) && !interviewTimeChanged && !modelMarkedConfirmed
           && !replyPayload.skip && !replyPayload.handoff && !replyPayload.done
           && !replyPayload.interview.confirmed && !archive?.interview_confirmed
@@ -1841,6 +1904,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         scripts: scripts.map((script) => script.id + " " + script.title),
         messages,
         ...(outgoingLocation && { location_card: outgoingLocation }),
+        ...(confirmationDelivery?.location && { appointment_confirmation: true }),
       };
     } catch (error) {
       if (confirmationTransaction) db.exec("ROLLBACK TO private_appointment_reply; RELEASE private_appointment_reply");

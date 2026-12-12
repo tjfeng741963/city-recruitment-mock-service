@@ -594,7 +594,7 @@ export class DeviceBridgeStore {
     if (!onlyKind && supportsRecontact && device?.state === "online") {
       const prepared=optionalRecontact(this.db,()=>{
         noteRecontactCapability(this.db,code,device.account_id,now,supportsInterviewFollowup);
-        if (!deferRecontact) queueDueRecontact(this.db,code,now,supportsInterviewFollowup);
+        queueDueRecontact(this.db,code,now,supportsInterviewFollowup,deferRecontact);
         return true;
       });
       if (!prepared) deferRecontact=true;

@@ -402,6 +402,15 @@ export function twoRoundLocationStage(db: DatabaseSync, positionId: number, bodi
   if (bodies.some(body => includesRecruitmentFact(body,addresses))) return "work_location";
 }
 
+/** Use the selected work address or an ordered location card as proof, regardless of the model label. */
+export function singleRoundWorkLocationStage(db: DatabaseSync, positionId: number,
+  address: string, bodies: string[], orderedCard: boolean): RecontactStage | undefined {
+  const rule = ruleOf(db,positionId,"work_location");
+  if (!rule?.enabled || rule.second_round_json) return;
+  const fact = comparable(address);
+  if (orderedCard || (fact.length >= 2 && bodies.some(body => includesRecruitmentFact(body,[fact])))) return "work_location";
+}
+
 function classifyStage(db:DatabaseSync,positionId:number,bodies:string[],question:string,canvas=false):RecontactStage|undefined {
   const position = db.prepare("SELECT data_json FROM service_positions WHERE id=? AND status='enabled'").get(positionId);
   const work = String(parseDeviceData(position?.data_json).work_address ?? "").trim();
@@ -886,12 +895,12 @@ function prepareInterviewReminders(db:DatabaseSync,device:string,now:number) {
   }
 }
 
-export function queueDueRecontact(db:DatabaseSync,device:string,now:number,supportsInterviewFollowup=false) {
+export function queueDueRecontact(db:DatabaseSync,device:string,now:number,supportsInterviewFollowup=false,deferDispatch=false) {
   saveCanvasAnchors(db,device,now);
   prepareRecontactAnchors(db,device,now);
   prepareInterviewReminders(db,device,now);
   reconcileRecontact(db,device,now);
-  if (mainReplyBusy(db,device,now)) return;
+  if (deferDispatch || mainReplyBusy(db,device,now)) return;
   if (db.prepare("SELECT 1 FROM bridge_commands WHERE device_code=? AND status IN ('claimed','queued') AND kind='recontact' LIMIT 1").get(device)) return;
   const jobs=db.prepare("SELECT * FROM recontact_jobs WHERE device_code=? AND status='scheduled' AND due_at<=? ORDER BY due_at,id LIMIT 25")
     .all(device,now) as unknown as Job[];

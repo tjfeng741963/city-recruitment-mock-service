@@ -130,6 +130,33 @@ describe("recontact device delivery", () => {
     expect(db.prepare("SELECT COUNT(*) AS n FROM agent_messages WHERE direction='outbound'").get()?.n).toBe(1);
   });
 
+  it("schedules a follow-up from late inbound sync even while another conversation has work", () => {
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      db.prepare(`INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json)
+        VALUES (9,'work_location',1,1,540,1260,?)`)
+        .run(JSON.stringify([{kind:"text",value:"还想了解上班地点吗？",delay_ms:0}]));
+      const eventId = bridge.inboundEvent(code, `${cid}:456`, cid, "在哪里上班");
+      expect(markRecontactAnchor(db, { traceId: "late-inbound", deviceCode: code, sessionKey: cid, positionId: 9, turnId: "456",
+        provider: "agent", stage: "work_location", binding: { accountId: "account", modeGeneration: "" } })).toBe(true);
+      finishRecontactAnchor(db, "late-inbound", code, cid, now);
+      expect(db.prepare("SELECT COUNT(*) AS n FROM recontact_jobs").get()?.n).toBe(0);
+      db.prepare(`INSERT INTO agent_messages(device_code,customer_id,direction,content,status,created_at,source_event_id)
+        VALUES (?,?,'inbound','在哪里上班','received',?,?)`).run(code, customerId, new Date(now).toISOString(), eventId);
+      db.prepare(`INSERT INTO client_reply_queue(device_code,account_id,epoch,sequence,observed_at,received_at,total,executable,items_json)
+        VALUES (?,'account','test',1,?,?,1,1,?)`).run(code, now, now, JSON.stringify([{ conv_id: "S:account_other", state: "pending" }]));
+      expect(bridge.claim(code, "", true)).toBeNull();
+      expect(db.prepare("SELECT status,due_at FROM recontact_jobs").get()).toMatchObject({ status: "scheduled", due_at: now + 60_000 });
+      expect(db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE kind='recontact'").get()?.n).toBe(0);
+      now += 61_000;
+      bridge.heartbeat(code, "online", "account");
+      db.prepare("UPDATE client_reply_queue SET observed_at=?,received_at=? WHERE device_code=?").run(now, now, code);
+      expect(bridge.claim(code, "", true)).toBeNull();
+      db.prepare("UPDATE client_reply_queue SET items_json='[]',total=0,executable=0 WHERE device_code=?").run(code);
+      expect(bridge.claim(code, "", true)?.kind).toBe("recontact");
+    } finally { clock.mockRestore(); }
+  });
+
   it.each(["sending", "waiting"])("preserves a delivered follow-up trigger during the old %s snapshot", (state) => {
     now = Date.now();
     bridge.heartbeat(code, "online", "account");

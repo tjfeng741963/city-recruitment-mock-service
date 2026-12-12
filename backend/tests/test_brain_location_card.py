@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from tests.agent_loader import AGENT_DIR
 
 if str(AGENT_DIR) not in sys.path:
@@ -79,3 +81,12 @@ def test_reply_without_card_stays_none():
 
     assert res["ok"] is True
     assert res["location_card"] is None
+
+
+@pytest.mark.parametrize(("active", "decision"), [(True, "allow"), (False, "hold"), ("true", "retry")])
+def test_live_appointment_card_check_only_accepts_a_boolean_for_the_exact_session(active, decision):
+    brain = _brain({})
+    brain._get = MagicMock(return_value={"ok": True, "active": active})
+    assert brain.appointment_delivery_permission("agent-trace-fixture", "S:account_peer") == decision
+    brain._get.assert_called_once_with("/api/v1/agent/execution-traces/agent-trace-fixture/appointment-delivery",
+                                       {"device_code": "pc-win-01", "session_key": "S:account_peer"}, timeout=3)

@@ -89,6 +89,7 @@ const DEVICE_TOKEN_ROUTES = new Set(["heartbeat", "claim", "receipts", "inbound"
     "POST /api/v1/agent/chat",
     "POST /api/v1/agent/faq-media/validate",
     "POST /api/v1/agent/execution-traces/:trace_id/delivery",
+    "GET /api/v1/agent/execution-traces/:trace_id/appointment-delivery",
     "POST /api/v1/agent/execution-traces",
     // 登录验证码：设备轮询取走前端提交的短信码（路由内校验设备令牌或管理员）。
     "GET /api/v1/agent/devices/:code/verify-code",
