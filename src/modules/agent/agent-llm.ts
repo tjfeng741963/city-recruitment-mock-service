@@ -37,6 +37,10 @@ export type CompleteOptions = {
   db?: DatabaseSync;
 };
 
+/** 空补全单独成码：只有它值得自动重试，其它 provider 错误重试只会放大延迟与费用。 */
+const EMPTY_COMPLETION = "empty_completion";
+const EMPTY_COMPLETION_RETRY_MS = 300;
+
 export async function complete(
   messages: ChatMessage[],
   opts: CompleteOptions = {},
@@ -56,6 +60,46 @@ export async function complete(
     max_tokens: opts.maxTokens ?? 700,
   };
   if (needsThinkingDisabled(config.baseUrl)) payload.thinking = { type: "disabled" };
+  try {
+    return await requestCompletion(payload, config, started);
+  } catch (error) {
+    // 上游偶发返回空补全（缺 content 或只有空白）时，客户端会把整轮标成 held 并
+    // 暂停该会话，代价远高于再请求一次。这里只对 empty_completion 自动重试一次，
+    // 其余错误（思考内容、HTTP/网络错误）不重试，避免掩盖真实故障或放大计费。
+    if (!(error instanceof ModelProviderError) || error.code !== EMPTY_COMPLETION) throw error;
+    await new Promise(resolve => setTimeout(resolve, EMPTY_COMPLETION_RETRY_MS));
+    try {
+      return await requestCompletion(payload, config, started);
+    } catch (retryError) {
+      if (retryError instanceof ModelProviderError && retryError.code === EMPTY_COMPLETION) {
+        // 重试仍空：把「已重试」写进错误，调用方/看板能区分瞬时空包和持续空包。
+        throw new ModelProviderError(EMPTY_COMPLETION, `模型连续返回空内容（已自动重试 1 次）：${retryError.message}`);
+      }
+      throw retryError;
+    }
+  }
+}
+
+/** 把上游响应体压成 200 字内的诊断片段：错误信息必须带上 finish_reason 才能区分
+ * 「被长度截断」与「供应商真的返回空」，同时先脱掉 api_key 再截断，防止密钥出现在
+ * 看板/日志/客户端错误里。
+ */
+function responseSnippet(value: unknown, apiKey: string): string {
+  let raw: string;
+  try { raw = JSON.stringify(value) ?? String(value); } catch { raw = String(value); }
+  const safe = apiKey ? raw.split(apiKey).join("***") : raw;
+  return safe.slice(0, 200);
+}
+
+/**
+ * 单次请求（managed 走校验过公网地址的 https 通道，其余走 fetch）。
+ * 重试由 complete() 负责，这里保持「一次调用一次请求」。
+ */
+async function requestCompletion(
+  payload: Record<string, unknown>,
+  config: ModelConfig,
+  started: number,
+): Promise<LlmResult> {
   if (config.managed) {
     const data = await providerRequest(config.baseUrl, config.apiKey, "chat/completions", config.timeoutMs, payload);
     return completionResult(data, config, started);
@@ -87,7 +131,10 @@ export async function complete(
 function completionResult(value: unknown, config: ModelConfig, started: number): LlmResult {
   const data = value as {
     model?: string;
-    choices?: Array<{ message?: { content?: string; reasoning_content?: unknown; reasoning?: unknown } }>;
+    choices?: Array<{
+      message?: { content?: string; reasoning_content?: unknown; reasoning?: unknown };
+      finish_reason?: string;
+    }>;
     usage?: LlmResult["usage"] & {
       reasoning_tokens?: number;
       completion_tokens_details?: { reasoning_tokens?: number };
@@ -101,7 +148,13 @@ function completionResult(value: unknown, config: ModelConfig, started: number):
     throw new ModelProviderError("provider_reasoning", "模型返回了思考内容，请选择非思考模型");
   }
   if (typeof content !== "string" || !content.trim()) {
-    throw new ModelProviderError("provider_response", "模型返回空内容");
+    // 不把空串/缺字段透给调用方：调用方会把它当作正常回复继续解析，最后变成
+    // 「模型输出缺少 messages 数组」这类与上游无关的误报。finish_reason 常常就是
+    // 根因（length=被 max_tokens 截断，stop=供应商空包），必须原样带出来。
+    const finish = data?.choices?.[0]?.finish_reason;
+    const reason = typeof finish === "string" && finish ? finish : "未知";
+    throw new ModelProviderError(EMPTY_COMPLETION,
+      `模型返回空内容（finish_reason=${reason}；响应片段：${responseSnippet(value, config.apiKey)}）`);
   }
   if (config.managed && content.includes(config.apiKey)) {
     throw new ModelProviderError("provider_response", "模型响应包含不应返回的内容");
