@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildServer } from "../src/server.js";
-import { buildArchiveNoticeLine } from "../src/modules/agent/archive-notify.js";
+import { buildArchiveNoticeLine, groupNoticeAlreadyQueued, markGroupNoticeQueued } from "../src/modules/agent/archive-notify.js";
+import { queueDifyGroupNotification } from "../src/modules/dify/dify-group-notification.js";
 import { buildInviteLine } from "../src/shared/invite-group.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
 import { migrateDatabase } from "../src/db/migrate.js";
@@ -36,7 +37,7 @@ describe("面试登记备注与群通知", () => {
   });
   afterAll(() => app.close());
 
-  it("群通知只输出姓名、手机号、公司和预约时间", () => {
+  it("群通知按姓名、手机号、公司、岗位、时间、地址分段展示", () => {
     const registration = {
       name: "张三",
       remark: "微信名字",
@@ -45,22 +46,26 @@ describe("面试登记备注与群通知", () => {
       positionId: 1,
       interviewDate: "2026-11-24",
       interviewTime: "上午9点",
+      interviewAddress: "广州市天河区测试路1号",
       place: "龙华面试点",
     };
-    expect(buildArchiveNoticeLine(app.db, registration)).toBe("张三13800138000本地示例工厂11/24 09:00");
+    expect(buildArchiveNoticeLine(app.db, registration))
+      .toBe("【已约面试】张三 13800138000 · 本地示例工厂 · 本地示例岗位 · 11/24 09:00 · 广州市天河区测试路1号");
   });
 
-  it("缺少公司时直接省略，企微昵称不会补入", () => {
-    const registration = {
-      name: "张三",
-      nickname: "阿三",
-      phone: "13800138000",
-      interviewDate: "2026-11-24",
-      interviewTime: "09:00",
-    };
-    expect(buildArchiveNoticeLine(app.db, registration)).toBe("张三1380013800011/24 09:00");
-    const onlyName = buildArchiveNoticeLine(app.db, { name: "张三", phone: "", interviewDate: "", interviewTime: "" });
-    expect(onlyName).toBe("张三");
+  it("缺少公司/岗位/地址时整段省略，不留孤立分隔符", () => {
+    // 无岗位：公司和岗位都没有，时间前只保留一个分隔符。
+    expect(buildArchiveNoticeLine(app.db, {
+      name: "张三", phone: "13800138000", interviewDate: "2026-11-24", interviewTime: "09:00",
+    })).toBe("【已约面试】张三 13800138000 · 11/24 09:00");
+    // 无地址：时间就是最后一段。
+    expect(buildArchiveNoticeLine(app.db, {
+      name: "张三", nickname: "阿三", phone: "13800138000", positionId: 1,
+      interviewDate: "2026-11-24", interviewTime: "09:00",
+    })).toBe("【已约面试】张三 13800138000 · 本地示例工厂 · 本地示例岗位 · 11/24 09:00");
+    // 姓名空补「（待补）」，手机号空不输出 undefined。
+    expect(buildArchiveNoticeLine(app.db, { name: "", phone: "", interviewDate: "", interviewTime: "" }))
+      .toBe("【已约面试】（待补）");
   });
 
   it("手动登记带备注：落库并在群指令里发一行", async () => {
@@ -88,7 +93,44 @@ describe("面试登记备注与群通知", () => {
       .prepare("SELECT content,contact_id FROM bridge_commands WHERE device_code='local-device-001' AND idempotency_key=?")
       .get(`group-notify:${key}`) as { content: string; contact_id: string } | undefined;
     expect(command?.contact_id).toBe("R:interview");
-    expect(command?.content).toBe("李四13900139000本地示例工厂11/25 14:00");
+    expect(command?.content).toBe("【已约面试】李四 13900139000 · 本地示例工厂 · 本地示例岗位 · 11/25 14:00");
+  });
+
+  it("同一会话同一天已经由 Agent 发过群通知，Dify 通道不再重复入队", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/agent/archive/manual",
+      headers,
+      payload: {
+        name: "重复登记", phone: "13500135000", interview_date: "2026-11-28",
+        interview_time: "10:00", device_code: "local-device-001",
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    const key = res.json().session_key as string;
+    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE idempotency_key=?").get(`group-notify:${key}`))
+      .toMatchObject({ n: 1 });
+    // 给同一条档案补上 Dify 通道身份，再走 Dify 入队：账本已记过这个日期，不能再发一条。
+    app.db.prepare(`UPDATE agent_archive SET dify_device_code='local-device-001',dify_account_id='',
+      dify_external_session='',dify_notify_binding='' WHERE session_key=?`).run(key);
+    queueDifyGroupNotification(app.db, "local-device-001", key);
+    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE idempotency_key=?")
+      .get(`dify-group-notify:${key}`)).toMatchObject({ n: 0 });
+  });
+
+  it("群通知按设备+会话+日期记账，并跨两套旧前缀查重", () => {
+    const session = "S:local-device-001_dedupe";
+    expect(groupNoticeAlreadyQueued(app.db, "local-device-001", session, "2026-12-01")).toBe(false);
+    markGroupNoticeQueued(app.db, "local-device-001", session, "2026-12-01", "【已约面试】张三 13800138000");
+    expect(groupNoticeAlreadyQueued(app.db, "local-device-001", session, "2026-12-01")).toBe(true);
+    // 换日期是另一条账，允许后续改期通知。
+    expect(groupNoticeAlreadyQueued(app.db, "local-device-001", session, "2026-12-02")).toBe(false);
+    // 账本缺失时，旧的 dify-group-notify 指令仍按已发处理，避免升级瞬间重复刷群。
+    app.db.prepare("DELETE FROM invite_group_sends WHERE idempotency_key LIKE 'group-notice:%'").run();
+    app.db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,kind,created_at)
+      VALUES (?,'local-device-001',0,'R:interview','旧通知',?,'group-notify',?)`)
+      .run("dedupe-dify", `dify-group-notify:${session}`, Date.now());
+    expect(groupNoticeAlreadyQueued(app.db, "local-device-001", session, "2026-12-03")).toBe(true);
   });
 
   it("blocks unverified group changes, saves a verified ID, and keeps registrations with a stale group", async () => {
@@ -218,7 +260,7 @@ describe("面试登记备注与群通知", () => {
     app.db.exec("DELETE FROM schema_migrations WHERE version=82");
     migrateDatabase(app.db);
     const content = (id: string) => app.db.prepare("SELECT content FROM bridge_commands WHERE id=?").get(id)?.content;
-    expect(content("queued-agent")).toBe("测试姓名13800138000本地示例工厂12/7 09:00");
+    expect(content("queued-agent")).toBe("【已约面试】测试姓名 13800138000 · 本地示例工厂 · 本地示例岗位 · 12/7 09:00");
     expect(content("queued-dify")).toBe(content("queued-agent"));
     expect(content("claimed-group")).toBe("旧正文含昵称");
   });

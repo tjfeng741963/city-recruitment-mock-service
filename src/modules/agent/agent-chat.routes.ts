@@ -1,6 +1,6 @@
 import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js";
 import { archiveCandidates, type InterviewState } from './archive-candidates.js';
-import { buildArchiveNoticeLine } from './archive-notify.js';
+import { buildArchiveNoticeLine, groupNoticeAlreadyQueued, markGroupNoticeQueued } from './archive-notify.js';
 import { appointmentSettings, appointmentDispatchState, noteAppointmentConfirmation, privateAppointmentNotice, queueAppointmentDispatch } from './appointment-dispatch.js';
 import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, isAppointmentConfirmationPrompt, isEmojiOnly, isUnrelatedAppointmentQuestion, latestRecruitmentOutbound, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
 import { followupChatLines, generateFollowupSummary } from "./archive-followup-summary.js";
@@ -465,16 +465,20 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
   const isAdmin = (request: FastifyRequest) => request.auth?.role === "admin";
   const bridge = new DeviceBridgeStore(db);
 
-  function queueArchiveNotice(deviceCode: string, sessionKey: string, content: () => string): void {
+  function queueArchiveNotice(deviceCode: string, sessionKey: string, interviewDate: string, content: () => string): void {
     if (queueAppointmentDispatch(db, deviceCode, sessionKey)) return;
+    // 设备停用/群失效时先别入队；同一会话同一天已经发过（含 Dify 旧通道）也跳过。
+    if (groupNoticeAlreadyQueued(db, deviceCode, sessionKey, interviewDate)) return;
     const binding = deviceInviteGroupBinding(db, deviceCode);
     const group = binding.startsWith("R:") && resolveDeviceInviteGroup(db, deviceCode, binding);
     if (!group) return;
     const idempotencyKey = `group-notify:${sessionKey}`;
     if (db.prepare("SELECT 1 FROM bridge_commands WHERE device_code=? AND idempotency_key=?").get(deviceCode, idempotencyKey)) return;
     const customerId = ensureGroupConversation(db, deviceCode, group.conv_id, group.name);
-    bridge.enqueue({ deviceCode, customerId, content: content(), idempotencyKey },
+    const text = content();
+    bridge.enqueue({ deviceCode, customerId, content: text, idempotencyKey },
       { queueWhileOffline: true });
+    markGroupNoticeQueued(db, deviceCode, sessionKey, interviewDate, text);
   }
 
   // ── 调试台上下文：人设 / 事实 / 开场 / 拼好的 messages ──────────
@@ -1087,7 +1091,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     if (deviceCode) {
       const finalKey = `manual:${deviceCode}:${sessionKey}`;
       db.prepare("UPDATE agent_archive SET session_key=? WHERE session_key=?").run(finalKey, sessionKey);
-      queueArchiveNotice(deviceCode, finalKey, () => buildArchiveNoticeLine(db, {
+      queueArchiveNotice(deviceCode, finalKey, interviewDate, () => buildArchiveNoticeLine(db, {
         name, phone, positionId, interviewDate, interviewTime,
       }));
     }
@@ -1586,7 +1590,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const archiveRow = sessionKey
         ? (db
             .prepare("SELECT * FROM agent_archive WHERE session_key=?")
-            .get(sessionKey) as (ArchiveRecord & { position_id: number }) | undefined)
+            .get(sessionKey) as (ArchiveRecord & { position_id: number; interview_address?: string }) | undefined)
         : undefined;
       const samePositionArchive = !sessionReset && archiveRow?.position_id === positionId ? archiveRow : undefined;
       const archive = sessionKey
@@ -1733,12 +1737,13 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         if (archive.phone && registrationComplete && !notified.group_notified && deviceCode) {
           const convRow = db.prepare("SELECT 1 FROM agent_conversations WHERE device_code=? AND external_conversation_id=?")
             .get(deviceCode, sessionKey);
-          if (convRow) queueArchiveNotice(deviceCode, sessionKey, () => buildArchiveNoticeLine(db, {
+          if (convRow) queueArchiveNotice(deviceCode, sessionKey, archive.interview_date, () => buildArchiveNoticeLine(db, {
             name: archive.name,
             phone: archive.phone,
             positionId,
             interviewDate: archive.interview_date,
             interviewTime: archive.interview_time,
+            interviewAddress: confirmedPoint?.address || archiveRow?.interview_address || "",
           }));
         }
       }

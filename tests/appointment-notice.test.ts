@@ -114,7 +114,7 @@ describe("appointment notice templates and group retry", () => {
     expect(group).toMatchObject({
       kind: "group-notify",
       contact_id: "R:registration",
-      content: `张三13800138000本地示例工厂${Number(interviewDate.slice(5,7))}/${Number(interviewDate.slice(8))} 14:00`,
+      content: `【已约面试】张三 13800138000 · 本地示例工厂 · 本地示例岗位 · ${Number(interviewDate.slice(5,7))}/${Number(interviewDate.slice(8))} 14:00 · 广州市天河区测试路1号`,
     });
     // 群通知是纯文字：不能把定位卡的坐标/文件字段带进群消息。
     expect(String(group.content)).not.toContain("location_card");

@@ -10,7 +10,7 @@ import { deviceReplyProvider } from "../dify/dify-reply.js";
 import { replyModePending } from "../dify/reply-mode-transition.js";
 import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime } from "./appointment-consent.js";
 import { appointmentSettings, renderTemplate } from "./appointment-dispatch.js";
-import { buildArchiveNoticeLine } from "./archive-notify.js";
+import { buildArchiveNoticeLine, markGroupNoticeQueued } from "./archive-notify.js";
 import { oldCustomerPolicy } from "./old-customers.js";
 import { accountPaused } from "./reply-owner.js";
 
@@ -135,11 +135,13 @@ export function recoverAppointmentGroupNotice(db: DatabaseSync, bridge: DeviceBr
       WHERE session_key=? AND interview_confirmed=0`).run(point.name,point.address,session);
     const customerId = ensureGroupConversation(db,code,group.conv_id,group.name);
     const id = randomUUID();
-    const content = buildArchiveNoticeLine(db,{name,phone,positionId:Number(booking.position_id),interviewDate:date,interviewTime:time});
+    const content = buildArchiveNoticeLine(db,{name,phone,positionId:Number(booking.position_id),interviewDate:date,interviewTime:time,
+      interviewAddress:point.address});
     const proof = JSON.stringify({kind:"recovered_group_notice",account_id:device.account_id,text_id:textId,card_id:locationId,
       inbound_id:inbound.id,customer_id:booking.customer_id,position_id:booking.position_id,date,time,offer_at:invitation.created_at});
     db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,created_at,attachment_json)
       VALUES (?,?,?,?,?,?,?,?)`).run(id,code,customerId,group.conv_id,content,key,Date.now(),proof);
+    markGroupNoticeQueued(db, code, session, date, content);
     return {command_id:id,status:"queued"} as const;
   }
 }
@@ -150,7 +152,7 @@ export function recoveredGroupNoticeIsCurrent(db: DatabaseSync, code: string, se
   if (proof.kind !== "recovered_group_notice" || proof.account_id !== account || accountPaused(db,code)
       || !isDirectRecipient(account,session) || deviceReplyProvider(db,code) !== "agent"
       || oldCustomerPolicy(db,code,session) === "paused" || devicePositionId(db,code) !== proof.position_id) return false;
-  const archive = db.prepare(`SELECT a.name,a.phone,c.customer_id FROM agent_archive a
+  const archive = db.prepare(`SELECT a.name,a.phone,a.interview_address,c.customer_id FROM agent_archive a
     JOIN agent_conversations c ON c.external_conversation_id=a.session_key AND c.device_code=?
     WHERE a.session_key=? AND a.position_id=? AND a.interview_confirmed=1 AND a.interview_date=? AND a.interview_time=?
       AND COALESCE(a.arrival_status,'')='' AND c.takeover=0 AND c.state='active' AND c.recruit_status<>'disqualified'`)
@@ -161,6 +163,6 @@ export function recoveredGroupNoticeIsCurrent(db: DatabaseSync, code: string, se
   return last?.id === proof.inbound_id && !groupAlreadyContainsRegistration(db,group,String(archive.phone),String(proof.offer_at))
     && content === buildArchiveNoticeLine(db,{
     name:String(archive.name),phone:String(archive.phone),positionId:Number(proof.position_id),
-    interviewDate:String(proof.date),interviewTime:String(proof.time),
+    interviewDate:String(proof.date),interviewTime:String(proof.time),interviewAddress:String(archive.interview_address ?? ""),
   });
 }

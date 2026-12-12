@@ -5,7 +5,7 @@ import { isDirectRecipient } from "../messaging/recipient-binding.js";
 import { interviewLocation } from "../../shared/interview-location.js";
 import { accountPaused } from "./reply-owner.js";
 import { appointmentTime } from "./appointment-consent.js";
-import { archiveNoticeCompany, buildArchiveNoticeLine, cleanGroupNoticeText, currentGroupTemplate, DEFAULT_GROUP_TEMPLATE } from "./archive-notify.js";
+import { archiveNoticeCompany, archiveNoticePosition, buildArchiveNoticeLine, cleanGroupNoticeText, currentGroupTemplate, DEFAULT_GROUP_TEMPLATE, defaultGroupNoticeBody, groupNoticeAlreadyQueued, markGroupNoticeQueued } from "./archive-notify.js";
 
 const DEFAULT_TEMPLATE = "{姓名}{手机号}";
 // 面试通知和报名群是两条通道：私聊要带完整时间地点，群里只要一眼认出是谁。
@@ -14,6 +14,12 @@ const DEFAULT_NOTICE_TEMPLATE = "{姓名}你好，面试安排：{面试日期} 
 const NOTICE_LIMIT = 500;
 const GROUP_LIMIT = 200;
 const FIELDS = ["姓名", "手机号", "城市", "面试日期", "面试时间", "面试地址"];
+// 「日期」按面试日期折算成今天/明天/周几；「定位卡」本身不占文字，只标记发送后附卡。
+const NOTICE_FIELDS = [...FIELDS, "日期", "定位卡"];
+// 报名群额外可用公司/岗位，方便一眼看出这个人去哪个厂哪个岗。
+// 报名群只发文字，不发定位卡，所以群模板的字段集合里刻意不含「定位卡」：
+// 让客户在群里插一个什么都不会发生的占位符，比不给这个按钮更糟。
+const GROUP_FIELDS = [...FIELDS, "日期", "公司", "岗位"];
 const CONTROL = /[\p{Cc}\p{Zl}\p{Zp}]/u;
 const invalidTextControl = (text: string) => CONTROL.test(text.replace(/\r?\n/g, ""));
 const parse = (raw: unknown): Record<string, unknown> => {
@@ -28,10 +34,10 @@ export function validRemarkTemplate(raw: unknown): raw is string {
   return validTextTemplate(raw, 120) && !CONTROL.test(raw) && raw.includes("{姓名}") && raw.includes("{手机号}");
 }
 export function validNoticeTemplate(raw: unknown): raw is string {
-  return validTextTemplate(raw, NOTICE_LIMIT) && raw.includes("{姓名}");
+  return validTextTemplate(raw, NOTICE_LIMIT, NOTICE_FIELDS) && raw.includes("{姓名}");
 }
 export function validGroupTemplate(raw: unknown): raw is string {
-  return validTextTemplate(raw, GROUP_LIMIT, [...FIELDS, "公司"]) && raw.includes("{姓名}");
+  return validTextTemplate(raw, GROUP_LIMIT, GROUP_FIELDS) && raw.includes("{姓名}");
 }
 export function appointmentSettings(db: DatabaseSync, code: string) {
   const row = db.prepare("SELECT data_json FROM agent_devices WHERE json_extract(data_json,'$.device_code')=? AND status='enabled'").get(code);
@@ -62,17 +68,60 @@ export function validateAppointmentSettings(db: DatabaseSync, data: Record<strin
     if (previous.appointment_dispatch_enabled !== true) data.appointment_dispatch_since = Date.now();
   }
 }
+/**
+ * 「日期」占位符：按北京时间把绝对面试日期折算成口语。
+ * 0/1/2 天用今天/明天/后天，3-6 天用本周X/下周X，7 天以上保留 YYYY-MM-DD。
+ * 空或非法日期返回空串——宁可这句少一段，也不输出 Invalid Date。
+ */
+export function relativeInterviewDate(date: string, now = Date.now()): string {
+  const text = String(date ?? "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return "";
+  const day = Date.parse(text + "T00:00:00Z");
+  if (!Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== text) return "";
+  const todayText = new Date(now).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+  const today = Date.parse(todayText + "T00:00:00Z");
+  const diff = Math.round((day - today) / 86_400_000);
+  if (diff < 0) return text; // 过去日期原样输出，避免出现「昨天」这种新口径
+  if (diff === 0) return "今天";
+  if (diff === 1) return "明天";
+  if (diff === 2) return "后天";
+  if (diff <= 6) {
+    const weekday = "日一二三四五六"[new Date(day).getUTCDay()];
+    const todayDow = (new Date(today).getUTCDay() + 6) % 7; // 0=周一
+    return `${diff <= 6 - todayDow ? "本周" : "下周"}${weekday}`;
+  }
+  return text;
+}
+
+/** 模板里出现 {定位卡} 就表示「文字发完后要附定位卡」。 */
+export function templateRequestsLocationCard(template: string): boolean {
+  return template.includes("{定位卡}");
+}
+
 export function renderTemplate(template: string, values: Record<string, string>): string {
-  return template.replace(/\{([^{}]+)\}/g, (_, field: string) => values[field] ?? "").trim();
+  return template.replace(/\{([^{}]+)\}/g, (token, field: string) => {
+    // 定位卡不占文字位，正文里直接消失，由调用方另外追加位置卡指令。
+    if (field === "定位卡") return "";
+    if (field === "日期") return relativeInterviewDate(values["面试日期"] ?? "");
+    if (Object.hasOwn(values, field)) return values[field] ?? "";
+    // 校验期已挡住未知字段；这里再兜底时不静默变空串，保留原文并留日志，
+    // 避免再次出现「日期空白」却查不到原因的通知。
+    console.warn(`[appointment] 模板字段没有对应值：{${field}}`);
+    return token;
+  }).trim();
 }
 /**
  * 群消息按状态加前缀。模板里已经写了前缀就不再重复加：
- * 自定义模板可自行提供状态前缀，默认的已确认通知直接显示报名字段。
+ * 默认模板固定用「【已约面试】」，自定义模板可自行提供前缀。
  */
 export function groupNoticeText(template: string, values: Record<string, string>, state: "confirmed" | "pending" | "none" | "incomplete"): string {
   const effective = currentGroupTemplate(template);
+  // 默认模板走分段组装，缺公司/岗位/地址时不会留下孤立分隔符。
+  if (effective === DEFAULT_GROUP_TEMPLATE) {
+    const body = defaultGroupNoticeBody(values);
+    return cleanGroupNoticeText(state === "confirmed" ? `【已约面试】${body}` : `【报名待约】${body}`);
+  }
   const rendered = cleanGroupNoticeText(renderTemplate(effective, values));
-  if (state === "confirmed" && effective === DEFAULT_GROUP_TEMPLATE) return rendered;
   if (rendered.startsWith("【已约面试】") || rendered.startsWith("【报名待约】")) return rendered;
   return (state === "confirmed" ? "【已约面试】" : "【报名待约】") + rendered;
 }
@@ -236,8 +285,14 @@ export function completeAppointmentRemark(db: DatabaseSync, code: string, comman
   const groupCustomer = ensureGroupConversation(db, code, group.conv_id, group.name);
   const notice = randomUUID(), now = Date.now();
   // 私聊两条独立指令，文字确认后才允许领取卡片。
-  db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,kind,created_at) VALUES (?,?,?,?,?,?,'appointment_notice',?)`)
-    .run(notice, code, Number(privateChat.customer_id), task.conversation_id, noticeText, `appointment-notice:${task.id}`, now);
+  // 模板写了 {定位卡} 时把「要不要卡、能不能配上」记在指令的 attachment_json，
+  // 地址匹配不上不阻塞发送，事后仍能从这条通知记录里看出原因。
+  const cardRequired = templateRequestsLocationCard(settings.noticeTemplate);
+  const noticeAttachment = cardRequired
+    ? JSON.stringify({ kind: "text", location_card: location ? "attached" : "missing" })
+    : null;
+  db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,kind,created_at,attachment_json) VALUES (?,?,?,?,?,?,'appointment_notice',?,?)`)
+    .run(notice, code, Number(privateChat.customer_id), task.conversation_id, noticeText, `appointment-notice:${task.id}`, now, noticeAttachment);
   if (location) {
     db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,kind,created_at,attachment_json,after_command_id)
       VALUES (?,?,?,?,?,?,'appointment_location',?,?,?)`).run(randomUUID(),code,Number(privateChat.customer_id),
@@ -246,13 +301,17 @@ export function completeAppointmentRemark(db: DatabaseSync, code: string, comman
   }
   // 通道 B：报名群只报「这个人要面试」，用群模板且不带定位卡；
   // 群绑定失效时由 device-bridge 按退避重试，不在这里判死。
+  // 入队前按「设备+会话+日期」查账本，Dify 旧通道发过就不再重复发。
   const groupKey = `group-notify:${task.archive_key}`;
-  if (!db.prepare("SELECT 1 FROM bridge_commands WHERE device_code=? AND idempotency_key=?").get(code, groupKey)) {
+  if (!groupNoticeAlreadyQueued(db, code, task.archive_key, src.date)) {
     const groupContent = settings.groupTemplate === DEFAULT_GROUP_TEMPLATE
-      ? buildArchiveNoticeLine(db, {name: src.name, phone: src.phone, positionId: src.position, interviewDate: src.date, interviewTime: src.time})
-      : groupNoticeText(settings.groupTemplate, {...values, 面试地址: src.address, 公司: archiveNoticeCompany(db, src.position)}, "confirmed");
+      ? buildArchiveNoticeLine(db, {name: src.name, phone: src.phone, positionId: src.position, interviewDate: src.date,
+        interviewTime: src.time, interviewAddress: src.address})
+      : groupNoticeText(settings.groupTemplate, {...values, 面试地址: src.address, 公司: archiveNoticeCompany(db, src.position),
+        岗位: archiveNoticePosition(db, src.position)}, "confirmed");
     db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,kind,created_at) VALUES (?,?,?,?,?,?,'group-notify',?)`)
       .run(randomUUID(), code, groupCustomer, group.conv_id, groupContent, groupKey, now);
+    markGroupNoticeQueued(db, code, task.archive_key, src.date, groupContent);
   }
   db.prepare("UPDATE appointment_dispatch SET verified_at=?,notice_command_id=?,notice=? WHERE id=?").run(now, notice, noticeText, task.id);
   return true;

@@ -426,7 +426,10 @@ describe("Dify second reply route", () => {
     ]);
     expect(app.db.prepare("SELECT count(*) n FROM bridge_commands").get()).toMatchObject({n:1});
     const [,month,day] = date.split("-").map(Number);
-    expect(command).toMatchObject({contact_id:"R:100", nickname:"验收对接群", content:`小陈13800000000验收厂${month}/${day} 15:00`});
+    // 2026-12-12 起默认群通知改成带分隔符的一行：姓名 手机号 · 公司 · 岗位 · 日期 时间 · 地址。
+    // 群里录名单的人要能一眼分清哪段是手机号、哪段是厂名，所以字段之间必须有分隔。
+    expect(command).toMatchObject({contact_id:"R:100", nickname:"验收对接群",
+      content:`【已约面试】小陈 13800000000 · 验收厂 · 青竹区分拣岗 · ${month}/${day} 15:00 · 青竹路20号`});
     expect((await archiveList())[0].notify_status).toBe("claimed");
     const receipt = (message_id:string) => app.inject({method:"POST",url:`/api/v1/bridge/devices/${code}/receipts`,
       headers:device,payload:{command_id:command.id,lease_token:command.lease_token,status:"succeeded",message_id}});

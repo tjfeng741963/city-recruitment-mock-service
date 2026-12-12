@@ -60,6 +60,7 @@
                     :disabled="!options.can_edit_rules" aria-label="面试前一天提醒时间" />
                 </label>
                 <TemplateEditor v-model="reminder.template" :maxlength="500" label="面试前提醒话术"
+                  :fields="appointmentTextFields"
                   :disabled="!options.can_edit_rules" :preview="reminderPreview" />
                 <p v-if="reminderError" class="form-note is-error" role="alert">{{ reminderError }}</p>
                 <el-button v-if="options.can_edit_rules" type="primary" :loading="reminderSaving" @click="saveReminder">保存面试前提醒</el-button>
@@ -393,6 +394,7 @@ import RecontactWait from '../components/recontact/RecontactWait.vue'
 import {
   accountRecontactAction, asClock, conversationRoute, defaultInterviewSchedule, interviewScheduleError, interviewSchedulePreview, recontactAccountNotice, recontactTime, selectedTemplateIds, toMinute,
 } from '../components/recontact/recontact-view'
+import { appointmentTextFields } from '../utils/template-fields'
 import {
   recontactApi, type RecontactCandidate, type RecontactJob, type RecontactKind, type RecontactOptions,
   type RecontactPart, type RecontactPreview, type RecontactResolution, type RecontactRule, type RecontactStage,

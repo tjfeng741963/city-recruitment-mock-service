@@ -282,7 +282,8 @@
         </el-form-item>
         <el-form-item v-if="form.appointment_dispatch_enabled" label="企微备注格式">
           <TemplateEditor v-model="form.appointment_remark_template" :maxlength="120" label="企微备注格式"
-            single-line :required="['姓名','手机号']" :preview="templatePreview(form.appointment_remark_template)" />
+            single-line :required="['姓名','手机号']" :fields="appointmentTextFields"
+            :preview="templatePreview(form.appointment_remark_template)" />
           <div class="form-hint">模板最多 120 字；占位符替换成真实内容后，企微备注最多 32 字。</div>
           <div
             v-if="remarkPreviewLength(form.appointment_remark_template) > 32"
@@ -300,7 +301,7 @@
         </el-form-item>
         <el-form-item v-if="form.appointment_dispatch_enabled" label="报名群消息模板">
           <TemplateEditor v-model="form.appointment_group_template" :maxlength="200" label="报名群消息模板" :rows="2"
-            :fields="['姓名','手机号','公司','城市','面试日期','面试时间','面试地址']"
+            :fields="['姓名','手机号','公司','岗位','城市','面试日期','日期','面试时间','面试地址']"
             :preview="templatePreview(form.appointment_group_template, true)" />
           <div class="form-hint">面试通知发到本人私聊并附定位卡；报名群消息只发文字，不发定位卡。</div>
         </el-form-item>
@@ -444,6 +445,7 @@ import { positionsApi } from '../api/core'
 import TemplateEditor from '../components/TemplateEditor.vue'
 import type { Factory, ServicePosition } from '../api/types'
 import { formatDateTime } from '../utils/format'
+import { appointmentTextFields } from '../utils/template-fields'
 import {
   cityReceptionAccounts, cityReceptionPositions, cityReceptionReturnLink, positionMatchesFactories,
   readCityReceptionContext, readCityReceptionId,
@@ -674,8 +676,10 @@ interface DeviceForm {
 
 const DEFAULT_REMARK_TEMPLATE = '{姓名}{手机号}'
 const DEFAULT_NOTICE_TEMPLATE = '{姓名}你好，面试安排：{面试日期} {面试时间}，地点：{面试地址}。到了请出示身份证，找不到请联系招聘老师。'
-const DEFAULT_GROUP_TEMPLATE = '{姓名}{手机号}{公司}{面试日期} {面试时间}'
+const DEFAULT_GROUP_TEMPLATE = '【已约面试】{姓名} {手机号} · {公司} · {岗位} · {面试日期} {面试时间} · {面试地址}'
 const LEGACY_GROUP_TEMPLATE = '【已约面试】{姓名} {面试日期} {面试时间} {面试地址}'
+// 上一版默认值：保存过它的设备升级后按新版默认格式展示，避免预览还显示粘连的旧排版。
+const PREVIOUS_GROUP_TEMPLATE = '{姓名}{手机号}{公司}{面试日期} {面试时间}'
 
 const TEMPLATE_PREVIEW_VALUES: Record<string, string> = {
   姓名: '张三',
@@ -683,8 +687,10 @@ const TEMPLATE_PREVIEW_VALUES: Record<string, string> = {
   公司: '示例公司',
   城市: '广州',
   面试日期: new Date(Date.now()+86400000).toLocaleDateString('sv-SE',{timeZone:'Asia/Shanghai'}),
+  日期: '明天',
   面试时间: '14:00',
   面试地址: '广州市天河区示例路 1 号',
+  定位卡: '',
 }
 
 function templatePreview(template: string, group = false): string {
@@ -693,7 +699,7 @@ function templatePreview(template: string, group = false): string {
   const example: Record<string,string>={...TEMPLATE_PREVIEW_VALUES, 公司:String(position?.position_name||'示例公司'),
     面试地址:String(points.length===1 ? points[0].address||TEMPLATE_PREVIEW_VALUES.面试地址 : TEMPLATE_PREVIEW_VALUES.面试地址)}
   const text = String(template || '').replace(
-    /\{(姓名|手机号|公司|城市|面试日期|面试时间|面试地址)\}/g,
+    /\{(姓名|手机号|公司|城市|面试日期|日期|面试时间|面试地址|定位卡)\}/g,
     (_, key: string) => group && template === DEFAULT_GROUP_TEMPLATE && key === '面试日期'
       ? `${Number(example.面试日期.slice(5,7))}/${Number(example.面试日期.slice(8))}` : example[key as keyof typeof example] ?? '',
   )
@@ -712,7 +718,7 @@ const templateLocationStatus=computed(()=>{
 // 不是模板本身的字数，所以这里按预览值渲染后再数字数。
 function remarkPreviewLength(template: string): number {
   return [...String(template || '').replace(
-    /\{(姓名|手机号|城市|面试日期|面试时间|面试地址)\}/g,
+    /\{(姓名|手机号|城市|面试日期|日期|面试时间|面试地址|定位卡)\}/g,
     (_, key: string) => TEMPLATE_PREVIEW_VALUES[key] ?? '',
   ).trim()].length
 }
@@ -817,6 +823,7 @@ function openEdit(row: AgentDeviceItem): void {
     appointment_remark_template: row.appointment_remark_template || DEFAULT_REMARK_TEMPLATE,
     appointment_notice_template: row.appointment_notice_template || DEFAULT_NOTICE_TEMPLATE,
     appointment_group_template: row.appointment_group_template === LEGACY_GROUP_TEMPLATE
+      || row.appointment_group_template === PREVIOUS_GROUP_TEMPLATE
       ? DEFAULT_GROUP_TEMPLATE : row.appointment_group_template || DEFAULT_GROUP_TEMPLATE,
   })
   formVisible.value = true

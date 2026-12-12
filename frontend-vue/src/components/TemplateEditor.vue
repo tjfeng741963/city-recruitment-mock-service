@@ -1,9 +1,12 @@
 <template>
   <div class="template-editor">
-    <div class="template-fields" role="group" aria-label="插入个人信息字段">
-      <span>插入</span>
-      <el-button v-for="field in fields" :key="field" size="small" :disabled="disabled"
-        :aria-label="`插入${field}`" @mousedown.prevent @click="insert(field)">{{ field }}</el-button>
+    <div class="template-fields" role="group" aria-label="插入字段">
+      <div v-for="group in fieldGroups" :key="group.label" class="template-field-group" role="group" :aria-label="group.label">
+        <span class="template-field-group-label">{{ group.label }}</span>
+        <el-button v-for="field in group.fields" :key="field.name" size="small" :disabled="disabled"
+          :title="field.hint" :aria-label="`插入${field.name}${field.hint ? `：${field.hint}` : ''}`"
+          @mousedown.prevent @click="insert(field.name)">{{ field.name }}</el-button>
+      </div>
     </div>
     <el-input ref="editor" :model-value="modelValue" :type="singleLine ? 'text' : 'textarea'"
       :rows="rows" :maxlength="maxlength" :disabled="disabled" :aria-label="label" show-word-limit
@@ -22,7 +25,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
 import type { InputInstance } from 'element-plus'
-import { appointmentFields, insertTemplateField } from '../utils/template-fields'
+import { appointmentFields, fieldGroupsFor, insertTemplateField } from '../utils/template-fields'
 
 const props = withDefaults(defineProps<{modelValue:string; preview?:string; fields?:string[];
   required?:string[]; maxlength:number; label:string; rows?:number; singleLine?:boolean; disabled?:boolean}>(),
@@ -30,6 +33,7 @@ const props = withDefaults(defineProps<{modelValue:string; preview?:string; fiel
 const emit = defineEmits<{(e:'update:modelValue',value:string):void}>()
 const editor = ref<InputInstance>()
 let selection: {start:number;end:number} | undefined
+const fieldGroups = computed(() => fieldGroupsFor(props.fields))
 const missing = computed(()=>props.required.filter(field=>!props.modelValue.includes(`{${field}}`)))
 const unknownFields = computed(()=>[...new Set([...props.modelValue.matchAll(/\{([^{}]+)\}/g)]
   .map(match=>match[1]).filter(field=>!props.fields.includes(field)))])
@@ -51,9 +55,10 @@ async function insert(field:string): Promise<void> {
 
 <style scoped>
 .template-editor { width: 100%; display: grid; gap: 10px; }
-.template-fields { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.template-fields > span { margin-right: 2px; font-size: 12px; color: var(--el-text-color-secondary); }
-.template-fields :deep(.el-button + .el-button) { margin-left: 0; }
+.template-fields { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.template-field-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.template-field-group-label { margin-right: 2px; font-size: 12px; color: var(--el-text-color-secondary); }
+.template-field-group :deep(.el-button + .el-button) { margin-left: 0; }
 .template-preview { border: 1px solid var(--el-border-color-lighter); border-radius: 10px; padding: 12px 14px; background: var(--el-fill-color-light); }
 .preview-label { color: var(--el-text-color-secondary); font-size: 12px; }
 .template-preview p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0 0; line-height: 1.7; color: var(--el-text-color-primary); }
