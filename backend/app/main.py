@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -18,6 +19,16 @@ from . import instance
 from .settings import settings
 
 
+def _masked_dsn(dsn: str) -> str:
+    """只留 host/db，口令一律打码。
+
+    2026-12-13 取证发现：启动日志把完整的 PostgreSQL 连接串（含口令）打进了
+    journald 和容器日志，任何能看日志的人都能拿到生产库口令。这里保留连接目标
+    便于排查，口令换成 ***。
+    """
+    return re.sub(r"://([^:/@]+):[^@]*@", r"://\1:***@", str(dsn))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
@@ -26,7 +37,7 @@ async def lifespan(app: FastAPI):
         print(f"[seed] 已创建管理员 {settings.seed_admin_username}，初始密码：{generated}")
     info = instance.load_or_create()
     print(f"[boot] install_id={info['install_id']}")
-    print(f"[boot] env={settings.env} db={settings.database_url}")
+    print(f"[boot] env={settings.env} db={_masked_dsn(settings.database_url)}")
     _ensure_service_token()
 
     worker_task: asyncio.Task | None = None
