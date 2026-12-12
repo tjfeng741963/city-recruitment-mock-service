@@ -79,6 +79,25 @@ describe("contextual appointment consent",()=>{
     expect(appointmentSlotFromPrompt("面试12月7日12点或13点，你可以来吗？", "2026-12-01")).toBeUndefined();
   });
 
+  it("keeps the interview slot across arrival instructions in the same confirmation message", () => {
+    const sent = "收到，手机号也记下了~面试安排：12月14日周一下午12点到12点半准时到厂里看车间面试，到了厂门口直接给我打电话或发信息就行。记得带上身份证，别穿拖鞋凉鞋短裤背心。这个面试点你确认能到吗？";
+    expect(isAppointmentConfirmationPrompt(sent)).toBe(true);
+    expect(appointmentSlotFromPrompt(sent, "2026-12-11", "周一 下午12点-12点半准时到"))
+      .toEqual({ date: "2026-12-14", time: "12:00", configuredRange: true });
+  });
+
+  it("does not bridge another question or select between separated interview choices", () => {
+    const configured = "周一 下午12点-12点半准时到";
+    expect(appointmentSlotFromPrompt("面试12月14日12点。记得带身份证。工资能接受吗？你确认能来吗？", "2026-12-11", configured))
+      .toBeUndefined();
+    expect(appointmentSlotFromPrompt("面试12月14日12点。12月15日14点也可以。记得带身份证。你确认能来吗？", "2026-12-11", configured))
+      .toBeUndefined();
+    expect(appointmentSlotFromPrompt("面试12月14日12点。13点也可以。记得带身份证。你确认能来吗？", "2026-12-11", configured))
+      .toBeUndefined();
+    expect(appointmentSlotFromPrompt("面试12月14日12点。记得带身份证。你知道地址吗？", "2026-12-11", configured))
+      .toBeUndefined();
+  });
+
   it("uses the start of a single configured interview range in the delivered invitation", () => {
     const sent = "咱们这边是每周一下午12点到12点半统一进厂看车间面试的，明天（12月11日周五）暂时没有安排哈～最近的一场就是12月14日周一下午12点到12点半，你看这天方便过来吗？";
     const configured = "周一 下午12点-12点半准时到";

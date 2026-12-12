@@ -45,7 +45,15 @@ function attendanceClause(text: string): string {
     const clause = sentence.split(/[，,]/).filter(part => part.trim()).at(-1) ?? "";
     if (!/[?？]|吗|么|怎么样|能不能|可不可以|能否/.test(clause)
       || /哪天|几点|什么时候|哪个|哪里|地址|定位|工资|薪资|待遇|住宿|宿舍|班次|工时|工作内容/.test(clause)) continue;
-    const context = parts.slice(Math.max(0, index - 1), index + 1).join("");
+    let context = parts.slice(Math.max(0, index - 1), index + 1).join("");
+    if (!statesSchedule(context)) {
+      // Arrival instructions can separate a delivered slot from its confirmation question.
+      const previousQuestion = parts.slice(0, index).map(part => /[?？]/u.test(part)).lastIndexOf(true);
+      const notice = parts.slice(previousQuestion + 1, index + 1);
+      if (notice.some(part => statesSchedule(part) && /面试|报名|登记|到厂|最近一场/u.test(part))) {
+        context = notice.join("");
+      }
+    }
     const attendance = /(?:能|可以|确定|方便|会|准时).{0,5}(?:到|来|去|参加)|(?:这个时间|这个安排|这样).{0,5}(?:可以|行|合适)|(?:确认|接受).{0,5}(?:面试|报名|安排)/;
     if (attendance.test(clause) && statesSchedule(context) && /面试|报名|登记|到厂|最近一场/.test(context)) {
       if (statesSchedule(clause)) return clause;

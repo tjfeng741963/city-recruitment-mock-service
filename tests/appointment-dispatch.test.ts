@@ -62,7 +62,7 @@ describe("confirmed appointment remark then group notice", () => {
     expect(app.db.prepare("SELECT COUNT(*) n FROM appointment_dispatch").get()).toMatchObject({n:1});
   });
 
-  it.each([true, false])("handles acknowledgement of a delivered window (matches configuration: %s)", async matching => {
+  it.each([[true, false], [false, false], [true, true], [false, true]])("handles acknowledgement of a delivered window (matches configuration: %s, separated instructions: %s)", async (matching, separated) => {
     vi.stubEnv("AGENT_LLM_API_KEY", "local-test-placeholder");
     await configure({position_id:position,appointment_dispatch_enabled:false});
     const point = {name:"正门",address:"工厂正门集合点",lng:113.3,lat:23.1};
@@ -70,7 +70,9 @@ describe("confirmed appointment remark then group notice", () => {
       .run(JSON.stringify({interview_time:matching?"每天12:00-12:30":"每天13:00-13:30",interview_points:[point]}),position);
     app.db.prepare("INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time) VALUES (?,?,'张三','13800138000',?,'12:00')")
       .run(cid,position,interviewDate);
-    const prompt = `最近一场面试是${interviewDate}下午12点到12点半，你看这天方便过来吗？`;
+    const prompt = separated
+      ? `面试安排：${interviewDate}下午12点到12点半准时到厂里看车间面试，到了厂门口直接给我发信息。记得带上身份证，别穿拖鞋凉鞋短裤背心。这个面试点你确认能到吗？`
+      : `最近一场面试是${interviewDate}下午12点到12点半，你看这天方便过来吗？`;
     app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)")
       .run(cid,position,JSON.stringify([{role:"agent",reply:{messages:[{type:"text",content:prompt}]}}]));
     bridge.observeOutbound(code,`${cid}:10`,cid,prompt,"小张");
