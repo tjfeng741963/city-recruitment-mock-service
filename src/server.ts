@@ -32,6 +32,7 @@ import { registerProfileRoutes } from "./modules/agent/profile.routes.js";
 import { registerJobRoutes } from "./modules/agent/profile.routes.js";
 import { registerKbV3Routes } from "./modules/agent/kb-v3.routes.js";
 import { registerKbPublishRoutes } from "./modules/agent/kb-publish.routes.js";
+import { registerUnknownQuestionRoutes } from "./modules/agent/unknown-questions.routes.js";
 import { registerPositionScriptRoutes } from "./modules/agent/position-scripts.routes.js";
 import { registerLocationCardRoutes } from "./modules/agent/location-card.routes.js";
 import { registerPositionMapRoutes } from "./modules/core/position-map.routes.js";
@@ -275,6 +276,9 @@ export function buildServer(options: { logger?: FastifyServerOptions["logger"] }
   // 知识库 v3 配置接口：品类 / 位置树 / 招工方 / 场景问答 / 模板包
   registerKbV3Routes(app, db);
   registerKbPublishRoutes(app, db);
+  // 未知问题「转知识库」：拿运营填的答案去 8090 建 script 话术，带上分类/岗位。
+  // 列表与删除仍由 registerResourceRoutes 提供，这里只补记账、已处理与转知识库三条。
+  registerUnknownQuestionRoutes(app, db);
   // 岗位话术 + 媒体资源库（迁移 030/031）：后台配置 + 设备端媒体下载
   registerPositionScriptRoutes(app, db);
   // 企微原生位置卡（迁移 061）：客户端上报剪贴板字节，后台按面试点绑定

@@ -452,6 +452,10 @@ HTTP 仍是 200——调用方按 `ok` 判断，不要按状态码。模型输�
 | GET | `/api/v1/kb-publish/history` | 发布历史 |
 | GET | `/api/v1/agent/devices` | 设备绑定列表 |
 
+`PUT /api/v1/kb-faqs/:id` 写库前校验作用域与归属自洽：`scope_level='global'` 可带 `vertical_id`（按分类共享），`scope_level='position'` 必须带有效 `scope_position_id`，分类编号不存在或组合非法一律 422 并返回中文原因，不落库。`template_item_id` 只在题目、答案或分类与来源模板项不一致时清空并写 `admin_audit_logs`（`action='kb_faq.template_unlink'`），只改关键词、排序、启停时保留；显式传 `keep_template_link=true` 仍强制保留。
+
+`POST /api/v1/unknown-questions/:id/convert` 接收 `answer`、`title`、可选 `vertical_id` 与 `scope_position_id`，校验分类/岗位存在后把这两个编号透传给回复服务的 `POST /api/v1/kb/entries`（请求体字段同名）。未传分类照旧透传，由回复服务自行判定；分类编号非法返回 422「分类不存在，请重新选择分类」。
+
 ---
 
 ## 六、复聊板块

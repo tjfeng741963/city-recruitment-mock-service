@@ -181,8 +181,8 @@
             />
           </div>
         </el-form-item>
-        <el-form-item label="分类">
-          <el-select v-model="convertForm.vertical_id" clearable placeholder="全部分类" class="w-full">
+        <el-form-item label="分类" required>
+          <el-select v-model="convertForm.vertical_id" clearable placeholder="请选择分类" class="w-full">
             <el-option
               v-for="vertical in verticals"
               :key="vertical.id"
@@ -190,6 +190,7 @@
               :value="vertical.id"
             />
           </el-select>
+          <span class="kb-sort-hint">决定这条话术归到哪个品类；不选会被回复服务拒绝。</span>
         </el-form-item>
       </el-form>
 
@@ -340,6 +341,10 @@ async function submitConvert(): Promise<void> {
   addConvertKeyword()
   if (!convertForm.value.answer.trim()) {
     ElMessage.warning('请填写答案')
+    return
+  }
+  if (!convertForm.value.vertical_id) {
+    ElMessage.warning('请选择分类')
     return
   }
   converting.value = true
@@ -526,6 +531,13 @@ onMounted(() => {
 
 .w-full {
   width: 100%;
+}
+
+.kb-sort-hint {
+  width: 100%;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--bd-text-tertiary);
 }
 
 .kb-status-tabs {

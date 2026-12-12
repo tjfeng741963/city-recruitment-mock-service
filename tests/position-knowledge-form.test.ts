@@ -62,6 +62,29 @@ describe('岗位知识新增',()=>{
     expect(post).toHaveBeenCalledWith('/api/v1/kb-faqs',expect.objectContaining({scope_level:'position',scope_position_id:28}));
   });
 
+  it('derives 适用范围 from the actual position so a stale scope cannot follow a classification change', () => {
+    const dialog = readFileSync(new URL('../frontend-vue/src/components/kb/KnowledgeFormDialog.vue', import.meta.url), 'utf8');
+    const source = dialog.match(/function buildDraft\(\): KnowledgeDraft \{[^]*?\n}/)?.[0] ?? '';
+    expect(source).not.toContain('props.item?.scope_level');
+    const script = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+    const draftWith = (item: Record<string, unknown>) => {
+      const props = { item, copySource: null };
+      const form = {
+        question: '问', answer: '答', keywords: [], media: [], vertical_id: 9, city_id: null,
+        employer_id: null, enabled: true, sort_order: 0, applicability: 28,
+      };
+      return runInNewContext(script + '\nbuildDraft()', { props, form, legacyScope: { value: null } });
+    };
+    // 旧数据写着 position 却没岗位编号：保存时回落成通用，而不是带着空的岗位作用域。
+    expect(draftWith({ scope_level: 'position', scope_position_id: null, media: [], keywords: [] }))
+      .toMatchObject({ scope_level: 'global', vertical_id: 9, scope_position_id: null });
+    // 有岗位编号才是岗位级，改分类不影响。
+    expect(draftWith({ scope_level: 'position', scope_position_id: 28, media: [], keywords: [] }))
+      .toMatchObject({ scope_level: 'position', scope_position_id: 28, vertical_id: 9 });
+    expect(draftWith({ scope_level: 'global', scope_position_id: null, media: [], keywords: [] }))
+      .toMatchObject({ scope_level: 'global', scope_position_id: null });
+  });
+
   it('saves an edited copy by creating a separate disabled FAQ', async () => {
     const view = readFileSync(new URL('../frontend-vue/src/views/KnowledgeView.vue', import.meta.url), 'utf8');
     const save = view.match(/async function save\(draft: KnowledgeDraft\): Promise<void> \{[^]*?\n}/)?.[0] ?? '';

@@ -41,6 +41,16 @@ function asText(value: unknown): string {
   return "";
 }
 
+/**
+ * 分类 / 岗位编号：不传表示不限定；传了就必须是正整数。
+ * 返回 undefined 表示传了脏值——静默丢掉会让运营以为分类生效了。
+ */
+function optionalRef(value: unknown): number | null | undefined {
+  if (value === undefined || value === null || value === "") return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
 interface UnknownQuestionRow {
   id: number;
   question: string;
@@ -113,7 +123,7 @@ export async function registerUnknownQuestionRoutes(app: FastifyInstance, db: Da
 
   // 运营点「转知识库」：答案拿到 8090 建一条 script 话术，建成功才标 resolved。
   // 幂等与 resolve 一致：已是 resolved 直接返回成功，不再重复调 8090。
-  app.post<{ Params: { id: string }; Body: { answer?: unknown; title?: unknown } }>(
+  app.post<{ Params: { id: string }; Body: { answer?: unknown; title?: unknown; vertical_id?: unknown; scope_position_id?: unknown } }>(
     "/api/v1/unknown-questions/:id/convert",
     async (request, reply) => {
       const id = Number(request.params.id);
@@ -139,6 +149,19 @@ export async function registerUnknownQuestionRoutes(app: FastifyInstance, db: Da
 
       if (row.status === "resolved") return { success: true, id, status: "resolved" };
 
+      // 分类（可选岗位）随条目一起交给回复服务：它的话术校验要求明确归属，
+      // 接收后不回显、不落库，只透传给 8090 的 kb/entries。
+      const verticalId = optionalRef(request.body?.vertical_id);
+      if (verticalId === undefined) return reply.code(422).send({ detail: "分类编号无效，请重新选择分类" });
+      const scopePositionId = optionalRef(request.body?.scope_position_id);
+      if (scopePositionId === undefined) return reply.code(422).send({ detail: "岗位编号无效，请重新选择岗位" });
+      if (verticalId && !db.prepare("SELECT id FROM vertical WHERE tenant_id=1 AND id=? AND status<>'deleted'").get(verticalId)) {
+        return reply.code(422).send({ detail: "分类不存在，请重新选择分类" });
+      }
+      if (scopePositionId && !db.prepare("SELECT id FROM service_positions WHERE id=?").get(scopePositionId)) {
+        return reply.code(422).send({ detail: "岗位不存在，请重新选择岗位" });
+      }
+
       const customTitle = typeof request.body?.title === "string" ? request.body.title.trim() : "";
       const title = customTitle || defaultKbTitle(row.question);
       const brainUrl = (process.env.REA_BRAIN_URL ?? "http://127.0.0.1:8090").replace(/\/+$/, "");
@@ -148,12 +171,21 @@ export async function registerUnknownQuestionRoutes(app: FastifyInstance, db: Da
         const response = await fetch(`${brainUrl}/api/v1/kb/entries`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Profile-Token": token },
-          body: JSON.stringify({ kind: "script", title, body: answer, status: "enabled" }),
+          body: JSON.stringify({
+            kind: "script", title, body: answer, status: "enabled",
+            ...(verticalId ? { vertical_id: verticalId } : {}),
+            ...(scopePositionId ? { scope_position_id: scopePositionId } : {}),
+          }),
           signal: AbortSignal.timeout(BRAIN_TIMEOUT_MS),
         });
         if (response.status === 422) {
           const reason = await response.json().catch(() => ({})) as { detail?: unknown };
-          return reply.code(422).send({ detail: typeof reason.detail === "string" ? reason.detail : "知识库内容未通过校验，请在知识库配置中明确工厂或岗位归属。" });
+          const detail = typeof reason.detail === "string" ? reason.detail.trim() : "";
+          return reply.code(422).send({
+            detail: detail
+              ? `${detail}；请选择分类后重试，或把答案改成不带工资、厂规的通用话术。`
+              : "知识库内容未通过校验：请选择分类后重试。",
+          });
         }
         if (response.status !== 201) {
           return reply.code(502).send({ detail: `知识库服务返回 ${response.status}，条目未创建` });

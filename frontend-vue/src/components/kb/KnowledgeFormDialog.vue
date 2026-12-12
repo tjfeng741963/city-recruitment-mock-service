@@ -190,7 +190,7 @@ const legacyScope = computed(() => {
 })
 const fixedScope = computed(() => Boolean(props.item || legacyScope.value))
 const selectedPositionId = computed(() => props.item ? props.item.scope_position_id : form.applicability || null)
-const selectedScope = computed(() => props.item?.scope_level ?? legacyScope.value ?? (selectedPositionId.value ? 'position' : 'global'))
+const selectedScope = computed(() => legacyScope.value ?? (selectedPositionId.value ? 'position' : 'global'))
 const mediaKinds = [{ key: 'image', label: '选择图片' }, { key: 'video', label: '选择视频' }] as const
 type MediaKind = typeof mediaKinds[number]['key']
 const mediaAssets = ref<Array<{ reference: string; name: string; kind: MediaKind; positionId: number; sha256: string }>>([])
@@ -242,6 +242,9 @@ onBeforeUnmount(() => window.removeEventListener('focus', refreshMedia))
 const existingScopeLabel = computed(() => {
   const item = props.item ?? props.copySource
   if (!item || item.scope_level === 'global') return '所有岗位通用'
+  if (item.scope_level === 'vertical') return '限定分类'
+  if (item.scope_level === 'city') return '限定城市'
+  if (item.scope_level === 'employer') return '限定招工方'
   if (item.scope_level !== 'position') return `原范围：${item.scope_level}`
   const position = props.positions.find(option => option.id === item.scope_position_id)
   return position ? positionOptionLabel(position) : item.scope_position_id ? `岗位 #${item.scope_position_id}` : '原岗位'
@@ -324,7 +327,8 @@ function onEmployerChange(): void {
 
 function buildDraft(): KnowledgeDraft {
   const selectedPositionId = props.item ? props.item.scope_position_id : form.applicability || null
-  const scopeLevel = props.item?.scope_level ?? legacyScope.value ?? (selectedPositionId ? 'position' : 'global')
+  // 适用范围跟着实际岗位走：改分类后不能继续沿用旧的限定范围，没有岗位就是通用。
+  const scopeLevel = legacyScope.value ?? (selectedPositionId ? 'position' : 'global')
   return {
     question: form.question.trim(),
     answer: form.answer.trim(),
@@ -361,6 +365,19 @@ function confirm(): void {
   if (form.employer_id && !form.vertical_id) {
     ElMessage.warning('选择雇主后需要同时选择分类')
     return
+  }
+  // 历史限定范围改不了，但清空分类/城市/雇主会让保存被后端拒绝，这里先挡住。
+  const legacyNeeds = legacyScope.value === 'vertical' ? '分类'
+    : legacyScope.value === 'city' ? '城市'
+      : legacyScope.value === 'employer' ? '招工方'
+        : ''
+  if (legacyNeeds) {
+    const kept = legacyScope.value === 'vertical' ? form.vertical_id
+      : legacyScope.value === 'city' ? form.city_id : form.employer_id
+    if (!kept) {
+      ElMessage.warning(`该问答限定了${legacyNeeds}，请选择${legacyNeeds}后再保存`)
+      return
+    }
   }
   emit('submit', buildDraft())
 }

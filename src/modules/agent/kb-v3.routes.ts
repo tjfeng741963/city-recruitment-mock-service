@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { parsePagination } from "../../shared/pagination.js";
+import { writeAdminAudit } from "../../auth/admin-users.js";
 import { assertFaqWritable, faqIssues, KbInputError, normalizeFaq } from "./kb-governance.js";
 
 /**
@@ -52,6 +53,28 @@ function text(value: unknown, fallback = ""): string {
 function int(value: unknown, fallback = 0): number {
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) ? parsed : fallback;
+}
+
+/**
+ * 作用域与归属必须自洽：global 允许只挂分类（按分类共享），position 必须带岗位。
+ * 编辑时改了分类却留着旧的限定范围，这条问答会挂错品类且检索不到，宁可 422 让人重选。
+ */
+function assertScopeConsistent(db: DatabaseSync, row: Json): void {
+  if (row.vertical_id !== null && row.vertical_id !== undefined) {
+    const vertical = db.prepare("SELECT id,status FROM vertical WHERE tenant_id=1 AND id=?").get(int(row.vertical_id)) as
+      | { id: number; status: string }
+      | undefined;
+    if (!vertical || vertical.status === "deleted") throw new KbInputError("分类不存在，请重新选择分类");
+  }
+  if (String(row.scope_level ?? "global") !== "position") return;
+  const positionId = row.scope_position_id === null || row.scope_position_id === undefined ? 0 : int(row.scope_position_id);
+  if (!positionId) {
+    throw new KbInputError("适用范围为「岗位」时必须指定岗位；请重新选择岗位，或改为「所有岗位通用」");
+  }
+  const position = db.prepare("SELECT id,status FROM service_positions WHERE id=?").get(positionId) as
+    | { id: number; status: string }
+    | undefined;
+  if (!position || position.status === "deleted") throw new KbInputError(`岗位 #${positionId} 不存在，请重新选择适用范围`);
 }
 
 const ADMIN_REQUIRED = { detail: "Admin access required" } as const;
@@ -400,6 +423,7 @@ export async function registerKbV3Routes(app: FastifyInstance, db: DatabaseSync)
     let body: Json;
     try {
       body = normalizeFaq(request.body ?? {});
+      assertScopeConsistent(db, body);
       assertFaqWritable(db, body);
     } catch (error) {
       if (error instanceof KbInputError) return reply.code(422).send({ detail: error.message });
@@ -443,14 +467,35 @@ export async function registerKbV3Routes(app: FastifyInstance, db: DatabaseSync)
       body = onlyDisable
         ? { ...current, status: "disabled", keywords: parseList(current.keywords), media: parseList(current.media) }
         : normalizeFaq(incoming, current);
-      if (!onlyDisable) assertFaqWritable(db, body);
+      if (!onlyDisable) {
+        assertScopeConsistent(db, body);
+        assertFaqWritable(db, body);
+      }
     } catch (error) {
       if (error instanceof KbInputError) return reply.code(422).send({ detail: error.message });
       throw error;
     }
-    // 运营手工改过的条目默认断开模板关联，否则下次模板升级会被覆盖；
-    // 显式传 keep_template_link=true 才保留。
+    // 模板关联只在内容真的不匹配时才断开：只改关键词、排序、启停都保留来源模板项。
     const keepTemplateLink = body.keep_template_link === true;
+    const linkedItemId = Number(current.template_item_id ?? 0) || null;
+    let templateItemId: number | null = linkedItemId;
+    let unlinkReason = "";
+    if (linkedItemId && !keepTemplateLink) {
+      const item = db
+        .prepare(
+          `SELECT i.question,i.answer,t.vertical_code FROM kb_template_item i
+           JOIN kb_template t ON t.id=i.template_id WHERE i.id=?`,
+        )
+        .get(linkedItemId) as { question: string; answer: string; vertical_code: string } | undefined;
+      const vertical = body.vertical_id
+        ? (db.prepare("SELECT code FROM vertical WHERE tenant_id=1 AND id=?").get(int(body.vertical_id)) as { code: string } | undefined)
+        : undefined;
+      if (!item) unlinkReason = "来源模板项已不存在";
+      else if (String(item.question).trim() !== String(body.question).trim()) unlinkReason = "题目已改，与模板项不一致";
+      else if (String(item.answer).trim() !== String(body.answer).trim()) unlinkReason = "答案已改，与模板项不一致";
+      else if (String(vertical?.code ?? "") !== String(item.vertical_code)) unlinkReason = "分类已改，与模板项的品类不一致";
+      if (unlinkReason) templateItemId = null;
+    }
     const row = db
       .prepare(
         `UPDATE kb_faq SET question=?,keywords=?,answer=?,media=?,priority=?,status=?,
@@ -466,9 +511,15 @@ export async function registerKbV3Routes(app: FastifyInstance, db: DatabaseSync)
         text(body.status, String(current.status)),
         body.vertical_id as number | null, String(body.scope_level),
         body.scope_location_id as number | null, body.scope_employer_id as number | null, body.scope_position_id as number | null,
-        keepTemplateLink ? Number(current.template_item_id ?? 0) || null : null,
+        templateItemId,
         id,
       ) as Record<string, unknown>;
+    if (unlinkReason) {
+      writeAdminAudit(db, Number(request.auth?.id ?? 0), "kb_faq.template_unlink", "kb_faq", String(id), {
+        template_item_id: linkedItemId,
+        reason: unlinkReason,
+      });
+    }
     return row;
   });
 
