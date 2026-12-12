@@ -342,6 +342,8 @@ describe("confirmed appointment remark then group notice", () => {
     {query:"好的",evidence:"stale",confirmed:false},
     {query:"好的",evidence:"simulated",confirmed:false},
     {query:"好的",evidence:"changed",confirmed:false},
+    {query:"好的",evidence:"slot-full",confirmed:false},
+    {query:"我可以来面试",evidence:"cancelled-later",confirmed:false},
   ])("Agent handles $query with $evidence context without relying on a model confirmation flag",async({query,evidence,confirmed})=>{
     vi.stubEnv("AGENT_LLM_API_KEY","local-test-placeholder");
     await configure({position_id:position});
@@ -353,18 +355,21 @@ describe("confirmed appointment remark then group notice", () => {
     }),position);
     app.db.prepare(`INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time)
       VALUES (?,?,'张三','13800138000',?,'14:00')`).run(cid,position,interviewDate);
-    const prompt=`面试安排是${interviewDate} 14:00 到东门，你确定能来吗？`;
+    const prompt=evidence==="slot-full" ? `${interviewDate} 14:00 面试名额已经满了，你可以后天来吗？`
+      : `面试安排是${interviewDate} 14:00 到东门，你确定能来吗？`;
     app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)").run(cid,position,JSON.stringify([
       {role:"agent",reply:{messages:[{type:"text",content:prompt}],interview:{date:interviewDate,time:"14:00",confirmed:false}}},
     ]));
     if(evidence!=="missing") bridge.observeOutbound(code,`${cid}:prompt`,cid,prompt,"小张",evidence==="stale" ? new Date(Date.now()-2*86400000).toISOString() : undefined);
     if(evidence==="salary") bridge.observeOutbound(code,`${cid}:salary`,cid,"这个工资安排能接受吗？","小张");
+    if(evidence==="cancelled-later") bridge.observeOutbound(code,`${cid}:cancelled`,cid,"刚收到通知，这场面试已经取消了。","小张");
     if(evidence==="simulated") app.db.prepare("UPDATE agent_messages SET status='simulated'").run();
     vi.stubGlobal("fetch",async()=>new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({
       skip:true,messages:[],interview:evidence==="changed" ? {date:interviewDate,time:"15:00",confirmed:true}
         : /不一定|不去|吗/.test(query) ? {confirmed:true} : {},
     })}}]})));
-    const chat=()=>app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,payload:{device_code:code,session_key:cid,text:query}});
+    const chat=()=>app.inject({method:"POST",url:"/api/v1/agent/chat",headers:device,payload:{device_code:code,session_key:cid,text:query,
+      ...(evidence==="slot-full" || evidence==="cancelled-later" ? {turn_id:"20",ordered_reply:true,durable_appointment_delivery:true} : {})}});
     const result=await chat(); expect(result.json(),result.body).toMatchObject({ok:true,archive:{interview_confirmed:confirmed}});
     expect(app.db.prepare("SELECT interview_point,interview_address FROM agent_archive WHERE session_key=?").get(cid))
       .toMatchObject({interview_point:confirmed ? "东门" : "",interview_address:confirmed ? "工厂东门集合点" : ""});

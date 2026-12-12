@@ -37,7 +37,7 @@ describe("contextual appointment consent",()=>{
     expect(appointmentConsentSignal(query)).toBe("tentative");
     expect(resolve(query,{modelConfirmed:true})).toBe(false);
   });
-  it.each(["不去了","好的，但是我去不了","没时间","取消报名","我不能来"])("revokes pending consent after %s",query=>{
+  it.each(["不去了","好的，但是我去不了","没时间","取消报名","我不能来","工资太低，请撤销"])("revokes pending consent after %s",query=>{
     expect(resolve(query,{previousConfirmed:true,modelConfirmed:true})).toBe(false);
   });
   it.each(["可以明天去吗？","明天14点能不能去面试","工资多少","面试在哪里","我明天会来吗？"])("does not treat a question as consent: %s",query=>{
@@ -77,6 +77,25 @@ describe("contextual appointment consent",()=>{
     expect(appointmentSlotFromPrompt("面试时间是12点到12点半，你12月7日下午12点能到吗？11点出门就行。", "2026-12-01"))
       .toEqual({ date: "2026-12-07", time: "12:00" });
     expect(appointmentSlotFromPrompt("面试12月7日12点或13点，你可以来吗？", "2026-12-01")).toBeUndefined();
+  });
+
+  it.each([
+    "明天14:00面试名额已经满了，你可以后天来吗？",
+    "明天14:00面试，你后天能过来吗？",
+    "面试不用来。明天14:00有安全培训，你能参加吗？",
+    "面试是明天14:00。你能来参加安全培训吗？",
+    "明天14:00面试已经取消，你确定能来吗？",
+    "明天14:00面试，你确定能来吗？刚收到通知，这场已经取消了。",
+    "下一场面试是明天14:00，你确定能来吗？刚收到通知，这场已经取消了。",
+    "面试取消了，明天14:00你确定能来吗？",
+  ])("does not confirm an excluded, mismatched or unrelated slot: %s", prompt => {
+    expect(appointmentSlotFromPrompt(prompt, "2026-12-12", "每天14:00-16:00")).toBeUndefined();
+  });
+
+  it("can confirm a specific replacement after the former interview slot was canceled", () => {
+    const prompt = "明天14:00的面试已取消，下一场面试是后天14:00，你确定能来吗？";
+    expect(appointmentSlotFromPrompt(prompt, "2026-12-12", "每天14:00-16:00"))
+      .toEqual({ date: "2026-12-14", time: "14:00" });
   });
 
   it("keeps the interview slot across arrival instructions in the same confirmation message", () => {

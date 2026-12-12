@@ -39,12 +39,20 @@ function statesSchedule(text: string): boolean {
     && /\d{1,2}[:：]\d\d|[\d一二两三四五六七八九十]{1,3}点/.test(text);
 }
 
-function attendanceClause(text: string): string {
+const otherAttendanceActivity = /培训|体检|入职|上岗|试岗|报到|签合同|参加考试/u;
+
+function excludesAppointment(clause: string): boolean {
+  if (/^\s*(?:如果|要是|如若|若|如需|万一)/u.test(clause)) return false;
+  return /没(?:有)?(?:面试|安排|名额)|不(?:再)?(?:安排|面试|开放)|不用.{0,4}(?:来|到|参加)|(?:已|已经|临时|正式)(?:被)?(?:取消|撤销|停办|改期)|(?:取消|撤销|停办)(?:了|掉)|(?:面试|场次|这场|预约|安排)(?:取消|撤销|停办)(?:[。.!！,，;；\s]|$)|(?:约满|报满|满员)|(?:面试|名额|场次|预约|报名).{0,8}(?:已(?:经)?满|满了|排满)/u.test(clause);
+}
+
+function attendanceClause(text: string): { offer: string; question: string } | undefined {
   const parts = normalize(text).split(/(?<=[?？。！!；;])|\n/);
   for (const [index, sentence] of parts.entries()) {
     const clause = sentence.split(/[，,]/).filter(part => part.trim()).at(-1) ?? "";
     if (!/[?？]|吗|么|怎么样|能不能|可不可以|能否/.test(clause)
-      || /哪天|几点|什么时候|哪个|哪里|地址|定位|工资|薪资|待遇|住宿|宿舍|班次|工时|工作内容/.test(clause)) continue;
+      || /哪天|几点|什么时候|哪个|哪里|地址|定位|工资|薪资|待遇|住宿|宿舍|班次|工时|工作内容/.test(clause)
+      || otherAttendanceActivity.test(clause) || excludesAppointment(clause)) continue;
     let context = parts.slice(Math.max(0, index - 1), index + 1).join("");
     if (!statesSchedule(context)) {
       // Arrival instructions can separate a delivered slot from its confirmation question.
@@ -56,13 +64,12 @@ function attendanceClause(text: string): string {
     }
     const attendance = /(?:能|可以|确定|方便|会|准时).{0,5}(?:到|来|去|参加)|(?:这个时间|这个安排|这样).{0,5}(?:可以|行|合适)|(?:确认|接受).{0,5}(?:面试|报名|安排)/;
     if (attendance.test(clause) && statesSchedule(context) && /面试|报名|登记|到厂|最近一场/.test(context)) {
-      if (statesSchedule(clause)) return clause;
+      if (statesSchedule(clause)) return { offer: clause, question: clause };
       const datedClauses = context.split(/[，,。]/).filter(part => statesSchedule(part)
         && /今天|明天|后天|\d{1,2}月\d{1,2}[日号]|\d{4}-\d\d-\d\d/.test(part));
-      return datedClauses.length === 1 ? datedClauses[0] : context;
+      return { offer: datedClauses.length === 1 ? datedClauses[0] : context, question: clause };
     }
   }
-  return "";
 }
 
 export function isAppointmentConfirmationPrompt(text: string): boolean {
@@ -94,6 +101,15 @@ function dateCandidates(clause: string, day: string): Set<string> {
   return dates;
 }
 
+function rulesOutSlot(clause: string, day: string, date: string, minutes: number, afterDistinctReplacement = false): boolean {
+  if (!excludesAppointment(clause)) return false;
+  const excludedDates = dateCandidates(clause, day);
+  if (!excludedDates.size) return !afterDistinctReplacement;
+  if (!excludedDates.has(date)) return false;
+  const excludedTimes = textPoints(clause);
+  return excludedTimes.length !== 1 || excludedTimes[0].minutes === minutes || !afterDistinctReplacement;
+}
+
 function rangeStart(clause: string, configured: string, date: string): number | undefined {
   const range = /^(?:每天|每日|(?:每)?(?:星期|周)([日一二三四五六天]))?\s*(.*?)\s*(?:准时到(?:场|厂)?)?[。！!]?$/u.exec(normalize(configured));
   if (!range) return;
@@ -110,28 +126,50 @@ function rangeStart(clause: string, configured: string, date: string): number | 
   if (next >= 0 && /^[-–—~至到]$/u.test(rest.slice(0, next).trim())) return start;
 }
 
+function offerSegments(text: string): { text: string; index: number }[] {
+  return [...text.matchAll(/[^,，。！？?；;!]+/gu)].flatMap(match => {
+    let index = match.index;
+    return match[0].split(/(?=(?:最近(?:的)?一场|下一场)(?:面试)?(?:就是|是|安排在))/u).map(text => {
+      const segment = { text, index };
+      index += text.length;
+      return segment;
+    });
+  });
+}
+
 /** Read one concrete slot, including intervals that match the saved interview hours. */
 export function appointmentSlotFromPrompt(prompt: string, day: string, configured = ""): AppointmentSlot | undefined {
-  let clause = attendanceClause(prompt);
-  if (!clause) return;
-  const questionIndex = normalize(prompt).indexOf(clause);
-  const offer = normalize(prompt).slice(Math.max(0, questionIndex)).split(/[?？]/u, 1)[0];
+  const attendance = attendanceClause(prompt);
+  if (!attendance) return;
+  let clause = attendance.offer;
+  const normalizedPrompt = normalize(prompt);
+  const questionIndex = normalizedPrompt.indexOf(clause);
+  const offer = normalizedPrompt.slice(Math.max(0, questionIndex)).split(/[?？]/u, 1)[0];
   const dayOrTime = /(?:\d{1,2}月|\d{1,2}点|\d{1,2}:\d{2}|今天|明天|后天|(?:星期|周)[日一二三四五六天])/u;
   if (offer.split(/[,，。]/u).some(part => dayOrTime.test(part) && /或者|或是|二选一|也(?:可以|能|行|可)/u.test(part))) return;
   // Read the dated offer, excluding undated recurring hours and a separately declined date.
-  const segments = clause.split(/[,，。]/u).flatMap(part =>
-    part.split(/(?=(?:最近(?:的)?一场|下一场)(?:面试)?(?:就是|是|安排在))/u));
+  const segments = offerSegments(clause).map(part => part.text);
   const dated = segments.filter(part => dateCandidates(part, day).size > 0);
-  if (dated.length) clause = dated.filter(part => !/没有(?:面试|安排)|不安排|不面试/u.test(part)).join(",");
+  const available = dated.filter(part => !excludesAppointment(part) && !otherAttendanceActivity.test(part));
+  if (dated.length) clause = available.join(",");
   const dates = dateCandidates(clause, day);
   const times = new Set(textPoints(clause).map(point => point.minutes));
   if (dates.size !== 1) return;
   const date = [...dates][0];
+  const questionDates = dateCandidates(attendance.question, day);
+  if (questionDates.size && (questionDates.size !== 1 || !questionDates.has(date))) return;
   const weekday = "日一二三四五六"[new Date(date + "T00:00:00Z").getUTCDay()];
   const declaredWeekday = /(?:\d月\d{1,2}[日号]|\d{4}-\d\d-\d\d)\s*[(（]?\s*(?:周|星期)([日一二三四五六天])/u.exec(clause)?.[1];
   if (declaredWeekday && declaredWeekday.replace("天", "日") !== weekday) return;
   const minutes = times.size === 1 ? [...times][0] : rangeStart(clause, configured, date);
   if (minutes === undefined) return;
+  // A cancellation may be in an earlier or later sentence. Don't let a bare
+  // confirmation question after it revive that slot; a separately dated offer
+  // or an explicit replacement with its own time can still stand on its own.
+  const replacement = available.find(part => /最近(?:的)?一场|下一场|新(?:的)?(?:场次|面试|安排)|改(?:到|为|约)/u.test(part));
+  const replacementIndex = replacement ? normalizedPrompt.indexOf(replacement) : -1;
+  if (offerSegments(normalizedPrompt).some(part =>
+    rulesOutSlot(part.text, day, date, minutes, replacementIndex > part.index))) return;
   const time = clockText(minutes);
   if (Number.isFinite(appointmentTime(date, time))) {
     return { date, time, ...(times.size !== 1 && { configuredRange: true as const }) };
@@ -141,7 +179,7 @@ export function appointmentSlotFromPrompt(prompt: string, day: string, configure
 export function isUnrelatedAppointmentQuestion(query: string): boolean {
   if (/如果|要是|只要|的话/.test(query) && !question.test(query)) return false;
   return /工资|薪资|待遇|住宿|宿舍|工时|班次|社保|保险|加班|费用|收费|上班时间|工作时间|通勤|交通|公交|地铁|末班|赶车|班车|路程|住得远|来回|回家|接送|路费/.test(query)
-    && !/面试|到场|到厂|到位|报名|改约|取消|不去|不来|去不了|来不了|不能去|不能来|不参加|[才就][去来]|考虑|再说|看情况|再看看|不一定|再定|再决定|算了|别安排|不接受/.test(query);
+    && !/面试|到场|到厂|到位|报名|改约|取消|撤销|不去|不来|去不了|来不了|不能去|不能来|不参加|[才就][去来]|考虑|再说|看情况|再看看|不一定|再定|再决定|算了|别安排|不接受/.test(query);
 }
 
 export function resolveAppointmentConsent(input: {
@@ -257,7 +295,11 @@ export function recentAgentAppointment(db: DatabaseSync, code: string, session: 
   });
   const latest = invitations[0];
   if (!latest) return;
-  const immediate = latest.row === outbounds[0];
+  const latestIndex = outbounds.indexOf(latest.row);
+  const minutes = pointToMinutes(latest.slot.time);
+  if (minutes === null || outbounds.slice(0, latestIndex).some(row => row.observed
+    && normalize(row.content).split(/[,，。！？?；;!]/u).some(part => rulesOutSlot(part, localDate(row.millis), latest.slot.date, minutes)))) return;
+  const immediate = latestIndex === 0;
   if (!immediate && invitations.some(item => item.slot.date !== latest.slot.date || item.slot.time !== latest.slot.time)) return;
   return { ...latest.slot, immediate, deliveredText: latest.row.content };
 }
