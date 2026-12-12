@@ -1645,9 +1645,27 @@ def _conversation_peer_name(store: Store, cid: str) -> str:
     return ""
 
 
-def _recipient_term_for_send(store: Store, cid: str) -> str:
-    """发送前的搜索词：库内备注优先，加密 peer id 退回会话显示名。"""
-    return _local_recipient_term(store, cid) or _conversation_peer_name(store, cid)
+def _recipient_search_choice(store: Store, cid: str, names=None, *, allow_session: bool = True
+                             ) -> tuple[str, str, bool]:
+    """Return the existing name, its native search term, and known name conflict."""
+    peer = _recipient_other(_recipient_account(store), cid)
+    if not peer:
+        return "", "", False
+    if names is None:
+        names = _recipient_names(store, allow_missing_remarks=True)
+    if names is None:
+        return "", "", False
+    primary, report = _resolve_recipient(store, cid, None, names)
+    if report == "conflict":
+        return "", "", True
+    if not primary and allow_session:
+        primary = _conversation_peer_name(store, cid)
+    search = _recipient_search_term(store, peer, primary, names=names)
+    return (primary, search, False) if search else ("", "", False)
+
+
+def _recipient_term_for_send(store: Store, cid: str, names=None, *, allow_session: bool = True) -> str:
+    return _recipient_search_choice(store, cid, names, allow_session=allow_session)[0]
 
 
 def _needs_direct_name(cid: str, name: object) -> bool:
@@ -2213,44 +2231,37 @@ def _publish_recipient_reports(bridge) -> None:
                 _recipient_reports.pop((account, cid))
 
 
-def _latest_recipient_outbound(store: Store, account: str, cid: str) -> float | None:
-    try:
-        con = store._conn("message.db")
-        if con is None:
-            return None
-        with closing(con):
-            row = con.execute("SELECT max(send_time) FROM message_table WHERE conversation_id=? AND sender_id=?",
-                              (cid, account)).fetchone()
-        return float(row[0] or 0) if row else None
-    except (OSError, ValueError, sqlite3.Error):
-        return None
-
-
 def _missing_name_recovery_history(store: Store, account: str, cid: str, row: dict) -> float | None:
     """Prove the stored inbound still identifies the live turn and has no later outbound."""
     peer = _recipient_other(account, cid)
     if not peer:
         return None
-    reviewed = row.get("last_step") == "reviewed-title-recovery-queued"
-    permitted = "" if reviewed else "AND content_type IN (0,2,573) AND length(content)>0"
     try:
+        variants = (f"S:{account}_{peer}", f"S:{peer}_{account}")
+        alternate = variants[1] if cid == variants[0] else variants[0]
+        if alternate != cid and rlog.recipient_recovery_other_order_uncertain(alternate, float(row["msg_time"] or 0)):
+            return None
+        if _is_contact_welcome(cid, row):
+            return 0 if _contact_welcome_unsent(store, account, cid) else None
+        reviewed = row.get("last_step") == "reviewed-title-recovery-queued"
         database = store._conn("message.db")
         if database is None:
             return None
         with closing(database):
             latest = database.execute(
-                f"""SELECT message_id,send_time,content_type,content FROM message_table
-                   WHERE conversation_id=? AND CAST(sender_id AS TEXT)=? {permitted}
-                   ORDER BY send_time DESC,message_id DESC LIMIT 1""", (cid, peer),
+                """SELECT message_id,send_time,content_type,content,conversation_id FROM message_table
+                   WHERE conversation_id IN (?,?) AND CAST(sender_id AS TEXT)=? AND (content_type<>1011 OR content_type IS NULL)
+                   ORDER BY send_time DESC,message_id DESC LIMIT 1""", (*variants, peer),
             ).fetchone()
             outbound = database.execute(
-                "SELECT max(send_time) FROM message_table WHERE conversation_id=? AND CAST(sender_id AS TEXT)=?",
-                (cid, account),
+                "SELECT max(send_time) FROM message_table WHERE conversation_id IN (?,?) AND CAST(sender_id AS TEXT)=?",
+                (*variants, account),
             ).fetchone()
-        if latest and str(latest[0]) == str(row["message_id"]) and float(latest[1]) == float(row["msg_time"]):
+        if (latest and latest[4] == cid and str(latest[0]) == str(row["message_id"])
+                and float(latest[1]) == float(row["msg_time"])):
+            if latest[2] not in (0, 2, 573) or not latest[3]:
+                return None
             if reviewed:
-                if latest[2] not in (0, 2, 573):
-                    return None
                 text = _fragmented_outbound_text(latest[3]) if latest[2] == 0 else _pb_text(latest[3])
                 if not text or text.strip() != (row["in_text"] or "").strip():
                     return None
@@ -2260,9 +2271,38 @@ def _missing_name_recovery_history(store: Store, account: str, cid: str, row: di
     return None
 
 
-def _recover_missing_direct_names(store: Store, cfg: dict, account: str) -> None:
+def _is_contact_welcome(cid: str, row: dict) -> bool:
+    return (row["message_id"] == f"contact-added:{cid}" and row.get("in_type") == 1011
+            and not (row.get("in_text") or "").strip())
+
+
+def _contact_welcome_unsent(store: Store, account: str, cid: str) -> bool:
+    """An added contact with any subsequent chat history uses the normal inbound path."""
+    peer = _recipient_other(account, cid)
+    if not peer or not _opening_account_matches(store, account):
+        return False
+    variants = (f"S:{account}_{peer}", f"S:{peer}_{account}")
+    greeted = _load_greeted()
+    if any(not _is_first_contact(value, greeted) or (value != cid and rlog.has_unconfirmed_opening(value))
+           for value in variants):
+        return False
+    try:
+        db = store._conn("message.db")
+        if db is not None:
+            with closing(db):
+                found = db.execute("""SELECT 1 FROM message_table
+                    WHERE conversation_id IN (?,?) AND (content_type<>1011 OR content_type IS NULL) LIMIT 1""",
+                    variants).fetchone()
+                return not found
+    except (OSError, sqlite3.Error):
+        pass
+    return False
+
+
+def _recover_missing_direct_names(store: Store, cfg: dict, account: str, *, bound=()) -> None:
     cutoff = time.time() - RECOVERY_REPLY_MAX_AGE
-    candidates = rlog.recipient_blocked_conversations(cutoff, title_retry=True)
+    title_retry = _guard_recipient and not _recipient_binding_enabled
+    candidates = rlog.recipient_blocked_conversations(cutoff, title_retry=title_retry)
     if not candidates or not account:
         return
     names = _recipient_names(store, allow_missing_remarks=True)
@@ -2271,18 +2311,18 @@ def _recover_missing_direct_names(store: Store, cfg: dict, account: str) -> None
     unavailable = remote_cfg.takeover_sessions() | remote_cfg.abandoned_sessions()
     for cid in candidates:
         peer = _recipient_other(account, cid)
-        if cid in unavailable or not peer:
+        if cid in unavailable or cid in bound or not peer:
             continue
-        name = _local_recipient_term(store, cid, names) or _conversation_peer_name(store, cid)
-        if not _recipient_search_term(store, peer, name, names=names):
+        name = _recipient_term_for_send(store, cid, names, allow_session=not _recipient_binding_enabled)
+        if not name:
             continue
-        row = rlog.recipient_blocked(cid, title_retry=True)
-        if not row:
+        row = rlog.recipient_blocked(cid, title_retry=title_retry)
+        if not row or rlog.delivery_paused(account, cid, row["message_id"]):
             continue
         nickname = str(names[0].get(peer) or name)
         if not match_target({"conv_id": cid, "conv_name": nickname}, cfg["target"]):
             continue
-        local_remark = name == next((value for value in names[1].get(peer, ()) if value), None)
+        local_remark = name in names[1].get(peer, ())
         legacy_hold = row["last_step"] == "held" and row["error"] == _RECIPIENT_BLOCKED
         outbound = _missing_name_recovery_history(store, account, cid, row)
         reply_only = bool(outbound) and (local_remark or legacy_hold)
@@ -2290,7 +2330,7 @@ def _recover_missing_direct_names(store: Store, cfg: dict, account: str) -> None
             cid, row["message_id"], conv_name=name, cutoff=cutoff, outbound_at=outbound,
             missing_name=row["error"] == "会话没有可搜索的名字" and row["status"] == "skipped",
             title_retry=legacy_hold, reply_only=reply_only,
-            first_contact=row["last_step"] == "recipient-blocked" and outbound == 0,
+            first_contact=(_is_contact_welcome(cid, row) or row["last_step"] == "recipient-blocked") and outbound == 0,
         ):
             log("recipient_recovery_queued", scope="send", conv_id=cid, message_id=row["message_id"],
                 source="local_remark" if local_remark else "native_title" if legacy_hold else "contact_name")
@@ -2312,8 +2352,18 @@ def _recovered_name_still_safe(store: Store, account: str, cid: str, row: dict, 
         refresh_store(store)
     except (OSError, RuntimeError, sqlite3.Error):
         return False
-    if (_recipient_account(store) != account or _recipient_term_for_send(store, cid) != name
-            or not _recipient_search_term(store, _recipient_other(account, cid), name)):
+    if _recipient_account(store) != account or (
+        _recipient_binding_enabled and not remote_cfg.recipient_binding_account_active(account)
+    ):
+        return False
+    binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
+    if binding:
+        peer = _recipient_other(account, cid)
+        term = _resolve_recipient(store, cid, binding)[0]
+        if (binding["status"] != "verified" or term != name
+                or not _recipient_search_term(store, peer, term, preserve=True)):
+            return False
+    elif _recipient_term_for_send(store, cid, allow_session=not _recipient_binding_enabled) != name:
         return False
     if reviewed:
         requested_at = float(row.get("reviewed_title_requested_at") or 0)
@@ -2348,18 +2398,22 @@ def _refresh_recipient_recoveries(store: Store) -> None:
         if cid in unavailable or not _recipient_other(account, cid):
             continue
         binding = bindings.get(cid)
+        if not binding:
+            continue
         name, report = _resolve_recipient(store, cid, binding, names)
-        if report and (not binding or report != binding["status"]):
-            _queue_recipient_report(account, cid, report, binding["remark"] if binding else "")
-        if not name or not binding or binding["status"] != "verified":
+        if report and report != binding["status"]:
+            _queue_recipient_report(account, cid, report, binding["remark"])
+        if not name or binding["status"] != "verified":
             continue
         blocked = rlog.recipient_blocked(cid)
         if (blocked and blocked["msg_time"] >= now - RECOVERY_REPLY_MAX_AGE
+                and not rlog.delivery_paused(account, cid, blocked["message_id"])
                 and _recipient_search_term(store, _recipient_other(account, cid), name, preserve=True, names=names)):
             outbound = _missing_name_recovery_history(store, account, cid, blocked)
             rlog.restore_recipient_blocked(
                 cid, blocked["message_id"], conv_name=name,
                 cutoff=now - RECOVERY_REPLY_MAX_AGE, outbound_at=outbound,
+                first_contact=_is_contact_welcome(cid, blocked),
             )
 
 
@@ -2387,6 +2441,10 @@ _TitleRaster = tuple[int, int, bytes]
 _RecipientHeading = tuple[int, bytes, bytes, _TitleRaster, bool]
 _recipient_proof: tuple[str, _RecipientHeading] | None = None
 _RECIPIENT_BLOCKED = "发送前无法核对企微当前会话，已保留待回复记录"
+_UNSTARTED_OPENING_RECIPIENT_BLOCKED = "开场尚未认领，收件人待核对"
+_RECIPIENT_ALIAS_MISSING = rlog.RECIPIENT_ALIAS_MISSING
+_RECOVERED_FLOW_FIRST_DISPATCH = "恢复的流程尚未确认第一段发送"
+_RECOVERY_ROUND_CHANGED = "来信、账号或回复配置已变化，停止旧回复"
 
 
 class _ReplyRoundChanged(Exception):
@@ -2893,7 +2951,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                log_fn, readback_before: dict[str, str] | None = None,
                require_recipient: bool = False, authorize=None, authorize_before_paste=None, open_only: bool = False,
                capture_recipient: bool = False, prepare_draft: bool = False, evidence=None, dispatch_guard=None,
-               retry_missing_heading: bool = False, recovery_term: str = "",
+               retry_missing_heading: bool = False, recovery_term: str = "", recovery_dispatch: bool = False,
                **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
     global _recipient_proof
@@ -2901,7 +2959,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         evidence.clear()
     core_step = -1
     _recipient_proof = None
-    require_recipient = require_recipient or open_only
+    require_recipient = require_recipient or open_only or recovery_dispatch
     account = _recipient_account(store)
     peer = _recipient_other(account, cid)
     guard = _recipient_guard_enabled(cid) or require_recipient
@@ -2915,36 +2973,38 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     use_binding_cache = _recipient_binding_enabled and not private_notice
     use_native_search = bool(peer and (guard or special_name or not _recipient_ocr_enabled))
     search_guard = guard or (special_name and not _recipient_ocr_enabled)
-    strict_search = _recipient_binding_enabled or open_only or special_name or private_notice or route == "manual_attachment"
+    strict_search = (_recipient_binding_enabled or open_only or special_name or private_notice
+                     or recovery_dispatch or route == "manual_attachment")
     managed = use_binding_cache and remote_cfg.recipient_binding_account_active(account)
     binding = remote_cfg.recipient_bindings(account).get(cid) if managed else None
+    search_name = ""
     if use_binding_cache and guard and not managed:
         return "blocked", _RECIPIENT_BLOCKED, ""
-    if guard and use_binding_cache:
+    if guard and binding:
         name, report = _resolve_recipient(store, cid, binding)
-        if report and managed and (not binding or report != binding["status"]):
-            _queue_recipient_report(account, cid, report, binding["remark"] if binding else "")
-        if not name or (binding and binding["status"] != "verified"):
+        if report and report != binding["status"]:
+            _queue_recipient_report(account, cid, report, binding["remark"])
+        if not name or binding["status"] != "verified":
             return "blocked", _RECIPIENT_BLOCKED, ""
-    elif require_recipient:
-        name = _local_recipient_term(store, cid)
-        # 加密 peer id 不在联系人表里，_resolve_recipient 必然返回空。
-        # 这条分支（复聊文本 / 人工附件）以前就直接判 blocked，导致同一类客户
-        # 在开场能发、复聊却一条发不出去。与 _send_text 的 guard 分支统一口径。
-        name = name or _conversation_peer_name(store, cid)
+    elif private_notice:
+        # Appointment commands have their own exact remark and lease checks.
+        name = _local_recipient_term(store, cid) or _conversation_peer_name(store, cid)
         if not name:
             return "blocked", _RECIPIENT_BLOCKED, ""
     elif use_native_search or guard:
-        name = _recipient_term_for_send(store, cid)
+        name, search_name, conflict = _recipient_search_choice(store, cid, allow_session=not managed)
         if not name:
+            if conflict and managed:
+                _queue_recipient_report(account, cid, "conflict")
+            if evidence is not None:
+                evidence["unsent"] = True
             log("wecom_send", level="warning", scope="send", route=route, phase="result",
-                reason_code="recipient_alias_unverified", outcome="blocked", sender_pid=os.getpid(), **context)
-            return "blocked", _RECIPIENT_BLOCKED, ""
-    search_name = (_recipient_search_term(store, peer, name, preserve=bool(binding))
-                   if use_native_search else name)
+                reason_code="recipient_name_conflict" if conflict else "recipient_search_unaddressable",
+                outcome="blocked", sender_pid=os.getpid(), **context)
+            return "blocked", _RECIPIENT_BLOCKED if conflict else _RECIPIENT_ALIAS_MISSING, ""
     if not search_name:
-        if not binding and peer:
-            _queue_recipient_report(account, cid, "conflict")
+        search_name = _recipient_search_term(store, peer, name, preserve=bool(binding)) if use_native_search else name
+    if not search_name:
         if evidence is not None:
             evidence["unsent"] = True
         log("wecom_send", scope="send", route=route, phase="result", outcome="blocked",
@@ -2984,19 +3044,26 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             if (foreground.get("foreground_pid") != search_pid
                     or foreground.get("window_class", "").casefold() != "weworkwindow"):
                 return False
-        return bool(
-            account and _recipient_account(store) == account
-            and (not use_binding_cache or (
-                remote_cfg.recipient_binding_account_active(account)
-                and remote_cfg.recipient_bindings(account).get(cid) == binding
-            ))
-            and (use_binding_cache or _recipient_term_for_send(store, cid) == name)
-            and (not heading or _recipient_heading() == heading)
-        )
+        if not account or _recipient_account(store) != account:
+            return False
+        if use_binding_cache and (not remote_cfg.recipient_binding_account_active(account)
+                                  or remote_cfg.recipient_bindings(account).get(cid) != binding):
+            return False
+        if use_binding_cache and not binding and use_native_search:
+            current_name, current_search, _ = _recipient_search_choice(store, cid, allow_session=False)
+            if current_name != name or current_search != search_name:
+                return False
+        if use_native_search and not use_binding_cache:
+            current = _local_recipient_term(store, cid) or _conversation_peer_name(store, cid)
+            if current != name:
+                return False
+        return not heading or _recipient_heading() == heading
 
     def authorize_enter() -> bool:
         nonlocal send_enter_verified, search_enter_frame
         if phase == "send":
+            if recovery_dispatch and dispatch_guard is not None and not dispatch_guard():
+                raise _ReplyRoundChanged()
             permitted = authorize is None or authorize()
             if not permitted and route == "recontact" and evidence is not None:
                 # The existing hook vetoes Enter before dispatch. This is proof
@@ -3028,6 +3095,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     def authorize_body_paste() -> bool:
         if prepare_draft and phase != "search":
             return False
+        if phase == "chat" and recovery_dispatch and dispatch_guard is not None and not dispatch_guard():
+            raise _ReplyRoundChanged()
         if phase == "chat" and authorize_before_paste is not None and not authorize_before_paste():
             if route == "recontact" and evidence is not None:
                 evidence["unsent"] = True
@@ -3159,7 +3228,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if evidence is not None:
             evidence["unsent"] = True
             evidence["deferred"] = "round_changed"
-        return "blocked", "来信、账号或回复配置已变化，停止旧回复", ""
+        return "blocked", _RECOVERY_ROUND_CHANGED, ""
     except _RecipientUnverified as exc:
         stage = str(exc) or phase
         if evidence is not None and not send_enter_verified and core_step < 4:
@@ -3487,7 +3556,7 @@ def _sequence_block_reason(cid: str, cfg: dict, source: tuple, store: Store, nam
             term, _ = _resolve_recipient(store, cid, binding)
             return "" if term and binding["status"] == "verified" else _RECIPIENT_BLOCKED
         if _recipient_guard_enabled(cid):
-            return "" if _recipient_term_for_send(store, cid) else _RECIPIENT_BLOCKED
+            return "" if _recipient_term_for_send(store, cid, allow_session=not _recipient_binding_enabled) else _RECIPIENT_BLOCKED
         # Only actual two-member IDs can identify the counterpart. Do not
         # guess by splitting underscores, which can occur in external IDs.
         if isinstance(me, str) and me not in ("", "unknown") and cid.startswith("S:"):
@@ -3527,7 +3596,9 @@ def _sequence_block_reason(cid: str, cfg: dict, source: tuple, store: Store, nam
     return ""
 
 
-def _send_dify_plan(store: Store, name: str, cid: str, plan: list[dict], log_fn, *, evidence=None, dispatch_guard=None) -> tuple[str, str, int]:
+def _send_dify_plan(store: Store, name: str, cid: str, plan: list[dict], log_fn, *, evidence=None,
+                    dispatch_guard=None, recovery_dispatch: bool = False,
+                    on_confirmed=None) -> tuple[str, str, int]:
     """Execute each server-supplied step after its delay, stopping on uncertain delivery."""
     global _last_reply_at
     status, detail, confirmed = "failed", "未发送", 0
@@ -3537,19 +3608,25 @@ def _send_dify_plan(store: Store, name: str, cid: str, plan: list[dict], log_fn,
         if cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions():
             return "failed", "会话已接管或结束", confirmed
         _last_reply_at = time.time()
+        receipt = ""
         if step["type"] == "text":
-            status, detail, _ = _send_text(store, name, cid, step["content"], route="dify", log_fn=log_fn,
-                                         evidence=evidence, dispatch_guard=dispatch_guard)
+            status, detail, receipt = _send_text(store, name, cid, step["content"], route="dify", log_fn=log_fn,
+                                         evidence=evidence, dispatch_guard=dispatch_guard, recovery_dispatch=recovery_dispatch)
         else:
+            if dispatch_guard and not dispatch_guard():
+                return "blocked", "来信、账号或回复配置已变化", confirmed
             status, detail = _send_dify_media(store, cid, step, log_fn)
         if status != "sent":
             break
         confirmed += 1
+        if on_confirmed:
+            on_confirmed(receipt)
     return status, detail, confirmed
 
 
 def _send_faq_plan(store: Store, cfg: dict, name: str, cid: str, plan: list[dict], log_fn, *,
-                   authorize_asset, source: tuple | None = None, evidence=None, dispatch_guard=None) -> tuple[str, str, int]:
+                   authorize_asset, source: tuple | None = None, evidence=None, dispatch_guard=None,
+                   recovery_dispatch: bool = False) -> tuple[str, str, int]:
     """Execute the saved FAQ sequence against the same verified direct conversation."""
     global _last_reply_at
     if source is None:
@@ -3563,7 +3640,7 @@ def _send_faq_plan(store: Store, cfg: dict, name: str, cid: str, plan: list[dict
     require_recipient = cid.startswith("S:")
     status, detail, _ = _send_text(
         store, name, cid, plan[0]["content"], route="auto", log_fn=log_fn, require_recipient=require_recipient,
-        evidence=evidence, dispatch_guard=dispatch_guard,
+        evidence=evidence, dispatch_guard=dispatch_guard, recovery_dispatch=recovery_dispatch,
     )
     if status != "sent":
         return status, detail, 0
@@ -3913,7 +3990,7 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
 
 
 def _send_flow_part(store: Store, name: str, cid: str, part: dict, log_fn, *,
-                    node_key: str, part_index: int) -> tuple[str, str]:
+                    node_key: str, part_index: int, **send_options) -> tuple[str, str]:
     """Send one flow part through the existing guarded core sender."""
     kind = str(part.get("kind") or "text")
     body = str(part.get("body") or "").strip()
@@ -3923,7 +4000,7 @@ def _send_flow_part(store: Store, name: str, cid: str, part: dict, log_fn, *,
             return "failed", "地点缺少有效地址或坐标，导航消息未发送"
     if kind in ("text", "favorite_location") and body:
         status, detail, _ = _send_text(store, name, cid, body, route="node", log_fn=log_fn,
-                                       node_key=node_key, part=part_index + 1)
+                                       node_key=node_key, part=part_index + 1, **send_options)
         return status, detail
     if kind in ("image", "video") and media:
         # paste_media() deliberately assumes the guarded text sender has already
@@ -3947,7 +4024,8 @@ def _run_queued_flow(store, cfg, cid, name, flow, mid, *, prepare=None, **kwargs
         rlog.queue_generated(cid)
 
 
-def _run_flow(store: Store, cfg: dict, cid: str, name: str, flow: dict, *, node_key: str, step_index: int = 0, hint: str = "") -> str:
+def _run_flow(store: Store, cfg: dict, cid: str, name: str, flow: dict, *, node_key: str, step_index: int = 0,
+              hint: str = "", first_dispatch_guard=None, initial_entry: bool = False) -> str:
     """Run from a node until the next await gate; no chat call is made here."""
     global _last_reply_at, _last_error, _consecutive_send_failures
     state = _flow_store()
@@ -3965,7 +4043,7 @@ def _run_flow(store: Store, cfg: dict, cid: str, name: str, flow: dict, *, node_
             stage=f"Agent 流程节点：{str(current.get('title') or node_key)}",
             node_key=node_key,
         )
-    state.set_phase(cid, "running")
+    state.set_phase(cid, "running", error=_RECOVERED_FLOW_FIRST_DISPATCH if first_dispatch_guard else "")
     verified_target = False
     source = _reply_source_identity()
     visited = set()
@@ -3999,7 +4077,11 @@ def _run_flow(store: Store, cfg: dict, cid: str, name: str, flow: dict, *, node_
         while idx < len(parts):
             reason = _sequence_block_reason(cid, cfg, source, store, name)
             if reason:
-                state.set_phase(cid, "held", error=reason)
+                unstarted_opening = (initial_entry and key == node_key and idx == 0
+                                     and reason == _RECIPIENT_BLOCKED and not state.outbox(cid))
+                state.set_phase(cid, "held", error=_UNSTARTED_OPENING_RECIPIENT_BLOCKED if unstarted_opening else reason)
+                if reason == _RECIPIENT_BLOCKED and desktop_send_ready("health")[0]:
+                    return "recipient-held"
                 return "held"
             part = parts[idx] if isinstance(parts[idx], dict) else {}
             if part.get("kind") == "favorite_location" and not part.get("body"):
@@ -4016,6 +4098,7 @@ def _run_flow(store: Store, cfg: dict, cid: str, name: str, flow: dict, *, node_
                 idx += 1
                 state.set_step(cid, key, idx)
                 continue
+            send_evidence = {}
             try:
                 if part.get("kind") == "favorite_location":
                     delay = part.get("delay_before_ms", 0)
@@ -4035,9 +4118,12 @@ def _run_flow(store: Store, cfg: dict, cid: str, name: str, flow: dict, *, node_
                     status, detail = "failed", reason
                 else:
                     _last_reply_at = time.time()
+                    send_options = {"recovery_dispatch": True, "evidence": send_evidence,
+                                    "dispatch_guard": first_dispatch_guard if not verified_target else None
+                                    } if first_dispatch_guard else {}
                     status, detail = _send_flow_part(store, name, cid, {**part, "target_verified": verified_target},
                                                    lambda msg: log(f"    [流程] {msg}"),
-                                                   node_key=key, part_index=idx)
+                                                    node_key=key, part_index=idx, **send_options)
             except Exception as exc:  # a crash after Enter has an unknown result
                 status, detail = "unknown", f"{type(exc).__name__}: {exc}"
             blocked = status == "blocked"
@@ -4053,8 +4139,14 @@ def _run_flow(store: Store, cfg: dict, cid: str, name: str, flow: dict, *, node_
                 if not blocked and not _is_target_miss(detail):
                     _consecutive_send_failures += 1
                 log(f"[流程] {name} 暂停：{detail}", level="warning", scope="flow")
+                if send_evidence.get("deferred") == "round_changed":
+                    return "recovery-veto"
+                if blocked and detail in (_RECIPIENT_BLOCKED, _RECIPIENT_ALIAS_MISSING) and desktop_send_ready("health")[0]:
+                    return "recipient-held"
                 return "held"
             if part.get("kind", "text") in ("text", "favorite_location"):
+                if not verified_target and first_dispatch_guard:
+                    state.update(cid, last_error="")
                 verified_target = True
             _last_error, _consecutive_send_failures = "", 0
             idx += 1
@@ -4111,6 +4203,9 @@ def _flow_tick(store: Store, cfg: dict, wecom_state: str) -> None:
     for row in state.list(limit=10000):
         cid, name = str(row["session_key"]), str(row.get("conv_name") or "")
         if row["phase"] != "running" or cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions() or rlog.queue_contact_blocked(cid):
+            continue
+        if row.get("last_error") == _RECOVERED_FLOW_FIRST_DISPATCH:
+            state.set_phase(cid, "held", error=_RECOVERED_FLOW_FIRST_DISPATCH)
             continue
         if not name or name == cid or is_system_conv(cid, name):
             state.set_phase(cid, "held", error="流程续发缺少会话名")
@@ -4641,6 +4736,13 @@ def _delivery_history(store, account, cid, mid, stamp):
         if db is None:
             return None
         with closing(db):
+            # A differently ordered ID has no receipt in this delivery journal.
+            # Do not interpret its newer messages as an empty chat or reuse its receipts.
+            reverse = f"S:{peer}_{account}" if cid == f"S:{account}_{peer}" else f"S:{account}_{peer}"
+            if reverse != cid and db.execute("""SELECT 1 FROM message_table
+                    WHERE conversation_id=? AND send_time>=? AND (content_type<>1011 OR content_type IS NULL)
+                    LIMIT 1""", (reverse, stamp)).fetchone():
+                return None
             rows = db.execute("""SELECT message_id,send_time,CAST(sender_id AS TEXT),content_type,content
                 FROM message_table WHERE conversation_id=? AND (send_time,message_id)>=(?,?)
                 AND content_type<>1011 ORDER BY send_time,message_id LIMIT 101""",
@@ -4750,7 +4852,8 @@ def _resume_reply_deliveries(store, cfg, account):
         binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
         if binding and binding.get("status") != "verified":
             continue
-        term = (_resolve_recipient(store, cid, binding)[0] if binding else _recipient_term_for_send(store, cid))
+        term = (_resolve_recipient(store, cid, binding)[0] if binding else
+                _recipient_term_for_send(store, cid, allow_session=not _recipient_binding_enabled))
         if (not term or is_system_conv(cid, term)
                 or not match_target({"conv_id": cid, "conv_name": term}, cfg["target"])
                 or not _recipient_search_term(store, _recipient_other(account, cid), term, preserve=bool(binding))):
@@ -4801,6 +4904,13 @@ def _resume_reply_deliveries(store, cfg, account):
 
 
 def _catchup_still_unanswered(store, account, row, *, after_opening=False):
+    cid = row["conv_id"]
+    peer = _recipient_other(account, cid)
+    if not peer:
+        return False
+    alternate = f"S:{peer}_{account}" if cid == f"S:{account}_{peer}" else f"S:{account}_{peer}"
+    if alternate != cid and rlog.recipient_recovery_other_order_uncertain(alternate, float(row["msg_time"] or 0)):
+        return False
     history = _delivery_history(store, account, row["conv_id"], row["message_id"], row["msg_time"])
     if after_opening:
         history = _exclude_confirmed_opening(history, account, row["conv_id"])
@@ -4817,20 +4927,22 @@ def _catchup_still_unanswered(store, account, row, *, after_opening=False):
 
 def _restore_catchup(store, cfg, account):
     cutoff = time.time() - 24 * 3600
+    if _recipient_binding_enabled and not remote_cfg.recipient_binding_account_active(account):
+        return
+    bindings = remote_cfg.recipient_bindings(account) if _recipient_binding_enabled else {}
     for row in rlog.catchup_candidates(account, cutoff):
         cid, mid = row["conv_id"], row["message_id"]
         if cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions():
             continue
-        if _recipient_binding_enabled and not remote_cfg.recipient_binding_account_active(account):
-            return
-        binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
+        binding = bindings.get(cid)
         if binding and binding.get("status") != "verified":
             continue
         name = (_resolve_recipient(store, cid, binding)[0] if binding else
-                _local_recipient_term(store, cid) or _conversation_peer_name(store, cid))
-        if (not name or is_system_conv(cid, name)
+                _recipient_term_for_send(store, cid, allow_session=not _recipient_binding_enabled))
+        original = row["conv_name"]
+        if (not name or is_system_conv(cid, name) or is_system_conv(cid, original)
                 or not match_target({"conv_id": cid, "conv_name": name}, cfg["target"])
-                or not _recipient_search_term(store, _recipient_other(account, cid), name, preserve=bool(binding))
+                or (binding and not _recipient_search_term(store, _recipient_other(account, cid), name, preserve=True))
                 or not _catchup_still_unanswered(store, account, row)):
             continue
         flow = _flow_store().get(cid)
@@ -4889,8 +5001,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
     bindings = remote_cfg.recipient_bindings(account) if managed else {}
     if managed:
         _refresh_recipient_recoveries(store)
-    elif not dry and not _recipient_binding_enabled and _guard_recipient:
-        _recover_missing_direct_names(store, cfg, account)
+    if not dry and (managed or not _recipient_binding_enabled):
+        _recover_missing_direct_names(store, cfg, account, bound=bindings)
     items = rlog.pending(include_failed=True)
     if not items and account and cfg.get("_reply_mode_enabled") and _reply_source_identity()[0] == "agent":
         _restore_catchup(store, cfg, account)
@@ -5107,49 +5219,41 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         if _recipient_binding_enabled and not managed and cid.startswith("S:"):
             stats["blocked"] += 1
             continue
-        local_recipient = not dry and _guard_recipient and not _recipient_binding_enabled and cid.startswith("S:")
-        recovered_name = not dry and (
-            recovery_step == "name-recovery-queued" or title_recovery
-            or (local_recipient and recovery_step == "recipient-recovery-queued")
-        )
-        if recovered_name:
-            if (not _recipient_guard_enabled(cid)
-                    or (reviewed_title_recovery and not match_target(it, cfg["target"]))
-                    or not _recovered_name_still_safe(store, account, cid, it, name)):
-                rlog.mark_held(mid, cid, "入站或出站记录发生变化，等待核对")
-                stats["blocked"] += 1
-                continue
+        peer = _recipient_other(account, cid)
+        binding = bindings.get(cid)
+        local_recipient = bool(not dry and peer and not binding and (managed or not _recipient_binding_enabled))
+        recovered_name = not dry and (title_recovery or recovery_step in (
+            "name-recovery-queued", "recipient-recovery-queued",
+        ))
         if local_recipient:
-            # 与发送侧同一个口径：加密 peer id 在联系人表里查不到，
-            # 退回 session.db 的会话显示名，否则这一整类客户在补回队列里
-            # 永远走不到发送（fe6df81 只补了 _send_text，这条路径漏了）。
-            name = _recipient_term_for_send(store, cid)
+            name, _, conflict = _recipient_search_choice(store, cid, allow_session=not managed)
             if not name:
-                if not rlog.mark_recipient_blocked(mid, cid, _RECIPIENT_BLOCKED):
-                    rlog.mark_held(mid, cid, _RECIPIENT_BLOCKED)
+                reason = _RECIPIENT_BLOCKED if conflict else _RECIPIENT_ALIAS_MISSING
+                if conflict and managed:
+                    _queue_recipient_report(account, cid, "conflict")
+                if not rlog.mark_recipient_blocked(mid, cid, reason):
+                    rlog.mark_held(mid, cid, reason)
                 stats["blocked"] += 1
-                log("recipient_alias_unverified", level="warning", scope="send", conv_id=cid, message_id=mid)
+                log("recipient_name_conflict" if conflict else "recipient_search_unaddressable",
+                    level="warning", scope="send", conv_id=cid, message_id=mid)
                 continue
         elif not dry and _needs_direct_name(cid, name):
             name = _name_from_direct_contact(cid, _direct_contact_names(store)) or name
-        if managed and _recipient_other(account, cid):
-            if it.get("last_step") == "recipient-recovery-queued":
-                outbound = _latest_recipient_outbound(store, account, cid)
-                if outbound is None:
-                    stats["blocked"] += 1
-                    continue
-                if outbound >= float(it["msg_time"] or 0):
-                    rlog.mark_held(mid, cid, "该会话已有更新的企微出站，补回前需核对")
-                    stats["blocked"] += 1
-                    continue
-            binding = bindings.get(cid)
+        if managed and binding and peer:
             name, report = _resolve_recipient(store, cid, binding)
-            if not name or (binding and binding["status"] != "verified"):
-                if report and (not binding or report != binding["status"]):
-                    _queue_recipient_report(account, cid, report, binding["remark"] if binding else "")
-                rlog.mark_recipient_blocked(mid, cid, _RECIPIENT_BLOCKED)
+            if binding["status"] != "verified" or not _recipient_search_term(store, peer, name, preserve=True):
+                if report and report != binding["status"]:
+                    _queue_recipient_report(account, cid, report, binding["remark"])
+                if not rlog.mark_recipient_blocked(mid, cid, _RECIPIENT_BLOCKED):
+                    rlog.mark_held(mid, cid, _RECIPIENT_BLOCKED)
                 stats["blocked"] += 1
                 continue
+        if recovered_name and (not peer or (reviewed_title_recovery and (
+                                   name != it["conv_name"] or not match_target(it, cfg["target"])))
+                               or not _recovered_name_still_safe(store, account, cid, it, name)):
+            rlog.mark_held(mid, cid, "入站或出站记录发生变化，等待核对")
+            stats["blocked"] += 1
+            continue
         if not name or name == cid:
             if not dry:
                 rlog.mark_skipped(mid, cid, "会话没有可搜索的名字")
@@ -5164,7 +5268,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         if guarded_opening_reply and _reader_can_reconcile_opening(store, account, cid):
             chosen_binding = bindings.get(cid)
             confirmed_term = (_resolve_recipient(store, cid, chosen_binding)[0] if chosen_binding
-                              else _recipient_term_for_send(store, cid))
+                              else _recipient_term_for_send(store, cid, allow_session=not managed))
         if guarded_opening_reply and (not _opening_recovery_term_safe(confirmed_term)
                                       or not (it.get("in_text") or "").strip()):
             rlog.mark_held(mid, cid, "该会话开场结果待人工核对")
@@ -5182,7 +5286,48 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             stats["merged"] += len(batch) - 1
         flow_state = _flow_store() if not dry else None
         flow_row = flow_state.get(cid) if flow_state is not None else None
-        if (recovering or reviewed_opening) and flow_row is not None and flow_row.get("phase") not in ("expired", "followup_sent", "replied"):
+        alternate_cid = (f"S:{peer}_{account}" if cid == f"S:{account}_{peer}"
+                         else f"S:{account}_{peer}") if peer else cid
+        opening_outbox = (bool(flow_state.outbox(cid) or
+                               (alternate_cid != cid and flow_state.outbox(alternate_cid)))
+                          if flow_row is not None and flow_row.get("last_error") in (
+                              _RECIPIENT_BLOCKED, _UNSTARTED_OPENING_RECIPIENT_BLOCKED) else False)
+        # A later inbound can replace the original trigger, provided the first
+        # step was never claimed and no one replied since that original turn.
+        if (flow_row is not None and flow_row.get("phase") == "held"
+                and flow_row.get("last_error") == _UNSTARTED_OPENING_RECIPIENT_BLOCKED
+                and str(mid) != flow_row.get("last_inbound_id")
+                and float(it.get("msg_time") or 0) > float(flow_row.get("last_inbound_at") or 0)
+                and float(flow_row.get("last_inbound_at") or 0) > 0
+                and not opening_outbox):
+            outbound = _missing_name_recovery_history(store, account, cid, it)
+            if outbound is not None and outbound < float(flow_row["last_inbound_at"]):
+                flow_state.update(cid, last_inbound_id=str(mid), last_inbound_at=float(it["msg_time"]))
+                flow_row = flow_state.get(cid)
+        # A recipient check can stop the first flow before any step is claimed.
+        # Its original inbound remains the trigger when the recipient recovers.
+        interrupted_first_flow = bool(
+            flow_row is not None and flow_row.get("phase") == "held"
+            and flow_row.get("last_error") == _UNSTARTED_OPENING_RECIPIENT_BLOCKED
+            and str(mid) == flow_row.get("last_inbound_id")
+        )
+        if interrupted_first_flow and not recovered_name:
+            if opening_outbox or not rlog.mark_recipient_blocked(mid, cid, _RECIPIENT_BLOCKED):
+                rlog.mark_held(mid, cid, "开场状态待核对", "开场")
+            stats["blocked"] += 1
+            continue
+        blocked_first_flow = bool(
+            recovered_name and recovery_step in ("name-recovery-queued", "recipient-recovery-queued")
+            and flow_row is not None and str(mid) == flow_row.get("last_inbound_id")
+            and ((flow_row.get("phase") == "idle" and flow_row.get("last_error") == _RECIPIENT_BLOCKED)
+                 or interrupted_first_flow)
+        )
+        retry_unstarted_flow = blocked_first_flow and not opening_outbox
+        if blocked_first_flow and not retry_unstarted_flow:
+            rlog.mark_held(mid, cid, "开场已有发送记录，请核对后恢复", "开场")
+            stats["blocked"] += 1
+            continue
+        if (recovering or reviewed_opening) and flow_row is not None and not retry_unstarted_flow and flow_row.get("phase") not in ("expired", "followup_sent", "replied"):
             rlog.mark_held(mid, cid, "此会话有未完成的节点流程，请核对节点后人工处理")
             stats["blocked"] += 1
             continue
@@ -5213,13 +5358,13 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 # Keep the durable snapshot, but allow a new input from this
                 # contact through the current provider's regular conversation.
                 flow_row = {**flow_row, "phase": "expired"}
-        if flow_row is not None and (flow_row.get("phase") == "held" or
+        if flow_row is not None and not retry_unstarted_flow and (flow_row.get("phase") == "held" or
                 (flow is None and flow_row.get("phase") in ("running", "awaiting", "followup_due"))):
             flow_state.set_phase(cid, "held", error=str(flow_row.get("last_error") or "流程快照缺失"))
             rlog.mark_held(mid, cid, "流程待人工核对")
             stats["blocked"] += 1
             continue
-        if flow_row is not None and flow_row.get("phase") != "running" and str(mid) == flow_row.get("last_inbound_id"):
+        if flow_row is not None and not retry_unstarted_flow and flow_row.get("phase") != "running" and str(mid) == flow_row.get("last_inbound_id"):
             rlog.mark_skipped(mid, cid, "此入站消息已经推进过流程，重启后不重复消费")
             stats["skipped"] += 1
             continue
@@ -5248,21 +5393,47 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             (flow_row is None and first_contact) or
             (flow_row is not None and flow_row.get("phase") in ("idle", "running", "awaiting", "followup_due", "held"))
         ):
-            if flow_row is None or flow_row.get("phase") == "idle":
+            if flow_row is None or flow_row.get("phase") == "idle" or retry_unstarted_flow:
                 entry = _flow_node(flow, str(flow.get("entry_key") or "")) or (flow.get("nodes") or [None])[0]
                 if entry is not None:
                     if recovered_name and not _recovered_name_still_safe(store, account, cid, it, name):
                         rlog.mark_held(mid, cid, "入站或出站记录发生变化，等待核对")
                         stats["blocked"] += 1
                         continue
+                    flow_source = _reply_source_identity()
+
+                    def first_dispatch_current():
+                        if (cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions()
+                                or _reply_source_identity() != flow_source):
+                            return False
+                        if recovered_name and not _recovered_name_still_safe(store, account, cid, it, name):
+                            return False
+                        return not catchup or _catchup_still_unanswered(store, account, it)
+
+                    first_dispatch = first_dispatch_current if (recovered_name or catchup) else None
+
                     def prepare_entry():
                         flow_state.upsert(cid, device_code=resolve_device_code(cfg), position_id=int(flow.get("position_id") or 0),
                                           flow_version=int(flow.get("version") or 0), node_key=str(entry.get("node_key")),
-                                          phase="running", conv_name=name, snapshot_json=json.dumps(flow, ensure_ascii=False))
+                                          phase="running", conv_name=name, snapshot_json=json.dumps(flow, ensure_ascii=False),
+                                          last_error=_RECOVERED_FLOW_FIRST_DISPATCH if first_dispatch else "")
                         flow_state.update(cid, last_inbound_at=float(it["msg_time"] or 0), last_inbound_id=str(mid))
                     result = _run_queued_flow(store, cfg, cid, name, flow, mid, prepare=prepare_entry,
-                                              node_key=str(entry.get("node_key")), step_index=0, hint=hint)
+                                              node_key=str(entry.get("node_key")), step_index=0, hint=hint,
+                                              first_dispatch_guard=first_dispatch, initial_entry=True)
                     if result == "queue-paused":
+                        stats["blocked"] += 1
+                        continue
+                    if result == "recovery-veto":
+                        flow_state.set_phase(cid, "expired", error=_RECOVERY_ROUND_CHANGED)
+                        rlog.mark_held(mid, cid, _RECOVERY_ROUND_CHANGED, "开场")
+                        stats["blocked"] += 1
+                        continue
+                    if result == "recipient-held":
+                        if not flow_state.outbox(cid) and rlog.mark_recipient_blocked(mid, cid, _RECIPIENT_BLOCKED):
+                            flow_state.set_phase(cid, "idle", error=_RECIPIENT_BLOCKED)
+                        else:
+                            rlog.mark_held(mid, cid, _RECIPIENT_BLOCKED, "开场")
                         stats["blocked"] += 1
                         continue
                     rlog.mark_skipped(mid, cid, "节点流程启动，首次消息不再同轮调用 chat")
@@ -5271,6 +5442,11 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         break  # do not expand a wrong-target failure to another contact
                     continue
             elif flow_row.get("phase") == "running":
+                if flow_row.get("last_error") == _RECOVERED_FLOW_FIRST_DISPATCH:
+                    flow_state.set_phase(cid, "held", error=_RECOVERED_FLOW_FIRST_DISPATCH)
+                    rlog.mark_held(mid, cid, _RECOVERED_FLOW_FIRST_DISPATCH, "开场")
+                    stats["blocked"] += 1
+                    continue
                 if cfg.get("_reply_mode_enabled") and _flow_recovery_expired(flow_row, time.time()):
                     flow_state.set_phase(cid, "held", error="流程已超过自动恢复时限，请人工核对")
                     rlog.mark_held(mid, cid, "旧流程需要人工核对")
@@ -5278,6 +5454,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     continue
                 result = _run_queued_flow(store, cfg, cid, name, flow, mid, node_key=str(flow_row.get("node_key")), step_index=int(flow_row.get("step_index") or 0), hint=hint)
                 if result == "queue-paused":
+                    stats["blocked"] += 1
+                    continue
+                if result == "recipient-held":
                     stats["blocked"] += 1
                     continue
                 # Keep the new inbound pending; only the interrupted output ran.
@@ -5301,6 +5480,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     result = _run_queued_flow(store, cfg, cid, name, flow, mid, prepare=prepare_next,
                                               node_key=str(nxt.get("node_key")), step_index=0, hint=hint)
                     if result == "queue-paused":
+                        stats["blocked"] += 1
+                        continue
+                    if result == "recipient-held":
+                        rlog.mark_held(mid, cid, _RECIPIENT_BLOCKED)
                         stats["blocked"] += 1
                         continue
                     rlog.mark_skipped(mid, cid, "客户回复推进节点，跳过 chat")
@@ -5397,6 +5580,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                             if reason:
                                 if sent_items:
                                     rlog.mark_unknown(mid, cid, reason, "开场", partial=True)
+                                elif reason == _RECIPIENT_BLOCKED and not reviewed_opening:
+                                    if not rlog.mark_recipient_blocked(mid, cid, reason):
+                                        rlog.mark_held(mid, cid, reason, "开场")
                                 else:
                                     rlog.mark_held(mid, cid, reason, "开场")
                                 stats["blocked"] += 1
@@ -5414,7 +5600,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                     if recovered_name and not _recovered_name_still_safe(store, account, cid, it, name):
                                         rlog.mark_held(mid, cid, "入站或出站记录发生变化，等待核对")
                                         stats["blocked"] += 1
-                                        return stats
+                                        recipient_held = True
+                                        break
                                     if not rlog.begin_reply_attempt(mid, cid, "开场"):
                                         stats["blocked"] += 1
                                         return stats
@@ -5426,12 +5613,15 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                     log_fn=lambda s: log(f"    {s}"), part=seq,
                                     message_id=mid, trace_id=trace,
                                     evidence=opening_evidence,
+                                    recovery_dispatch=bool(recovered_name or catchup),
                                     capture_recipient=bool(opening_version and any(
                                         after.get("kind") == "location" for after in ores["items"][index + 1:])),
                                     dispatch_guard=(lambda: _reviewed_opening_ready(store, account, cid, it, opening_review))
                                     if reviewed_opening and not sent_items else (
                                         lambda: _catchup_still_unanswered(store, account, it)
-                                    ) if catchup and not sent_items else None,
+                                    ) if catchup and not sent_items else (
+                                        lambda: _recovered_name_still_safe(store, account, cid, it, name)
+                                    ) if recovered_name and not sent_items else None,
                                 )
                                 if status == "sent":
                                     _send_stall.pop(stall_key, None)
@@ -5467,8 +5657,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                         stats["deferred"] += 1
                                         return stats
                                     elif status == "blocked" and not reviewed_opening:
-                                        if detail == _RECIPIENT_BLOCKED:
-                                            rlog.mark_held(mid, cid, detail, "开场")
+                                        if detail in (_RECIPIENT_ALIAS_MISSING, _RECIPIENT_BLOCKED):
+                                            if not opening_evidence.get("unsent") or not rlog.mark_recipient_blocked(
+                                                    mid, cid, detail, reserved_unsent=True):
+                                                rlog.mark_held(mid, cid, detail, "开场")
                                         else:
                                             rlog.mark_failed(mid, cid, detail, "开场")
                                         stats["blocked"] += 1
@@ -5477,7 +5669,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                         stats["blocked"] += 1
                                     # A single recipient failure is not an account-wide stop.
                                     _brain.log_receipt(cid, seq, kind, "failed", _last_error)
-                                    if status == "blocked" and detail == _RECIPIENT_BLOCKED:
+                                    if status == "blocked" and detail in (_RECIPIENT_BLOCKED, _RECIPIENT_ALIAS_MISSING):
                                         if not desktop_send_ready("health")[0]:
                                             return stats
                                         recipient_held = True
@@ -5852,6 +6044,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
 
             reviewed_send_options = {"authorize": authorize_reviewed_send, "authorize_before_paste": authorize_reviewed_send}
         confirmed_parts = 0
+        confirmed_outbounds = set()
         text_recorded = False
         send_evidence = {}
 
@@ -5865,15 +6058,27 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             if plan_identity and _reply_plan_identity(cfg, hint, account) != plan_identity:
                 return False
             try:
+                if (recovered_name and not confirmed_parts and not opening_claimed
+                        and not _recovered_name_still_safe(store, account, cid, it, name)):
+                    return False
                 if not recovering:
                     refresh_store(store)
-                    if not opening_claimed:
+                    if confirmed_parts and (recovered_name or catchup or reopening or opening_recovery):
+                        history = _delivery_history(store, account, cid, mid, it["msg_time"])
+                        if reopening:
+                            history = _exclude_confirmed_opening(history, account, cid)
+                        if (history is None or len(confirmed_outbounds) != confirmed_parts
+                                or {str(row[0]) for row in history[1:]} != confirmed_outbounds
+                                or any(str(row[0]) not in confirmed_outbounds or row[2] != account
+                                       for row in history[1:])):
+                            return False
+                    if not opening_claimed and not confirmed_parts:
                         if reopening:
                             if not _catchup_still_unanswered(store, account, it, after_opening=True):
                                 return False
                         elif catchup and not _catchup_still_unanswered(store, account, it):
                             return False
-                    if opening_recovery:
+                    if opening_recovery and not confirmed_parts:
                         later_outbound = _opening_history(store, account, cid, since=float(it["msg_time"]))
                         if later_outbound is None or any(
                             (stamp, int(out_id)) > (int(it["msg_time"]), int(mid))
@@ -5906,11 +6111,20 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     authorize_asset=lambda filename: _brain.authorize_faq_media(agent_trace_id, cid, filename),
                     source=chat_source,
                     evidence=send_evidence, dispatch_guard=dispatch_current,
+                    recovery_dispatch=bool(recovered_name or catchup or reopening),
                 )
             elif dify_plan:
+                def confirm_dify_part(receipt):
+                    nonlocal confirmed_parts
+                    confirmed_parts += 1
+                    if receipt:
+                        confirmed_outbounds.add(str(receipt).rpartition(":")[2])
+
                 status, detail, confirmed_parts = _send_dify_plan(
                     store, name, cid, dify_plan, lambda msg: log(f"    {msg}", scope="send", message_id=mid, trace_id=trace),
                     evidence=send_evidence, dispatch_guard=dispatch_current,
+                    recovery_dispatch=bool(recovered_name or catchup or reopening),
+                    on_confirmed=confirm_dify_part,
                 )
             for idx, raw_part in enumerate([] if dify_plan else parts):
                 try:
@@ -5924,10 +6138,13 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         log_fn=lambda s: log(f"    {s}", scope="send", message_id=mid, trace_id=trace),
                         message_id=mid, trace_id=trace, part=idx + 1, parts=len(parts), **reviewed_send_options,
                         evidence=send_evidence, dispatch_guard=dispatch_current,
+                        recovery_dispatch=bool(recovered_name or catchup or reopening),
                     )
                     if status != "sent":
                         break
                     confirmed_parts += 1
+                    if text_receipt:
+                        confirmed_outbounds.add(str(text_receipt).rpartition(":")[2])
                 elif not confirmed_parts:
                     status, detail = "unknown", "纯媒体段缺少本轮已核验的目标会话，请人工核对"
                     break
@@ -6032,7 +6249,11 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     rlog.defer_reply_attempt(mid, cid, "catchup-after-opening" if reopening else recovery_step)
                     stats["deferred"] += 1
                     continue
-                if status == "blocked" and detail == _RECIPIENT_BLOCKED:
+                if (status == "blocked" and detail == _RECIPIENT_ALIAS_MISSING
+                        and send_evidence.get("unsent") and not confirmed_parts):
+                    if not rlog.mark_recipient_blocked(mid, cid, detail, reserved_unsent=True):
+                        rlog.mark_held(mid, cid, detail, scene)
+                elif status == "blocked" and detail == _RECIPIENT_BLOCKED:
                     rlog.mark_held(mid, cid, detail, scene)
                 else:
                     rlog.mark_failed(mid, cid, detail, scene, text)

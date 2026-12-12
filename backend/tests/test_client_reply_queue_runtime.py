@@ -1,4 +1,6 @@
 """Exercise orchestration with real isolated ledgers and no Windows input."""
+import sqlite3
+from contextlib import closing
 from unittest.mock import MagicMock
 import pytest
 from tests.agent_loader import load_autopilot, load_reply_store, stub_text_readback
@@ -19,6 +21,11 @@ def runtime(tmp_path,monkeypatch):
     monkeypatch.setattr(agent,"_recipient_account",lambda store:"self")
     store=MagicMock()
     store.self_id.return_value="self";store.messages.return_value=[];store.data_dir=tmp_path
+    store.contacts.return_value = {"peer": "Customer", "other": "Other"}
+    store.sessions.return_value = [{"id": CID, "name": "Customer"}, {"id": "S:self_other", "name": "Other"}]
+    with closing(sqlite3.connect(tmp_path / "user.db")) as database:
+        database.execute("CREATE TABLE external_user_relation_v3(user_id,real_remarks,remarks)")
+    store._conn.side_effect = lambda name: sqlite3.connect(tmp_path / name) if name == "user.db" else None
     agent._brain=MagicMock()
     agent._brain.plan_identity.return_value={"provider":"agent","version":1}
     agent._brain.chat.return_value={"ok":True,"reply":"回复","parts":["回复"],"medias":[],"scene":"Agent","trace_id":"trace-test"}

@@ -39,6 +39,7 @@ def load_autopilot(*, mock_send_window=True):
     )
     stubs["wecom_io_core.send"].paste_media = MagicMock(return_value=(True, "stub"))
     stubs["wecom_io_core.store"]._pb_text.side_effect = lambda content: content
+    stubs["reply_store"].RECIPIENT_ALIAS_MISSING = "此会话没有可唯一搜索的企微名称，已单独保留待回复记录"
     with (
         patch.dict(sys.modules, stubs),
         patch.object(sys, "path", list(sys.path)),

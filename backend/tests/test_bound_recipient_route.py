@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import sys
+import time
 from pathlib import Path
 from subprocess import CompletedProcess
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tests.agent_loader import load_autopilot
+from tests.agent_loader import load_autopilot, load_reply_store
 
 
 @pytest.fixture
@@ -151,6 +152,47 @@ def test_nonpilot_send_uses_only_the_current_peer_unique_remark(
     assert presses.call_count == expected_enters
     if result[0] == "sent":
         assert result[2] == f"{cid}:22"
+
+
+@pytest.mark.parametrize("change", ["none", "moved_before_paste", "collision_before_enter"])
+def test_managed_unbound_send_rechecks_local_recipient(recipient, monkeypatch, change):
+    agent, store, path = recipient
+    cid, remark = "S:self_one", "RCP8K6AXH"
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", True)
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent.remote_cfg, "recipient_binding_account_active", lambda account: account == "self")
+    monkeypatch.setattr(agent.remote_cfg, "recipient_bindings", lambda _: {})
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(
+        side_effect=[(1, b"before"), (1, b"after"), (1, b"after"), None],
+    ))
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
+    presses = MagicMock()
+    monkeypatch.setattr(agent.win, "tap", presses, raising=False)
+
+    def desktop_sender(_store, term, _body, *, expect_id, verify_db, log):
+        assert term == remark
+        log("步骤0 前台就位")
+        agent.win.hotkey("ctrl", "v")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        if change == "moved_before_paste":
+            with sqlite3.connect(path) as db:
+                db.execute("UPDATE external_user_relation_v3 SET real_remarks='' WHERE user_id='one'")
+                db.execute("UPDATE external_user_relation_v3 SET real_remarks=? WHERE user_id='two'", (remark,))
+        agent.win.hotkey("ctrl", "v")
+        log("步骤3 输入框校验通过")
+        if change == "collision_before_enter":
+            store.contacts.return_value["two"] = remark
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": expect_id}
+
+    agent.core_send.send.side_effect = desktop_sender
+    status, _, _ = agent._send_text(store, "Same", cid, "response", route="auto", log_fn=MagicMock())
+
+    assert status == ("sent" if change == "none" else "blocked")
+    assert presses.call_count == (2 if change == "none" else 1)
 
 
 @pytest.mark.parametrize("failure", ["", "unchanged_search", "wrong_search", "wrong_chat", "focus_changed"])
@@ -502,6 +544,75 @@ def test_verified_remark_with_space_keeps_its_exact_value(recipient):
     with sqlite3.connect(path) as db:
         db.execute("UPDATE external_user_relation_v3 SET real_remarks='张三 13800138000' WHERE user_id='one'")
     assert agent._recipient_search_term(store, "one", "张三 13800138000", preserve=True) == "张三 13800138000"
+
+
+def test_short_primary_remark_cannot_be_bypassed_by_an_unverified_secondary_alias(recipient):
+    agent, store, path = recipient
+    cid = "S:self_one"
+    store.contacts.return_value = {"one": "风", "two": "风"}
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE external_user_relation_v3 SET real_remarks='风',remarks='RCP8K6AXH' WHERE user_id='one'")
+
+    assert agent._recipient_term_for_send(store, cid) == ""
+    assert agent._recipient_search_term(store, "one", "风", preserve=True) == ""
+
+
+def test_unsearchable_verified_recipient_holds_media_without_blocking_next_reply(recipient, monkeypatch, tmp_path):
+    agent, store, _ = recipient
+    blocked, following = "S:self_one", "S:self_two"
+    binding = {"status": "verified", "remark": "RCP8K6AXH"}
+    store.contacts.return_value["two"] = "Second customer"
+    store.sessions.return_value = [{"id": "R:competing", "name": "RCP8K6AXH面试群"}]
+    store.messages.return_value = []
+    assert agent._resolve_recipient(store, blocked, binding) == (binding["remark"], "verified")
+    assert not agent._recipient_search_term(store, "one", binding["remark"], preserve=True)
+
+    ledger_path = tmp_path / "reply.db"
+    ledger = load_reply_store(ledger_path)
+    ledger.queue_context("self", "epoch")
+    stamp = int(time.time()) - 30
+    for mid, cid, peer, name, kind, body in (
+        (1, blocked, "one", "Same", 38, ""),
+        (2, following, "two", "Second customer", 2, "Where is the office?"),
+    ):
+        assert ledger.record_incoming({
+            "id": mid, "conv_id": cid, "conv_name": name, "sender_id": peer,
+            "is_self": False, "type": kind, "text": body, "time": stamp + mid,
+        })
+
+    brain = MagicMock(reply_provider="agent")
+    brain.flow.return_value = {"nodes": []}
+    brain.opening.return_value = {"ok": False, "items": []}
+    brain.chat.return_value = {"ok": True, "reply": "100 Main St", "trace_id": "reply-trace"}
+    send = MagicMock(return_value=("sent", "confirmed", "3"))
+    monkeypatch.setattr(agent, "rlog", ledger)
+    monkeypatch.setattr(agent, "_brain", brain)
+    monkeypatch.setattr(agent, "_send_text", send)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", True)
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_flow_state", agent.flow_state_mod.FlowState(tmp_path / "flow.db"))
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    agent._save_greeted({blocked, following})
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "recipient_binding_account_active", lambda account: account == "self")
+    monkeypatch.setattr(agent.remote_cfg, "recipient_bindings", lambda _: {blocked: binding})
+
+    stats = agent.drain(store, {"target": "all", "cooldown": 0})
+
+    assert (stats["blocked"], stats["sent"]) == (1, 1)
+    brain.chat.assert_called_once()
+    assert brain.chat.call_args.args == ("Where is the office?", following)
+    send.assert_called_once()
+    assert send.call_args.args[2] == following
+    reopened_ledger = load_reply_store(ledger_path)
+    assert reopened_ledger.pending(include_failed=True) == []
+    queue = reopened_ledger.queue_snapshot("self")
+    assert queue["executable"] == 0
+    assert [(item["conv_id"], item["state"]) for item in queue["items"]] == [(blocked, "held")]
+    rows = {row["conv_id"]: row for row in reopened_ledger.recent()}
+    assert (rows[blocked]["status"], rows[blocked]["attempts"], rows[blocked]["in_type"]) == ("held", 0, 38)
+    assert rows[following]["status"] == "sent"
 
 
 def test_encrypted_peer_session_alias_cannot_shadow_another_contact(recipient, monkeypatch):
