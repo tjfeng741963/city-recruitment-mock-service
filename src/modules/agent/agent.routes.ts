@@ -20,6 +20,7 @@ import { validateAppointmentSettings } from "./appointment-dispatch.js";
 import { readStatusDashboard } from "./status-dashboard.js";
 import { replyOwner } from "./reply-owner.js";
 import { conversationAttachments, type AttachmentChoice } from "./conversation-attachments.js";
+import { requestRestartResume } from "./client-reply-queue.js";
 
 const ADMIN_REQUIRED = { detail: "Admin access required" } as const;
 const manualEventId = (device: string, customer: number, key: string) =>
@@ -48,6 +49,19 @@ function normalizeMergeDelay(value: unknown): number {
   const seconds = Number(value);
   if (!Number.isFinite(seconds) || seconds < 0 || seconds > MERGE_DELAY_MAX) return MERGE_DELAY_DEFAULT;
   return seconds;
+}
+
+/**
+ * 「重启会话」可以安全解除的 held：只处理发送失败/生成失败导致的暂停。
+ *
+ * 发送对象待核验、备注冲突这类 held 必须由运营先确认收件人，单纯重置 phase 会让
+ * 客户端继续撞同一道拦截，还可能把未确认的消息重发出去，所以这里明确排除。
+ */
+function restartableHeldError(lastError: string): boolean {
+  const error = String(lastError ?? "").trim();
+  if (!error) return false;
+  if (/待确认发送对象|发送对象|备注|核验|recipient/i.test(error)) return false;
+  return /发送|送达|回读|出站|结果未知|超时|timeout|网络|模型输出|生成|messages|llm/i.test(error);
 }
 
 function normalizeDevicePosition(
@@ -923,7 +937,53 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
   // device_code is a required query parameter on the target (422 when absent),
   // but its value is not authenticated: any string reaches the DB lookup.
   const deviceQuerySchema = { querystring: { type: "object", required: ["device_code"], properties: { device_code: { type: "string" } } } } as const;
-  app.put<{ Params: { id: string }; Querystring: { device_code: string } }>("/api/v1/agent/conversations/:id/restart", { schema: deviceQuerySchema }, async (request, reply) => { const deviceCode = request.query.device_code; if (!canAccessDeviceForRequest(request, deviceCode)) return reply.code(403).send({ detail: "Device scope required" }); const result = db.prepare("UPDATE agent_conversations SET state='active',recruit_status='none',updated_at=CURRENT_TIMESTAMP WHERE customer_id=? AND device_code=?").run(Number(request.params.id), deviceCode); return result.changes ? { success: true } : reply.code(404).send({ detail: "Conversation not found" }); });
+  /**
+   * 重启会话 = 清未读 + 尝试重跑该客户卡住的未回复轮次。
+   *
+   * 只改 agent_conversations 的 state/recruit_status 时，客户看到的仍是「未回复」：
+   * 未读数没清、客户端 reply_log 里的 held 轮次也没人动。所以这里在同一个事务里
+   * 补上清未读、按 held/unknown 下发队列控制指令、解除可安全解除的 held phase。
+   * 客户端快照 items_json 一律不改（那是客户端上报的事实，改写等于伪造）。
+   */
+  app.put<{ Params: { id: string }; Querystring: { device_code: string } }>("/api/v1/agent/conversations/:id/restart", { schema: deviceQuerySchema }, async (request, reply) => {
+    const deviceCode = request.query.device_code;
+    if (!canAccessDeviceForRequest(request, deviceCode)) return reply.code(403).send({ detail: "Device scope required" });
+    const customerId = Number(request.params.id);
+    const conversation = db.prepare("SELECT external_conversation_id,unread FROM agent_conversations WHERE customer_id=? AND device_code=?")
+      .get(customerId, deviceCode) as { external_conversation_id: string | null; unread: number } | undefined;
+    if (!conversation) return reply.code(404).send({ detail: "Conversation not found" });
+    const sessionKey = String(conversation.external_conversation_id ?? "");
+    db.exec("SAVEPOINT conversation_restart");
+    try {
+      // state/recruit_status 仍必须写：客户端和旧前端只认这两个字段，不能为了新返回结构改坏老调用方。
+      db.prepare("UPDATE agent_conversations SET state='active',recruit_status='none',unread=0,updated_at=CURRENT_TIMESTAMP WHERE customer_id=? AND device_code=?")
+        .run(customerId, deviceCode);
+      let phaseReset = false;
+      if (sessionKey) {
+        const stateRow = db.prepare("SELECT phase,last_error FROM agent_conversation_state WHERE device_code=? AND session_key=?")
+          .get(deviceCode, sessionKey) as { phase: string; last_error: string } | undefined;
+        // 只解除「发送/生成失败」造成的 held：收件人待核验类问题重跑无效，且可能误发。
+        if (stateRow?.phase === "held" && restartableHeldError(stateRow.last_error)) {
+          db.prepare("UPDATE agent_conversation_state SET phase='idle',last_error='',updated_at=CURRENT_TIMESTAMP WHERE device_code=? AND session_key=? AND phase='held'")
+            .run(deviceCode, sessionKey);
+          phaseReset = true;
+        }
+      }
+      const resumed = requestRestartResume(db, deviceCode, sessionKey ? [sessionKey] : [], request.auth?.id ?? 0);
+      db.exec("RELEASE conversation_restart");
+      return {
+        success: true,
+        ok: true,
+        unread_cleared: Number(conversation.unread) > 0,
+        phase_reset: phaseReset,
+        controls: resumed.controls,
+        ...(resumed.skipped ? { controls_note: resumed.skipped } : {}),
+      };
+    } catch (error) {
+      db.exec("ROLLBACK TO conversation_restart; RELEASE conversation_restart");
+      throw error;
+    }
+  });
   app.put<{ Params: { id: string }; Querystring: { device_code: string } }>("/api/v1/agent/conversations/:id/reset-disqualified", { schema: deviceQuerySchema }, async (request, reply) => { const deviceCode = request.query.device_code; if (!canAccessDeviceForRequest(request, deviceCode)) return reply.code(403).send({ detail: "Device scope required" }); const result = db.prepare("UPDATE agent_conversations SET state='active',recruit_status='none',updated_at=CURRENT_TIMESTAMP WHERE customer_id=? AND device_code=?").run(Number(request.params.id), deviceCode); return result.changes ? { success: true } : reply.code(404).send({ detail: "Conversation not found" }); });
   // Target 404s "Device not found" when the device row is missing.
   app.post<{ Params: { id: string } }>("/api/v1/agent/device/:id/clear-unread", async (request, reply) => {

@@ -61,6 +61,9 @@ describe("local agent conversation flow", () => {
   it("keeps device restart callable without a bearer token", async () => {
     const response = await app.inject({ method: "PUT", url: "/api/v1/agent/conversations/700001/restart?device_code=local-device-001" });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ success: true });
+    // success 是老字段；新增字段只做加法，老调用方不受影响。
+    // unread_cleared 如实反映重启前的未读，不能写死 true（前面用例已把未读清零）。
+    expect(response.json()).toMatchObject({ success: true, ok: true });
+    expect(typeof response.json().unread_cleared).toBe("boolean");
   });
 });
