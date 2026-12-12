@@ -496,6 +496,20 @@ class Brain:
         except (httpx.HTTPError, OSError, RuntimeError, ValueError):
             return False
 
+    def appointment_delivery_permission(self, trace_id: str, session_key: str) -> str:
+        if not trace_id or not session_key:
+            return "hold"
+        try:
+            data = self._get(f"/api/v1/agent/execution-traces/{quote(trace_id, safe='')}/appointment-delivery",
+                             {"device_code": self.device_code, "session_key": session_key}, timeout=3)
+        except httpx.HTTPStatusError as exc:
+            return "hold" if exc.response.status_code in (401, 403) else "retry"
+        except (httpx.HTTPError, OSError, ValueError):
+            return "retry"
+        if isinstance(data, dict) and data.get("ok") is True and type(data.get("active")) is bool:
+            return "allow" if data["active"] else "hold"
+        return "retry"
+
     def chat(self, text: str, session_key: str, *, sent_summary: list[str] | None = None,
              turn_id: str = "", durable_appointment_delivery: bool = False) -> dict[str, Any]:
         """一轮对话，按服务端能力返回旧回复或有序发送计划。
@@ -589,6 +603,7 @@ class Brain:
             "detail": "；".join(detail_bits),
             # 同 plan 分支：服务端给坐标就透传，客户端据此补发原生位置卡。
             "location_card": data.get("location_card") or None,
+            "appointment_confirmation": data.get("appointment_confirmation") is True,
         }
 
     def plan_identity(self) -> dict[str, Any]:

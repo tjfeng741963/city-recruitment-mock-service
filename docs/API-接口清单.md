@@ -246,6 +246,7 @@ curl -X POST http://127.0.0.1:8080/api/v1/agent-opening \
 | GET | `/api/v1/agent/execution-traces?trace_id=&session_key=&device_code=&position_id=&limit=` | admin | 查询试答或正式会话的岗位、资料来源、流程版本和结果证据 |
 | POST | `/api/v1/agent/execution-traces` | admin/设备令牌 | 为客户端直接执行的流程节点创建执行记录，返回 `trace_id` |
 | POST | `/api/v1/agent/execution-traces/:trace_id/delivery` | admin/设备令牌 | 客户端回传真实发送结果：`{status,message_id,detail,device_code,session_key,node_key}` |
+| GET | `/api/v1/agent/execution-traces/:trace_id/appointment-delivery?device_code=&session_key=` | 对应设备令牌 | 复核该会话的面试通知定位卡是否仍有效。只返回 `{ok:true,active:boolean}`，不泄露预约资料，不产生发送任务。 |
 | GET | `/api/v1/agent-flow?position_id=:id` | admin | 读取岗位节点流程、节点、边和画布视口。`shared_opening` 为共享开场的节点键，节点条目含 `opening_id` |
 | PUT | `/api/v1/agent-flow` | admin | 事务保存整张流程图和共享开场并递增版本。可带 `opening_version` 检查并发，以及 `use_position_opening` 或 `create_shared_opening` 关联开场 |
 | POST | `/api/v1/agent-flow/migrate` | admin | 从岗位开场生成停用画布，按原顺序连发后等待一次回复；已有画布时返回现有版本 |
@@ -330,7 +331,7 @@ Dify 会话与调用表为 `dify_reply_sessions`、`dify_reply_calls`（迁移 0
 
 系统 Agent 识别工作地点、面试集合点和已配置地点的口语问法。地址有对应经纬度时返回 `location_card:{name,address,lng,lat}`，Windows 确认文字回复送达后再发送企微原生位置卡。只有地址时可回复该地址。候选人只说「发个位置」时直接发卡。上一轮明确问上班地点且该地点有坐标时发工作地点卡，否则优先发按岗位配置顺序可用的面试集合点卡，其次发工作地点卡。没有可用坐标时直接回复已配置的地址。
 
-Windows 设备以 `ordered_reply:true`、`durable_appointment_delivery:true` 和有效的数字 `turn_id` 调用时，若当前私聊首次同时满足面试已确认、姓名和手机号齐全，且未启用预约改备注联动，Agent 直接返回已保存的面试通知模板。能按已预约集合点唯一确定岗位坐标时同时返回 `location_card`。同一入站编号在回执前重复请求会返回原计划，确认已发后返回跳过。
+Windows 设备以 `ordered_reply:true`、`durable_appointment_delivery:true` 和有效的数字 `turn_id` 调用时，若当前私聊首次同时满足面试已确认、姓名和手机号齐全，且未启用预约改备注联动，Agent 直接返回已保存的面试通知模板。能按已预约集合点唯一确定岗位坐标时，同时返回 `location_card` 和 `appointment_confirmation:true`。Windows 分别确认通知正文和定位卡；正文有原会话送达回执，且期间只有简短确认或明确无关的岗位问答时，可续发定位卡。取消、改期或无法判断的新消息会将未发卡片保留待核对。同一入站编号在回执前重复请求会返回原计划，确认全部发出后返回跳过，不带卡片标记。明确愿意来面试时先收缺少的姓名和手机号；没有可核实的已邀约场次时，登记资料并保留待安排。
 
 Dify 有序回复支持 `text`（`content`）、`image` 和 `video`（`name` 为系统素材引用）。同一轮只下发当前应发的内容，城市、意向、面试时间和报名确认由服务端按会话推进。`/api/v1/dify/preview` 显示有序回复，不产生真实发送、登记或面试提醒指令。正式登记成功后可按服务端配置加入面试当天提醒，Windows 从现有桥接队列领取已到时的任务。
 

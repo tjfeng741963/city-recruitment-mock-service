@@ -331,6 +331,87 @@ describe("agent chat routes", () => {
   });
 
   it.each([
+    ["可以来面试", "", "麻烦发一下你的姓名和手机号，我帮你登记面试。"],
+    ["我可以去面试。", "张小明", "麻烦发一下你的手机号，我帮你登记面试。"],
+  ])("collects registration immediately when a candidate says %j before a slot exists", async (input, name, expected) => {
+    const fixture = recontactFixture(input);
+    if (name) app.db.prepare("INSERT INTO agent_archive(session_key,position_id,name) VALUES (?,?,?)")
+      .run(fixture.contact, positionId, name);
+    const model = mockAgentReply({ messages: [{ type: "text", content: "哪天几点有空？" }] });
+    const result = (await fixture.chat()).json();
+    expect(result).toMatchObject({ ok: true, reply: { skip: false, messages: [{ type: "text", content: expected }] },
+      archive: { interview_date: "", interview_time: "", interview_confirmed: false } });
+    expect(result.location_card).toBeUndefined();
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it("records separately submitted details without asking for a slot or promising an unbooked one", async () => {
+    const fixture = recontactFixture("可以来面试");
+    const model = mockAgentReply({ messages: [{ type: "text", content: "你哪天有空？" }] });
+    const first = (await fixture.chat()).json();
+    observeRecruitmentText(fixture, first.reply.messages[0].content, "457");
+    fixture.recordInbound("458", "我叫张小明");
+    const second = (await fixture.chat({ text: "我叫张小明", turn_id: "458" })).json();
+    expect(second.reply.messages).toEqual([{ type: "text", content: "麻烦发一下你的手机号，我帮你登记面试。" }]);
+    observeRecruitmentText(fixture, second.reply.messages[0].content, "459");
+    fixture.recordInbound("460", "13800138000");
+    expect((await fixture.chat({ text: "13800138000", turn_id: "460" })).json()).toMatchObject({
+      reply: { messages: [{ type: "text", content: "报名信息已收到，面试时间待安排。" }] },
+      archive: { name: "张小明", phone: "13800138000", interview_date: "", interview_time: "", interview_confirmed: false },
+    });
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it("keeps batched attendance and contact details pending when no real slot exists", async () => {
+    const fixture = recontactFixture("好的，我可以来面试。\n我叫张小明\n13800138000");
+    const model = mockAgentReply({ messages: [{ type: "text", content: "你哪天有空？" }] });
+    const result = (await fixture.chat()).json();
+    expect(result).toMatchObject({ reply: { messages: [{ type: "text", content: "报名信息已收到，面试时间待安排。" }] },
+      archive: { name: "张小明", phone: "13800138000", interview_date: "", interview_time: "", interview_confirmed: false } });
+    expect(result.location_card).toBeUndefined();
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it.each(["可以来", "好的，可以"])("uses the delivered interview slot and asks only for details after %s", async (input) => {
+    const fixture = recontactFixture(input);
+    const date = new Date(Date.now() + 48 * 3600000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const prompt = `面试安排是${date} 12:00，你能来面试吗？`;
+    app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)").run(
+      fixture.contact, positionId, JSON.stringify([{ role: "agent", reply: { messages: [{ type: "text", content: prompt }] } }]),
+    );
+    observeRecruitmentText(fixture, prompt);
+    const model = mockAgentReply({ messages: [{ type: "text", content: "你确定能来吗？" }] });
+    const first = (await fixture.chat()).json();
+    expect(first).toMatchObject({
+      reply: { messages: [{ type: "text", content: "麻烦发一下你的姓名和手机号，我帮你登记面试。" }] },
+      archive: { interview_date: date, interview_time: "12:00", interview_confirmed: true },
+    });
+    const point = { name: "工厂正门", address: "测试集合点", lng: 113.3, lat: 23.1 };
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_points',json(?)) WHERE id=?")
+      .run(JSON.stringify([point]), positionId);
+    observeRecruitmentText(fixture, first.reply.messages[0].content, "457");
+    fixture.recordInbound("458", "我叫张小明");
+    const second = (await fixture.chat({ text: "我叫张小明", turn_id: "458" })).json();
+    expect(second.reply.messages).toEqual([{ type: "text", content: "麻烦发一下你的手机号，我帮你登记面试。" }]);
+    observeRecruitmentText(fixture, second.reply.messages[0].content, "459");
+    fixture.recordInbound("460", "13800138000");
+    expect((await fixture.chat({ text: "13800138000", turn_id: "460", ordered_reply: true, durable_appointment_delivery: true })).json()).toMatchObject({
+      archive: { name: "张小明", phone: "13800138000", interview_date: date, interview_time: "12:00", interview_confirmed: true },
+      location_card: point, appointment_confirmation: true,
+    });
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it.each(["我可以来面试吗？", "如果不加班我可以来面试", "我本来可以来面试，但现在来不了", "我可以来面试，但能改到周一吗？"])(
+    "does not shortcut an uncertain or negative attendance message %j", async input => {
+      const fixture = recontactFixture(input);
+      const model = mockAgentReply({ messages: [{ type: "text", content: "收到。" }] });
+      const result = (await fixture.chat()).json();
+      expect(result.reply.messages).toEqual([{ type: "text", content: "收到。" }]);
+      expect(model).toHaveBeenCalledOnce();
+    });
+
+  it.each([
     ["🙂", "你有意向报名这个岗位吗？我可以帮你登记面试。", "你是想报名面试吗？有意向的话，我可以帮你登记。"],
     ["好的", "麻烦发一下你的姓名和手机号，我帮你登记面试。", "方便时把你的姓名和手机号发给我，我帮你登记面试。"],
   ])("clarifies the next step once when the customer replies %j", async (question, outbound, expected) => {
@@ -607,6 +688,28 @@ describe("agent chat routes", () => {
   });
 
   it.each([
+    ["地点卡", "23.1,113.4", "sent", ""],
+    ["服务端补出的文字地址", "", "sent", ""],
+    ["模型答出的文字地址", "", "sent", "你好，上班地点在陈村 基地。"],
+    ["送达不明", "23.1,113.4", "unknown", ""],
+  ])("starts the single-round work location timer only after delivery: %s", async (_case, coordinates, status, generated) => {
+    const fixture = recontactFixture("可以发一下上班地点吗？");
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.work_coordinates',?) WHERE id=?")
+      .run(coordinates, positionId);
+    mockAgentReply({ ...(generated ? { messages: [{ type: "text", content: generated }] } : { skip: true }),
+      followup: { needed: false } });
+    const response = await fixture.chat();
+    const body = response.json();
+    expect(body).toMatchObject({ ok: true, reply: { skip: false, messages: [{ type: "text" }] } });
+    if (coordinates) expect(body.location_card?.address).toBe("陈村基地");
+    else expect(body.reply.messages[0].content).toBe(generated || "陈村基地");
+    expect(anchors()).toEqual([{ trace_id: body.trace_id, stage: "work_location", delivered_at: null }]);
+    expect(jobs()).toEqual([]);
+    expect((await fixture.delivery(body.trace_id, status)).statusCode).toBe(200);
+    expect(jobs()).toHaveLength(status === "sent" ? 1 : 0);
+  });
+
+  it.each([
     ["absent", {}],
     ["false", { followup: { needed: false } }],
     ["invalid", { followup: { ...workFollowup, needed: "true" } }],
@@ -616,7 +719,8 @@ describe("agent chat routes", () => {
     ["confirmed", { followup: workFollowup, interview: { confirmed: true } }],
   ])("keeps the original answer without a follow-up when the decision is %s", async (_case, output) => {
     const fixture = recontactFixture("在哪里上班？");
-    const messages = [{ type: "text", content: "在陈村基地上班。" }];
+    const messages = [{ type: "text", content: ["handoff", "done", "confirmed"].includes(_case)
+      ? "在陈村基地上班。" : "我先帮你确认一下上班地点。" }];
     mockAgentReply({ messages, ...output });
     const response = await fixture.chat();
     expect(response.json()).toMatchObject({ ok: true, reply: { messages } });

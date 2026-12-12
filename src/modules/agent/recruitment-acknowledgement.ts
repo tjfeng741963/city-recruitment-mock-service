@@ -13,6 +13,36 @@ const normalize = (value: string) => value.normalize("NFKC").trim().replace(/\s+
 
 type Acknowledgement = "affirmative" | "courtesy";
 
+const registrationDetails = /^麻烦发一下你的(?:姓名和手机号|姓名|手机号),我帮你登记面试。$/u;
+
+function onlyRegistrationDetails(input: string, name: string, phone: string): boolean {
+  let rest = input.normalize("NFKC");
+  if (name) rest = rest.replace(name, "");
+  if (phone) rest = rest.replace(phone, "");
+  return Boolean(rest !== input.normalize("NFKC") && !rest.replace(/我叫|我是|姓名|名字|手机号码|手机号|联系电话|电话号码|电话|[\s:：,，。.!！、;；]/gu, ""));
+}
+
+/** Allow a short attendance answer only when the previous delivered question was about the interview. */
+export function acceptsInterviewRegistration(input: string, deliveredQuestion = "", name = "", phone = "", verifiedSlot = false): boolean {
+  const value = normalize(input.split(/[\r\n,，。]+/u)
+    .filter(part => part.trim() && !onlyRegistrationDetails(part, name, phone)).join("，"));
+  if (["decline", "tentative", "question"].includes(appointmentConsentSignal(value))) return false;
+  const asksAttendance = isAppointmentConfirmationPrompt(deliveredQuestion)
+    || /(?:能|可以|确定|方便).{0,5}(?:来|去|到厂|参加)面试吗[？?]?$/u.test(deliveredQuestion);
+  if (verifiedSlot && asksAttendance && /^(?:好(?:的)?|行|可以|没问题)(?:[,， ]+(?:好(?:的)?|行|可以|没问题))*[。.!！]*$/u.test(value)) return true;
+  const answer = /^(?:(?:好(?:的)?|行|没问题)[,，。!！ ]+)?(?:我)?(?:可以|能|愿意|确定(?:可以|能)?|会|一定会)(?:(?:来|去|过来|过去|到厂)(?:参加)?|参加)(面试)?(?:的|啊|呀)?[。.!！]*$/u.exec(value);
+  return Boolean(answer && (answer[1] || asksAttendance));
+}
+
+export function interviewRegistrationDetails(input: string, deliveredText: string, name: string, phone: string): boolean {
+  return registrationDetails.test(normalize(deliveredText)) && onlyRegistrationDetails(input, name, phone);
+}
+
+export function interviewRegistrationReply(name: string, phoneReceived: boolean): string {
+  const missing = [!name && "姓名", !phoneReceived && "手机号"].filter(Boolean).join("和");
+  return missing ? `麻烦发一下你的${missing}，我帮你登记面试。` : "报名信息已收到，面试时间待安排。";
+}
+
 export function recruitmentAcknowledgement(input: string): Acknowledgement | undefined {
   const normalized = normalize(input).replace(/[\uFE0E\uFE0F\p{Emoji_Modifier}]/gu, "");
   if (/^(?:[👍👌✅🆗🤝]|(?:\[OK\]|\[强\]|\[握手\]))+$/iu.test(normalized)) return "affirmative";

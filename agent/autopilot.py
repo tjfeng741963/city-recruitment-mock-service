@@ -2181,17 +2181,16 @@ def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool
     rivals = {_recipient_search_key(alias) for alias, peers in owners.items() if peers - {peer}}
     rivals.update(_recipient_search_key(alias) for alias, owner in session_aliases if owner != peer)
 
-    # Mixed CJK and Latin aliases each return the same person in WeCom's
-    # tokenized search, which can open the group picker instead of a chat.
-    separated = (any(char.isspace() for char in name) and
-                 bool(re.search(r"[\u3400-\u9fff]", name) and re.search(r"[A-Za-z]", name)))
     words = re.findall(r"[^\W_\u115f\u1160\u3164\uffa0]+", name)
     pieces = [word for word in sorted(words, key=len, reverse=True)
               if _recipient_key(word) != key and _opening_recovery_term_safe(_recipient_search_key(word))]
-    # A multi-token search can open WeCom's group picker. Leave verified
-    # remarks and decorative spacing with no useful token on their old path.
+    # WeCom treats space-separated names such as "Mira Orion" as separate
+    # queries, even when both rows belong to the same contact. Never fall back
+    # to the full nickname when none of its individual terms is safe.
+    separated = (len(words) > 1 and any(char.isspace() for char in name)
+                 and (bool(pieces) or bool(re.search(r"[A-Za-z]", name))))
     has_remark = any(remarks.get(peer, ()))
-    split_search = not preserve and not has_remark and separated and bool(pieces)
+    split_search = not preserve and not has_remark and separated
     terms = [] if split_search else [name]
     punctuation = any(not (char.isalnum() or char == " ") or char in "\u115f\u1160\u3164\uffa0"
                       for char in name)
@@ -4707,7 +4706,7 @@ def _hold_expired_replies() -> int:
     return rlog.hold_before(time.time() - RECOVERY_REPLY_MAX_AGE)
 
 
-def _reply_delivery_parts(parts, card, medias, ordered_plan):
+def _reply_delivery_parts(parts, card, medias, ordered_plan, *, appointment_confirmation=False):
     if medias or ordered_plan or (len(parts) < 2 and card is None):
         return []
     if any(not isinstance(body, str) or not body.strip() or core_send.split_media_marks(body)[1] for body in parts):
@@ -4715,8 +4714,10 @@ def _reply_delivery_parts(parts, card, medias, ordered_plan):
     point = _location_value(card)
     if card is not None and not point:
         return []
-    return [{"kind": "text", "body": body} for body in parts] + (
-        [{"kind": "location", "card": point}] if point else [])
+    location = {"kind": "location", "card": point} if point else None
+    if location is not None and appointment_confirmation:
+        location["appointment_confirmation"] = True
+    return [{"kind": "text", "body": body} for body in parts] + ([location] if location else [])
 
 
 def _delivery_history(store, account, cid, mid, stamp):
@@ -4795,6 +4796,40 @@ def _delivery_readback(store, rows, account, cid, plan, part):
     return f"{cid}:{mid}"
 
 
+def _appointment_card_after_inbound(rows, account, cid, plan, now):
+    """A real delivered notice can still complete its location step after a safe new message."""
+    if rows is None or plan["step"] != 1 or len(plan["parts"]) != 2 or len(plan["receipts"]) != 1:
+        return False
+    text_part, card_part = plan["parts"]
+    if text_part["kind"] != "text" or card_part["kind"] != "location" or card_part.get("appointment_confirmation") is not True:
+        return False
+    out = rows[1:2]
+    if not out:
+        return False
+    mid, sent_at, sender, kind, raw = out[0]
+    if (sender != account or [f"{cid}:{mid}"] != plan["receipts"] or not 0 <= now - sent_at <= 120
+            or not _delivery_part_matches(text_part, kind, raw)):
+        return False
+    peer = _recipient_other(account, cid)
+    for _, _, who, kind, raw in rows[2:]:
+        if who != peer or kind not in (0, 2, 573):
+            return False
+        text = unicodedata.normalize("NFKC", _opening_outbound_text(raw))
+        compact = re.sub(r"[,。.!\s\ufe0e\ufe0f]", "", text)
+        if re.fullmatch(r"(?:好(?:的|呀|啊)?|行(?:的|啊)?|可以(?:的|啊)?|收到|知道了|了解了|明白了|嗯+|没问题|ok(?:ay)?|谢谢(?:你|您)?|辛苦了|👍|👌|🆗)+", compact, re.I):
+            continue
+        # Recognize a few complete job questions, not arbitrary sentences that
+        # merely mention wages or shifts (e.g. "工资不合适我就不参加了").
+        if re.fullmatch(
+                r"(?:请问|想问一下)?(?:这边|这个岗位|工厂)?(?:"
+                r"(?:的)?(?:工资|工价|薪资)(?:是多少|多少|怎么算|怎么发|按小时发吗|按月发吗)(?:呢|啊)?"
+                r"|(?:是)?(?:长白班|两班倒)(?:吗|呢|还是(?:长白班|两班倒))"
+                r"|(?:工时|班次)(?:怎么安排|是怎么排的)(?:呢|啊)?)[?]?$", text.strip()):
+            continue
+        return False
+    return bool(rows[2:])
+
+
 def _resume_reply_deliveries(store, cfg, account):
     global _last_reply_at
     if _reply_source_identity()[0] != "agent":
@@ -4821,8 +4856,13 @@ def _resume_reply_deliveries(store, cfg, account):
                                         detail="企微已确认全部回复步骤", message_id=receipt)
                 continue
         if rows is not None and not plan["started_at"] and any(
-                sender == _recipient_other(account, cid) for _, _, sender, _, _ in rows[1:]):
-            rlog.close_reply_delivery(account, cid, mid, "收到新来信，旧回复的未发部分停止", superseded=True)
+                sender == _recipient_other(account, cid) for _, _, sender, _, _ in rows[1:]) and not _appointment_card_after_inbound(rows, account, cid, plan, now):
+            if part.get("appointment_confirmation") is True and plan["receipts"]:
+                detail = "面试通知已发，收到无法安全续发定位卡的新来信，已保留待核对"
+                rlog.close_reply_delivery(account, cid, mid, detail)
+                _brain.log_delivery(plan["trace_id"], "failed", session_key=cid, detail=detail)
+            else:
+                rlog.close_reply_delivery(account, cid, mid, "收到新来信，旧回复的未发部分停止", superseded=True)
             continue
         if plan["started_at"]:
             if now - plan["started_at"] > 120:
@@ -4836,6 +4876,8 @@ def _resume_reply_deliveries(store, cfg, account):
             continue
 
         def history_is_current(current):
+            if _appointment_card_after_inbound(current, account, cid, plan, time.time()):
+                return True
             return current is not None and all(m[2] == account for m in current[1:]) and [
                 f"{cid}:{m[0]}" for m in current[1:]] == plan["receipts"]
 
@@ -4865,6 +4907,18 @@ def _resume_reply_deliveries(store, cfg, account):
         evidence = {}
         if not rlog.begin_delivery_part(account, cid, mid, index, time.time()):
             continue
+        appointment_card = part.get("appointment_confirmation") is True
+        if appointment_card:
+            permission = _brain.appointment_delivery_permission(plan["trace_id"], cid)
+            if permission != "allow":
+                if permission == "hold":
+                    detail = "面试安排或接待状态已变化，定位卡未发送，已保留待核对"
+                    rlog.close_reply_delivery(account, cid, mid, detail)
+                    _brain.log_delivery(plan["trace_id"], "failed", session_key=cid, detail=detail)
+                else:
+                    rlog.defer_delivery_part(account, cid, mid, index, time.time() + 30,
+                                             "暂时无法复核面试安排，位置卡已延后", count_failure=False)
+                continue
 
         _last_reply_at = time.time()
         try:
@@ -4886,7 +4940,8 @@ def _resume_reply_deliveries(store, cfg, account):
                     else:
                         status, detail, receipt = _send_opening_card(
                             store, cid, part["card"], before, "", still_current,
-                            lambda: still_current() and _check_reply_mode("online"))
+                            lambda: (not appointment_card or _brain.appointment_delivery_permission(plan["trace_id"], cid) == "allow")
+                            and still_current() and _check_reply_mode("online"))
             if status == "sent":
                 if rlog.confirm_delivery_part(account, cid, mid, index, receipt) and index + 1 == len(plan["parts"]):
                     _brain.log_delivery(plan["trace_id"], "sent", session_key=cid, detail=detail, message_id=receipt)
@@ -5941,7 +5996,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
 
         if (not dry and cfg.get("_reply_mode_enabled") and plan_identity and chat_source and chat_source[0] == "agent"
                 and not guarded_opening_reply and not reviewed_title_recovery):
-            delivery_parts = _reply_delivery_parts(parts, agent_card, agent_medias, dify_plan)
+            delivery_parts = _reply_delivery_parts(parts, agent_card, agent_medias, dify_plan,
+                                                   appointment_confirmation=res.get("appointment_confirmation") is True)
             if delivery_parts and _recipient_other(account, cid) and str(mid).isdigit():
                 if rlog.stage_reply_delivery(account, cid, mid, plan_identity, agent_trace_id, scene, delivery_parts):
                     if _resume_reply_deliveries(store, cfg, account):

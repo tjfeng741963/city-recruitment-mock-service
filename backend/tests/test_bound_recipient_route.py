@@ -527,6 +527,10 @@ def test_short_search_does_not_drop_underscores_ignored_by_the_title_guard(recip
     ("郑启江 Andy", "", "Andy"),
     ("郑启江 Andy", "Andy招聘", "郑启江"),
     ("郑启江 Andy", "Andy招聘 郑启江同城", ""),
+    ("Mira Orion", "", "Orion"),
+    ("Mira Orion", "ORION 招聘", "Mira"),
+    ("Mira Orion", "ORION 招聘 MIRA", ""),
+    ("A B C", "", ""),
     ("0℃", "", ""),
     (":  )", "", ""),
 ])
@@ -537,6 +541,21 @@ def test_search_term_uses_distinctive_native_alias_or_holds(recipient, nickname,
     store.contacts.return_value = {"one": nickname, "two": "Other"}
     store.sessions.return_value = [{"id": "R:competing-search-result", "name": other_title}]
     assert agent._recipient_search_term(store, "one", nickname) == expected
+
+
+def test_multi_word_nickname_in_cased_contact_and_group_never_attempts_search(recipient):
+    agent, store, path = recipient
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE external_user_relation_v3 SET real_remarks=''")
+    store.contacts.return_value = {"one": "Mira Orion", "two": "ORION招聘"}
+    store.sessions.return_value = [{"id": "R:competing-search-result", "name": "MIRA报名群"}]
+
+    status, detail, _ = agent._send_text(
+        store, "Mira Orion", "S:self_one", "response", route="auto", log_fn=MagicMock(),
+    )
+
+    assert (status, detail) == ("blocked", agent._RECIPIENT_ALIAS_MISSING)
+    agent.core_send.send.assert_not_called()
 
 
 def test_verified_remark_with_space_keeps_its_exact_value(recipient):

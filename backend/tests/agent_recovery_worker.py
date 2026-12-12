@@ -13,6 +13,7 @@ OWNER = "100001"
 CONTACT = "200002"
 CONVERSATION = f"S:{OWNER}_{CONTACT}"
 NICKNAME = "Recovery fixture"
+SEARCH_TERM = "Recovery"
 
 
 def run(folder: Path, phase: str):
@@ -41,7 +42,7 @@ def run(folder: Path, phase: str):
     def sender(_store, name, _body, *, expect_id, verify_db, log):
         if phase != "pump":
             raise AssertionError("Recovery must not invoke the sender")
-        assert (name, expect_id, verify_db) == (NICKNAME, CONVERSATION, True)
+        assert (name, expect_id, verify_db) == (SEARCH_TERM, CONVERSATION, True)
         log("步骤0 前台就位")
         agent.win.tap("enter")
         log("步骤1 已进入会话")
