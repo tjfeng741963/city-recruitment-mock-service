@@ -111,8 +111,9 @@ export function groupNoticeAlreadyQueued(db: DatabaseSync, deviceCode: string, s
     .get(groupNoticeLedgerKey(deviceCode, sessionKey, interviewDate));
   if (ledger) return true;
   // 升级前入队的指令没有按天账本，仍然算「已发」，避免同一会话重复刷群。
-  return Boolean(db.prepare("SELECT 1 FROM bridge_commands WHERE device_code=? AND idempotency_key IN (?,?)")
-    .get(deviceCode, `group-notify:${sessionKey}`, `dify-group-notify:${sessionKey}`));
+  // 只回溯一天：客户改期后要能补发新日期的通知，老命令不该永久挡着。
+  return Boolean(db.prepare("SELECT 1 FROM bridge_commands WHERE device_code=? AND created_at>=? AND idempotency_key IN (?,?)")
+    .get(deviceCode, Date.now() - 86_400_000, `group-notify:${sessionKey}`, `dify-group-notify:${sessionKey}`));
 }
 
 export function markGroupNoticeQueued(db: DatabaseSync, deviceCode: string, sessionKey: string, interviewDate: string, content: string): void {

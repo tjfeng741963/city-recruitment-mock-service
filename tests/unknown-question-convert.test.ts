@@ -34,7 +34,9 @@ describe("unknown question convert forwards the classification", () => {
     const login = await app.inject({ method: "POST", url: "/api/v1/auth/login", payload: { username: "local-admin", password: "local-demo-only" } });
     admin = { authorization: `Bearer ${login.json().access_token}` };
     factoryId = Number((app.db.prepare("SELECT id FROM vertical WHERE tenant_id=1 AND code='factory'").get() as { id: number }).id);
-    positionId = Number(app.db.prepare("INSERT INTO service_positions(position_name,status) VALUES('测试岗位','enabled') RETURNING id").get()!.id);
+    // 岗位挂到一家厂上：回复服务按厂名校验工价/厂规话术，转库时必须带过去。
+    const testFactory = Number(app.db.prepare("INSERT INTO factories(factory_name,status) VALUES('测试工厂','enabled') RETURNING id").get()!.id);
+    positionId = Number(app.db.prepare("INSERT INTO service_positions(position_name,factory_id,status) VALUES('测试岗位',?,'enabled') RETURNING id").get(testFactory)!.id);
 
     brainStatus = 201;
     brainDetail = "";
@@ -69,7 +71,8 @@ describe("unknown question convert forwards the classification", () => {
     const id = newQuestion("这个岗位夜班多吗");
     const res = await convert(id, { answer: "这个岗位两班倒", vertical_id: factoryId, scope_position_id: positionId });
     expect(res.statusCode).toBe(200);
-    expect(calls[0].body).toMatchObject({ vertical_id: factoryId, scope_position_id: positionId });
+    // 顺带把岗位所属工厂的厂名带上，否则 8090 会把带工价的答案打回。
+    expect(calls[0].body).toMatchObject({ vertical_id: factoryId, scope_position_id: positionId, factory_name: "测试工厂" });
   });
 
   it("rejects an unknown or malformed classification before calling 8090", async () => {

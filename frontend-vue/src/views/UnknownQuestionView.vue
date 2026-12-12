@@ -192,6 +192,23 @@
           </el-select>
           <span class="kb-sort-hint">决定这条话术归到哪个品类；不选会被回复服务拒绝。</span>
         </el-form-item>
+        <el-form-item label="岗位（可选）">
+          <el-select
+            v-model="convertForm.scope_position_id"
+            clearable
+            filterable
+            placeholder="选择岗位可带上工厂归属"
+            class="w-full"
+          >
+            <el-option
+              v-for="position in positionOptions"
+              :key="position.id"
+              :label="position.position_name"
+              :value="position.id"
+            />
+          </el-select>
+          <span class="kb-sort-hint">答案里写了工资或厂规时，必须选岗位，回复服务才知道归属哪家厂。</span>
+        </el-form-item>
       </el-form>
 
       <template #footer>
@@ -217,6 +234,8 @@ import {
   type UnknownQuestionItem,
   type Vertical,
 } from '../api/knowledge'
+import { positionsApi } from '../api/core'
+import type { ServicePosition } from '../api/types'
 import { formatDateTime } from '../utils/format'
 
 const items = ref<UnknownQuestionItem[]>([])
@@ -243,7 +262,17 @@ const convertForm = ref({
   answer: '',
   keywords: [] as string[],
   vertical_id: null as number | null,
+  scope_position_id: null as number | null,
 })
+const positionOptions = ref<ServicePosition[]>([])
+
+async function loadPositionOptions(): Promise<void> {
+  if (positionOptions.value.length) return
+  try {
+    const { data } = await positionsApi.list({ page: 1, page_size: 1000 })
+    positionOptions.value = data.items ?? []
+  } catch { positionOptions.value = [] } // 拉不到就不提供岗位，仍可按分类转库
+}
 
 const pendingCount = computed(() => items.value.filter((item) => item.status === 'pending').length)
 const resolvedCount = computed(() => items.value.filter((item) => item.status === 'resolved').length)
@@ -315,9 +344,11 @@ function openConvert(row: UnknownQuestionItem): void {
     answer: '',
     keywords: [...row.merged_questions],
     vertical_id: null,
+    scope_position_id: null,
   }
   convertKeywordInput.value = ''
   convertVisible.value = true
+  void loadPositionOptions()
 }
 
 function addConvertKeyword(): void {
@@ -354,6 +385,7 @@ async function submitConvert(): Promise<void> {
       title: convertForm.value.question,
       keywords: convertForm.value.keywords,
       vertical_id: convertForm.value.vertical_id,
+      ...(convertForm.value.scope_position_id ? { scope_position_id: convertForm.value.scope_position_id } : {}),
     })
     ElMessage.success('已转为知识库')
     convertVisible.value = false

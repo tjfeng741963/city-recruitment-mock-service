@@ -161,6 +161,12 @@ export async function registerUnknownQuestionRoutes(app: FastifyInstance, db: Da
       if (scopePositionId && !db.prepare("SELECT id FROM service_positions WHERE id=?").get(scopePositionId)) {
         return reply.code(422).send({ detail: "岗位不存在，请重新选择岗位" });
       }
+      // 回复服务的入库校验认的是工厂归属（factory_name），不认品类编号：
+      // 选了岗位就顺着岗位把厂名带过去，带工价/厂规的答案才不会被打回。
+      const factoryName = scopePositionId
+        ? String((db.prepare(`SELECT f.factory_name AS name FROM service_positions p
+            LEFT JOIN factories f ON f.id=p.factory_id WHERE p.id=?`).get(scopePositionId) as { name?: string } | undefined)?.name ?? "").trim()
+        : "";
 
       const customTitle = typeof request.body?.title === "string" ? request.body.title.trim() : "";
       const title = customTitle || defaultKbTitle(row.question);
@@ -175,6 +181,7 @@ export async function registerUnknownQuestionRoutes(app: FastifyInstance, db: Da
             kind: "script", title, body: answer, status: "enabled",
             ...(verticalId ? { vertical_id: verticalId } : {}),
             ...(scopePositionId ? { scope_position_id: scopePositionId } : {}),
+            ...(factoryName ? { factory_name: factoryName } : {}),
           }),
           signal: AbortSignal.timeout(BRAIN_TIMEOUT_MS),
         });
