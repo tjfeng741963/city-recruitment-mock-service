@@ -625,6 +625,8 @@ END;
 """
 
 _HAS_INBOUND_TEXT = "TRIM(COALESCE({row}.in_text,''),CHAR(9,10,11,12,13,32))<>''"
+_CONTACT_ADDED = f"""selected.in_type=1011 AND NOT {_HAS_INBOUND_TEXT.format(row="selected")}
+    AND selected.message_id='contact-added:' || selected.conv_id"""
 _RECOVERY_HAS_NEWER_MESSAGE = f"""EXISTS (
     SELECT 1 FROM reply_log AS newer
     WHERE newer.conv_id=selected.conv_id AND {_HAS_INBOUND_TEXT.format(row="newer")}
@@ -641,12 +643,17 @@ _NO_LEGACY_STALL_RECHECK = f"""NOT EXISTS (
       AND recovery.operator='{_CATCHUP_OPERATOR}' AND recovery.reason='{_CATCHUP_AUDIT_REASON}'
       AND recovery.previous_error='{LEGACY_SEND_STALLED}'
 )"""
-_RECIPIENT_UNSENT = f"""selected.attempts=0 AND {_HAS_INBOUND_TEXT.format(row="selected")} AND (
-    (selected.status IN ('held','failed') AND selected.last_step='recipient-blocked')
-    OR ({_MISSING_NAME_SKIP})
+_RECIPIENT_UNSENT = f"""selected.attempts=0 AND (
+    ({_HAS_INBOUND_TEXT.format(row="selected")} AND (
+        (selected.status IN ('held','failed') AND selected.last_step='recipient-blocked') OR ({_MISSING_NAME_SKIP})
+    )) OR (({_CONTACT_ADDED}) AND selected.status='held' AND (
+        selected.last_step='recipient-blocked' OR (selected.last_step='held' AND selected.error=
+        '发送前无法核对企微当前会话，已保留待回复记录')
+    ))
 ) AND {_NO_LEGACY_STALL_RECHECK}"""
 _TITLE_RETRY_OPERATOR = "recipient-title-ocr"
 _TITLE_FAILURE = "发送前无法核对企微当前会话，已保留待回复记录"
+RECIPIENT_ALIAS_MISSING = "此会话没有可唯一搜索的企微名称，已单独保留待回复记录"
 REVIEWED_TITLE_SHAPE_HOLD = "旧回复未确认是单条纯文本，待核对"
 _REVIEWED_TITLE_RECOVERY = "reviewed-title-recovery-queued"
 _QUEUED_RECOVERY_STEPS = (
@@ -654,11 +661,16 @@ _QUEUED_RECOVERY_STEPS = (
     _REVIEWED_TITLE_RECOVERY, "opening-review-queued", "catchup-queued", "catchup-after-opening",
 )
 _QUEUED_RECOVERY_STEPS_SQL = ",".join(f"'{step}'" for step in _QUEUED_RECOVERY_STEPS)
-_UNCERTAIN_CONVERSATION_SEND = """EXISTS (
+_UNCERTAIN_SEND = """(attempt.status='unknown' OR attempt.last_step IN ('sending','partial'))
+    AND MAX(COALESCE(attempt.replied_at,0),COALESCE(attempt.msg_time,0))>={since}"""
+_UNCERTAIN_CONVERSATION_SEND = f"""EXISTS (
     SELECT 1 FROM reply_log AS attempt WHERE attempt.conv_id=selected.conv_id
-      AND (attempt.status='unknown' OR attempt.last_step IN ('sending','partial'))
-      AND MAX(COALESCE(attempt.replied_at,0),COALESCE(attempt.msg_time,0))>=selected.msg_time
+      AND {_UNCERTAIN_SEND.format(since="selected.msg_time")}
 )"""
+_UNCONFIRMED_OPENING = """attempt.scene='开场' AND attempt.status='unknown'
+    AND NOT EXISTS (
+        SELECT 1 FROM opening_cards WHERE conv_id=attempt.conv_id AND trigger_id=attempt.message_id
+    )"""
 _TITLE_RECIPIENT_UNSENT = f"""selected.status='held' AND selected.last_step='held'
     AND selected.attempts=0 AND {_HAS_INBOUND_TEXT.format(row="selected")}
     AND selected.error='{_TITLE_FAILURE}'
@@ -693,7 +705,7 @@ _LEGACY_CATCHUP_STALL = f"""selected.error='{LEGACY_SEND_STALLED}'
 _CATCHUP_ELIGIBLE = f"""selected.status='held' AND selected.attempts=0 AND selected.msg_time>=?
     AND selected.last_step IN ('held','recipient-blocked')
     AND (selected.error IN ('消息已超过自动恢复时限，请人工核对','该会话开场结果待人工核对',
-                             '{_TITLE_FAILURE}','{LEGACY_SEND_STALLED}')
+                             '{_TITLE_FAILURE}','{LEGACY_SEND_STALLED}','{RECIPIENT_ALIAS_MISSING}')
          OR selected.last_step='recipient-blocked' OR {_LEGACY_SHORT_SEARCH_HOLD})
     AND ({_HAS_INBOUND_TEXT.format(row="selected")} OR selected.in_type=38)
     AND NOT {_RECOVERY_HAS_NEWER_MESSAGE}
@@ -1067,24 +1079,28 @@ def record_unread(m: dict, *, allow_requeue: bool = True) -> bool:
         con.close()
 
 
-def mark_recipient_blocked(message_id: str, conv_id: str, reason: str) -> bool:
-    """Hold an inbound text before its first send attempt."""
+def mark_recipient_blocked(message_id: str, conv_id: str, reason: str, *, reserved_unsent: bool = False) -> bool:
+    """Hold a message or a synthetic new-contact trigger before any send attempt."""
     reason = reason.strip()
     if not reason:
         raise ValueError("Recipient hold requires a reason")
     with _welcome_conn() as con:
+        state = "status='unknown' AND last_step='sending'" if reserved_unsent else "status='pending'"
         changed = con.execute(
             f"""UPDATE reply_log AS selected SET status='held',last_step='recipient-blocked',
-                       error=?,replied_at=?
-                WHERE conv_id=? AND message_id=? AND status='pending' AND attempts=0
-                  AND {_HAS_INBOUND_TEXT.format(row="selected")}""",
+                       error=?,reply_text='',replied_at=?
+                WHERE conv_id=? AND message_id=? AND {state} AND attempts=0
+                  AND ({_HAS_INBOUND_TEXT.format(row="selected")} OR ({_CONTACT_ADDED}))""",
             (reason[:500], time.time(), str(conv_id), str(message_id)),
         ).rowcount
+        if changed and reserved_unsent:
+            con.execute("UPDATE reply_plans SET attempted=0 WHERE account_id=? AND conv_id=? AND message_id=?",
+                        (_queue_account, str(conv_id), str(message_id)))
     return changed == 1
 
 
 def recipient_blocked(conv_id: str, *, title_retry: bool = False) -> dict | None:
-    """Latest inbound text awaiting recipient confirmation, including legacy skips."""
+    """Latest actionable event awaiting recipient confirmation, including legacy skips."""
     eligible = f"({_RECIPIENT_UNSENT} OR {_TITLE_RECIPIENT_UNSENT})" if title_retry else _RECIPIENT_UNSENT
     with _welcome_conn() as con:
         row = con.execute(
@@ -1326,14 +1342,25 @@ def has_unconfirmed_opening(conv_id: str) -> bool:
     con = _conn()
     try:
         return con.execute(
-            """SELECT 1 FROM reply_log AS attempt WHERE conv_id=? AND scene='开场' AND status='unknown'
-               AND NOT EXISTS (
-                   SELECT 1 FROM opening_cards WHERE conv_id=attempt.conv_id AND trigger_id=attempt.message_id
-               ) LIMIT 1""",
+            f"SELECT 1 FROM reply_log AS attempt WHERE attempt.conv_id=? AND {_UNCONFIRMED_OPENING} LIMIT 1",
             (str(conv_id),),
         ).fetchone() is not None
     finally:
         con.close()
+
+
+def recipient_recovery_other_order_uncertain(conv_id: str, since: float) -> bool:
+    """Check the exact alternate ID for unresolved sends or welcome delivery."""
+    with _welcome_conn() as con:
+        return con.execute(
+            f"""SELECT 1 WHERE EXISTS (
+                SELECT 1 FROM reply_log AS attempt WHERE attempt.conv_id=?
+                  AND (({_UNCERTAIN_SEND.format(since="?")}) OR ({_UNCONFIRMED_OPENING}))
+            ) OR EXISTS (
+                SELECT 1 FROM welcome_deliveries WHERE conv_id=? AND state NOT IN ('sent','cancelled')
+            )""",
+            (str(conv_id), since, str(conv_id)),
+        ).fetchone() is not None
 
 
 def mark_sent(message_id: str, conv_id: str, scene: str, reply_text: str,

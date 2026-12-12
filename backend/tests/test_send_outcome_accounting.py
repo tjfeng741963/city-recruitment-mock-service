@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import importlib.util
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -62,7 +64,7 @@ def test_reply_delivery_resumes_card_after_text_without_replaying_text(agent, mo
     monkeypatch.setattr(agent, "_delivery_history", lambda *args: list(rows))
     monkeypatch.setattr(agent, "_reply_plan_identity", lambda *_: "intent")
     monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("agent", "version"))
-    monkeypatch.setattr(agent, "_recipient_term_for_send", lambda *_: "Customer")
+    monkeypatch.setattr(agent, "_recipient_term_for_send", lambda *_, allow_session=True: "Customer")
     monkeypatch.setattr(agent, "_recipient_search_term", lambda *_args, **_kwargs: "Customer")
     monkeypatch.setattr(agent, "time", MagicMock(time=lambda: now[0]))
     monkeypatch.setattr(agent, "_check_reply_mode", lambda *_: True)
@@ -121,7 +123,7 @@ def test_catchup_opening_receipt_does_not_supersede_its_own_answer(agent, monkey
     monkeypatch.setattr(agent, "_delivery_history", lambda *_: rows.copy())
     monkeypatch.setattr(agent, "_reply_plan_identity", lambda *_: "intent")
     monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("agent", "version"))
-    monkeypatch.setattr(agent, "_recipient_term_for_send", lambda *_: "Customer")
+    monkeypatch.setattr(agent, "_recipient_term_for_send", lambda *_, allow_session=True: "Customer")
     monkeypatch.setattr(agent, "_recipient_search_term", lambda *_args, **_kwargs: "Customer")
     monkeypatch.setattr(agent, "_check_reply_mode", lambda *_: True)
     monkeypatch.setattr(agent, "time", MagicMock(time=lambda: now))
@@ -149,11 +151,9 @@ def test_legacy_search_recovery_waits_for_unique_alias_and_original_inbound(agen
     agent.rlog.mark_held(mid, cid, "搜索词过短（2 个 ASCII 字符），企微搜索会命中多个联系人，改人工处理")
     store = MagicMock()
     store.self_id.return_value = account
-    name = MagicMock(return_value="Z.")
-    search = MagicMock(return_value="")
+    term = MagicMock(return_value="")
     unanswered = MagicMock(return_value=False)
-    monkeypatch.setattr(agent, "_local_recipient_term", name)
-    monkeypatch.setattr(agent, "_recipient_search_term", search)
+    monkeypatch.setattr(agent, "_recipient_term_for_send", term)
     monkeypatch.setattr(agent, "_catchup_still_unanswered", unanswered)
     monkeypatch.setattr(agent, "_flow_store", dict)
 
@@ -161,7 +161,7 @@ def test_legacy_search_recovery_waits_for_unique_alias_and_original_inbound(agen
     assert not agent.rlog.pending()
     unanswered.assert_not_called()
 
-    name.return_value = search.return_value = "VerifiedRemark"
+    term.return_value = "VerifiedRemark"
     agent._restore_catchup(store, config, account)
     assert not agent.rlog.pending()
 
@@ -169,6 +169,157 @@ def test_legacy_search_recovery_waits_for_unique_alias_and_original_inbound(agen
     agent._restore_catchup(store, config, account)
     assert [row["message_id"] for row in agent.rlog.pending()] == [mid]
     agent.core_send.send.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["exact-contact-remark", "already-replied", "reversed-human-reply",
+                                  "reversed-newer-inbound", "managed-session-only"])
+def test_two_hour_catchup_uses_only_a_searchable_account_peer_remark(agent, monkeypatch, tmp_path, case):
+    account, peer, mid = "self", "customer_with_underscores", "20"
+    cid = f"S:{account}_{peer}"
+    stamp = int(agent.time.time()) - 2 * 3600
+    agent.rlog.queue_context(account, "worker")
+    assert agent.rlog.record_incoming({"id": mid, "conv_id": cid, "conv_name": "Z.",
+                                       "text": "岗位还有吗", "time": stamp, "type": 2})
+    assert agent.rlog.mark_recipient_blocked(mid, cid, agent._RECIPIENT_BLOCKED)
+
+    with closing(sqlite3.connect(tmp_path / "user.db")) as conn, conn:
+        conn.execute("CREATE TABLE external_user_relation_v3(user_id,real_remarks,remarks)")
+        if case != "managed-session-only":
+            conn.execute("INSERT INTO external_user_relation_v3 VALUES (?, ?, ?)", (peer, "ExistingUniqueAlias", ""))
+    with closing(sqlite3.connect(tmp_path / "message.db")) as conn, conn:
+        conn.execute("CREATE TABLE message_table(conversation_id,sender_id,send_time,message_id,content_type,content)")
+        conn.execute("INSERT INTO message_table VALUES (?,?,?,?,?,?)", (cid, peer, stamp, int(mid), 2, "岗位还有吗"))
+        if case == "already-replied":
+            conn.execute("INSERT INTO message_table VALUES (?,?,?,?,?,?)", (cid, account, stamp + 1, 21, 2, "人工已回复"))
+        if case in ("reversed-human-reply", "reversed-newer-inbound"):
+            sender = account if case == "reversed-human-reply" else peer
+            conn.execute("INSERT INTO message_table VALUES (?,?,?,?,?,?)",
+                         (f"S:{peer}_{account}", sender, stamp + 1, 21, 2, "后续聊天"))
+
+    store = MagicMock(data_dir=tmp_path)
+    store._conn.side_effect = lambda name: sqlite3.connect(tmp_path / name)
+    store.self_id.return_value = account
+    store.refresh.return_value = {"failed": 0}
+    store.contacts.return_value = {} if case == "managed-session-only" else {peer: "ExistingUniqueAlias"}
+    store.sessions.return_value = [{"id": cid, "name": "ExistingUniqueAlias"}]
+    monkeypatch.setattr(agent, "find_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(agent, "_flow_store", dict)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", True)
+    monkeypatch.setattr(agent.remote_cfg, "recipient_binding_account_active", lambda current: current == account)
+    monkeypatch.setattr(agent.remote_cfg, "recipient_bindings", lambda _: {})
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+
+    for _ in range(2):
+        agent._restore_catchup(store, {**CFG, "target": "all"}, account)
+
+    expected = [(mid, "catchup-queued")] if case == "exact-contact-remark" else []
+    assert [(row["message_id"], row["last_step"]) for row in agent.rlog.pending()] == expected
+    assert len(agent.rlog.recent_reply_recoveries()) == len(expected)
+    agent.core_send.send.assert_not_called()
+
+
+@pytest.mark.parametrize(("opening", "reverse_evidence", "expected_step"), [
+    pytest.param(True, "", "name-recovery-queued", id="welcome-without-history"),
+    pytest.param(True, "human", "", id="welcome-after-human-reply"),
+    pytest.param(True, "unknown", "", id="welcome-after-uncertain-opening"),
+    pytest.param(False, "", "name-recovery-queued", id="original-inbound-unanswered"),
+    pytest.param(False, "human", "", id="inbound-after-human-reply"),
+    pytest.param(False, "newer-inbound", "", id="inbound-superseded-by-newer-message"),
+])
+def test_recipient_recovery_reads_both_participant_orders(agent, monkeypatch, tmp_path,
+                                                          opening, reverse_evidence, expected_step):
+    account, peer = "self", "customer_with_underscores"
+    cid, reverse = f"S:{account}_{peer}", f"S:{peer}_{account}"
+    stamp = int(agent.time.time()) - 30
+    mid, kind, body = (f"contact-added:{cid}", 1011, "") if opening else ("20", 2, "岗位还有吗")
+    agent.rlog.queue_context(account, "worker")
+    assert agent.rlog.record_incoming({"id": mid, "conv_id": cid, "conv_name": "Z.",
+                                       "text": body, "time": stamp, "type": kind})
+    assert agent.rlog.mark_recipient_blocked(mid, cid, agent._RECIPIENT_BLOCKED)
+
+    if reverse_evidence == "unknown":
+        other_mid = f"contact-added:{reverse}"
+        assert agent.rlog.record_incoming({"id": other_mid, "conv_id": reverse, "conv_name": "Z.",
+                                           "text": "", "time": stamp + 1, "type": 1011})
+        assert agent.rlog.begin_reply_attempt(other_mid, reverse, "开场", "招聘开场")
+        assert agent.rlog.has_unconfirmed_opening(reverse)
+
+    with closing(sqlite3.connect(tmp_path / "user.db")) as conn, conn:
+        conn.execute("CREATE TABLE external_user_relation_v3(user_id,real_remarks,remarks)")
+        conn.execute("INSERT INTO external_user_relation_v3 VALUES (?,?,?)", (peer, "ExistingUniqueAlias", ""))
+    with closing(sqlite3.connect(tmp_path / "message.db")) as conn, conn:
+        conn.execute("CREATE TABLE message_table(conversation_id,sender_id,send_time,message_id,content_type,content)")
+        if not opening:
+            conn.execute("INSERT INTO message_table VALUES (?,?,?,?,?,?)", (cid, peer, stamp, int(mid), kind, body))
+        if reverse_evidence in {"human", "newer-inbound"}:
+            sender, text = (account, "人工已回复") if reverse_evidence == "human" else (peer, "再问一个问题")
+            conn.execute("INSERT INTO message_table VALUES (?,?,?,?,?,?)", (reverse, sender, stamp + 1, 21, 2, text))
+
+    store = MagicMock(data_dir=tmp_path)
+    store._conn.side_effect = lambda name: sqlite3.connect(tmp_path / name)
+    store.self_id.return_value = account
+    store.contacts.return_value = {peer: "ExistingUniqueAlias"}
+    store.sessions.return_value = [{"id": cid, "name": "ExistingUniqueAlias"}]
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    monkeypatch.setattr(agent, "find_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+
+    for _ in range(2):
+        agent._recover_missing_direct_names(store, {**CFG, "target": "all"}, account)
+
+    rows = [(row["message_id"], row["last_step"]) for row in agent.rlog.pending()]
+    assert rows == ([(mid, expected_step)] if expected_step else [])
+    agent.core_send.send.assert_not_called()
+
+
+@pytest.mark.parametrize(("evidence", "expected"), [
+    ("sending", True), ("partial", True), ("unknown-at-inbound", True), ("older-unknown", False),
+    ("older-unconfirmed-opening", True), ("older-opening-with-receipt", False), ("active-welcome", True),
+])
+def test_alternate_conversation_ledger_vetoes_recipient_recovery(agent, monkeypatch, evidence, expected):
+    account, peer, mid = "self", "peer", "20"
+    cid, reverse = f"S:{account}_{peer}", f"S:{peer}_{account}"
+    stamp = 1700
+    records = agent.rlog
+    attempt_at = stamp - 1 if evidence.startswith("older-") else stamp
+    monkeypatch.setattr(records.time, "time", lambda: attempt_at)
+    records.queue_context(account, "worker")
+    assert records.record_incoming({"id": mid, "conv_id": reverse, "conv_name": "Customer",
+                                    "text": "岗位还有吗", "time": stamp - 5, "type": 2})
+    if evidence == "active-welcome":
+        records.begin_welcome(reverse, mid, False)
+    else:
+        scene = "开场" if "opening" in evidence else "Agent"
+        assert records.begin_reply_attempt(mid, reverse, scene, "招聘信息")
+        if evidence != "sending":
+            records.mark_unknown(mid, reverse, "未确认送达", scene, "招聘信息", partial=evidence == "partial")
+        if evidence == "older-opening-with-receipt":
+            assert records.record_opening_evidence(
+                reverse, reverse + ":21", mid, 1, "招聘信息", [(2, "version", stamp, "sent", reverse + ":22")],
+            )
+
+    assert records.recipient_recovery_other_order_uncertain(reverse, stamp) is expected
+    assert not records.recipient_recovery_other_order_uncertain(cid, stamp)
+
+
+@pytest.mark.parametrize("kind", [38, 2, 1011])
+def test_alias_missing_hold_can_catch_up_without_text_only_for_location(agent, kind):
+    account, peer = "self", "peer"
+    cid = f"S:{account}_{peer}"
+    stamp = int(agent.time.time()) - 7200
+    mid = f"contact-added:{cid}" if kind == 1011 else "20"
+    records = agent.rlog
+    records.queue_context(account, "worker")
+    assert records.record_incoming({"id": mid, "conv_id": cid, "conv_name": "Z.",
+                                    "text": "", "time": stamp, "type": kind})
+    records.mark_held(mid, cid, agent._RECIPIENT_ALIAS_MISSING)
+
+    candidates = records.catchup_candidates(account, stamp - 1)
+    assert [row["message_id"] for row in candidates] == ([mid] if kind == 38 else [])
+    assert records.queue_catchup(account, cid, mid, stamp - 1) is (kind == 38)
+    assert not records.queue_catchup(account, cid, mid, stamp - 1)
 
 
 def _status_of(records):

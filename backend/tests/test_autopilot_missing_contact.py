@@ -97,12 +97,448 @@ def skip_for_missing_name(ledger, row):
     ledger.mark_skipped(row["id"], row["conv_id"], LEGACY_SKIP)
 
 
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("claimed", [None, "current", "reverse_sending", "reverse_unknown"])
+def test_canvas_opening_retries_same_inbound_after_recipient_becomes_searchable(client, monkeypatch, tmp_path, bound, claimed):
+    agent, store, ledger = client
+    stamp = int(time.time()) - 10
+    inbound = message(1, stamp, text="岗位还有吗")
+    store.add(inbound)
+    assert ledger.record_incoming(inbound)
+    brain = MagicMock(reply_provider="agent")
+    brain.flow.return_value = {"nodes": [{"node_key": "entry", "await_reply": True,
+                                         "parts": [{"body": "招聘开场", "delay_ms": 0}]}]}
+    state = agent.flow_state_mod.FlowState(tmp_path / "flow.db")
+    sent = []
+
+    def dispatch(_store, _name, _cid, body, *, dispatch_guard, recovery_dispatch, **kwargs):
+        assert recovery_dispatch and dispatch_guard()
+        sent.append(body)
+        return "sent", "confirmed", "2"
+
+    monkeypatch.setattr(agent, "_brain", brain)
+    monkeypatch.setattr(agent, "_flow_state", state)
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    monkeypatch.setattr(agent, "_send_text", dispatch)
+    monkeypatch.setattr(agent, "desktop_send_ready", lambda *_: (True, ""))
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent, "_sequence_block_reason", lambda *_: agent._RECIPIENT_BLOCKED)
+
+    assert agent.drain(store, {**CFG, "cooldown": 0})["blocked"] == 1
+    assert ledger.recipient_blocked(CID)["message_id"] == "1"
+    assert state.get(CID)["phase"] == "idle"
+    assert state.outbox(CID) == []
+    if claimed:
+        claimed_cid = CID if claimed == "current" else f"S:{PEER}_{ACCOUNT}"
+        assert state.claim_step(claimed_cid, "entry", 0, body="招聘开场")
+        if claimed == "reverse_unknown":
+            state.mark_outbox(claimed_cid, "entry", 0, "unknown", "")
+
+    monkeypatch.setattr(agent, "_sequence_block_reason", lambda *_: "")
+    if bound:
+        with closing(store._conn("user.db")) as conn, conn:
+            conn.execute("INSERT INTO external_user_relation_v3 VALUES (?,?,?)", (PEER, "Asky", ""))
+        monkeypatch.setattr(agent, "_recipient_binding_enabled", True)
+        monkeypatch.setattr(agent.remote_cfg, "recipient_binding_account_active", lambda account: account == ACCOUNT)
+        monkeypatch.setattr(agent.remote_cfg, "recipient_bindings", lambda _: {CID: {"status": "verified", "remark": "Asky"}})
+
+    agent.drain(store, {**CFG, "cooldown": 0})
+    agent.drain(store, {**CFG, "cooldown": 0})
+
+    if claimed:
+        assert sent == []
+        assert state.get(CID)["phase"] == "idle"
+        assert ledger.recent()[0]["status"] == "held"
+    else:
+        assert sent == ["招聘开场"]
+        assert state.get(CID)["phase"] == "awaiting"
+
+
+@pytest.mark.parametrize("interrupt_after_ledger", [False, True])
+@pytest.mark.parametrize("unsafe_state", [None, "claimed", "different_inbound", "legacy_hold"])
+def test_opening_recipient_hold_survives_interrupted_state_writes(client, monkeypatch, tmp_path, interrupt_after_ledger, unsafe_state):
+    agent, store, ledger = client
+    inbound = message(1, int(time.time()) - 10, text="岗位还有吗")
+    store.add(inbound)
+    assert ledger.record_incoming(inbound)
+    brain = MagicMock(reply_provider="agent")
+    brain.flow.return_value = {"nodes": [{"node_key": "entry", "await_reply": True,
+                                         "parts": [{"body": "招聘开场", "delay_ms": 0}]}]}
+    state = agent.flow_state_mod.FlowState(tmp_path / "flow.db")
+    sent = []
+
+    def dispatch(_store, _name, _cid, body, *, dispatch_guard, recovery_dispatch, **kwargs):
+        assert recovery_dispatch and dispatch_guard()
+        sent.append(body)
+        return "sent", "confirmed", "2"
+
+    monkeypatch.setattr(agent, "_brain", brain)
+    monkeypatch.setattr(agent, "_flow_state", state)
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    monkeypatch.setattr(agent, "_send_text", dispatch)
+    monkeypatch.setattr(agent, "desktop_send_ready", lambda *_: (True, ""))
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent, "_sequence_block_reason", lambda *_: agent._RECIPIENT_BLOCKED)
+    original = ledger.mark_recipient_blocked
+
+    def interrupt(*args, **kwargs):
+        if interrupt_after_ledger:
+            assert original(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ledger, "mark_recipient_blocked", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        agent.drain(store, {**CFG, "cooldown": 0})
+    assert state.get(CID)["phase"] == "held"
+    assert state.outbox(CID) == []
+    if unsafe_state == "claimed":
+        assert state.claim_step(CID, "entry", 0, body="招聘开场")
+    elif unsafe_state == "different_inbound":
+        state.update(CID, last_inbound_id="different-message")
+    elif unsafe_state == "legacy_hold":
+        state.set_phase(CID, "held", error=agent._RECIPIENT_BLOCKED)
+
+    monkeypatch.setattr(ledger, "mark_recipient_blocked", original)
+    monkeypatch.setattr(agent, "_sequence_block_reason", lambda *_: "")
+    for _ in range(3):
+        agent.drain(store, {**CFG, "cooldown": 0})
+
+    if unsafe_state:
+        assert sent == []
+        assert ledger.recent()[0]["status"] == "held"
+    else:
+        assert sent == ["招聘开场"]
+        assert state.get(CID)["phase"] == "awaiting"
+
+
+@pytest.mark.parametrize("interrupt_after_ledger", [False, True])
+@pytest.mark.parametrize("delivery", ["none", "sent", "unknown", "manual_outbound", "reverse_sending", "reverse_unknown"])
+def test_interrupted_opening_recovers_latest_inbound_without_duplicate_delivery(
+    client, monkeypatch, tmp_path, interrupt_after_ledger, delivery,
+):
+    agent, store, ledger = client
+    stamp = int(time.time()) - 30
+    first = message(1, stamp, text="岗位还有吗")
+    store.add(first)
+    assert ledger.record_incoming(first)
+    brain = MagicMock(reply_provider="agent")
+    brain.flow.return_value = {"nodes": [{"node_key": "entry", "await_reply": True,
+                                         "parts": [{"body": "招聘开场", "delay_ms": 0}]}]}
+    state = agent.flow_state_mod.FlowState(tmp_path / "flow.db")
+    sent = []
+
+    def dispatch(_store, _name, _cid, body, *, dispatch_guard, recovery_dispatch, **kwargs):
+        assert recovery_dispatch and dispatch_guard()
+        sent.append(body)
+        return "sent", "confirmed", "3"
+
+    monkeypatch.setattr(agent, "_brain", brain)
+    monkeypatch.setattr(agent, "_flow_state", state)
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    monkeypatch.setattr(agent, "_send_text", dispatch)
+    monkeypatch.setattr(agent, "desktop_send_ready", lambda *_: (True, ""))
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent, "_sequence_block_reason", lambda *_: agent._RECIPIENT_BLOCKED)
+    original = ledger.mark_recipient_blocked
+
+    def interrupt(*args, **kwargs):
+        if interrupt_after_ledger:
+            assert original(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ledger, "mark_recipient_blocked", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        agent.drain(store, {**CFG, "cooldown": 0})
+    if delivery in ("sent", "unknown"):
+        assert state.claim_step(CID, "entry", 0, body="招聘开场")
+        state.mark_outbox(CID, "entry", 0, delivery, "")
+    if delivery in ("reverse_sending", "reverse_unknown"):
+        reverse = f"S:{PEER}_{ACCOUNT}"
+        assert state.claim_step(reverse, "entry", 0, body="招聘开场")
+        if delivery == "reverse_unknown":
+            state.mark_outbox(reverse, "entry", 0, "unknown", "")
+    if delivery == "manual_outbound":
+        store.add(message(3, stamp + 1, sender=ACCOUNT, text="人工回复"))
+    latest = message(2, stamp + 2, text="请问工作地点在哪里")
+    store.add(latest)
+    assert ledger.record_incoming(latest)
+    monkeypatch.setattr(ledger, "mark_recipient_blocked", original)
+    monkeypatch.setattr(agent, "_sequence_block_reason", lambda *_: "")
+
+    for _ in range(4):
+        agent.drain(store, {**CFG, "cooldown": 0})
+
+    if delivery == "none":
+        assert sent == ["招聘开场"]
+        assert state.get(CID)["last_inbound_id"] == "2"
+        assert state.get(CID)["phase"] == "awaiting"
+    else:
+        assert sent == []
+        assert ledger.recent()[0]["status"] == "held"
+
+
 @pytest.fixture
 def client(monkeypatch, tmp_path):
     agent = load_autopilot()
     ledger = load_reply_store(tmp_path / "reply.db")
     monkeypatch.setattr(agent, "rlog", ledger)
     return agent, WeComSnapshot(tmp_path), ledger
+
+
+@pytest.mark.parametrize("nickname", ["风", "A", "Z.", "-", "😔", "   "])
+def test_short_nickname_only_holds_its_own_reply_before_calling_agent(client, monkeypatch, tmp_path, nickname):
+    agent, store, ledger = client
+    other, cid = "other_peer", f"S:{ACCOUNT}_other_peer"
+    store.names = {PEER: nickname, other: "另一位候选人"}
+    stamp = int(time.time()) - 30
+    for row in (
+        {**message(1, stamp, text="岗位还有吗"), "conv_name": nickname},
+        {**message(2, stamp + 1, cid=cid, sender=other, text="在哪里上班？"), "conv_name": store.names[other]},
+    ):
+        store.add(row)
+        assert ledger.record_incoming(row)
+    brain = MagicMock(reply_provider="agent")
+    brain.flow.return_value = {"nodes": []}
+    brain.chat.return_value = {"ok": True, "reply": "请看岗位地址。", "trace_id": "reply-trace"}
+    send = MagicMock(return_value=("sent", "confirmed", "3"))
+    monkeypatch.setattr(agent, "_brain", brain)
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_send_text", send)
+    monkeypatch.setattr(agent, "_flow_state", agent.flow_state_mod.FlowState(tmp_path / "flow.db"))
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    agent._save_greeted({CID, cid})
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+
+    result = agent.drain(store, {**CFG, "cooldown": 0})
+
+    assert (result["blocked"], result["sent"]) == (1, 1)
+    brain.chat.assert_called_once()
+    assert brain.chat.call_args.args == ("在哪里上班？", cid)
+    send.assert_called_once()
+    assert send.call_args.args[2] == cid
+    held = ledger.recipient_blocked(CID)
+    assert (held["last_step"], held["attempts"], held["in_text"]) == ("recipient-blocked", 0, "岗位还有吗")
+
+
+def test_opening_losing_its_search_name_after_reservation_does_not_stop_next_contact(client, monkeypatch, tmp_path):
+    agent, store, ledger = client
+    other, cid = "other_peer", f"S:{ACCOUNT}_other_peer"
+    store.names = {PEER: "FirstCustomer", other: "SecondCustomer"}
+    stamp = int(time.time()) - 30
+    trigger = {**message(1, stamp, kind=1011, text=""), "id": f"contact-added:{CID}", "conv_name": "FirstCustomer"}
+    inbound = {**message(2, stamp + 1, cid=cid, sender=other, text="在哪里上班？"), "conv_name": "SecondCustomer"}
+    assert ledger.record_incoming(trigger)
+    store.add(inbound)
+    assert ledger.record_incoming(inbound)
+    brain = MagicMock(reply_provider="agent")
+    brain.flow.return_value = {"nodes": []}
+    brain.opening.return_value = {"ok": True, "items": [{"seq": 1, "kind": "text", "content": "招聘开场"}]}
+    brain.opening_state.return_value = {"ok": True, "sent": False}
+    brain.chat.return_value = {"ok": True, "reply": "请看岗位地址。", "trace_id": "reply-trace"}
+    original = agent._send_text
+    sent = []
+
+    def dispatch(store, name, target, body, **kwargs):
+        if target == CID:
+            store.names[PEER] = "Z."
+            return original(store, name, target, body, **kwargs)
+        sent.append(target)
+        return "sent", "confirmed", "3"
+
+    monkeypatch.setattr(agent, "_brain", brain)
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_send_text", dispatch)
+    monkeypatch.setattr(agent, "_flow_state", agent.flow_state_mod.FlowState(tmp_path / "flow.db"))
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    agent._save_greeted({cid})
+
+    result = agent.drain(store, {**CFG, "cooldown": 0})
+
+    assert (result["blocked"], result["sent"]) == (1, 1)
+    assert sent == [cid]
+    assert ledger.recipient_blocked(CID)["attempts"] == 0
+    agent.core_send.send.assert_not_called()
+
+
+@pytest.mark.parametrize("intervening_reply", [False, True])
+def test_recovered_canvas_opening_rechecks_history_at_first_dispatch_only(client, monkeypatch, tmp_path, intervening_reply):
+    agent, store, ledger = client
+    stamp = int(time.time()) - 10
+    inbound = message(1, stamp, text="岗位还有吗")
+    store.add(inbound)
+    assert ledger.record_incoming(inbound)
+    assert ledger.mark_recipient_blocked(1, CID, agent._RECIPIENT_ALIAS_MISSING)
+    brain = MagicMock(reply_provider="agent")
+    brain.flow.return_value = {"nodes": [{"node_key": "entry", "await_reply": True, "parts": [
+        {"body": "招聘开场", "delay_ms": 0}, {"body": "上班地点", "delay_ms": 0},
+    ]}]}
+    sent = []
+
+    def dispatch(_store, _name, _cid, body, *, dispatch_guard, recovery_dispatch, evidence, **kwargs):
+        assert recovery_dispatch
+        if not sent and intervening_reply:
+            store.add(message(2, stamp + 1, sender=ACCOUNT, text="人工已经回复"))
+            assert not dispatch_guard()
+            evidence["deferred"] = "round_changed"
+            return "blocked", "来信、账号或回复配置已变化，停止旧回复", ""
+        if not sent:
+            assert dispatch_guard()
+            store.add(message(2, stamp + 1, sender=ACCOUNT, text=body))
+        else:
+            assert dispatch_guard is None
+        sent.append(body)
+        return "sent", "confirmed", "2"
+
+    state = agent.flow_state_mod.FlowState(tmp_path / "flow.db")
+    monkeypatch.setattr(agent, "_brain", brain)
+    monkeypatch.setattr(agent, "_flow_state", state)
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    monkeypatch.setattr(agent, "_send_text", dispatch)
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+
+    result = agent.drain(store, {**CFG, "cooldown": 0})
+
+    if intervening_reply:
+        assert sent == []
+        assert (result["blocked"], ledger.recent()[0]["status"]) == (1, "held")
+        assert state.get(CID)["phase"] == "expired"
+    else:
+        assert sent == ["招聘开场", "上班地点"]
+        assert state.get(CID)["phase"] == "awaiting"
+
+
+@pytest.mark.parametrize("change", [None, "collision", "already-replied", "newer-inbound", "newer-media"])
+def test_recovered_contact_uses_current_primary_remark_for_the_unanswered_turn(client, change):
+    agent, store, ledger = client
+    stamp = int(time.time()) - 10
+    store.names = {PEER: "Z."}
+    row = {**message(1, stamp, text="岗位还有吗"), "conv_name": "Z."}
+    store.add(row)
+    assert ledger.record_incoming(row)
+    assert ledger.mark_recipient_blocked(1, CID, agent._RECIPIENT_BLOCKED)
+    with closing(store._conn("user.db")) as conn, conn:
+        conn.execute("INSERT INTO external_user_relation_v3 VALUES (?,?,?)", (PEER, "岗位咨询专用备注", ""))
+    if change == "collision":
+        store.session_rows.append({"id": "R:competing", "name": "岗位咨询专用备注群"})
+    elif change == "already-replied":
+        store.add(message(2, stamp + 1, sender=ACCOUNT))
+    elif change == "newer-inbound":
+        store.add(message(2, stamp + 1, text="又有新问题"))
+    elif change == "newer-media":
+        store.add(message(2, stamp + 1, kind=38, text=""))
+
+    agent._recover_missing_direct_names(store, CFG, ACCOUNT)
+    agent._recover_missing_direct_names(store, CFG, ACCOUNT)
+
+    if change:
+        assert ledger.pending() == []
+    else:
+        assert [(r["message_id"], r["last_step"]) for r in ledger.pending()] == [("1", "name-recovery-queued")]
+
+
+@pytest.mark.parametrize("binding_status", ["verified", "needs_confirmation"])
+def test_queued_local_recovery_can_adopt_a_verified_binding(client, monkeypatch, tmp_path, binding_status):
+    agent, store, ledger = client
+    stamp = int(time.time()) - 10
+    remark = "岗位咨询专用备注"
+    store.names = {PEER: "Z."}
+    row = {**message(1, stamp, text="岗位还有吗"), "conv_name": "Z."}
+    store.add(row)
+    assert ledger.record_incoming(row)
+    assert ledger.mark_recipient_blocked(1, CID, agent._RECIPIENT_ALIAS_MISSING)
+    with closing(store._conn("user.db")) as conn, conn:
+        conn.execute("INSERT INTO external_user_relation_v3 VALUES (?,?,?)", (PEER, remark, ""))
+    bindings = {}
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", True)
+    monkeypatch.setattr(agent.remote_cfg, "recipient_binding_account_active", lambda account: account == ACCOUNT)
+    monkeypatch.setattr(agent.remote_cfg, "recipient_bindings", lambda _: bindings)
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    agent._recover_missing_direct_names(store, CFG, ACCOUNT)
+    assert ledger.pending()[0]["last_step"] == "name-recovery-queued"
+    bindings[CID] = {"status": binding_status, "remark": remark}
+
+    brain = MagicMock(reply_provider="agent")
+    brain.flow.return_value = {"nodes": []}
+    brain.chat.return_value = {"ok": True, "reply": "还有岗位。", "trace_id": "reply-trace"}
+    send = MagicMock(return_value=("sent", "confirmed", "2"))
+    monkeypatch.setattr(agent, "_brain", brain)
+    monkeypatch.setattr(agent, "_send_text", send)
+    monkeypatch.setattr(agent, "_flow_state", agent.flow_state_mod.FlowState(tmp_path / "flow.db"))
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    agent._save_greeted({CID})
+    cfg = {**CFG, "cooldown": 0}
+
+    if binding_status != "verified":
+        agent.drain(store, cfg)
+        send.assert_not_called()
+        assert ledger.recipient_blocked(CID)["message_id"] == "1"
+        bindings[CID] = {"status": "verified", "remark": remark}
+
+    assert agent.drain(store, cfg)["sent"] == 1
+    assert agent.drain(store, cfg)["sent"] == 0
+    send.assert_called_once()
+    assert send.call_args.args[1:4] == (remark, CID, "还有岗位。")
+
+
+def test_new_contact_recovery_waits_for_reverse_id_welcome(client, monkeypatch, tmp_path):
+    agent, store, ledger = client
+    reverse_cid = f"S:{PEER}_{ACCOUNT}"
+    trigger = {"message_id": f"contact-added:{CID}", "in_type": 1011, "in_text": "",
+               "msg_time": int(time.time()) - 10}
+    monkeypatch.setattr(agent, "find_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    ledger.begin_welcome(reverse_cid, f"contact-added:{reverse_cid}", True)
+
+    assert agent._missing_name_recovery_history(store, ACCOUNT, CID, trigger) is None
+
+
+@pytest.mark.parametrize("existing_outbound", [False, True])
+def test_empty_new_contact_event_resumes_with_existing_remark_without_repeating_opening(
+        client, monkeypatch, tmp_path, existing_outbound):
+    agent, store, ledger = client
+    stamp = int(time.time()) - 10
+    trigger = {**message(1, stamp, kind=1011, text=""), "id": f"contact-added:{CID}", "conv_name": "Z."}
+    store.names = {PEER: "Z."}
+    assert ledger.record_incoming(trigger)
+    brain = MagicMock(reply_provider="agent")
+    brain.flow.return_value = {"nodes": []}
+    brain.opening.return_value = {"ok": True, "items": [{"seq": 1, "kind": "text", "content": "招聘开场"}]}
+    brain.opening_state.return_value = {"ok": True, "sent": False}
+    send = MagicMock(return_value=("sent", "confirmed", "3"))
+    monkeypatch.setattr(agent, "_brain", brain)
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_send_text", send)
+    monkeypatch.setattr(agent, "find_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(agent, "_flow_state", agent.flow_state_mod.FlowState(tmp_path / "flow.db"))
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+
+    assert agent.drain(store, {**CFG, "cooldown": 0})["blocked"] == 1
+    send.assert_not_called()
+    brain.opening.assert_not_called()
+    with closing(store._conn("user.db")) as conn, conn:
+        conn.execute("INSERT INTO external_user_relation_v3 VALUES (?,?,?)", (PEER, "岗位咨询专用备注", ""))
+    if existing_outbound:
+        store.add(message(2, stamp + 1, sender=ACCOUNT, text="人工已经打招呼"))
+
+    for _ in range(2):
+        agent.drain(store, {**CFG, "cooldown": 0})
+
+    brain.chat.assert_not_called()
+    if existing_outbound:
+        send.assert_not_called()
+    else:
+        send.assert_called_once()
+        assert send.call_args.args[1:4] == ("岗位咨询专用备注", CID, "招聘开场")
 
 
 @pytest.mark.parametrize("reverse_members", [False, True])
@@ -249,6 +685,7 @@ def test_recovery_leaves_unsafe_or_out_of_scope_skips_untouched(client, guard):
 @pytest.mark.parametrize("title", ["小e（工作时间09~18点）", "松下11/30温志添"])
 def test_recent_title_hold_automatically_requeues_once_with_fresh_history(client, monkeypatch, changed, title):
     agent, store, ledger = client
+    monkeypatch.setattr(agent, "_guard_recipient", True)
     stamp = int(time.time()) - 5
     store.names[PEER] = title
     row = {**message(1, stamp), "conv_name": store.names[PEER]}
