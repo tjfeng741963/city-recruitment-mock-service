@@ -2163,6 +2163,11 @@ def _picker_search_held(account: str, cid: str, term: str) -> bool:
     return bool(account and term and rlog.picker_search_held(account, cid, _picker_search_digest(term)) is True)
 
 
+def _misrouted_search_held(account: str, cid: str, term: str) -> bool:
+    peer = _recipient_other(account, cid)
+    return bool(peer and term and rlog.misrouted_search_held(account, peer, _picker_search_digest(term)) is True)
+
+
 def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool = False,
                            names=None) -> str:
     """Choose a distinctive alias from the recipient's contacts or exact session."""
@@ -2321,7 +2326,7 @@ def _recover_missing_direct_names(store: Store, cfg: dict, account: str, *, boun
         if cid in unavailable or cid in bound or not peer:
             continue
         name, search, _ = _recipient_search_choice(store, cid, names, allow_session=not _recipient_binding_enabled)
-        if not name or _picker_search_held(account, cid, search):
+        if not name or _picker_search_held(account, cid, search) or _misrouted_search_held(account, cid, search):
             continue
         row = rlog.recipient_blocked(cid, title_retry=title_retry)
         if not row or rlog.delivery_paused(account, cid, row["message_id"]):
@@ -2417,7 +2422,8 @@ def _refresh_recipient_recoveries(store: Store) -> None:
                   if blocked else "")
         if (blocked and blocked["msg_time"] >= now - RECOVERY_REPLY_MAX_AGE
                 and not rlog.delivery_paused(account, cid, blocked["message_id"])
-                and search and not _picker_search_held(account, cid, search)):
+                and search and not _picker_search_held(account, cid, search)
+                and not _misrouted_search_held(account, cid, search)):
             outbound = _missing_name_recovery_history(store, account, cid, blocked)
             rlog.restore_recipient_blocked(
                 cid, blocked["message_id"], conv_name=name,
@@ -3255,6 +3261,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         else:
             log_fn(message)
 
+    if _misrouted_search_held(account, cid, search_name):
+        if evidence is not None:
+            evidence.update(unsent=True, misroute_hold=True)
+        event("result", outcome="blocked", reason_code="recipient_misrouted_search_held")
+        return "blocked", _RECIPIENT_BLOCKED, ""
     event("start")
     ready, detail = desktop_send_ready(route)
     if not ready:
@@ -3328,6 +3339,24 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     if observed_cid and not target_match:
         status, reason = "unknown", "wrong_conversation"
         detail = "回读发现消息落到其他会话，请核对实际落点"
+        # The core reports the first match. Require unique, time-bounded
+        # evidence before disabling a route, and compare private peers rather
+        # than their raw CID ordering. Never retry the original send here.
+        observed_peer = _recipient_other(account, observed_cid)
+        if (core_step >= 4 and peer and observed_peer != peer
+                and (observed_peer or observed_cid.startswith("R:"))
+                and _recipient_account(store) == account):
+            snapshot = _outbound_snapshot(store, cid, include_type_zero=True,
+                                          sent_after=sent_after, sent_before=time.time())
+            normalized = _normalize_outbound_text(body)
+            matches = [key for key, text in (snapshot or {}).items() if text == normalized]
+            if len(matches) == 1 and matches[0].rpartition(":")[0] == observed_cid:
+                try:
+                    rlog.hold_misrouted_search(account, peer, _picker_search_digest(search_name))
+                except (OSError, sqlite3.Error):
+                    event("misroute_hold_write_failed", level="error")
+                else:
+                    event("misroute_search_held", level="warning", reason_code=reason)
     elif not result.get("ok"):
         status, reason = "failed", "sender_failed"
         if detail.startswith("输入框校验"):
@@ -5347,8 +5376,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         recovered_name = not dry and (title_recovery or recovery_step in (
             "name-recovery-queued", "recipient-recovery-queued",
         ))
+        search = ""
         if local_recipient:
-            name, _, conflict = _recipient_search_choice(store, cid, allow_session=not managed)
+            name, search, conflict = _recipient_search_choice(store, cid, allow_session=not managed)
             if not name:
                 reason = _RECIPIENT_BLOCKED if conflict else _RECIPIENT_ALIAS_MISSING
                 if conflict and managed:
@@ -5363,13 +5393,20 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             name = _name_from_direct_contact(cid, _direct_contact_names(store)) or name
         if managed and binding and peer:
             name, report = _resolve_recipient(store, cid, binding)
-            if binding["status"] != "verified" or not _recipient_search_term(store, peer, name, preserve=True):
+            search = _recipient_search_term(store, peer, name, preserve=True)
+            if binding["status"] != "verified" or not search:
                 if report and report != binding["status"]:
                     _queue_recipient_report(account, cid, report, binding["remark"])
                 if not rlog.mark_recipient_blocked(mid, cid, _RECIPIENT_BLOCKED):
                     rlog.mark_held(mid, cid, _RECIPIENT_BLOCKED)
                 stats["blocked"] += 1
                 continue
+        if not dry and _misrouted_search_held(account, cid, search):
+            if not rlog.mark_recipient_blocked(mid, cid, _RECIPIENT_BLOCKED):
+                rlog.mark_held(mid, cid, _RECIPIENT_BLOCKED)
+            stats["blocked"] += 1
+            log("recipient_misrouted_search_held", level="warning", scope="queue", conv_id=cid, message_id=mid)
+            continue
         if recovered_name and (not peer or (reviewed_title_recovery and (
                                    name != it["conv_name"] or not match_target(it, cfg["target"])))
                                or not _recovered_name_still_safe(store, account, cid, it, name)):
@@ -6377,7 +6414,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     if not rlog.mark_recipient_blocked(mid, cid, detail, reserved_unsent=True):
                         rlog.mark_held(mid, cid, detail, scene)
                 elif status == "blocked" and detail == _RECIPIENT_BLOCKED:
-                    if not (send_evidence.get("picker_hold") and not confirmed_parts
+                    if not ((send_evidence.get("picker_hold") or send_evidence.get("misroute_hold")) and not confirmed_parts
                             and rlog.mark_recipient_blocked(mid, cid, detail, reserved_unsent=True)):
                         rlog.mark_held(mid, cid, detail, scene)
                 else:
