@@ -10,6 +10,7 @@ import { appointmentCommandValid, completeAppointmentRemark } from "../agent/app
 import { isAssignedCloudAgent } from "../agent/cloud-agent-assignment.js";
 import { accountPaused } from "../agent/reply-owner.js";
 import { recoveredGroupNoticeIsCurrent } from "../agent/appointment-group-recovery.js";
+import { MANUAL_ATTACHMENT_ABANDONED, manualAttachmentCurrent } from "../agent/conversation-attachments.js";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 export class BridgeError extends Error {
@@ -70,7 +71,7 @@ export class DeviceBridgeStore {
       .all(code, now) as unknown as BridgeCommand[];
     const abandoned = this.db.prepare(`SELECT c.* FROM bridge_commands c LEFT JOIN bridge_commands p ON p.id=c.after_command_id
       LEFT JOIN bridge_devices d ON d.device_code=c.device_code WHERE c.device_code=? AND c.kind='manual_attachment' AND c.status='queued'
-      AND (c.created_at<=? OR json_extract(c.attachment_json,'$.account_id')<>COALESCE(d.account_id,'') OR p.status IN ('failed','unknown') OR p.simulated=1)`)
+      AND (max(c.created_at,COALESCE(c.retry_at,0))<=? OR json_extract(c.attachment_json,'$.account_id')<>COALESCE(d.account_id,'') OR p.status IN ('failed','unknown') OR p.simulated=1)`)
       .all(code, now - 10 * 60_000) as unknown as BridgeCommand[];
     if (!expired.length && !abandoned.length) return;
     const settled: BridgeCommand[] = [];
@@ -87,7 +88,7 @@ export class DeviceBridgeStore {
         if (this.command(command.id)?.status !== "queued") continue;
         this.applyReceipt(command, "failed", "", false);
         command.status = "failed";
-        command.error = "素材已过期、账号已切换或前一条文字未确认发送";
+        command.error = MANUAL_ATTACHMENT_ABANDONED;
         this.db.prepare("UPDATE bridge_commands SET error=? WHERE id=?").run(command.error, command.id);
         settled.push(command);
       }
@@ -626,6 +627,20 @@ export class DeviceBridgeStore {
       (onlyKind ? pending.get(code, onlyKind, now) : pending.get(code, now,Number(supportsRecontact && !deferRecontact),Number(supportsInterviewFollowup),Number(appointmentReady),Number(supportsManualAttachment),now)) as unknown as PendingCommand | undefined;
     let next = nextQueued();
     while (next) {
+      if (next.kind === "manual_attachment" && Number(next.retry_at) > 0
+        && !manualAttachmentCurrent(this.db, code, next.id)) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+          this.applyReceipt(next, "failed", "", false);
+          next.status = "failed";
+          next.error = "素材、收件账号或前一条文字的回执已变化，未发送";
+          this.db.prepare("UPDATE bridge_commands SET error=? WHERE id=?").run(next.error, next.id);
+          this.db.exec("COMMIT");
+        } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+        this.notifyUnconfirmed(next);
+        next = nextQueued();
+        continue;
+      }
       if (next.kind === "appointment_remark" || next.kind === "appointment_notice" || next.kind === "appointment_location") {
         if (appointmentCommandValid(this.db, code, next.id)) break;
         this.db.prepare("UPDATE bridge_commands SET status='failed',error=? WHERE id=? AND status='queued'")

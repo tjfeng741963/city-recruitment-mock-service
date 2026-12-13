@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { canAccessDevice, getUserScope } from "../../auth/user-scopes.js";
 import { appointmentCommandValid } from "../agent/appointment-dispatch.js";
 import { readReplyQueue, requestReplyControl } from "./client-reply-queue.js";
+import { MANUAL_ATTACHMENT_ABANDONED, MANUAL_ATTACHMENT_NOT_DISPATCHED, manualAttachmentCurrent } from "./conversation-attachments.js";
 
 /**
  * 设备队列可见（Phase 2）。
@@ -139,8 +140,8 @@ export function registerQueueRoutes(app: FastifyInstance, db: DatabaseSync) {
     if (!canManage(request)) return reply.code(403).send({ detail: "无权管理该企微账号" });
     if (!sameTenant(request)) return reply.code(403).send({ detail: "无权管理该企微账号" });
     const { code, id } = request.params;
-    const command = db.prepare("SELECT id,kind,status,error FROM bridge_commands WHERE id=? AND device_code=?")
-      .get(id, code) as { id: string; kind: string; status: string; error: string | null } | undefined;
+    const command = db.prepare("SELECT kind,status,error,idempotency_key,lease_token,lease_until,receipt_at FROM bridge_commands WHERE id=? AND device_code=?")
+      .get(id, code);
     if (!command) return reply.code(404).send({ detail: "指令不存在" });
     // unknown 也可能已经发出去了，与 queued/claimed 一样只提示不可重试。
     if (command.status !== "failed") return reply.code(409).send({ detail: "只有失败的指令可以重试" });
@@ -151,6 +152,33 @@ export function registerQueueRoutes(app: FastifyInstance, db: DatabaseSync) {
     if ((command.kind === "appointment_remark" || command.kind === "appointment_notice" || command.kind === "appointment_location")
       && !appointmentCommandValid(db, code, id)) {
       return reply.code(409).send({ detail: "预约任务已失效，不能重试" });
+    }
+    if (command.kind === "manual_attachment") {
+      const notClaimed = command.error === MANUAL_ATTACHMENT_ABANDONED && command.lease_token === "" && command.lease_until === 0;
+      const notDispatched = command.error === MANUAL_ATTACHMENT_NOT_DISPATCHED && Boolean(command.lease_token);
+      if (!command.receipt_at || !(notClaimed || notDispatched)) {
+        return reply.code(409).send({ detail: "无法确认该素材未发送，不能重试" });
+      }
+      if (!manualAttachmentCurrent(db, code, id)) {
+        return reply.code(409).send({ detail: "收件账号、素材或前一条文字的回执已变化，不能重试" });
+      }
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const updated = db.prepare(`UPDATE bridge_commands SET status='queued',lease_token='',lease_until=0,
+          receipt_at=NULL,error='',retry_at=? WHERE id=? AND device_code=? AND status='failed'`).run(Date.now(), id, code);
+        if (updated.changes) {
+          const key = String(command.idempotency_key);
+          db.prepare("UPDATE agent_messages SET status='queued' WHERE device_code=? AND source_event_id=? AND status='failed'")
+            .run(code, key + ":outbound");
+          db.prepare("UPDATE message_deliveries SET status='queued',last_error=NULL,updated_at=CURRENT_TIMESTAMP WHERE event_id=? AND status='failed'")
+            .run(key);
+        }
+        db.exec("COMMIT");
+        return updated.changes ? { ok: true, id } : reply.code(409).send({ detail: "只有失败的指令可以重试" });
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
     }
     // 保留 created_at 保证重试后仍排在原位置；status 条件挡住并发重复点击；
     // 再带 device_code 做纵深防御，避免 id 撞库时改到别的设备。

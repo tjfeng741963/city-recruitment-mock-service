@@ -3,6 +3,10 @@ import { existsSync } from "node:fs";
 import { parseOpeningLocation, type OpeningLocation } from "../../shared/opening-location.js";
 import { deviceFactoryIds, devicePositionId } from "../../shared/device-factories.js";
 import { difyMediaName, mediaAbsolutePath } from "../../shared/media-assets.js";
+import { isDirectRecipient } from "../messaging/recipient-binding.js";
+
+export const MANUAL_ATTACHMENT_ABANDONED = "素材已过期、账号已切换或前一条文字未确认发送";
+export const MANUAL_ATTACHMENT_NOT_DISPATCHED = "发送前会话已变化，素材未发送";
 
 export type AttachmentChoice = { kind: "location" | "image"; id: number };
 type Attachment = AttachmentChoice & { name: string; address?: string; position_name?: string } & (
@@ -38,4 +42,34 @@ export function conversationAttachments(db: DatabaseSync, device: string): Attac
       return [{ id, kind: "image", name: String(row.name), media, position_name: String(row.position_name ?? "通用") }];
     });
   return [...locations, ...images];
+}
+
+export function manualAttachmentCurrent(db: DatabaseSync, code: string, id: string): boolean {
+  const row = db.prepare(`SELECT c.attachment_json,c.contact_id,c.content,d.account_id
+    FROM bridge_commands c JOIN bridge_devices d ON d.device_code=c.device_code
+    JOIN bridge_contacts b ON b.device_code=c.device_code AND b.customer_id=c.customer_id AND b.contact_id=c.contact_id
+    JOIN agent_conversations chat ON chat.device_code=c.device_code AND chat.customer_id=c.customer_id
+      AND chat.external_conversation_id=c.contact_id
+    WHERE c.id=? AND c.device_code=? AND c.message_id='' AND c.simulated=0
+    AND (c.after_command_id IS NULL OR EXISTS (
+      SELECT 1 FROM bridge_commands p WHERE p.id=c.after_command_id AND p.device_code=c.device_code
+      AND p.customer_id=c.customer_id AND p.contact_id=c.contact_id
+      AND p.status='succeeded' AND p.simulated=0 AND substr(p.message_id,1,length(c.contact_id)+1)=c.contact_id||':'
+      AND length(p.message_id)>length(c.contact_id)+1))`).get(id, code);
+  if (!row || !isDirectRecipient(String(row.account_id ?? ""), String(row.contact_id ?? ""))) return false;
+  try {
+    const attachment = JSON.parse(String(row.attachment_json ?? ""));
+    if (attachment?.account_id !== row.account_id) return false;
+    if (attachment.kind === "text") return Boolean(String(row.content ?? "").trim());
+    const current = conversationAttachments(db, code).find(asset => asset.id === attachment.id && asset.kind === attachment.kind);
+    if (current?.kind === "image") return current.media === attachment.media;
+    if (current?.kind === "location") {
+      const point = attachment.location;
+      return Boolean(point && current.location.name === point.name && current.location.address === point.address
+        && current.location.lat === point.lat && current.location.lng === point.lng);
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }

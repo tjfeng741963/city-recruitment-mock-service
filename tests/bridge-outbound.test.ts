@@ -171,6 +171,63 @@ describe("observed device outbound messages", () => {
     expect(messages.json().items).toEqual(expect.arrayContaining([expect.objectContaining({ content: "[位置卡] 东门", status: "failed", send_error: expect.stringContaining("素材已过期") })]));
   });
 
+  it.each(["unchanged", "changed", "changed-after", "predecessor", "account", "uncertain", "unproven", "before-send"] as const)(
+    "retries only a known unsent location card with its original current inputs (%s)", async scenario => {
+      const account = "1688858186855249";
+      const target = `S:${account}_7881299918302353`;
+      await post("heartbeat", { state: "online", account_id: account });
+      const incoming = await post("inbound", { event_id: "card-retry-in", contact_id: target, nickname: "Card test", content: "where" });
+      const customer = incoming.json().customer_id;
+      const position = Number(app.db.prepare("SELECT id FROM service_positions WHERE status='enabled' LIMIT 1").get()!.id);
+      app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.position_id',?) WHERE json_extract(data_json,'$.device_code')=?").run(position, code);
+      const original = { name: "东门", address: "集合点", lat: 23.05, lng: 113.39 };
+      const asset = Number(app.db.prepare("INSERT INTO position_opening(position_id,seq,kind,content,status) VALUES (?,99,'location',?,'enabled')")
+        .run(position, JSON.stringify(original)).lastInsertRowid);
+      const send = await app.inject({ method: "POST", url: `/api/v1/agent/conversations/${customer}/send`, headers: admin,
+        payload: { device_code: code, content: "集合点", attachment: { kind: "location", id: asset } } });
+      expect(send.statusCode, send.body).toBe(202);
+      const [txt, card] = send.json().commands;
+      const claim = () => post("claim?manual_attachment=1", {});
+      const first = (await claim()).json().command;
+      expect(first.id).toBe(txt.command_id);
+      expect((await receipt(first, `${target}:400`)).statusCode).toBe(200);
+      if (scenario === "before-send") {
+        const attempted = (await claim()).json().command;
+        expect(attempted.id).toBe(card.command_id);
+        expect((await post("receipts", { command_id: attempted.id, lease_token: attempted.lease_token, status: "failed",
+          error: "发送前会话已变化，素材未发送" })).statusCode).toBe(200);
+      }
+      const created = Date.now() - 11 * 60_000;
+      app.db.prepare("UPDATE bridge_commands SET created_at=? WHERE id=?").run(created, card.command_id);
+      expect((await claim()).json().command).toBeNull();
+      if (scenario === "changed") app.db.prepare("UPDATE position_opening SET content=? WHERE id=?").run(JSON.stringify({ ...original, lat: 24 }), asset);
+      if (scenario === "predecessor") app.db.prepare("UPDATE bridge_commands SET status='unknown' WHERE id=?").run(txt.command_id);
+      if (scenario === "account") await post("heartbeat", { state: "online", account_id: "1688858186855250" });
+      if (scenario === "uncertain") app.db.prepare("UPDATE bridge_commands SET error='未回读到唯一新消息，请核对' WHERE id=?").run(card.command_id);
+      if (scenario === "unproven") app.db.prepare("UPDATE bridge_commands SET error='' WHERE id=?").run(card.command_id);
+      const retry = await app.inject({ method: "POST", url: `/api/v1/agent/devices/${code}/queue/${card.command_id}/retry`, headers: admin });
+      if (scenario !== "unchanged" && scenario !== "changed-after" && scenario !== "before-send") {
+        expect(retry.statusCode).toBe(409);
+        expect((await claim()).json().command).toBeNull();
+        return;
+      }
+      expect(retry.statusCode, retry.body).toBe(200);
+      expect(app.db.prepare("SELECT status FROM agent_messages WHERE id=?").get(card.message_id)?.status).toBe("queued");
+      if (scenario === "changed-after") {
+        app.db.prepare("UPDATE position_opening SET status='disabled' WHERE id=?").run(asset);
+        expect((await claim()).json().command).toBeNull();
+        expect(app.db.prepare("SELECT status FROM agent_messages WHERE id=?").get(card.message_id)?.status).toBe("failed");
+        return;
+      }
+      const second = (await claim()).json().command;
+      expect(second).toMatchObject({ id: card.command_id, contact_id: target, attachment: { kind: "location", location: original } });
+      expect(app.db.prepare("SELECT created_at FROM bridge_commands WHERE id=?").get(card.command_id)?.created_at).toBe(created);
+      expect((await receipt(second, `${target}:401`)).statusCode).toBe(200);
+      expect((await claim()).json().command).toBeNull();
+      expect(count("bridge_commands")).toBe(2);
+    },
+  );
+
   it.each([true, false])("reconciles a manual reply with a real id, receipt first=%s", async receiptFirst => {
     const command = await manual();
     if (receiptFirst) expect((await receipt(command)).statusCode).toBe(200);
