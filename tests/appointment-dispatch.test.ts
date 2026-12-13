@@ -8,6 +8,7 @@ import { queueDueRecontact, setRecontactDevice } from "../src/modules/recontact/
 
 describe("confirmed appointment remark then group notice", () => {
   const code = "local-device-001", account = "1688858000000001", cid = `S:${account}_7881300000000002`;
+  const priorityScenario = "runs the confirmed appointment's remark and notifications before an already queued reminder";
   let app: FastifyInstance, bridge: DeviceBridgeStore, admin: Record<string,string>, device: Record<string,string>, deviceId: number, position: number;
   let interviewDate: string;
   const call = (suffix: string, body: object = {}) => app.inject({ method: "POST", url: `/api/v1/bridge/devices/${code}/${suffix}`, headers: device, payload: body });
@@ -21,7 +22,11 @@ describe("confirmed appointment remark then group notice", () => {
   const claim = async () => (await call("claim?appointment=2")).json().command;
   const proof = (remark = "张三13800138000") => JSON.stringify({ account_id: account, conversation_id: cid, remark });
   const receipt = (cmd: {id:string;lease_token:string}, payload: object) => call("receipts", { command_id: cmd.id, lease_token: cmd.lease_token, ...payload });
-  beforeEach(async () => {
+  beforeEach(async ({ task }) => {
+    if (task.name === priorityScenario) {
+      // The bridge routes capture Date.now at server creation.
+      vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-13T18:00:00+08:00"));
+    }
     interviewDate = new Date(Date.now() + 86_400_000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
     vi.stubEnv("REA_DATABASE_PATH", ":memory:");
     app = buildServer(); await app.ready();
@@ -38,9 +43,9 @@ describe("confirmed appointment remark then group notice", () => {
     const saved = await configure({group_chat:"R:registration",appointment_dispatch_enabled:true,appointment_remark_template:"{姓名}{手机号}"});
     expect(saved.statusCode,saved.body).toBe(200);
   });
-  afterEach(async () => { await app.close(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+  afterEach(async () => { await app.close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
-  it("runs the confirmed appointment's remark and notifications before an already queued reminder", async () => {
+  it(priorityScenario, async () => {
     const clock = vi.spyOn(Date,"now").mockReturnValue(Date.parse("2026-12-13T18:00:00+08:00"));
     try {
       expect((await configure({position_id:position,agent_position_id:position})).statusCode).toBe(200);

@@ -812,7 +812,8 @@ def test_search_enter_requires_chat_before_body(recipient, monkeypatch, foregrou
     store.contacts.return_value = {"one": name, "two": "Other"}
     monkeypatch.setattr(agent, "_guard_recipient", True)
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
-    monkeypatch.setattr(agent, "_foreground_sample", lambda: {"window_class": foreground})
+    current_window = "WeWorkWindow"
+    monkeypatch.setattr(agent, "_foreground_sample", lambda: {"foreground_pid": 8, "window_class": current_window})
     monkeypatch.setattr(agent, "_recipient_heading", MagicMock(side_effect=frames))
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: name)
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"before"), (1, b"after"), (1, b"after"), None]))
@@ -824,10 +825,12 @@ def test_search_enter_requires_chat_before_body(recipient, monkeypatch, foregrou
     monkeypatch.setattr(agent, "log", events)
 
     def sender(_store, term, _text, *, expect_id, verify_db, log):
+        nonlocal current_window
         assert term == "小林" and expect_id == cid
         log("步骤0 前台就位")
         agent.win.hotkey("ctrl", "v")
         agent.win.tap("enter")
+        current_window = foreground
         log("步骤1 已回车进入会话")
         agent.win.hotkey("ctrl", "v")
         log("步骤3 输入框校验通过")
@@ -1010,6 +1013,77 @@ def test_recipient_picker_awaits_the_main_window_without_extra_input(recipient, 
     result = agent._send_text(store, ":  )", cid, "response", route="opening", log_fn=MagicMock())
     assert result[0] == ("sent" if confirmed else "blocked")
     assert keyboard.hotkey.call_count == keyboard.tap.call_count == (2 if confirmed else 1)
+
+
+@pytest.mark.parametrize("opens_at", ["before_paste", "paste", "enter"])
+def test_picker_never_allows_more_input_and_does_not_retry_same_search_after_restart(
+        recipient, monkeypatch, tmp_path, opens_at):
+    agent, store, contacts = recipient
+    db = tmp_path / "reply_log.db"
+    monkeypatch.setattr(agent, "rlog", load_reply_store(db))
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent.time, "sleep", lambda _: None)
+    main = {"foreground_pid": 8, "window_class": "WeWorkWindow"}
+    picker = {"foreground_pid": 8, "window_class": "WeWorkSelectUser"}
+    foreground = main
+    monkeypatch.setattr(agent, "_foreground_sample", lambda: foreground)
+    monkeypatch.setattr(agent, "_recipient_search_field", lambda: None)
+    keyboard = MagicMock()
+    agent.win.tap = keyboard.tap
+    agent.win.hotkey = keyboard.hotkey
+    attempted = []
+    sent = {}
+    monkeypatch.setattr(agent, "_outbound_snapshot", lambda _store, cid, **_: sent.get(cid, {}).copy())
+
+    def sender(_store, term, body, *, expect_id, verify_db, log):
+        nonlocal foreground
+        attempted.append(term)
+        log("步骤0 前台就位")
+        triggers = term == "RCP8K6AXH" and len(attempted) == 1
+        if triggers and opens_at == "before_paste":
+            foreground = picker
+        agent.win.hotkey("ctrl", "v")
+        if triggers and opens_at == "paste":
+            foreground = picker
+        agent.win.tap("enter")
+        if triggers and opens_at == "enter":
+            foreground = picker
+        log("步骤1 已回车进入会话")
+        assert not triggers, "the sender passed through to the composer while the picker was open"
+        log("步骤2 已清空输入框残留")
+        agent.win.hotkey("ctrl", "v")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        log("步骤4 已回车发送")
+        sent[expect_id] = {"7": body}
+        return {"ok": True, "conversation_id": expect_id, "detail": "已发送并回读确认"}
+
+    agent.core_send.send.side_effect = sender
+    send = lambda cid: agent._send_text(store, "Same", cid, "response", route="auto", log_fn=MagicMock())
+    first = send("S:self_one")
+    assert first[0] == "blocked"
+    assert keyboard.tap.call_count == (1 if opens_at == "enter" else 0)
+    assert keyboard.hotkey.call_count == (0 if opens_at == "before_paste" else 1)
+    assert sent == {}
+
+    with sqlite3.connect(contacts) as conn:
+        conn.execute("UPDATE external_user_relation_v3 SET real_remarks='RCP7N3PAQ' WHERE user_id='two'")
+    assert send("S:self_two") == ("blocked", agent._RECIPIENT_PICKER_BLOCKED, "")
+
+    foreground = main
+    monkeypatch.setattr(agent, "rlog", load_reply_store(db))
+    assert send("S:self_two")[2] == "S:self_two:7"
+    retry = send("S:self_one")
+    if opens_at == "before_paste":
+        assert first[1] == agent._RECIPIENT_PICKER_BLOCKED
+        assert retry[2] == "S:self_one:7"
+        return
+    assert retry[0] == "blocked"
+    assert attempted.count("RCP8K6AXH") == 1
+
+    with sqlite3.connect(contacts) as conn:
+        conn.execute("UPDATE external_user_relation_v3 SET real_remarks='RCP9B8CQY' WHERE user_id='one'")
+    assert send("S:self_one")[2] == "S:self_one:7"
 
 
 @pytest.mark.parametrize(("name", "term", "heading", "recognized"), [
