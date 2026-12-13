@@ -1097,29 +1097,41 @@ def test_picker_never_allows_more_input_and_does_not_retry_same_search_after_res
     assert send("S:self_one")[2] == "S:self_one:7"
 
 
-@pytest.mark.parametrize("readback, quarantined", [
-    ({"S:self_two:17": "interview detail"}, True),
-    ({"S:self_two:17": "interview detail", "18": "interview detail"}, False),
-    ({"S:one_self:17": "interview detail"}, False),
-    (None, False),
+@pytest.mark.parametrize("readback, quarantined, route, stamp_kind", [
+    ({"S:self_two:17": "interview detail"}, True, "manual", "next-second"),
+    ({"S:self_two:17": "interview detail"}, True, "manual", "fresh-ms"),
+    ({"S:self_two:17": "interview detail"}, True, "opening", "next-second"),
+    ({"S:self_two:17": "interview detail"}, True, "opening", "fresh-ms"),
+    ({"S:self_two:17": "interview detail", "18": "interview detail"}, False, "manual", "next-second"),
+    ({"S:one_self:17": "interview detail"}, False, "manual", "next-second"),
+    ({"S:self_two:17": "interview detail"}, False, "manual", "old-ms"),
+    ({"S:self_two:17": "interview detail"}, False, "manual", "equal-ms"),
+    ({"S:self_two:17": "interview detail"}, False, "manual", "same-second"),
+    ({"S:self_two:9": "interview detail"}, False, "manual", "next-second"),  # Present before Enter.
+    (None, False, "manual", "same-second"),
 ])
 def test_wrong_chat_readback_isolates_only_the_proven_search_after_restart(
-        recipient, monkeypatch, tmp_path, readback, quarantined):
+        recipient, monkeypatch, tmp_path, readback, quarantined, route, stamp_kind):
     agent, store, contacts = recipient
     db = tmp_path / "reply-log.db"
     monkeypatch.setattr(agent, "rlog", load_reply_store(db))
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_foreground_sample", lambda: {"foreground_pid": 8, "window_class": "WeWorkWindow"})
     monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    second = int(time.time())
+    dispatch_time = second + 0.5
+    clock = [dispatch_time]
+    monkeypatch.setattr(agent, "time", SimpleNamespace(time=lambda: clock[0], sleep=lambda _: None))
     with sqlite3.connect(contacts) as conn:
         conn.execute("UPDATE external_user_relation_v3 SET real_remarks='RCP7N3PAQ' WHERE user_id='two'")
+        conn.execute("CREATE TABLE message_table(message_id INTEGER PRIMARY KEY, conversation_id, "
+                     "sender_id, send_time, content_type, content)")
+        if readback and "S:self_two:9" in readback:
+            conn.execute("INSERT INTO message_table VALUES (9,'S:self_two','self',?,2,'interview detail')",
+                         (second,))
     first_cid = "S:self_one"
     observed = "S:one_self" if readback and "S:one_self:17" in readback else "S:self_two"
     dispatched = []
-    sent = {}
-
-    def snapshot(_store, cid, *, sent_before=None, **_):
-        return readback if sent_before is not None else sent.get(cid, {}).copy()
 
     def sender(_store, term, body, *, expect_id, log, **_):
         log("步骤0 前台就位")
@@ -1131,17 +1143,29 @@ def test_wrong_chat_readback_isolates_only_the_proven_search_after_restart(
         log("步骤4 已回车发送")
         dispatched.append((expect_id, term))
         if len(dispatched) == 1:
+            clock[0] = second + 1.2
+            stamp = {"next-second": second + 1, "fresh-ms": second * 1000 + 700,
+                     "old-ms": second * 1000 + 400, "equal-ms": second * 1000 + 500,
+                     "same-second": second}[stamp_kind]
+            with sqlite3.connect(contacts) as conn:
+                for key, text in (readback or {}).items():
+                    actual, _, msg_id = key.rpartition(":")
+                    conn.execute("INSERT OR IGNORE INTO message_table VALUES (?,?, 'self',?,2,?)",
+                                 (int(msg_id), actual or expect_id, stamp, text))
+            if route == "opening":
+                return {"ok": True, "conversation_id": ""}
             return {"ok": False, "conversation_id": observed}
-        sent[expect_id] = {"19": body}
+        with sqlite3.connect(contacts) as conn:
+            conn.execute("INSERT INTO message_table VALUES (?,?, 'self',?,2,?)",
+                         (20 + len(dispatched), expect_id, int(dispatch_time), body))
         return {"ok": True, "conversation_id": expect_id}
 
-    monkeypatch.setattr(agent, "_outbound_snapshot", snapshot)
     agent.core_send.send.side_effect = sender
 
-    def send(cid, route):
-        return agent._send_text(store, "Same", cid, "interview detail", route=route, log_fn=MagicMock())
+    def send(cid, send_route):
+        return agent._send_text(store, "Same", cid, "interview detail", route=send_route, log_fn=MagicMock())
 
-    assert send(first_cid, "manual")[0] == "unknown"
+    assert send(first_cid, route)[0] == "unknown"
     monkeypatch.setattr(agent, "rlog", load_reply_store(db))
     assert send("S:one_self", "auto")[0] == ("blocked" if quarantined else "sent")
     assert len(dispatched) == (1 if quarantined else 2)

@@ -209,9 +209,9 @@ def test_legacy_search_recovery_waits_for_unique_alias_and_original_inbound(agen
     agent.rlog.mark_held(mid, cid, "搜索词过短（2 个 ASCII 字符），企微搜索会命中多个联系人，改人工处理")
     store = MagicMock()
     store.self_id.return_value = account
-    term = MagicMock(return_value="")
+    term = MagicMock(return_value=("", "", False))
     unanswered = MagicMock(return_value=False)
-    monkeypatch.setattr(agent, "_recipient_term_for_send", term)
+    monkeypatch.setattr(agent, "_recipient_search_choice", term)
     monkeypatch.setattr(agent, "_catchup_still_unanswered", unanswered)
     monkeypatch.setattr(agent, "_flow_store", dict)
 
@@ -219,7 +219,7 @@ def test_legacy_search_recovery_waits_for_unique_alias_and_original_inbound(agen
     assert not agent.rlog.pending()
     unanswered.assert_not_called()
 
-    term.return_value = "VerifiedRemark"
+    term.return_value = ("VerifiedRemark", "VerifiedRemark", False)
     agent._restore_catchup(store, config, account)
     assert not agent.rlog.pending()
 
@@ -707,7 +707,7 @@ def test_guarded_opening_confirms_exact_fragmented_outbound(monkeypatch, case, s
     assert outbound_id == (cid + ":42" if status == "sent" else "")
     agent.core_send.send.assert_called_once()
     if private_notice:
-        outbound_queries = [call.args for call in c.execute.call_args_list if "message_table" in call.args[0]]
+        outbound_queries = [call.args for call in c.execute.call_args_list if "SELECT message_id,content" in call.args[0]]
         assert len(outbound_queries) == 2
         assert all("content_type IN (0, 2, 573)" in sql and params == (cid, "self")
                    for sql, params in outbound_queries)
