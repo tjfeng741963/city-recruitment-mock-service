@@ -158,6 +158,10 @@ CREATE TABLE IF NOT EXISTS reply_queue_activity (
   account_id TEXT NOT NULL, conv_id TEXT NOT NULL, message_id TEXT NOT NULL,
   phase TEXT NOT NULL, PRIMARY KEY(account_id,conv_id)
 );
+CREATE TABLE IF NOT EXISTS recipient_picker_holds (
+  account_id TEXT NOT NULL, conv_id TEXT NOT NULL, search_digest TEXT NOT NULL,
+  detected_at REAL NOT NULL, PRIMARY KEY(account_id,conv_id,search_digest)
+);
 CREATE TABLE IF NOT EXISTS reply_plans (
   account_id TEXT NOT NULL, conv_id TEXT NOT NULL, message_id TEXT NOT NULL,
   identity TEXT NOT NULL, response_json TEXT NOT NULL, created_at REAL NOT NULL,
@@ -1077,6 +1081,18 @@ def record_unread(m: dict, *, allow_requeue: bool = True) -> bool:
         return cur.rowcount == 1
     finally:
         con.close()
+
+
+def hold_picker_search(account: str, conv_id: str, search_digest: str) -> None:
+    with _welcome_conn() as con:
+        con.execute("INSERT OR IGNORE INTO recipient_picker_holds VALUES (?,?,?,?)",
+                    (account, conv_id, search_digest, time.time()))
+
+
+def picker_search_held(account: str, conv_id: str, search_digest: str) -> bool:
+    with _welcome_conn() as con:
+        return con.execute("SELECT 1 FROM recipient_picker_holds WHERE account_id=? AND conv_id=? AND search_digest=?",
+                           (account, conv_id, search_digest)).fetchone() is not None
 
 
 def mark_recipient_blocked(message_id: str, conv_id: str, reason: str, *, reserved_unsent: bool = False) -> bool:

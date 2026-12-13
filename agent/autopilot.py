@@ -2155,6 +2155,14 @@ def _recipient_search_key(name: str) -> str:
                    if char.isalnum() and char not in "\u115f\u1160\u3164\uffa0")
 
 
+def _picker_search_digest(term: str) -> str:
+    return sha256(" ".join(unicodedata.normalize("NFC", term).casefold().split()).encode()).hexdigest()
+
+
+def _picker_search_held(account: str, cid: str, term: str) -> bool:
+    return bool(account and term and rlog.picker_search_held(account, cid, _picker_search_digest(term)) is True)
+
+
 def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool = False,
                            names=None) -> str:
     """Choose a distinctive alias from the recipient's contacts or exact session."""
@@ -2312,8 +2320,8 @@ def _recover_missing_direct_names(store: Store, cfg: dict, account: str, *, boun
         peer = _recipient_other(account, cid)
         if cid in unavailable or cid in bound or not peer:
             continue
-        name = _recipient_term_for_send(store, cid, names, allow_session=not _recipient_binding_enabled)
-        if not name:
+        name, search, _ = _recipient_search_choice(store, cid, names, allow_session=not _recipient_binding_enabled)
+        if not name or _picker_search_held(account, cid, search):
             continue
         row = rlog.recipient_blocked(cid, title_retry=title_retry)
         if not row or rlog.delivery_paused(account, cid, row["message_id"]):
@@ -2405,9 +2413,11 @@ def _refresh_recipient_recoveries(store: Store) -> None:
         if not name or binding["status"] != "verified":
             continue
         blocked = rlog.recipient_blocked(cid)
+        search = (_recipient_search_term(store, _recipient_other(account, cid), name, preserve=True, names=names)
+                  if blocked else "")
         if (blocked and blocked["msg_time"] >= now - RECOVERY_REPLY_MAX_AGE
                 and not rlog.delivery_paused(account, cid, blocked["message_id"])
-                and _recipient_search_term(store, _recipient_other(account, cid), name, preserve=True, names=names)):
+                and search and not _picker_search_held(account, cid, search)):
             outbound = _missing_name_recovery_history(store, account, cid, blocked)
             rlog.restore_recipient_blocked(
                 cid, blocked["message_id"], conv_name=name,
@@ -3015,6 +3025,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     search_before = None
     search_enter_frame = None
     search_pid = None
+    search_from_main = False
+    search_paste_authorized = False
+    picker_seen_during_search = False
     phase = "start"
     send_enter_verified = False
     send_enter_dispatched = False
@@ -3027,9 +3040,15 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         else:
             readback_before = _outbound_snapshot(store, cid)
 
-    def event(phase: str, **fields: object) -> None:
+    def event(phase: str, *, foreground: dict | None = None, **fields: object) -> None:
         log("wecom_send", scope="send", route=route, phase=phase, attempt_id=attempt_id,
-            sender_pid=os.getpid(), **context, **_foreground_sample(), **fields)
+            sender_pid=os.getpid(), **context, **(_foreground_sample() if foreground is None else foreground), **fields)
+
+    def reject_picker(foreground: dict, stage: str) -> None:
+        nonlocal picker_seen_during_search
+        picker_seen_during_search = bool(search_paste_authorized and search_from_main and search_pid
+                                         and foreground.get("foreground_pid") == search_pid)
+        raise _RecipientUnverified(stage)
 
     def recipient_still_current() -> bool:
         # 2026-12-08：标题「认字」整条路线已废弃（见
@@ -3060,7 +3079,15 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
 
     def authorize_enter() -> bool:
         nonlocal send_enter_verified, search_enter_frame
+        foreground = _foreground_sample()
+        if _is_recipient_picker(foreground):
+            if phase == "search":
+                event("search_before_enter", foreground=foreground)
+                reject_picker(foreground, "recipient_picker_before_search_enter")
+            raise _RecipientUnverified("recipient_picker_before_send_enter")
         if phase == "send":
+            if not search_guard:
+                return True
             if recovery_dispatch and dispatch_guard is not None and not dispatch_guard():
                 raise _ReplyRoundChanged()
             permitted = authorize is None or authorize()
@@ -3070,7 +3097,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 evidence["unsent"] = True
             send_enter_verified = permitted and recipient_still_current()
             return send_enter_verified
-        if phase == "search" and not strict_search:
+        if phase == "search":
+            event("search_before_enter", foreground=foreground)
+            if not search_guard or not strict_search:
+                return True
+        if not search_guard:
             return True
         if phase != "search" or not search_before:
             return False
@@ -3092,6 +3123,17 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return True
 
     def authorize_body_paste() -> bool:
+        nonlocal search_paste_authorized
+        foreground = _foreground_sample()
+        if _is_recipient_picker(foreground):
+            if phase == "search":
+                reject_picker(foreground, "recipient_picker_before_search_paste")
+            raise _RecipientUnverified("recipient_picker_before_body_paste")
+        if phase == "search":
+            search_paste_authorized = True
+            return True
+        if not search_guard:
+            return True
         if prepare_draft and phase != "search":
             return False
         if phase == "chat" and recovery_dispatch and dispatch_guard is not None and not dispatch_guard():
@@ -3105,7 +3147,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         )
 
     def on_step(message: str) -> None:
-        nonlocal heading, search_before, search_enter_frame, search_pid, phase, send_enter_dispatched, core_step, sent_after
+        nonlocal heading, search_before, search_enter_frame, search_pid, search_from_main, search_paste_authorized, phase
+        nonlocal send_enter_dispatched, core_step, sent_after
         # The core's start message contains the entire body. Keep only the
         # structured start event and avoid the clipboard hint in step 3.
         if message.startswith("开始发送 ->"):
@@ -3113,17 +3156,26 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         step, _, _ = message.partition(" ")
         if step in ("步骤0", "步骤1", "步骤2", "步骤3", "步骤4", "步骤5"):
             core_step = max(core_step, int(step[-1]))
-        if step in ("步骤0", "步骤3") and dispatch_guard is not None and not dispatch_guard():
-            raise _ReplyRoundChanged()
-        if search_guard and step == "步骤0":
+        if step == "步骤0":
             heading = None
             phase = "search"
             search_enter_frame = None
-            search_pid = _foreground_sample().get("foreground_pid")
-            search_before = _recipient_search_field() if strict_search else None
-        if search_guard and step == "步骤1":
+            search_paste_authorized = False
+            foreground = _foreground_sample()
+            search_pid = foreground.get("foreground_pid")
+            search_from_main = foreground.get("window_class", "").casefold() == "weworkwindow"
+            if _is_recipient_picker(foreground):
+                reject_picker(foreground, "recipient_picker_before_search")
+        elif step == "步骤3" and _is_recipient_picker(_foreground_sample()):
+            raise _RecipientUnverified("recipient_picker_before_send_enter")
+        if step in ("步骤0", "步骤3") and dispatch_guard is not None and not dispatch_guard():
+            raise _ReplyRoundChanged()
+        if step == "步骤0":
+            search_before = _recipient_search_field() if search_guard and strict_search else None
+        if step == "步骤1":
             phase = "chat"
             foreground = _foreground_sample()
+            event("search_after_enter", foreground=foreground)
             picker_open = _is_recipient_picker(foreground)
             if picker_open:
                 # A transient picker may close by itself. Never select a row
@@ -3141,7 +3193,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                     if window_class != "weworkselectuser":
                         raise _RecipientUnverified("foreground_changed_after_search")
                 else:
-                    raise _RecipientUnverified("recipient_picker_open")
+                    reject_picker(foreground, "recipient_picker_open")
             if search_enter_frame is not None and _recipient_search_field() == search_enter_frame:
                 raise _RecipientUnverified("search_did_not_close")
             if guard and retry_missing_heading:
@@ -3174,7 +3226,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             # 截到标题也不再调 OCR：这里唯一的用途是下面 recipient_still_current()
             # 的像素帧比对（挡会话在粘贴前被切走）。认字结果一律丢弃、不落库、不判定。
 
-            if not recipient_still_current():
+            if search_guard and not recipient_still_current():
                 raise _RecipientUnverified("changed_after_heading")
         if prepare_draft and step == "步骤2":
             if (authorize is not None and not authorize()) or not recipient_still_current():
@@ -3190,6 +3242,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         elif capture_recipient and step == "步骤3":
             heading = _recipient_heading()
         if step == "步骤3":
+            phase = "send"
             sent_after = time.time()
         if step == "步骤4":
             send_enter_dispatched = send_enter_verified
@@ -3211,8 +3264,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         event("result", level="warning", outcome="blocked", reason_code="send_window_unavailable",
               duration_ms=int((monotonic() - started) * 1000))
         return "blocked", detail, ""
+    if _picker_search_held(account, cid, search_name):
+        if evidence is not None:
+            evidence.update(unsent=True, picker_hold=True)
+        event("result", outcome="blocked", reason_code="recipient_picker_search_held")
+        return "blocked", _RECIPIENT_BLOCKED, ""
     try:
-        with _check_recipient_at_enter(search_guard, authorize_enter, before_paste=authorize_body_paste):
+        with _check_recipient_at_enter(True, authorize_enter, before_paste=authorize_body_paste):
             if open_only:
                 # Attachment sends reuse the standard composer cleanup, stopping before any text paste.
                 result = core_send.send(store, search_name, search_name, expect_id=cid, dry=not prepare_draft,
@@ -3234,6 +3292,14 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             evidence["unsent"] = True
         event("result", level="warning", outcome="blocked", reason_code="recipient_unverified",
               verification_stage=stage, duration_ms=int((monotonic() - started) * 1000))
+        if picker_seen_during_search and account and core_step < 2:
+            rlog.hold_picker_search(account, cid, _picker_search_digest(search_name))
+            if evidence is not None:
+                evidence["picker_hold"] = True
+        elif stage.startswith("recipient_picker_") and not send_enter_verified:
+            if evidence is not None:
+                evidence.update(unsent=True, deferred="desktop")
+            return "blocked", _RECIPIENT_PICKER_BLOCKED, ""
         detail = _RECIPIENT_BLOCKED
         if retry_missing_heading:
             detail = {
@@ -6310,7 +6376,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     if not rlog.mark_recipient_blocked(mid, cid, detail, reserved_unsent=True):
                         rlog.mark_held(mid, cid, detail, scene)
                 elif status == "blocked" and detail == _RECIPIENT_BLOCKED:
-                    rlog.mark_held(mid, cid, detail, scene)
+                    if not (send_evidence.get("picker_hold") and not confirmed_parts
+                            and rlog.mark_recipient_blocked(mid, cid, detail, reserved_unsent=True)):
+                        rlog.mark_held(mid, cid, detail, scene)
                 else:
                     rlog.mark_failed(mid, cid, detail, scene, text)
                     if track_stall and status == "failed":
