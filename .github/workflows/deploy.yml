@@ -243,6 +243,8 @@ jobs:
           done
           stamp=$(date +%Y%m%d-%H%M%S)
           cp -p .env.production ".env.production.pre-$revision-$stamp"
+          # 构建不需要停服务。先把版本写入新镜像，避免依赖下载等待期间中断接待。
+          REA_COMMIT="$revision" docker compose -f docker-compose.production.yml build
           # 备份用 VACUUM INTO 并校验表数：之前用 node:sqlite 的 backup() 产出过
           # 只有文件头、0 页的空壳，而 PRAGMA integrity_check 对空库仍返回 ok，
           # 部署脚本据此以为备份成功。现在用独立脚本，校验不过直接让部署失败。
@@ -275,8 +277,6 @@ jobs:
             node:22.21.1-bookworm-slim \
             node /scripts/prune-sqlite-backups.mjs /data --keep 20 --apply \
             || echo "[prune-backups] skipped (non-fatal)" >&2
-          # 把部署提交号烧进镜像（REA_SERVER_COMMIT），设备页据此提示客户端落后。
-          REA_COMMIT="$revision" docker compose -f docker-compose.production.yml build
           # 容器名固定（container_name），但历史上有人手工 docker run 起过同名容器、
           # 没有 compose 标签：compose 发现名字被占又不认作自己的，直接报
           # "container name is already in use" 让整个部署失败（11-07 即如此）。
