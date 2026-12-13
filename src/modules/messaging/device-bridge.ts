@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { DIFY_GROUP_NOTIFICATION_PREFIX, deviceInviteGroupBinding, ensureGroupConversation, resolveDeviceInviteGroup } from "../../shared/invite-group.js";
 import type { MessageChannelProvider, OutboundMessageInput, OutboundMessageResult } from "./message-channel-provider.js";
 import { NOOP_NOTIFIER, type StreamNotifier } from "./stream-events.js";
-import { mainReplyBusy, noteRecontactCapability, queueDueRecontact, reconcileRecontact, recontactCommandInfo, revokeRecontactDevice } from "../recontact/recontact.js";
+import { foregroundMessageWaiting, mainReplyBusy, noteRecontactCapability, queueDueRecontact, reconcileRecontact, recontactCommandInfo, revokeRecontactDevice } from "../recontact/recontact.js";
 import { optionalRecontact } from "../recontact/recontact-effect.js";
 import { appointmentCommandValid, completeAppointmentRemark } from "../agent/appointment-dispatch.js";
 import { isAssignedCloudAgent } from "../agent/cloud-agent-assignment.js";
@@ -73,22 +73,27 @@ export class DeviceBridgeStore {
       AND (c.created_at<=? OR json_extract(c.attachment_json,'$.account_id')<>COALESCE(d.account_id,'') OR p.status IN ('failed','unknown') OR p.simulated=1)`)
       .all(code, now - 10 * 60_000) as unknown as BridgeCommand[];
     if (!expired.length && !abandoned.length) return;
+    const settled: BridgeCommand[] = [];
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const command of expired) {
-        this.db.prepare("UPDATE bridge_commands SET status='unknown' WHERE id=?").run(command.id);
+        if (!this.db.prepare("UPDATE bridge_commands SET status='unknown' WHERE id=? AND status='claimed' AND lease_until<=?")
+          .run(command.id, now).changes) continue;
         this.applyUnconfirmed(command, "unknown");
         command.status = "unknown";
+        settled.push(command);
       }
       for (const command of abandoned) {
+        if (this.command(command.id)?.status !== "queued") continue;
         this.applyReceipt(command, "failed", "", false);
         command.status = "failed";
         command.error = "素材已过期、账号已切换或前一条文字未确认发送";
         this.db.prepare("UPDATE bridge_commands SET error=? WHERE id=?").run(command.error, command.id);
+        settled.push(command);
       }
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
-    for (const command of [...expired, ...abandoned]) this.notifyUnconfirmed(command);
+    for (const command of settled) this.notifyUnconfirmed(command);
   }
   private notifyUnconfirmed(command: BridgeCommand): void {
     this.notifier.commandUpdated(command.device_code, {
@@ -586,7 +591,8 @@ export class DeviceBridgeStore {
     const offlineAllowed = onlyKind === "refresh_login_qr" || onlyKind === "set_remark";
     if (device?.state !== "online" && !(offlineAllowed && heartbeatFresh)) return null;
     const now = this.now();
-    deferRecontact = deferRecontact || optionalRecontact(this.db,()=>mainReplyBusy(this.db,code,now))!==false;
+    deferRecontact = deferRecontact || optionalRecontact(this.db,()=>mainReplyBusy(this.db,code,now)
+      || foregroundMessageWaiting(this.db,code,now))!==false;
     // Dify 提醒只在正常回复态排队；登录态只领刷新指令，不碰消息队列。
     if (!onlyKind && device?.state === "online" && this.db.prepare("SELECT 1 FROM agent_devices WHERE json_extract(data_json,'$.device_code')=? AND json_extract(data_json,'$.reply_provider')='dify'").get(code)) {
       this.queueDueDifyReminder(code, device?.account_id ?? "", now);
@@ -601,7 +607,7 @@ export class DeviceBridgeStore {
     }
     const pending = onlyKind
       ? this.db.prepare(`SELECT c.*, NULL AS reminder_expires_at FROM bridge_commands c
-          WHERE c.device_code=? AND c.status='queued' AND c.kind=? AND c.kind NOT IN ('appointment_remark','appointment_notice','appointment_location','manual_attachment')
+          WHERE c.device_code=? AND c.status='queued' AND c.kind=? AND c.kind NOT IN ('appointment_remark','appointment_notice','appointment_location','manual_attachment','recontact')
           AND (c.retry_at IS NULL OR c.retry_at<=?) ORDER BY c.created_at,c.rowid LIMIT 1`)
       : this.db.prepare(`SELECT c.*,r.expires_at AS reminder_expires_at FROM bridge_commands c
           LEFT JOIN dify_interview_reminders r ON r.command_id=c.id
@@ -613,7 +619,7 @@ export class DeviceBridgeStore {
             SELECT 1 FROM bridge_commands p WHERE p.id=c.after_command_id AND p.status='succeeded' AND p.simulated=0))
           AND (c.kind<>'manual_attachment' OR (?=1 AND (c.after_command_id IS NULL OR EXISTS (
             SELECT 1 FROM bridge_commands p WHERE p.id=c.after_command_id AND p.status='succeeded' AND p.simulated=0))))
-          AND (c.retry_at IS NULL OR c.retry_at<=?) ORDER BY c.created_at,c.rowid LIMIT 1`);
+          AND (c.retry_at IS NULL OR c.retry_at<=?) ORDER BY c.kind='recontact',c.created_at,c.rowid LIMIT 1`);
     type PendingCommand = BridgeCommand & {reminder_expires_at: number | null};
     const appointmentReady = supportsAppointment && !accountPaused(this.db, code);
     const nextQueued = () =>
@@ -698,8 +704,12 @@ export class DeviceBridgeStore {
         && !isAssignedCloudAgent(this.db, code);
       if (health && !health.reply_ready && health.reason !== "auto_send_failed" && !recipientOnly) return null;
     }
-    const claimed = this.db.prepare("UPDATE bridge_commands SET status='claimed',lease_token=?,lease_until=? WHERE id=? AND status='queued'")
-      .run(randomBytes(24).toString("hex"), Math.min(now + 60_000, next.reminder_expires_at ?? Infinity), next.id);
+    const claimed = this.db.prepare(`UPDATE bridge_commands AS next SET status='claimed',lease_token=?,lease_until=?
+      WHERE next.id=? AND next.status='queued' AND NOT EXISTS (
+        SELECT 1 FROM bridge_commands active WHERE active.device_code=next.device_code
+        AND active.status='claimed' AND active.lease_until>?
+        AND (next.kind='recontact' OR active.kind='recontact'))`)
+      .run(randomBytes(24).toString("hex"), Math.min(now + 60_000, next.reminder_expires_at ?? Infinity), next.id, now);
     if (!claimed.changes) return null;
     const command = this.command(next.id);
     if (!command) return null;
