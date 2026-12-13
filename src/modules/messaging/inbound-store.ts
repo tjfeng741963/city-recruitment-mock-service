@@ -14,6 +14,7 @@ export interface InboundMessageInput {
   content: string;
   sentAt?: string;
   eventId: string;
+  wecomInboundId?: string;
 }
 
 export function recordInboundMessage(
@@ -25,9 +26,9 @@ export function recordInboundMessage(
     .get(input.deviceCode,input.customerId)?.tenant_id ?? 1;
   const inserted = db
     .prepare(
-      "INSERT OR IGNORE INTO agent_messages(device_code,customer_id,direction,content,status,created_at,source_event_id,tenant_id) VALUES (?,?, 'inbound',?,'received',?,?,?)",
+      "INSERT OR IGNORE INTO agent_messages(device_code,customer_id,direction,content,status,created_at,source_event_id,tenant_id,wecom_inbound_id) VALUES (?,?, 'inbound',?,'received',?,?,?,?)",
     )
-    .run(input.deviceCode, input.customerId, input.content, input.sentAt ?? now, input.eventId, tenant);
+    .run(input.deviceCode, input.customerId, input.content, input.sentAt ?? now, input.eventId, tenant, input.wecomInboundId ?? null);
   if (Number(inserted.changes) !== 1) return { created: false };
 
   db.prepare(

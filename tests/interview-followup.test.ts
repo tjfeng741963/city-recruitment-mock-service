@@ -2,7 +2,8 @@ import { afterEach,beforeEach,describe,expect,it,vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { migrateDatabase } from "../src/db/migrate.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
-import { authorizeRecontactCommand,cancelInvalidRecontacts,finishRecontactAnchor,manageRecontactJob,markDifyRecontactAnchor,markRecontactAnchor,noteInterviewInbound,pauseAutomaticRecontacts,pendingInterviewStage,setRecontactDevice } from "../src/modules/recontact/recontact.js";
+import { recordInboundMessage } from "../src/modules/messaging/inbound-store.js";
+import { authorizeRecontactCommand,cancelInvalidRecontacts,finishRecontactAnchor,manageRecontactJob,markDifyRecontactAnchor,markRecontactAnchor,noteInterviewInbound,pauseAutomaticRecontacts,pendingInterviewStage,queueDueRecontact,reviewRecontactJob,setRecontactDevice } from "../src/modules/recontact/recontact.js";
 import type { UserScope } from "../src/auth/user-scopes.js";
 import { interviewRoundTimes,parseInterviewSchedule } from "../src/modules/recontact/interview-schedule.js";
 import { defaultInterviewSchedule,interviewScheduleError,interviewSchedulePreview } from "../frontend-vue/src/components/recontact/recontact-view.js";
@@ -27,10 +28,14 @@ describe("pending interview follow-up",()=>{
   afterEach(()=>{db.close();vi.restoreAllMocks();});
   function incoming(text="工作怎么样"){
     turn++;
-    const event=bridge.inboundEvent(code,cid+":"+turn,cid,text);
-    db.prepare("INSERT INTO agent_messages(device_code,customer_id,direction,content,status,created_at,source_event_id) VALUES (?,?,'inbound',?,'received',?,?)")
-      .run(code,customer,text,new Date(now).toISOString(),event);
-    noteInterviewInbound(db,code,cid,text); cancelInvalidRecontacts(db,{device:code,customerId:customer},now);
+    syncInbound(String(turn),text,now);
+  }
+  function syncInbound(messageId:string,text:string,sentAt:number){
+    const eventId=bridge.inboundEvent(code,cid+":"+messageId,cid,text);
+    expect(recordInboundMessage(db,{deviceCode:code,customerId:customer,content:text,eventId,
+      sentAt:new Date(sentAt).toISOString(),wecomInboundId:messageId}).created).toBe(true);
+    noteInterviewInbound(db,code,cid,text,eventId);
+    cancelInvalidRecontacts(db,{device:code,customerId:customer},now);
   }
   function mark(provider:"agent"|"dify"="agent",question="工作怎么样"){
     const context={traceId:"trace-"+turn,deviceCode:code,sessionKey:cid,positionId:9,turnId:String(turn),question};
@@ -184,13 +189,90 @@ describe("pending interview follow-up",()=>{
   it("does not interfere with manual commands while normal replies have priority",()=>{
     incoming();mark();delivered();expect(claim(HOUR,true,true)).toBeNull();
     bridge.enqueue({deviceCode:code,customerId:customer,content:"人工消息",idempotencyKey:"manual"});
-    expect(claim(0,true,true)!.content).toBe("人工消息");
+    const manual=claim(0,true,true)!;
+    expect(manual.content).toBe("人工消息");
+    expect(claim()).toBeNull();
+    bridge.receipt(code,manual.id,manual.lease_token,"succeeded",cid+":manual");
     db.prepare("INSERT INTO device_pending_snapshot(device_code,conv_id,captured_at) VALUES (?,?,?)").run(code,"another",now);
     expect(claim()).toBeNull();
     db.prepare("DELETE FROM device_pending_snapshot").run();
     const command=claim()!;
     db.prepare("INSERT INTO device_pending_snapshot(device_code,conv_id,captured_at) VALUES (?,?,?)").run(code,"another",now);
     expect(authorizeRecontactCommand(db,code,command.id,command.lease_token,now)).toMatchObject({ok:false,reason:"优先处理正常回复"});
+  });
+  it("orders an already queued follow-up behind a newer manual message and yields if it is already leased",()=>{
+    incoming();mark();delivered();now+=HOUR;bridge.heartbeat(code,"online","self");
+    queueDueRecontact(db,code,now,true);
+    expect(db.prepare("SELECT status FROM bridge_commands WHERE kind='recontact'").get()?.status).toBe("queued");
+    now+=1;
+    bridge.enqueue({deviceCode:code,customerId:customer,content:"第一条人工消息",idempotencyKey:"manual-reply:1"});
+    const firstManual=claim()!;
+    expect(firstManual.content).toBe("第一条人工消息");
+    expect(claim()).toBeNull();
+    bridge.receipt(code,firstManual.id,firstManual.lease_token,"succeeded",cid+":manual-1");
+
+    const followup=claim()!;
+    expect(followup.kind).toBe("recontact");
+    bridge.enqueue({deviceCode:code,customerId:customer,content:"第二条人工消息",idempotencyKey:"manual-reply:2"});
+    expect(claim()).toBeNull();
+    expect(authorizeRecontactCommand(db,code,followup.id,followup.lease_token,now))
+      .toEqual({ok:false,reason:"优先处理正常回复"});
+    for (let i=0;i<2;i++) {
+      bridge.receipt(code,followup.id,followup.lease_token,"failed","",false,"recontact-deferred:normal_reply");
+    }
+    expect(db.prepare("SELECT attempts FROM recontact_interview_cycles").get()?.attempts).toBe(0);
+    const secondManual=claim()!;
+    expect(secondManual.content).toBe("第二条人工消息");
+    bridge.receipt(code,secondManual.id,secondManual.lease_token,"succeeded",cid+":manual-2");
+    expect(claim(30_000)?.content).toBe("固定话术1");
+  });
+  it("does not cancel a newer cycle for a late rejection or a lower same-time message ID",()=>{
+    turn=100;incoming();mark();delivered();
+    syncInbound("102","我不参加面试",now-1_000);
+    syncInbound("99","我不参加面试",now);
+    turn=99;
+    expect(mark("agent","我不参加面试")).toBe(false);
+    expect(db.prepare("SELECT status FROM recontact_jobs").get()?.status).toBe("scheduled");
+    expect(db.prepare("SELECT state FROM recontact_interview_cycles").get()?.state).toBe("pending");
+    syncInbound("103","我再考虑一下",now);
+    expect(db.prepare("SELECT status,reason FROM recontact_jobs").get())
+      .toEqual({status:"cancelled",reason:"候选人已回复"});
+    expect(db.prepare("SELECT state FROM recontact_interview_cycles").get()?.state).toBe("pending");
+  });
+  it("still stops on an explicit opt-out synced from earlier in the conversation",()=>{
+    incoming();mark();delivered();
+    syncInbound("2","请不要再联系我",now-1_000);
+    expect(db.prepare("SELECT status,reason FROM recontact_jobs").get())
+      .toEqual({status:"cancelled",reason:"候选人要求不再联系"});
+  });
+  it("keeps an expired lease pending review and reconciles success after the operator cancels",()=>{
+    incoming();mark();delivered();const command=claim(HOUR)!;
+    const id=Number(db.prepare("SELECT id FROM recontact_jobs").get()!.id);
+    expect(claim(60_001)).toBeNull();
+    expect(()=>reviewRecontactJob(db,id,operator(),"not_sent")).toThrow("尚未收到客户端本次执行回执");
+    expect(db.prepare("SELECT status FROM recontact_jobs").get()?.status).toBe("unknown");
+    expect(reviewRecontactJob(db,id,operator(),"cancel")).toBe(true);
+    bridge.receipt(code,command.id,command.lease_token,"succeeded",cid+":late");
+    expect(db.prepare("SELECT status FROM recontact_jobs").get()?.status).toBe("cancelled");
+    expect(db.prepare("SELECT status FROM recontact_steps ORDER BY seq").all())
+      .toEqual([{status:"sent"},{status:"cancelled"},{status:"cancelled"}]);
+    expect(claim(2*HOUR)).toBeNull();
+  });
+  it("preserves the original deadline for an approved retry and keeps an exhausted plan in review",()=>{
+    incoming();mark();delivered();const first=claim(HOUR)!;
+    const id=Number(db.prepare("SELECT id FROM recontact_jobs").get()!.id);
+    const due=db.prepare("SELECT due_at FROM recontact_steps WHERE seq=1").get()!.due_at;
+    bridge.receipt(code,first.id,first.lease_token,"unknown");
+    now+=1_000;
+    expect(reviewRecontactJob(db,id,operator(),"not_sent")).toBe(true);
+    expect(db.prepare("SELECT status,due_at FROM recontact_steps WHERE seq=1").get()).toEqual({status:"pending",due_at:due});
+    const second=claim()!;
+    bridge.receipt(code,second.id,second.lease_token,"unknown");
+    expect(reviewRecontactJob(db,id,operator(),"not_sent")).toBe(true);
+    const third=claim()!;
+    bridge.receipt(code,third.id,third.lease_token,"unknown");
+    expect(()=>reviewRecontactJob(db,id,operator(),"not_sent")).toThrow("已达到发送尝试上限");
+    expect(db.prepare("SELECT status FROM recontact_jobs").get()?.status).toBe("unknown");
   });
   it("AI pause permanently cancels old automatic plans without revoking manual access",()=>{
     incoming();mark();delivered();const command=claim(HOUR)!;

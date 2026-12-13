@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildServer } from "../src/server.js";
-import { noteRecontactCapability, recontactTarget } from "../src/modules/recontact/recontact.js";
+import { noteRecontactCapability, parseRecontactParts, queueRecontactBatch, recontactTarget } from "../src/modules/recontact/recontact.js";
+import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
 
 const base = "/api/v1/recontact";
 const device = "recontact-test-device";
@@ -168,6 +169,29 @@ describe("recontact management API", () => {
     expect(jobs.json().items).toEqual([expect.objectContaining({ conversation_id: 102, source: "batch" })]);
     const searched = await app.inject({ method: "GET", url: `${base}/jobs?q=101`, headers: admin });
     expect(searched.json().items).toEqual([]);
+  });
+
+  it("reports a timed-out send as awaiting a receipt when the operator tries to requeue it", async () => {
+    const clock = vi.spyOn(Date,"now").mockReturnValue(Date.parse("2026-12-13T12:00:00+08:00"));
+    try {
+      const bridge = new DeviceBridgeStore(app.db);
+      bridge.heartbeat(device,"online","100");
+      noteRecontactCapability(app.db,device,"100",Date.now());
+      app.db.prepare("UPDATE windows_runtime_health SET observed_at=? WHERE device_code=?").run(Date.now(),device);
+      expect((await setDevice(admin,true)).statusCode).toBe(200);
+      const target = recontactTarget(app.db,101,0,Date.now(),"batch")!;
+      const id = queueRecontactBatch(app.db,target,parseRecontactParts(app.db,101,[part]),"review-timeout",target.baseline_inbound_id);
+      expect(bridge.claim(device,"",true)?.kind).toBe("recontact");
+      clock.mockReturnValue(Date.now()+60_001);
+      bridge.heartbeat(device,"online","100");
+      expect(bridge.claim(device,"",true)).toBeNull();
+      const response = await app.inject({method:"POST",url:`${base}/jobs/${id}/review`,headers:admin,payload:{resolution:"not_sent"}});
+      expect(response.statusCode).toBe(409);
+      expect(response.json().detail).toBe("尚未收到客户端本次执行回执，暂不能重新排队");
+      expect(app.db.prepare("SELECT status FROM recontact_jobs WHERE id=?").get(id!)?.status).toBe("unknown");
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("keeps preview tokens user-bound and checks changes to the displayed location", async () => {

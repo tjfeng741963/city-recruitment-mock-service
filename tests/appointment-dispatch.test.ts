@@ -4,6 +4,7 @@ import { buildServer } from "../src/server.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
 import { appointmentDispatchState, noteAppointmentConfirmation, queueAppointmentDispatch, validRemarkTemplate } from "../src/modules/agent/appointment-dispatch.js";
 import { queueDifyGroupNotification } from "../src/modules/dify/dify-group-notification.js";
+import { queueDueRecontact, setRecontactDevice } from "../src/modules/recontact/recontact.js";
 
 describe("confirmed appointment remark then group notice", () => {
   const code = "local-device-001", account = "1688858000000001", cid = `S:${account}_7881300000000002`;
@@ -38,6 +39,41 @@ describe("confirmed appointment remark then group notice", () => {
     expect(saved.statusCode,saved.body).toBe(200);
   });
   afterEach(async () => { await app.close(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+
+  it("runs the confirmed appointment's remark and notifications before an already queued reminder", async () => {
+    const clock = vi.spyOn(Date,"now").mockReturnValue(Date.parse("2026-12-13T18:00:00+08:00"));
+    try {
+      expect((await configure({position_id:position,agent_position_id:position})).statusCode).toBe(200);
+      bridge = new DeviceBridgeStore(app.db,()=>Date.now());
+      bridge.heartbeat(code,"online",account);
+      const claimShared = () => bridge.claim(code,"",true,true,false,true);
+      expect(claimShared()).toBeNull();
+      expect(setRecontactDevice(app.db,code,true,Date.now())).toBe(true);
+      expect((await call("inbound",{event_id:cid+":1",contact_id:cid,nickname:"小张",content:"我确认参加面试"})).statusCode).toBe(200);
+      app.db.prepare(`INSERT INTO agent_archive(session_key,position_id,name,phone,city,interview_date,interview_time,interview_confirmed)
+        VALUES (?,?,'张三','13800138000','广州','2026-12-14','14:00',1)`).run(cid,position);
+      app.db.prepare("INSERT INTO interview_reminder_rules(position_id,enabled,send_minute,template) VALUES (?,1,1080,'{姓名}，明天{面试时间}参加面试。')").run(position);
+      queueDueRecontact(app.db,code,Date.now(),true);
+      expect(app.db.prepare("SELECT status FROM bridge_commands WHERE kind='recontact'").get()?.status).toBe("queued");
+      clock.mockReturnValue(Date.now()+1);
+      noteAppointmentConfirmation(app.db,code,cid);
+      expect(queueAppointmentDispatch(app.db,code,cid)).toBe(true);
+
+      const remark = claimShared()!;
+      expect(remark?.kind).toBe("appointment_remark");
+      expect(claimShared()).toBeNull();
+      bridge.receipt(code,remark.id,remark.lease_token,"succeeded",proof());
+      const notifications = [claimShared()!,claimShared()!];
+      expect(notifications.map(cmd=>cmd.kind).sort()).toEqual(["appointment_notice","group-notify"]);
+      expect(claimShared()).toBeNull();
+      for (const notification of notifications) {
+        bridge.receipt(code,notification.id,notification.lease_token,"succeeded",notification.contact_id+":2");
+      }
+      expect(claimShared()).toMatchObject({kind:"recontact",content:"张三，明天14:00参加面试。"});
+    } finally {
+      clock.mockRestore();
+    }
+  });
 
   it("waits for explicit confirmation even when the model already supplied a date and time", async () => {
     vi.stubEnv("AGENT_LLM_API_KEY", "local-test-placeholder");

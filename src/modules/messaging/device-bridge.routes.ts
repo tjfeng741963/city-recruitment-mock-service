@@ -589,7 +589,10 @@ export function registerDeviceBridgeRoutes(
       const scopedId = store.inboundEvent(code, eventId, contactId, content);
       const customerId = store.contact(code, contactId, field(body, "nickname"));
       // 落库（agent_messages + 会话摘要）——原 automation 的存储半段
-      const inbound = recordInboundMessage(db, { deviceCode: code, customerId, content, sentAt, eventId: scopedId });
+      const prefix = contactId + ":";
+      const messageId = eventId.startsWith(prefix) ? eventId.slice(prefix.length) : "";
+      const inbound = recordInboundMessage(db, { deviceCode: code, customerId, content, sentAt, eventId: scopedId,
+        wecomInboundId: /^\d{1,24}$/.test(messageId) ? messageId.replace(/^0+(?=\d)/, "") : undefined });
       // 基线窗口内补标老客户：换号后重新扫描上报的历史会话，内容属于旧账号。
       // 只影响老客户名单，失败不能连带这条消息入库失败（客户端遇 500 会断队列）。
       if (inbound.created) {
@@ -598,7 +601,7 @@ export function registerDeviceBridgeRoutes(
       }
       if (inbound.created) {
         optionalRecontact(db,()=>{
-          noteInterviewInbound(db,code,contactId,content);
+          noteInterviewInbound(db,code,contactId,content,scopedId);
           cancelInvalidRecontacts(db,{device:code,customerId});
         },error=>req.log.warn({event:"recontact_inbound_cancel_failed",err:error},"复聊取消失败，保留已接收来信"));
       }

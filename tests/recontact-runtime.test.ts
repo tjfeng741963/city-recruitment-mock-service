@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { migrateDatabase } from "../src/db/migrate.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
+import { recordInboundMessage } from "../src/modules/messaging/inbound-store.js";
 import { parseRecontactParts, queueRecontactBatch, recontactTarget, authorizeRecontactCommand,
-  finishRecontactAnchor, markDifyRecontactAnchor, markRecontactAnchor, recontactFlowStage, setRecontactDevice, stopPendingSecondRounds } from "../src/modules/recontact/recontact.js";
+  finishRecontactAnchor, markDifyRecontactAnchor, markRecontactAnchor, queueDueRecontact, recontactFlowStage, setRecontactDevice, stopPendingSecondRounds } from "../src/modules/recontact/recontact.js";
 
 describe("recontact device delivery", () => {
   let db: DatabaseSync;
@@ -54,6 +55,64 @@ describe("recontact device delivery", () => {
     expect(bridge.claim(code,"",true)).toBeNull();
     now += 1;
     expect(bridge.claim(code,"",true)?.content).toBe("测试二");
+  });
+
+  it("dispatches past 25 conversations waiting for their own replies and revisits them without moving their due dates", () => {
+    const parts = parseRecontactParts(db,9,[{kind:"text",value:"跟进",delay_ms:0}]);
+    const queueItems = [];
+    for (let i=0;i<25;i++) {
+      const contact = `S:account_waiting${i}`;
+      const customer = bridge.contact(code,contact,`等待${i}`);
+      const conversation = Number(db.prepare("SELECT id FROM agent_conversations WHERE device_code=? AND customer_id=?").get(code,customer)!.id);
+      const eventId = bridge.inboundEvent(code,contact+":1",contact,"想了解岗位");
+      recordInboundMessage(db,{deviceCode:code,customerId:customer,content:"想了解岗位",sentAt:new Date(now-1_000).toISOString(),eventId});
+      const target = recontactTarget(db,conversation,0,now)!;
+      expect(queueRecontactBatch(db,target,parts,`waiting-${i}`,target.baseline_inbound_id,now)).toBeGreaterThan(0);
+      queueItems.push({conv_id:contact,state:"waiting"});
+    }
+    const ready = recontactTarget(db,conversationId,0,now)!;
+    expect(queueRecontactBatch(db,ready,parts,"ready",ready.baseline_inbound_id,now)).toBeGreaterThan(0);
+    db.prepare(`INSERT INTO client_reply_queue(device_code,account_id,epoch,sequence,observed_at,received_at,total,executable,items_json)
+      VALUES (?,'account','test',1,?,?,25,0,?)`).run(code,now,now,JSON.stringify(queueItems));
+    expect(bridge.claim(code,"",true)).toBeNull();
+    const waiting = db.prepare("SELECT DISTINCT due_at,next_check_at FROM recontact_jobs WHERE status='scheduled' AND customer_id<>?")
+      .all(customerId);
+    expect(waiting).toEqual([{due_at:now,next_check_at:now+30_000}]);
+    const command = bridge.claim(code,"",true)!;
+    expect(command.contact_id).toBe(cid);
+    bridge.receipt(code,command.id,command.lease_token,"succeeded",cid+":ready");
+    now+=30_000;
+    db.prepare("DELETE FROM client_reply_queue").run();
+    expect(bridge.claim(code,"",true)?.contact_id).toBe("S:account_waiting0");
+  });
+
+  it("expires a stale automatic command queued before disconnection and still offers the operator's batch", () => {
+    const clock = vi.spyOn(Date,"now").mockImplementation(()=>now);
+    try {
+      db.prepare(`INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json)
+        VALUES (9,'work_location',1,1,540,1260,?)`).run(JSON.stringify([{kind:"text",value:"自动复聊",delay_ms:0}]));
+      const eventId = bridge.inboundEvent(code,cid+":44",cid,"在哪里上班");
+      recordInboundMessage(db,{deviceCode:code,customerId,content:"在哪里上班",sentAt:new Date(now).toISOString(),eventId});
+      expect(markRecontactAnchor(db,{traceId:"stale-command",deviceCode:code,sessionKey:cid,positionId:9,
+        provider:"agent",turnId:"44",stage:"work_location",binding:{accountId:"account",modeGeneration:""}})).toBe(true);
+      finishRecontactAnchor(db,"stale-command",code,cid,now);
+      now+=60_000;
+      queueDueRecontact(db,code,now,true);
+      expect(db.prepare("SELECT status FROM bridge_commands").get()?.status).toBe("queued");
+      const other = bridge.contact(code,"S:account_other","人工复聊联系人");
+      const conversation = Number(db.prepare("SELECT id FROM agent_conversations WHERE device_code=? AND customer_id=?").get(code,other)!.id);
+      const otherEvent = bridge.inboundEvent(code,"S:account_other:1","S:account_other","想了解岗位");
+      recordInboundMessage(db,{deviceCode:code,customerId:other,content:"想了解岗位",sentAt:new Date(now).toISOString(),eventId:otherEvent});
+      const target = recontactTarget(db,conversation,0,now)!;
+      expect(queueRecontactBatch(db,target,parseRecontactParts(db,9,[{kind:"text",value:"运营选发",delay_ms:0}]),
+        "older-batch",target.baseline_inbound_id,now)).toBeGreaterThan(0);
+      now+=7*86_400_000;bridge.heartbeat(code,"online","account");
+      expect(bridge.claim(code,"",true)?.content).toBe("运营选发");
+      expect(db.prepare("SELECT status,reason FROM recontact_jobs WHERE source='auto'").get())
+        .toEqual({status:"cancelled",reason:"跟进已过期，不补发"});
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("rejects new inbound after the claim and never offers the second step", () => {

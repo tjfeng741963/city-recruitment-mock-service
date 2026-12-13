@@ -40,7 +40,8 @@ describe("independent device bridge", () => {
       const response=await call("inbound",{event_id:"S:test-account_new:123",contact_id:"S:test-account_new",content:"工资多少？",nickname:"测试联系人"});
       expect(response.statusCode).toBe(200);
       expect(response.json()).toMatchObject({status:"stored"});
-      expect(app.db.prepare("SELECT content FROM agent_messages WHERE device_code=? AND customer_id=? AND direction='inbound'").get("local-device-001",response.json().customer_id)!.content).toBe("工资多少？");
+      expect(app.db.prepare("SELECT content,wecom_inbound_id FROM agent_messages WHERE device_code=? AND customer_id=? AND direction='inbound'")
+        .get("local-device-001",response.json().customer_id)).toEqual({content:"工资多少？",wecom_inbound_id:"123"});
     } finally {spy.mockRestore();}
   });
 
