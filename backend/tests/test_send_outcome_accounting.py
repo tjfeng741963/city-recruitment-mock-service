@@ -90,6 +90,8 @@ def test_reply_delivery_resumes_card_after_text_without_replaying_text(agent, mo
 @pytest.mark.parametrize(("appointment", "followup", "keep_card", "permission"), [
     (True, "好的，谢谢！", True, "allow"),
     (True, "工厂工资按小时发吗", True, "allow"),
+    (True, ("工资是你这边全部发还是工厂发？", "明白，谢谢提醒"), True, "allow"),
+    (True, "工资是你这边全部发还是工厂发？我改天再来", False, None),
     (True, "是长白班还是两班倒？", True, "allow"),
     (True, "我不来面试了", False, None),
     (True, "工厂工资按小时发吗，我想改时间", False, None),
@@ -113,8 +115,9 @@ def test_fresh_inbound_only_preserves_safe_appointment_card(agent, monkeypatch, 
     assert agent.rlog.stage_reply_delivery(account, cid, mid, "intent", "trace", "Agent", parts)
     assert agent.rlog.begin_delivery_part(account, cid, mid, 0, now - 30)
     assert agent.rlog.confirm_delivery_part(account, cid, mid, 0, cid + ":21")
-    rows = [(20, 1690, "peer", 2, "好的，可以"), (21, 1693, account, 2, "面试通知正文"),
-            (22, 1695, "peer", 2, followup)]
+    followups = (followup,) if isinstance(followup, str) else followup
+    rows = [(20, 1690, "peer", 2, "好的，可以"), (21, 1693, account, 2, "面试通知正文")]
+    rows.extend((22 + offset, 1695 + offset, "peer", 2, message) for offset, message in enumerate(followups))
     store = MagicMock()
     monkeypatch.setattr(agent, "_delivery_history", lambda *args: list(rows))
     monkeypatch.setattr(agent, "_reply_plan_identity", lambda *_: "intent")
@@ -126,9 +129,10 @@ def test_fresh_inbound_only_preserves_safe_appointment_card(agent, monkeypatch, 
     send = MagicMock(return_value=("ready", "", ""))
     monkeypatch.setattr(agent, "_send_text", send)
     monkeypatch.setattr(agent, "_location_outbound", lambda *_: {})
+    card_receipt = cid + f":{22 + len(followups)}"
     def send_card(*args):
         assert args[5]() and args[6]()  # Recheck the same history immediately before sending.
-        return "sent", "已回读", cid + ":23"
+        return "sent", "已回读", card_receipt
     card = MagicMock(side_effect=send_card)
     monkeypatch.setattr(agent, "_send_opening_card", card)
 
@@ -138,7 +142,7 @@ def test_fresh_inbound_only_preserves_safe_appointment_card(agent, monkeypatch, 
     assert len(agent.rlog.active_reply_deliveries(account)) == int(permission == "retry")
     assert agent._brain.appointment_delivery_permission.call_count == (2 if keep_card else int(permission is not None))
     if keep_card:
-        agent._brain.log_delivery.assert_called_once_with("trace", "sent", session_key=cid, detail="已回读", message_id=cid + ":23")
+        agent._brain.log_delivery.assert_called_once_with("trace", "sent", session_key=cid, detail="已回读", message_id=card_receipt)
 
 
 def test_readback_requires_unique_new_matching_outbound(agent):

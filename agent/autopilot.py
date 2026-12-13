@@ -4882,13 +4882,14 @@ def _appointment_card_after_inbound(rows, account, cid, plan, now):
             return False
         text = unicodedata.normalize("NFKC", _opening_outbound_text(raw))
         compact = re.sub(r"[,。.!\s\ufe0e\ufe0f]", "", text)
-        if re.fullmatch(r"(?:好(?:的|呀|啊)?|行(?:的|啊)?|可以(?:的|啊)?|收到|知道了|了解了|明白了|嗯+|没问题|ok(?:ay)?|谢谢(?:你|您)?|辛苦了|👍|👌|🆗)+", compact, re.I):
+        if re.fullmatch(r"(?:好(?:的|呀|啊)?|行(?:的|啊)?|可以(?:的|啊)?|收到|知道了|了解了|明白(?:了)?|嗯+|没问题|ok(?:ay)?|谢谢(?:你|您|提醒)?|辛苦了|👍|👌|🆗)+", compact, re.I):
             continue
         # Recognize a few complete job questions, not arbitrary sentences that
         # merely mention wages or shifts (e.g. "工资不合适我就不参加了").
         if re.fullmatch(
                 r"(?:请问|想问一下)?(?:这边|这个岗位|工厂)?(?:"
                 r"(?:的)?(?:工资|工价|薪资)(?:是多少|多少|怎么算|怎么发|按小时发吗|按月发吗)(?:呢|啊)?"
+                r"|(?:工资|薪资)是(?:你们?(?:这边)?|劳务|中介)(?:全部)?发还是工厂(?:直接)?发(?:呢|啊)?"
                 r"|(?:是)?(?:长白班|两班倒)(?:吗|呢|还是(?:长白班|两班倒))"
                 r"|(?:工时|班次)(?:怎么安排|是怎么排的)(?:呢|啊)?)[?]?$", text.strip()):
             continue
