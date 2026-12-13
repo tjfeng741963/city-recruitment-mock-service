@@ -523,6 +523,33 @@ def test_due_followup_remains_unclaimed_while_window_is_blocked(agent, monkeypat
     assert state.get("S:customer")["phase"] == "followup_sent"
 
 
+def test_quarantined_followup_leaves_device_slot_for_next_conversation(agent, monkeypatch):
+    now = datetime(2026, 11, 19, 4, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr(agent.time, "time", lambda: now)
+    first, second = "S:self_first", "S:self_second"
+    state = agent._flow_state
+    for cid, name, age in [(first, "HeldRemark", 140), (second, "OtherRemark", 130)]:
+        state.upsert(cid, device_code="pc", position_id=1, flow_version=1,
+                     node_key="qualify", phase="awaiting", conv_name=name, wait_minutes=2,
+                     await_since=now - age, snapshot_json=json.dumps(FLOW))
+    assert [row["session_key"] for row in state.due_followups(now)] == [first, second]
+    store = MagicMock()
+    store.self_id.return_value = "self"
+    terms = {first: "HeldRemark", second: "OtherRemark"}
+    monkeypatch.setattr(agent, "_recipient_search_choice", lambda _, cid, **kw: (terms[cid], terms[cid], False))
+    agent.rlog.hold_misrouted_search("self", "first", agent._picker_search_digest(terms[first]))
+    send = MagicMock(return_value=("sent", "", second + ":30"))
+    monkeypatch.setattr(agent, "_send_text", send)
+
+    agent._flow_tick(store, CFG, "online")
+
+    assert state.get(first)["phase"] == "awaiting"
+    assert state.get(first)["followup_round"] == 0
+    assert state.get(second)["phase"] == "followup_sent"
+    send.assert_called_once()
+    assert send.call_args.args[2] == second
+
+
 def test_followup_failure_never_marked_sent(agent, monkeypatch):
     now = datetime(2026, 11, 19, 4, tzinfo=timezone.utc).timestamp()
     monkeypatch.setattr(agent.time, "time", lambda: now)

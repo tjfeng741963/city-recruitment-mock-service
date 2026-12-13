@@ -2163,6 +2163,39 @@ def _picker_search_held(account: str, cid: str, term: str) -> bool:
     return bool(account and term and rlog.picker_search_held(account, cid, _picker_search_digest(term)) is True)
 
 
+_pending_misroute_holds: set[tuple[str, str, str]] = set()
+
+
+def _misrouted_search_held(account: str, cid: str, term: str) -> bool:
+    peer = _recipient_other(account, cid)
+    if not peer or not term:
+        return False
+    key = (account, peer, _picker_search_digest(term))
+    if key in _pending_misroute_holds:
+        try:
+            rlog.hold_misrouted_search(*key)
+        except (OSError, sqlite3.Error):
+            pass  # Do not reuse a proven unsafe search while persistence is unavailable.
+        else:
+            _pending_misroute_holds.discard(key)
+        return True
+    return rlog.misrouted_search_held(*key) is True
+
+
+def _flow_search_held(store: Store, cid: str) -> bool:
+    account = _recipient_account(store)
+    peer = _recipient_other(account, cid)
+    if not peer:
+        return False
+    binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
+    if binding:
+        name, _ = _resolve_recipient(store, cid, binding)
+        search = _recipient_search_term(store, peer, name, preserve=True)
+    else:
+        _, search, _ = _recipient_search_choice(store, cid, allow_session=not _recipient_binding_enabled)
+    return _misrouted_search_held(account, cid, search)
+
+
 def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool = False,
                            names=None) -> str:
     """Choose a distinctive alias from the recipient's contacts or exact session."""
@@ -2321,7 +2354,7 @@ def _recover_missing_direct_names(store: Store, cfg: dict, account: str, *, boun
         if cid in unavailable or cid in bound or not peer:
             continue
         name, search, _ = _recipient_search_choice(store, cid, names, allow_session=not _recipient_binding_enabled)
-        if not name or _picker_search_held(account, cid, search):
+        if not name or _picker_search_held(account, cid, search) or _misrouted_search_held(account, cid, search):
             continue
         row = rlog.recipient_blocked(cid, title_retry=title_retry)
         if not row or rlog.delivery_paused(account, cid, row["message_id"]):
@@ -2417,7 +2450,8 @@ def _refresh_recipient_recoveries(store: Store) -> None:
                   if blocked else "")
         if (blocked and blocked["msg_time"] >= now - RECOVERY_REPLY_MAX_AGE
                 and not rlog.delivery_paused(account, cid, blocked["message_id"])
-                and search and not _picker_search_held(account, cid, search)):
+                and search and not _picker_search_held(account, cid, search)
+                and not _misrouted_search_held(account, cid, search)):
             outbound = _missing_name_recovery_history(store, account, cid, blocked)
             rlog.restore_recipient_blocked(
                 cid, blocked["message_id"], conv_name=name,
@@ -3033,6 +3067,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     send_enter_dispatched = False
     started = monotonic()
     sent_after = time.time()
+    message_watermark = None
+    dispatch_after = None
     attempt_id = uuid4().hex
     if route != "manual" and not open_only:
         if private_notice or route == "opening":
@@ -3043,6 +3079,26 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     def event(phase: str, *, foreground: dict | None = None, **fields: object) -> None:
         log("wecom_send", scope="send", route=route, phase=phase, attempt_id=attempt_id,
             sender_pid=os.getpid(), **context, **(_foreground_sample() if foreground is None else foreground), **fields)
+
+    def hold_confirmed_misroute(observed: str = "") -> bool:
+        if core_step < 4 or not peer or message_watermark is None or dispatch_after is None:
+            return False
+        # The core reports the first match. Require a single fresh matching
+        # row across all conversations before disabling this search route.
+        wrong_cid = _unique_misroute_outbound(store, account, message_watermark, dispatch_after, body)
+        wrong_peer = _recipient_other(account, wrong_cid)
+        if ((observed and wrong_cid != observed) or wrong_peer == peer
+                or not (wrong_peer or (wrong_cid.startswith("R:") and len(wrong_cid) > 2))):
+            return False
+        key = (account, peer, _picker_search_digest(search_name))
+        try:
+            rlog.hold_misrouted_search(*key)
+        except (OSError, sqlite3.Error):
+            _pending_misroute_holds.add(key)
+            event("misroute_hold_write_failed", level="error")
+        else:
+            event("misroute_search_held", level="warning", reason_code="wrong_conversation")
+        return True
 
     def reject_picker(foreground: dict, stage: str) -> None:
         nonlocal picker_seen_during_search
@@ -3078,7 +3134,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return not heading or _recipient_heading() == heading
 
     def authorize_enter() -> bool:
-        nonlocal send_enter_verified, search_enter_frame
+        nonlocal send_enter_verified, search_enter_frame, dispatch_after
         foreground = _foreground_sample()
         if _is_recipient_picker(foreground):
             if phase == "search":
@@ -3087,6 +3143,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             raise _RecipientUnverified("recipient_picker_before_send_enter")
         if phase == "send":
             if not search_guard:
+                dispatch_after = time.time()
                 return True
             if recovery_dispatch and dispatch_guard is not None and not dispatch_guard():
                 raise _ReplyRoundChanged()
@@ -3096,6 +3153,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 # of no send, unlike a missing database receipt after Enter.
                 evidence["unsent"] = True
             send_enter_verified = permitted and recipient_still_current()
+            if send_enter_verified:
+                dispatch_after = time.time()
             return send_enter_verified
         if phase == "search":
             event("search_before_enter", foreground=foreground)
@@ -3148,7 +3207,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
 
     def on_step(message: str) -> None:
         nonlocal heading, search_before, search_enter_frame, search_pid, search_from_main, search_paste_authorized, phase
-        nonlocal send_enter_dispatched, core_step, sent_after
+        nonlocal send_enter_dispatched, core_step, sent_after, message_watermark
         # The core's start message contains the entire body. Keep only the
         # structured start event and avoid the clipboard hint in step 3.
         if message.startswith("开始发送 ->"):
@@ -3243,6 +3302,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             heading = _recipient_heading()
         if step == "步骤3":
             phase = "send"
+            if peer and not open_only:
+                message_watermark = _local_message_watermark(store)
             sent_after = time.time()
         if step == "步骤4":
             send_enter_dispatched = send_enter_verified
@@ -3255,6 +3316,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         else:
             log_fn(message)
 
+    if _misrouted_search_held(account, cid, search_name):
+        if evidence is not None:
+            evidence.update(unsent=True, misroute_hold=True)
+        event("result", outcome="blocked", reason_code="recipient_misrouted_search_held")
+        return "blocked", _RECIPIENT_BLOCKED, ""
     event("start")
     ready, detail = desktop_send_ready(route)
     if not ready:
@@ -3328,6 +3394,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     if observed_cid and not target_match:
         status, reason = "unknown", "wrong_conversation"
         detail = "回读发现消息落到其他会话，请核对实际落点"
+        hold_confirmed_misroute(observed_cid)
     elif not result.get("ok"):
         status, reason = "failed", "sender_failed"
         if detail.startswith("输入框校验"):
@@ -3356,6 +3423,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 if _recipient_account(store) != account:
                     break
                 if route == "opening":
+                    if not observed_cid and hold_confirmed_misroute():
+                        reason = "wrong_conversation"
+                        detail = "回读发现消息落到其他会话，请核对实际落点"
+                        break
                     after = _outbound_snapshot(store, cid, include_type_zero=True,
                                                sent_after=sent_after, sent_before=time.time())
                 else:
@@ -4024,8 +4095,9 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
             return
         binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
         name = _resolve_recipient(store, cid, binding)[0] if binding else _recipient_term_for_send(store, cid)
+        search = _recipient_search_term(store, peer, name, preserve=bool(binding))
         if (not match_target({"conv_id": cid, "conv_name": name}, cfg["target"])
-                or not _recipient_search_term(store, peer, name, preserve=bool(binding))):
+                or not search or _misrouted_search_held(account, cid, search)):
             rlog.defer_opening_card(cid, seq, version, hold=False, detail="等待可核对的联系人")
             continue
         if _sequence_block_reason(cid, cfg, source, store, name):
@@ -4282,6 +4354,8 @@ def _flow_tick(store: Store, cfg: dict, wecom_state: str) -> None:
         if saved is None:
             state.set_phase(cid, "held", error="流程续发缺少快照")
             continue
+        if _flow_search_held(store, cid):
+            continue
         _run_flow(store, cfg, cid, name, saved, node_key=str(row["node_key"]), step_index=int(row["step_index"]))
         return
     if now - _last_flow_followup_at < 60:
@@ -4311,6 +4385,8 @@ def _flow_tick(store: Store, cfg: dict, wecom_state: str) -> None:
         nxt = _flow_next(row_flow, str(row.get("node_key") or ""), "timeout")
         if current is None or nxt is None:
             state.set_phase(str(row["session_key"]), "expired", error="没有可用的复聊节点")
+            continue
+        if _flow_search_held(store, cid):
             continue
         if not state.claim_device_followup(now):
             break
@@ -4963,9 +5039,10 @@ def _resume_reply_deliveries(store, cfg, account):
             continue
         term = (_resolve_recipient(store, cid, binding)[0] if binding else
                 _recipient_term_for_send(store, cid, allow_session=not _recipient_binding_enabled))
+        search = _recipient_search_term(store, _recipient_other(account, cid), term, preserve=bool(binding)) if term else ""
         if (not term or is_system_conv(cid, term)
                 or not match_target({"conv_id": cid, "conv_name": term}, cfg["target"])
-                or not _recipient_search_term(store, _recipient_other(account, cid), term, preserve=bool(binding))):
+                or not search or _misrouted_search_held(account, cid, search)):
             continue
         if now - _last_reply_at < max(_LOCATION_MIN_GAP, float(cfg.get("cooldown") or 0)):
             continue
@@ -5059,12 +5136,15 @@ def _restore_catchup(store, cfg, account):
         binding = bindings.get(cid)
         if binding and binding.get("status") != "verified":
             continue
-        name = (_resolve_recipient(store, cid, binding)[0] if binding else
-                _recipient_term_for_send(store, cid, allow_session=not _recipient_binding_enabled))
+        if binding:
+            name, _ = _resolve_recipient(store, cid, binding)
+            search = _recipient_search_term(store, _recipient_other(account, cid), name, preserve=True)
+        else:
+            name, search, _ = _recipient_search_choice(store, cid, allow_session=not _recipient_binding_enabled)
         original = row["conv_name"]
         if (not name or is_system_conv(cid, name) or is_system_conv(cid, original)
                 or not match_target({"conv_id": cid, "conv_name": name}, cfg["target"])
-                or (binding and not _recipient_search_term(store, _recipient_other(account, cid), name, preserve=True))
+                or not search or _misrouted_search_held(account, cid, search)
                 or not _catchup_still_unanswered(store, account, row)):
             continue
         flow = _flow_store().get(cid)
@@ -5347,8 +5427,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         recovered_name = not dry and (title_recovery or recovery_step in (
             "name-recovery-queued", "recipient-recovery-queued",
         ))
+        search = ""
         if local_recipient:
-            name, _, conflict = _recipient_search_choice(store, cid, allow_session=not managed)
+            name, search, conflict = _recipient_search_choice(store, cid, allow_session=not managed)
             if not name:
                 reason = _RECIPIENT_BLOCKED if conflict else _RECIPIENT_ALIAS_MISSING
                 if conflict and managed:
@@ -5363,13 +5444,20 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             name = _name_from_direct_contact(cid, _direct_contact_names(store)) or name
         if managed and binding and peer:
             name, report = _resolve_recipient(store, cid, binding)
-            if binding["status"] != "verified" or not _recipient_search_term(store, peer, name, preserve=True):
+            search = _recipient_search_term(store, peer, name, preserve=True)
+            if binding["status"] != "verified" or not search:
                 if report and report != binding["status"]:
                     _queue_recipient_report(account, cid, report, binding["remark"])
                 if not rlog.mark_recipient_blocked(mid, cid, _RECIPIENT_BLOCKED):
                     rlog.mark_held(mid, cid, _RECIPIENT_BLOCKED)
                 stats["blocked"] += 1
                 continue
+        if not dry and _misrouted_search_held(account, cid, search):
+            if not rlog.mark_recipient_blocked(mid, cid, _RECIPIENT_BLOCKED):
+                rlog.mark_held(mid, cid, _RECIPIENT_BLOCKED)
+            stats["blocked"] += 1
+            log("recipient_misrouted_search_held", level="warning", scope="queue", conv_id=cid, message_id=mid)
+            continue
         if recovered_name and (not peer or (reviewed_title_recovery and (
                                    name != it["conv_name"] or not match_target(it, cfg["target"])))
                                or not _recovered_name_still_safe(store, account, cid, it, name)):
@@ -6377,7 +6465,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     if not rlog.mark_recipient_blocked(mid, cid, detail, reserved_unsent=True):
                         rlog.mark_held(mid, cid, detail, scene)
                 elif status == "blocked" and detail == _RECIPIENT_BLOCKED:
-                    if not (send_evidence.get("picker_hold") and not confirmed_parts
+                    if not ((send_evidence.get("picker_hold") or send_evidence.get("misroute_hold")) and not confirmed_parts
                             and rlog.mark_recipient_blocked(mid, cid, detail, reserved_unsent=True)):
                         rlog.mark_held(mid, cid, detail, scene)
                 else:
@@ -6491,6 +6579,50 @@ def _opening_outbound_text(content: object) -> str:
 
 def _decoded_outbound_text(content) -> str:
     return _normalize_outbound_text(_fragmented_outbound_text(content) or _pb_text(content) or "")
+
+
+def _local_message_watermark(store: Store) -> int | None:
+    try:
+        connection = store._conn("message.db")
+        if connection is not None:
+            with closing(connection):
+                value = connection.execute("SELECT COALESCE(MAX(message_id), 0) FROM message_table").fetchone()[0]
+                return value if type(value) is int and value >= 0 else None
+    except (OSError, sqlite3.Error):
+        pass
+    return None
+
+
+def _unique_misroute_outbound(store: Store, account: str, watermark: int, sent_after: float, body: str) -> str:
+    try:
+        if _recipient_account(store) != account:
+            return ""
+        lower, upper = math.floor(sent_after), time.time()
+        connection = store._conn("message.db")
+        if connection is None:
+            return ""
+        with closing(connection):
+            rows = connection.execute("""SELECT conversation_id,send_time,content FROM message_table
+                WHERE message_id>? AND sender_id=? AND content_type IN (0,2,573)
+                ORDER BY message_id LIMIT 101""", (watermark, account)).fetchall()
+        if len(rows) > 100:
+            return ""
+        expected = _normalize_outbound_text(body)
+        if not expected:
+            return ""
+        matches = []
+        for cid, stamp, raw in rows:
+            if not isinstance(stamp, (int, float)) or not math.isfinite(stamp):
+                continue
+            while stamp > 32_503_680_000:
+                stamp /= 1000
+            if lower <= stamp <= upper and expected == (_opening_outbound_text(raw) or _decoded_outbound_text(raw)):
+                matches.append((cid, stamp))
+        # A seconds-only row from the dispatch second could have been in the
+        # source WAL before Enter and reached the read-only cache after it.
+        return str(matches[0][0] or "") if len(matches) == 1 and matches[0][1] > sent_after else ""
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return ""
 
 
 def _outbound_snapshot(store: Store, contact_id: str, *,

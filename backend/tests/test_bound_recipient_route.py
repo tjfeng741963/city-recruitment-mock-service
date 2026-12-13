@@ -576,22 +576,31 @@ def test_short_primary_remark_cannot_be_bypassed_by_an_unverified_secondary_alia
     assert agent._recipient_search_term(store, "one", "风", preserve=True) == ""
 
 
-def test_unsearchable_verified_recipient_holds_media_without_blocking_next_reply(recipient, monkeypatch, tmp_path):
+@pytest.mark.parametrize("blocked_by", ["substring", "misrouted_search"])
+def test_unsearchable_verified_recipient_holds_without_blocking_next_reply(
+        recipient, monkeypatch, tmp_path, blocked_by):
     agent, store, _ = recipient
     blocked, following = "S:self_one", "S:self_two"
     binding = {"status": "verified", "remark": "RCP8K6AXH"}
     store.contacts.return_value["two"] = "Second customer"
-    store.sessions.return_value = [{"id": "R:competing", "name": "RCP8K6AXH面试群"}]
+    store.sessions.return_value = ([{"id": "R:competing", "name": "RCP8K6AXH面试群"}]
+                                   if blocked_by == "substring" else [])
     store.messages.return_value = []
     assert agent._resolve_recipient(store, blocked, binding) == (binding["remark"], "verified")
-    assert not agent._recipient_search_term(store, "one", binding["remark"], preserve=True)
+    search = agent._recipient_search_term(store, "one", binding["remark"], preserve=True)
 
     ledger_path = tmp_path / "reply.db"
     ledger = load_reply_store(ledger_path)
     ledger.queue_context("self", "epoch")
+    if blocked_by == "misrouted_search":
+        ledger.hold_misrouted_search("self", "one", agent._picker_search_digest(search))
+        assert search == binding["remark"]
+    else:
+        assert not search
     stamp = int(time.time()) - 30
+    kind, inbound = (38, "") if blocked_by == "substring" else (2, "When is the interview?")
     for mid, cid, peer, name, kind, body in (
-        (1, blocked, "one", "Same", 38, ""),
+        (1, blocked, "one", "Same", kind, inbound),
         (2, following, "two", "Second customer", 2, "Where is the office?"),
     ):
         assert ledger.record_incoming({
@@ -630,7 +639,9 @@ def test_unsearchable_verified_recipient_holds_media_without_blocking_next_reply
     assert queue["executable"] == 0
     assert [(item["conv_id"], item["state"]) for item in queue["items"]] == [(blocked, "held")]
     rows = {row["conv_id"]: row for row in reopened_ledger.recent()}
-    assert (rows[blocked]["status"], rows[blocked]["attempts"], rows[blocked]["in_type"]) == ("held", 0, 38)
+    assert (rows[blocked]["status"], rows[blocked]["attempts"], rows[blocked]["in_type"]) == (
+        "held", 0, 38 if blocked_by == "substring" else 2,
+    )
     assert rows[following]["status"] == "sent"
 
 
@@ -1084,6 +1095,84 @@ def test_picker_never_allows_more_input_and_does_not_retry_same_search_after_res
     with sqlite3.connect(contacts) as conn:
         conn.execute("UPDATE external_user_relation_v3 SET real_remarks='RCP9B8CQY' WHERE user_id='one'")
     assert send("S:self_one")[2] == "S:self_one:7"
+
+
+@pytest.mark.parametrize("readback, quarantined, route, stamp_kind", [
+    ({"S:self_two:17": "interview detail"}, True, "manual", "next-second"),
+    ({"S:self_two:17": "interview detail"}, True, "manual", "fresh-ms"),
+    ({"S:self_two:17": "interview detail"}, True, "opening", "next-second"),
+    ({"S:self_two:17": "interview detail"}, True, "opening", "fresh-ms"),
+    ({"S:self_two:17": "interview detail", "18": "interview detail"}, False, "manual", "next-second"),
+    ({"S:one_self:17": "interview detail"}, False, "manual", "next-second"),
+    ({"S:self_two:17": "interview detail"}, False, "manual", "old-ms"),
+    ({"S:self_two:17": "interview detail"}, False, "manual", "equal-ms"),
+    ({"S:self_two:17": "interview detail"}, False, "manual", "same-second"),
+    ({"S:self_two:9": "interview detail"}, False, "manual", "next-second"),  # Present before Enter.
+    (None, False, "manual", "same-second"),
+])
+def test_wrong_chat_readback_isolates_only_the_proven_search_after_restart(
+        recipient, monkeypatch, tmp_path, readback, quarantined, route, stamp_kind):
+    agent, store, contacts = recipient
+    db = tmp_path / "reply-log.db"
+    monkeypatch.setattr(agent, "rlog", load_reply_store(db))
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_foreground_sample", lambda: {"foreground_pid": 8, "window_class": "WeWorkWindow"})
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    second = int(time.time())
+    dispatch_time = second + 0.5
+    clock = [dispatch_time]
+    monkeypatch.setattr(agent, "time", SimpleNamespace(time=lambda: clock[0], sleep=lambda _: None))
+    with sqlite3.connect(contacts) as conn:
+        conn.execute("UPDATE external_user_relation_v3 SET real_remarks='RCP7N3PAQ' WHERE user_id='two'")
+        conn.execute("CREATE TABLE message_table(message_id INTEGER PRIMARY KEY, conversation_id, "
+                     "sender_id, send_time, content_type, content)")
+        if readback and "S:self_two:9" in readback:
+            conn.execute("INSERT INTO message_table VALUES (9,'S:self_two','self',?,2,'interview detail')",
+                         (second,))
+    first_cid = "S:self_one"
+    observed = "S:one_self" if readback and "S:one_self:17" in readback else "S:self_two"
+    dispatched = []
+
+    def sender(_store, term, body, *, expect_id, log, **_):
+        log("步骤0 前台就位")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        agent.win.hotkey("ctrl", "v")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        log("步骤4 已回车发送")
+        dispatched.append((expect_id, term))
+        if len(dispatched) == 1:
+            clock[0] = second + 1.2
+            stamp = {"next-second": second + 1, "fresh-ms": second * 1000 + 700,
+                     "old-ms": second * 1000 + 400, "equal-ms": second * 1000 + 500,
+                     "same-second": second}[stamp_kind]
+            with sqlite3.connect(contacts) as conn:
+                for key, text in (readback or {}).items():
+                    actual, _, msg_id = key.rpartition(":")
+                    conn.execute("INSERT OR IGNORE INTO message_table VALUES (?,?, 'self',?,2,?)",
+                                 (int(msg_id), actual or expect_id, stamp, text))
+            if route == "opening":
+                return {"ok": True, "conversation_id": ""}
+            return {"ok": False, "conversation_id": observed}
+        with sqlite3.connect(contacts) as conn:
+            conn.execute("INSERT INTO message_table VALUES (?,?, 'self',?,2,?)",
+                         (20 + len(dispatched), expect_id, int(dispatch_time), body))
+        return {"ok": True, "conversation_id": expect_id}
+
+    agent.core_send.send.side_effect = sender
+
+    def send(cid, send_route):
+        return agent._send_text(store, "Same", cid, "interview detail", route=send_route, log_fn=MagicMock())
+
+    assert send(first_cid, route)[0] == "unknown"
+    monkeypatch.setattr(agent, "rlog", load_reply_store(db))
+    assert send("S:one_self", "auto")[0] == ("blocked" if quarantined else "sent")
+    assert len(dispatched) == (1 if quarantined else 2)
+    assert send("S:self_two", "auto")[0] == "sent"
+    with sqlite3.connect(contacts) as conn:
+        conn.execute("UPDATE external_user_relation_v3 SET real_remarks='RCP9B8CQY' WHERE user_id='one'")
+    assert send(first_cid, "auto")[0] == "sent"
 
 
 @pytest.mark.parametrize(("name", "term", "heading", "recognized"), [
