@@ -114,6 +114,40 @@ describe("observed device outbound messages", () => {
   };
   const receipt = (command: { id: string; lease_token: string }, messageId = payload.event_id) => post("receipts", { command_id: command.id, lease_token: command.lease_token, status: "succeeded", message_id: messageId });
 
+  it.each(["S:another:102", "R:wrong-group:102", "102", "S:customer:", "S:customer:   ", "S:customer:other:102"])(
+    "rejects unbound live private reply receipt %s before the outbound upload arrives", async messageId => {
+      const command = await manual();
+      expect((await receipt(command, messageId)).statusCode).toBe(422);
+      expect(app.db.prepare("SELECT status FROM bridge_commands WHERE id=?").get(command.id)).toMatchObject({ status: "claimed" });
+      expect(app.db.prepare("SELECT status FROM agent_messages WHERE device_code=? AND direction='outbound'").get(code))
+        .toMatchObject({ status: "queued" });
+      expect(count("bridge_outbound")).toBe(0);
+      expect((await receipt(command)).statusCode).toBe(200);
+    },
+  );
+
+  it("acknowledges an identical historical private receipt without accepting a new opaque success", async () => {
+    const command = await manual();
+    const historicalId = `keyboard-${command.id}`;
+    app.db.prepare("UPDATE bridge_commands SET status='succeeded',message_id=? WHERE id=?").run(historicalId, command.id);
+    expect((await receipt(command, historicalId)).statusCode).toBe(200);
+    expect((await receipt(command, `${contact}:102`)).statusCode).toBe(409);
+    expect(app.db.prepare("SELECT status,message_id FROM bridge_commands WHERE id=?").get(command.id))
+      .toMatchObject({ status: "succeeded", message_id: historicalId });
+    expect(count("bridge_outbound")).toBe(0);
+  });
+
+  it("does not offer a resend after a mismatched receipt and expired private lease", async () => {
+    const command = await manual();
+    expect((await receipt(command, "S:another:102")).statusCode).toBe(422);
+    app.db.prepare("UPDATE bridge_commands SET lease_until=0 WHERE id=?").run(command.id);
+    expect((await post("claim", {})).json().command).toBeNull();
+    expect(app.db.prepare("SELECT status FROM bridge_commands WHERE id=?").get(command.id)).toMatchObject({ status: "unknown" });
+    const retry = await app.inject({ method: "POST", url: `/api/v1/agent/devices/${code}/queue/${command.id}/retry`, headers: admin });
+    expect(retry.statusCode).toBe(409);
+    expect((await post("claim", {})).json().command).toBeNull();
+  });
+
   it("queues a saved native position card after its text and gates it to supported clients", async () => {
     const account = "1688858186855249";
     const target = `S:${account}_7881299918302353`;

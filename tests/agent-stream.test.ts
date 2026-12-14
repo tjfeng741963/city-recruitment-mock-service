@@ -167,7 +167,7 @@ describe("agent SSE stream", () => {
 
     const receipt = await app.inject({
       method: "POST", url: "/api/v1/bridge/devices/pc-office-01/receipts", headers: device,
-      payload: { command_id: commandId, lease_token: claimed.lease_token, status: "succeeded", message_id: "kbd-1" },
+      payload: { command_id: commandId, lease_token: claimed.lease_token, status: "succeeded", message_id: `${claimed.contact_id}:101` },
     });
     expect(receipt.statusCode).toBe(200);
 
