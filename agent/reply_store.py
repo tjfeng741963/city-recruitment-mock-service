@@ -894,6 +894,17 @@ def reconcile_opening_card(cid: str, seq: int, version: str, state: str, detail:
                     (state, time.time()+60, detail[:500], message_id, cid, seq, version))
 
 
+def confirm_ready_opening_card(cid: str, seq: int, version: str, text_id: str,
+                               message_id: str, detail: str) -> bool:
+    """Record anchored evidence without reserving or counting a desktop attempt."""
+    with _welcome_conn() as con:
+        return con.execute("""UPDATE opening_cards SET state='sent',error=?,message_id=?
+            WHERE conv_id=? AND seq=? AND version=? AND state='ready' AND text_id=?
+              AND NOT EXISTS (SELECT 1 FROM opening_cards AS confirmed
+                              WHERE confirmed.conv_id=? AND confirmed.state='sent' AND confirmed.message_id=?)""",
+                           (detail[:500], message_id, cid, seq, version, text_id, cid, message_id)).rowcount == 1
+
+
 def opening_card_pending_count() -> int:
     with _welcome_conn() as con:
         return con.execute("SELECT count(*) FROM opening_cards WHERE state='ready'").fetchone()[0]

@@ -4061,6 +4061,7 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
     if opening.get("pending") or opening.get("blocked") or not opening.get("version"):
         return
     source = _reply_source_identity()
+    ready_snapshot = None
     for row in rows:
         cid, seq, version = row["conv_id"], row["seq"], row["version"]
         peer = _recipient_other(account, cid)
@@ -4097,11 +4098,34 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
             continue
         if not _opening_account_matches(store, account):
             return
+        # An already delivered card does not need the recipient's UI search term.
+        if row["text_id"]:
+            if ready_snapshot is None:
+                try:
+                    refresh_store(store)
+                    ready_snapshot = True
+                except (OSError, RuntimeError, sqlite3.Error):
+                    ready_snapshot = False
+            try:
+                outbound = _location_outbound(store, cid, row["text_id"]) if ready_snapshot else None
+            except (OSError, RuntimeError, sqlite3.Error):
+                outbound = None
+            if not _opening_account_matches(store, account):
+                return
+            matches = _opening_card_matches(cid, card, outbound or {}, historical=True)
+            if len(matches) == 1:
+                detail = "从企微出站补核到该位置卡"
+                if rlog.confirm_ready_opening_card(cid, seq, version, row["text_id"], matches[0], detail):
+                    _report_opening_card(cid, seq, "sent", detail, matches[0])
+                continue
+            if matches:
+                rlog.defer_opening_card(cid, seq, version, hold=False, detail="目标会话已有多条匹配位置卡，需核对落点")
+                continue
         binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
         name = _resolve_recipient(store, cid, binding)[0] if binding else _recipient_term_for_send(store, cid)
         search = _recipient_search_term(store, peer, name, preserve=bool(binding))
         if (not match_target({"conv_id": cid, "conv_name": name}, cfg["target"])
-                or not search or _misrouted_search_held(account, cid, search)):
+                or not search or _picker_search_held(account, cid, search) or _misrouted_search_held(account, cid, search)):
             rlog.defer_opening_card(cid, seq, version, hold=False, detail="等待可核对的联系人")
             continue
         if _sequence_block_reason(cid, cfg, source, store, name):
@@ -5046,7 +5070,7 @@ def _resume_reply_deliveries(store, cfg, account):
         search = _recipient_search_term(store, _recipient_other(account, cid), term, preserve=bool(binding)) if term else ""
         if (not term or is_system_conv(cid, term)
                 or not match_target({"conv_id": cid, "conv_name": term}, cfg["target"])
-                or not search or _misrouted_search_held(account, cid, search)):
+                or not search or _picker_search_held(account, cid, search) or _misrouted_search_held(account, cid, search)):
             continue
         if now - _last_reply_at < max(_LOCATION_MIN_GAP, float(cfg.get("cooldown") or 0)):
             continue
