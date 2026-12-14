@@ -226,7 +226,8 @@ _consecutive_send_failures = 0
 # （reception_ready 直接返回 auto_send_failed），累计到 2 还会误判成
 # login_required 去推登录二维码——业务整体停摆，比个别会话发错更严重。
 # 现在这类只把该会话 hold 住，不影响全局发送能力。
-_TARGET_MISS_HINTS = ("回读发现消息落到其他会话", "未回读到目标会话中唯一的新消息")
+_POST_SUBMIT_UNVERIFIED = "已执行发送，但发送结果未确认，请核对实际落点"
+_TARGET_MISS_HINTS = ("回读发现消息落到其他会话", "未回读到目标会话中唯一的新消息", _POST_SUBMIT_UNVERIFIED)
 
 
 def _is_target_miss(detail: str) -> bool:
@@ -3395,6 +3396,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         status, reason = "unknown", "wrong_conversation"
         detail = "回读发现消息落到其他会话，请核对实际落点"
         hold_confirmed_misroute(observed_cid)
+    elif not result.get("ok") and (core_step >= 4 or send_enter_dispatched):
+        status, reason = "unknown", "sender_failed_after_submit"
+        detail = _POST_SUBMIT_UNVERIFIED
     elif not result.get("ok"):
         status, reason = "failed", "sender_failed"
         if detail.startswith("输入框校验"):

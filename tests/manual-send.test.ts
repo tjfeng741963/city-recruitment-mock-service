@@ -74,14 +74,14 @@ describe("manual send from the console", () => {
       method: "POST",
       url: "/api/v1/bridge/devices/pc-office-01/receipts",
       headers: device,
-      payload: { command_id: command.id, lease_token: command.lease_token, status: "succeeded", message_id: "keyboard-1" },
+      payload: { command_id: command.id, lease_token: command.lease_token, status: "succeeded", message_id: "S:wxid_test:101" },
     });
     expect(receipt.statusCode).toBe(200);
     expect(app.db.prepare("SELECT status,message_id FROM bridge_commands WHERE id=?").get(command.id))
-      .toMatchObject({ status: "succeeded", message_id: "keyboard-1" });
+      .toMatchObject({ status: "succeeded", message_id: "S:wxid_test:101" });
     expect(app.db.prepare("SELECT status FROM agent_messages WHERE device_code='pc-office-01' AND direction='outbound' ORDER BY id DESC LIMIT 1").get()).toMatchObject({ status: "sent" });
     expect(app.db.prepare("SELECT status,provider_message_id FROM message_deliveries").get())
-      .toMatchObject({ status: "succeeded", provider_message_id: "keyboard-1" });
+      .toMatchObject({ status: "succeeded", provider_message_id: "S:wxid_test:101" });
   });
 
   it("holds uncertain sends without requeueing and accepts a late successful receipt", async () => {

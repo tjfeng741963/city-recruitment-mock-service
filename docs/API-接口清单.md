@@ -88,6 +88,8 @@ Key 由服务端加密保存，接口响应只显示是否配置。同一地址�
 
 `recipient_picker_open` 表示企微选人窗口占住发送桌面。设备保持在线，自动回复及设置备注指令继续排队，窗口关闭后随下一次正常心跳恢复领取。已领取的普通或预约备注指令若因选人窗口未执行，可用当前有效租约向 `/api/v1/bridge/devices/:code/receipts` 提交 `status=deferred`、`error=recipient_picker_open` 退回队列。
 
+普通企微私聊的真实成功回执也必须提交目标 `contact_id` 加实际出站消息号（形如 `S:<账号>_<对端>:<消息号>`）。另一个私聊、群聊、缺失消息号或只有消息号均返回 422，不改变指令状态；独立出站记录先到时仍按原会话和内容核对。已入账的旧回执可以原样重传，新任务不接受旧客户端仅凭键盘操作生成的回执。通过此校验只证明回执与原任务对应，不证明 Win 发送前打开了哪条会话。
+
 `GET /api/v1/agent/devices` 的 `items[]` 附带 `cloud_assignment.state`，可为 `available`（可申请）、`unavailable`、`requested`、`assigning`、`waiting`（超过两分钟仍待客户端）、`connected`（本次配对收到过有效心跳）。当前是否在线以心跳状态为准。登记进空闲池的机器仅在管理员选机接口展示。
 
 | 方法 | 路径 | 用途 |

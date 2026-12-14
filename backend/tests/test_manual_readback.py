@@ -174,6 +174,29 @@ def test_manual_attachment_waits_for_target_message_readback(database, tmp_path,
     assert agent.core_send.paste_media.call_count == int(confirmed)
 
 
+@pytest.mark.parametrize("route", ["manual", "auto", "opening", "node", "dify", "recontact", "appointment_notice"])
+@pytest.mark.parametrize("submitted", [False, True])
+def test_failed_text_sender_after_submit_keeps_private_delivery_unknown(database, route, submitted):
+    agent = load_autopilot()
+
+    def sender(*args, **kwargs):
+        if submitted:
+            kwargs["log"]("步骤4 已回车发送")
+        return {"ok": False, "conversation_id": "", "detail": "窗口持续隐藏"}
+
+    agent.core_send.send.side_effect = sender
+    evidence = {}
+    outcome, detail, message_id = agent._send_text(
+        database.store, COMMAND["nickname"], COMMAND["contact_id"], COMMAND["content"],
+        route=route, authorize=lambda: True, log_fn=MagicMock(), evidence=evidence,
+    )
+    assert outcome == ("unknown" if submitted else "failed")
+    assert not message_id
+    assert bool(evidence.get("unsent")) is not submitted
+    assert agent._is_target_miss(detail) is submitted
+    agent.core_send.send.assert_called_once()
+
+
 @pytest.mark.parametrize("route", ["auto", "opening", "node"])
 @pytest.mark.parametrize("new_rows", [0, 1, 2])
 def test_automatic_sends_also_require_unique_new_target_row(database, route, new_rows):

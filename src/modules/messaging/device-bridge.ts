@@ -787,13 +787,22 @@ export class DeviceBridgeStore {
       || command.kind === "appointment_notice"
       || (command.idempotency_key.startsWith("group-notify:") && command.contact_id.startsWith("R:"));
     if (isAttachment(command) && simulated) throw new BridgeError("素材发送需要真实会话回执", 422);
-    if (status === "succeeded" && !simulated && !noMessageKind && (groupNotice || isDifyReminder(command) || command.kind === "recontact" || isAttachment(command))) {
+    const privateMessage = command.contact_id.startsWith("S:");
+    const terminal = ["succeeded", "failed"].includes(command.status);
+    // An older Win may retransmit an already recorded opaque ID after a
+    // network interruption. A terminal replay does not assert a new send.
+    if (privateMessage && terminal) {
+      if (command.status !== status || command.message_id !== messageId || Boolean(command.simulated) !== simulated) throw new BridgeError("Conflicting receipt");
+      return;
+    }
+    if (status === "succeeded" && !simulated && !noMessageKind && (privateMessage || groupNotice || isDifyReminder(command) || command.kind === "recontact" || isAttachment(command))) {
       const prefix = command.contact_id + ":";
-      if (!messageId.startsWith(prefix) || !messageId.slice(prefix.length).trim()) {
+      const tail = messageId.slice(prefix.length);
+      if (!messageId.startsWith(prefix) || !tail.trim() || (privateMessage && tail.includes(":"))) {
         throw new BridgeError("Receipt does not match the target conversation", 422);
       }
     }
-    if (["succeeded", "failed"].includes(command.status)) {
+    if (terminal) {
       if (command.status !== status || command.message_id !== messageId || Boolean(command.simulated) !== simulated) throw new BridgeError("Conflicting receipt");
       return;
     }

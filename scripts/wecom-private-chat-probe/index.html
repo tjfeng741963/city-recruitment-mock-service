@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+  <title>企微私聊身份只读验收</title>
+  <script type="module" src="./ui.mjs"></script>
+</head>
+<body>
+  <main>
+    <h1>企微私聊身份只读验收</h1>
+    <p>仅用于隔离测试账号。记录工具栏上下文，不代表 Windows 当前输入落点已得到证明。</p>
+    <form id="configure" autocomplete="off">
+      <fieldset>
+        <legend>测试应用的短时签名</legend>
+        <p><label>企业 ID <input id="corp" type="password" required maxlength="100"></label></p>
+        <p><label>应用 AgentId <input id="agent" type="password" required maxlength="20"></label></p>
+        <p><label>签名 Unix 秒数 <input id="timestamp" inputmode="numeric" required maxlength="10"></label></p>
+        <p><label>签名随机串 <input id="nonce" type="password" required maxlength="128"></label></p>
+        <p><label>应用签名 <input id="signature" type="password" required maxlength="40"></label></p>
+        <p><label>测试联系人 A 的官方 ID <input id="peer-a" type="password" required maxlength="200"></label></p>
+        <p><label>测试联系人 B 的官方 ID <input id="peer-b" type="password" required maxlength="200"></label></p>
+        <button type="submit" id="register" disabled>初始化只读检查</button>
+      </fieldset>
+    </form>
+    <p id="status" role="status">仅允许在 HTTPS 的 Windows 企微工具栏中使用。</p>
+    <fieldset id="observe" disabled>
+      <legend>先切换会话，再点对应观察项</legend>
+      <button type="button" data-expected="A">私聊 A</button>
+      <button type="button" data-expected="B">私聊 B</button>
+      <button type="button" data-expected="group">群聊</button>
+      <button type="button" data-expected="self">自聊</button>
+      <button type="button" data-expected="outside">其他页面</button>
+    </fieldset>
+    <p><label for="log">脱敏观察日志（UTC，页面关闭后不保留）</label></p>
+    <textarea id="log" readonly rows="12" cols="62"></textarea>
+  </main>
+</body>
+</html>
