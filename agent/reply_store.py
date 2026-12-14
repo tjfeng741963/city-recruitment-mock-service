@@ -855,19 +855,30 @@ def unconfirmed_opening_attempts(ambiguous_since: float | None = None) -> list[d
                ORDER BY replied_at DESC""", (ambiguous_since, OPENING_MULTIPLE_OUTBOUND, "%：" + OPENING_MULTIPLE_OUTBOUND))]
 
 
+_CONFIRMED_OPENING_WITHOUT_CARDS = """FROM reply_log r
+    WHERE r.status='sent' AND r.last_step='sent-confirmed' AND r.scene='开场'
+      AND r.replied_at>=:since
+      AND (substr(r.conv_id,1,length(:prefix))=:prefix OR
+           (substr(r.conv_id,1,2)='S:' AND substr(r.conv_id,-length(:suffix))=:suffix))
+      AND NOT EXISTS (SELECT 1 FROM opening_cards c WHERE c.conv_id=r.conv_id)"""
+
+
+def has_recent_confirmed_opening_without_cards(account: str, since: float) -> bool:
+    with _welcome_conn() as con:
+        return con.execute(f"""SELECT 1 {_CONFIRMED_OPENING_WITHOUT_CARDS}
+            AND r.message_id GLOB 'opening:[0-9]*' AND r.reply_text<>'' LIMIT 1""",
+            {"since": since, "prefix": f"S:{account}_", "suffix": f"_{account}"}).fetchone() is not None
+
+
 def confirmed_opening_without_cards(account: str, seq: int, body: str, since: float) -> list[dict]:
     with _welcome_conn() as con:
         return [dict(row) for row in con.execute(
-            """SELECT r.conv_id,r.message_id FROM reply_log r
-               WHERE r.status='sent' AND r.last_step='sent-confirmed' AND r.scene='开场'
-                 AND r.reply_text=? AND r.replied_at>=?
-                 AND substr(r.message_id,1,length(? || r.conv_id || ':'))=(? || r.conv_id || ':')
-                 AND (substr(r.conv_id,1,length(?))=? OR
-                      (substr(r.conv_id,1,2)='S:' AND substr(r.conv_id,-length(?))=?))
-                 AND NOT EXISTS (SELECT 1 FROM opening_cards c WHERE c.conv_id=r.conv_id)
+            f"""SELECT r.conv_id,r.message_id {_CONFIRMED_OPENING_WITHOUT_CARDS}
+                 AND r.reply_text=:body
+                 AND substr(r.message_id,1,length(:opening || r.conv_id || ':'))=(:opening || r.conv_id || ':')
                ORDER BY r.replied_at DESC LIMIT 25""",
-            (body, since, f"opening:{seq}:", f"opening:{seq}:",
-             f"S:{account}_", f"S:{account}_", f"_{account}", f"_{account}"))]
+            {"since": since, "prefix": f"S:{account}_", "suffix": f"_{account}",
+             "body": body, "opening": f"opening:{seq}:"})]
 
 
 def register_missing_opening_card(cid: str, text_id: str, card: tuple,

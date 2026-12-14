@@ -869,11 +869,15 @@ def test_ambiguous_opening_attempt_reconciles_only_anchored_same_chat(agent, sto
     agent.rlog.mark_unknown("9", CID, f"开场第 1 项未完成，已有 0 项执行成功：{reason}", "开场", "Recruiting")
     with sqlite3.connect(agent.rlog.DB_PATH) as con:
         con.execute("UPDATE reply_log SET replied_at=? WHERE message_id='9'", (now - 6,))
+    agent.rlog.record_incoming({"id": "14", "conv_id": CID, "conv_name": "Customer",
+                               "text": "Is this a day shift?", "type": 2, "time": now - 3})
+    agent.rlog.mark_held("14", CID, "该会话开场结果待人工核对")
 
     agent._reconcile_unconfirmed_openings(store, CFG, "own", set())
 
     assert read(agent.rlog.DB_PATH, "SELECT status FROM reply_log WHERE message_id='9'") == [
         ("sent" if expected else "unknown",)]
+    assert read(agent.rlog.DB_PATH, "SELECT status FROM reply_log WHERE message_id='14'") == [("held",)]
     assert read(agent.rlog.DB_PATH, "SELECT state,text_id,message_id FROM opening_cards") == (
         [(expected, f"{CID}:10", f"{CID}:12" if expected == "sent" else "")] if expected else [])
     assert not agent.rlog.pending_opening_cards(now + 60)
@@ -881,6 +885,25 @@ def test_ambiguous_opening_attempt_reconciles_only_anchored_same_chat(agent, sto
     assert len(card_receipts) == (1 if expected == "sent" else 0)
     agent.core_send.send.assert_not_called()
     send_card.assert_not_called()
+
+
+@pytest.mark.parametrize("ledger_case", ["empty", "different-account", "outside-window", "already-tracked"])
+def test_historical_opening_scan_does_not_fetch_config_without_local_candidate(agent, store, monkeypatch, ledger_case):
+    monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
+    now = int(agent.time.time())
+    if ledger_case != "empty":
+        cid = "S:other_new" if ledger_case == "different-account" else CID
+        agent.rlog.record_opening_evidence(cid, f"{cid}:10", "9", 1, "Recruiting", [])
+        if ledger_case == "outside-window":
+            with sqlite3.connect(agent.rlog.DB_PATH) as con:
+                con.execute("UPDATE reply_log SET replied_at=?", (now - agent.REPORT_FIRST_WINDOW - 1,))
+        elif ledger_case == "already-tracked":
+            agent.rlog.stage_opening_card(cid, 2, "a" * 64, f"{cid}:10", now)
+
+    agent._reconcile_unconfirmed_openings(store, CFG, "own", set())
+
+    agent._brain.opening.assert_not_called()
+    agent.core_send.send.assert_not_called()
 
 
 @pytest.mark.parametrize("existing_hold,expired", [(False, False), (True, False), (False, True)])

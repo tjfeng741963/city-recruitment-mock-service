@@ -4806,9 +4806,16 @@ def _reconcile_unconfirmed_openings(store: Store, cfg: dict, account: str, greet
     global _last_opening_card_backfill_at
     if not _brain or getattr(_brain, "reply_provider", "") != "agent":
         return
-    scan_confirmed = monotonic() - _last_opening_card_backfill_at >= 60
-    attempts = rlog.unconfirmed_opening_attempts(time.time() - REPORT_FIRST_WINDOW if scan_confirmed else None)
+    now = monotonic()
+    scan_confirmed = now - _last_opening_card_backfill_at >= 60
+    since = time.time() - REPORT_FIRST_WINDOW
+    attempts = rlog.unconfirmed_opening_attempts(since if scan_confirmed else None)
     if (not attempts and not scan_confirmed) or not _opening_account_matches(store, account):
+        return
+    if scan_confirmed:
+        _last_opening_card_backfill_at = now
+        scan_confirmed = rlog.has_recent_confirmed_opening_without_cards(account, since)
+    if not attempts and not scan_confirmed:
         return
     opening = _brain.opening()
     expected = _first_opening_text(opening)
@@ -4816,12 +4823,9 @@ def _reconcile_unconfirmed_openings(store: Store, cfg: dict, account: str, greet
         return
     item = opening["items"][0]
     confirmed = []
-    if scan_confirmed:
-        _last_opening_card_backfill_at = monotonic()
-        if (opening.get("version") and len(opening["items"]) >= 2
-                and opening["items"][1]["kind"] == "location"):
-            confirmed = rlog.confirmed_opening_without_cards(
-                account, int(item["seq"]), expected, time.time() - REPORT_FIRST_WINDOW)
+    if (scan_confirmed and opening.get("version") and len(opening["items"]) >= 2
+            and opening["items"][1]["kind"] == "location"):
+        confirmed = rlog.confirmed_opening_without_cards(account, int(item["seq"]), expected, since)
     if not attempts and not confirmed:
         return
     try:
@@ -4867,7 +4871,9 @@ def _reconcile_unconfirmed_openings(store: Store, cfg: dict, account: str, greet
             continue
         if strict and (not _opening_account_matches(store, account) or wal_signature(store.data_dir) != signature):
             return
-        question = rlog.opening_held_question(cid)
+        # A new historical match proves the opening's destination only. It
+        # cannot release a separate unanswered message for desktop sending.
+        question = None if strict else rlog.opening_held_question(cid)
         reply_id = ""
         if (question and cid not in remote_cfg.takeover_sessions() and cid not in remote_cfg.abandoned_sessions()
                 and 0 <= time.time() - float(question["msg_time"] or 0) <= RECOVERY_REPLY_MAX_AGE):
