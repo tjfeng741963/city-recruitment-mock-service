@@ -3102,7 +3102,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         log("wecom_send", scope="send", route=route, phase="result", outcome="blocked",
             reason_code="recipient_alias_unverified", **context)
         return "blocked", _RECIPIENT_BLOCKED, ""
-    if recovery_term and (name != recovery_term or not _opening_recovery_term_safe(search_name)):
+    # 2026-12-14：补发开场白也要能用纯表情/单字昵称。search_name 非空即已通过
+    # 唯一性判断（同名/互为子串/含空格返回空），长度门槛不再是唯一护栏。
+    if recovery_term and (name != recovery_term
+                          or not (_opening_recovery_term_safe(search_name) or search_name)):
         return "blocked", _RECIPIENT_BLOCKED, ""
     heading = None
     search_before = None

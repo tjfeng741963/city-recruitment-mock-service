@@ -86,3 +86,5 @@ def test_short_or_emoji_name_is_not_used_for_openings(search):
     agent, store = search
     assert term(agent, store, "one", {"one": "青"}, allow_short=False) == ""
     assert term(agent, store, "one", {"one": "🐴"}, allow_short=False) == ""
+
+
