@@ -2151,6 +2151,24 @@ def _local_recipient_term(store: Store, cid: str, names=None) -> str:
     return _resolve_recipient(store, cid, None, names)[0] if names is not None else ""
 
 
+def _recipient_search_signature(name: str) -> str:
+    """搜索用的身份签名：保留表情、标点、数字，只去掉空白与不可见字符。
+
+    2026-12-14：`_recipient_search_key()` 只留 `isalnum()`，`🐴`、`？`、空格
+    昵称会被归一化成空串，于是「这个会话没有可唯一搜索的名称」永久 held。
+    但判断「是否同名」比的是客户看得见的那串字，表情和标点必须参与比较。
+    """
+    normalized = unicodedata.normalize("NFC", name or "").casefold()
+    return "".join(
+        char for char in normalized
+        if not char.isspace()
+        and char not in "\u115f\u1160\u3164\uffa0"
+        and unicodedata.category(char) != "Cf"
+        and not ("\ufe00" <= char <= "\ufe0f"
+                 or "\U000e0100" <= char <= "\U000e01ef")
+    )
+
+
 def _recipient_search_key(name: str) -> str:
     return "".join(char for char in _recipient_key(name)
                    if char.isalnum() and char not in "\u115f\u1160\u3164\uffa0")
@@ -2222,7 +2240,6 @@ def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool
         return ""
     rivals = {_recipient_search_key(alias) for alias, peers in owners.items() if peers - {peer}}
     rivals.update(_recipient_search_key(alias) for alias, owner in session_aliases if owner != peer)
-
     words = re.findall(r"[^\W_\u115f\u1160\u3164\uffa0]+", name)
     pieces = [word for word in sorted(words, key=len, reverse=True)
               if _recipient_key(word) != key and _opening_recovery_term_safe(_recipient_search_key(word))]
@@ -2244,6 +2261,25 @@ def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool
             continue
         if not any(search in rival for rival in rivals):
             return term
+    # 2026-12-14：走到这里说明旧路径一个词都没挑出来——典型是单字「青」、
+    # 表情「🐴」、纯符号「？」：长度门槛和 isalnum 把它们挡死，哪怕这个昵称
+    # 在本机全部会话/联系人里只对应一个人，也会被判「没有可搜索名称」永久 held。
+    # 唯一性成立就允许原样搜索；同名（两个 🐴）或互为子串（「青」与「青冥」）
+    # 仍然返回空，交由 held 让人工处理。发送后仍有 target_match 回读兜底。
+    signature = _recipient_search_signature(name)
+    rival_signatures = {
+        _recipient_search_signature(alias) for alias, peers in owners.items() if peers - {peer}
+    }
+    rival_signatures.update(
+        _recipient_search_signature(alias) for alias, owner in session_aliases if owner != peer
+    )
+    # 带空格/多段的名字不放行：企微会把多词搜索变成「选择联系人」弹窗，
+    # 那不是唯一性问题，是搜索框行为问题，仍然交给 held 人工。
+    visible = name.strip()
+    if (signature and not any(char.isspace() for char in visible)
+            and not any(rival and (signature in rival or rival in signature)
+                        for rival in rival_signatures)):
+        return visible
     return ""
 
 

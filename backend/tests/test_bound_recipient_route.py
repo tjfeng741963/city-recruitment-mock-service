@@ -531,7 +531,8 @@ def test_short_search_does_not_drop_underscores_ignored_by_the_title_guard(recip
     ("Mira Orion", "ORION 招聘", "Mira"),
     ("Mira Orion", "ORION 招聘 MIRA", ""),
     ("A B C", "", ""),
-    ("0℃", "", ""),
+    # 2026-12-14：唯一昵称不再因字符类型被判死，`0℃` 原样搜索。
+    ("0℃", "0℃", ""),
     (":  )", "", ""),
 ])
 def test_search_term_uses_distinctive_native_alias_or_holds(recipient, nickname, other_title, expected):
@@ -1240,7 +1241,8 @@ def test_recipient_ocr_config_is_an_optional_boolean(recipient, tmp_path):
 
 @pytest.mark.parametrize(("nickname", "search", "search_remains", "outcome"), [
     ("\u3164", "", False, "blocked"),
-    ("\U0001F347", "", False, "blocked"),
+    # 2026-12-14：表情昵称唯一时允许原样搜索（旧实现被 isalnum 丢成空串）。
+    ("\U0001F347", "\U0001F347", False, "sent"),
     ("阿明（临时）", "阿明", False, "sent"),
     ("Evans_峰", "Evans", False, "sent"),
     ("阿明（临时）", "阿明", True, "blocked"),
