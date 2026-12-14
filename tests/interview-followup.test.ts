@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { migrateDatabase } from "../src/db/migrate.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
 import { recordInboundMessage } from "../src/modules/messaging/inbound-store.js";
-import { authorizeRecontactCommand,cancelInvalidRecontacts,finishRecontactAnchor,manageRecontactJob,markDifyRecontactAnchor,markRecontactAnchor,noteInterviewInbound,pauseAutomaticRecontacts,pendingInterviewStage,queueDueRecontact,reviewRecontactJob,setRecontactDevice } from "../src/modules/recontact/recontact.js";
+import { authorizeRecontactCommand,cancelInvalidRecontacts,conversationRecontactStatus,finishRecontactAnchor,manageRecontactJob,markDifyRecontactAnchor,markRecontactAnchor,noteInterviewInbound,pauseAutomaticRecontacts,pendingInterviewStage,queueDueRecontact,recontactJobs,reviewRecontactJob,setRecontactDevice } from "../src/modules/recontact/recontact.js";
 import type { UserScope } from "../src/auth/user-scopes.js";
 import { interviewRoundTimes,parseInterviewSchedule } from "../src/modules/recontact/interview-schedule.js";
 import { defaultInterviewSchedule,interviewScheduleError,interviewSchedulePreview } from "../frontend-vue/src/components/recontact/recontact-view.js";
@@ -164,13 +164,68 @@ describe("pending interview follow-up",()=>{
     incoming();mark();delivered();sent(claim(HOUR)!);
     incoming("再考虑一下");expect(pendingInterviewStage(db,code,cid,9,"再考虑一下")).toBe("interview_invite");
     expect(claim()).toBeNull();mark("agent","再考虑一下");expect(claim(HOUR)).toBeNull();
-    delivered();sent(claim(HOUR)!);sent(claim(HOUR)!);
+    delivered();
+    expect(claim(HOUR)).toBeNull();
+    const second=claim(HOUR)!;
+    expect(second.content).toBe("固定话术2");
+    sent(second);
+    const third=claim(HOUR)!;
+    expect(third.content).toBe("固定话术3");
+    sent(third);
     expect(claim(HOUR)).toBeNull();
     incoming("时间还没确定");
     expect(pendingInterviewStage(db,code,cid,9,"时间还没确定")).toBeUndefined();
     expect(mark("agent","时间还没确定")).toBe(false);
     expect(db.prepare("SELECT COUNT(*) n FROM recontact_interview_cycles").get()!.n).toBe(1);
     expect(db.prepare("SELECT attempts FROM recontact_interview_cycles").get()!.attempts).toBe(3);
+  });
+  it("retains the new plan while a cancelled send is waiting on a late receipt",()=>{
+    incoming();mark();delivered();
+    const first=claim(HOUR)!;
+    expect(claim(60_001)).toBeNull();
+    incoming("再考虑一下");mark("agent","再考虑一下");delivered();
+    expect(db.prepare("SELECT consumed FROM recontact_anchors WHERE trace_id='trace-2'").get()?.consumed).toBe(0);
+    expect(conversationRecontactStatus(db,code,customer)).toMatchObject({status:"unplanned",reason:"等待上一条复聊结果核对"});
+    expect(claim()).toBeNull();
+    bridge.receipt(code,first.id,first.lease_token,"succeeded",cid+":late");
+    expect(claim(HOUR)).toBeNull();
+    expect(db.prepare("SELECT status,due_at FROM recontact_jobs ORDER BY id DESC LIMIT 1").get())
+      .toEqual({status:"scheduled",due_at:now+HOUR});
+    expect(claim(HOUR)?.content).toBe("固定话术2");
+  });
+  it("shows the current round, original overdue time and missing original delivery",()=>{
+    incoming();
+    expect(conversationRecontactStatus(db,code,customer)?.reason).toContain("未记录到");
+    mark();
+    expect(conversationRecontactStatus(db,code,customer)?.reason).toBe("原回复尚未确认发出");
+    delivered();
+    expect(conversationRecontactStatus(db,code,customer)).toMatchObject({status:"scheduled",round:1,due_at:t0+HOUR});
+    now+=HOUR+60_000;
+    expect(recontactJobs(db,operator(),{deviceCode:code})[0]).toMatchObject({
+      status:"scheduled",next_round:1,overdue_since:t0+HOUR,reason:"等待客户端就绪",
+    });
+  });
+  it("cancels only the replying candidate's old plan and releases an unclaimed send",()=>{
+    for (let i=0;i<10;i++) {
+      const contactId=i===0 ? cid : `S:self_other${i}`;
+      const customerId=i===0 ? customer : bridge.contact(code,contactId,`测试客户${i}`);
+      const eventId=bridge.inboundEvent(code,contactId+":1",contactId,"想了解岗位");
+      recordInboundMessage(db,{deviceCode:code,customerId,content:"想了解岗位",eventId,sentAt:new Date(now).toISOString(),wecomInboundId:"1"});
+      const traceId=`ten-${i}`;
+      expect(markRecontactAnchor(db,{traceId,deviceCode:code,sessionKey:contactId,positionId:9,turnId:"1",
+        provider:"agent",stage:"interview_invite",binding:{accountId:"self",modeGeneration:""}})).toBe(true);
+      finishRecontactAnchor(db,traceId,code,contactId,now);
+    }
+    now+=HOUR;
+    bridge.heartbeat(code,"online","self");
+    queueDueRecontact(db,code,now,true);
+    expect(db.prepare("SELECT status FROM bridge_commands WHERE kind='recontact'").get()?.status).toBe("queued");
+    turn=1;
+    incoming("再考虑一下");
+    expect(db.prepare("SELECT COUNT(*) n FROM recontact_jobs WHERE status='scheduled'").get()?.n).toBe(9);
+    expect(db.prepare("SELECT attempts FROM recontact_interview_cycles WHERE contact_id=?").get(cid)?.attempts).toBe(0);
+    mark("agent","再考虑一下");delivered();
+    expect(db.prepare("SELECT COUNT(*) n FROM recontact_jobs WHERE status='scheduled'").get()?.n).toBe(10);
   });
   it.each(["我不去了","考虑了一下，这个岗位不考虑了","我再考虑了一下还是不去了","我会准时去面试","不要再联系我"])("stops immediately for %s, even when already claimed",text=>{
     incoming();mark();delivered();const command=claim(HOUR)!;

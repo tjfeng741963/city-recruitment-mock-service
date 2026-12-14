@@ -13,7 +13,7 @@ import { isDirectRecipient, issueRecipientRemark, readRecipientBinding, recipien
 import { NOOP_NOTIFIER, type StreamNotifier } from "../messaging/stream-events.js";
 import { readWeComConfig } from "../wecom/wecom-config.js";
 import { listReminderTasks } from "./followup.js";
-import { cancelInvalidRecontacts } from "../recontact/recontact.js";
+import { cancelInvalidRecontacts, conversationRecontactStatus } from "../recontact/recontact.js";
 import { loadFactories, parseDeviceData, readDeviceFactoryIds, receptionFactoryIds, resolveDevicePosition } from "../../shared/device-factories.js";
 import { resolveDeviceInviteGroup, selectableDeviceInviteGroups } from "../../shared/invite-group.js";
 import { validateAppointmentSettings } from "./appointment-dispatch.js";
@@ -710,7 +710,7 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
       return binding ?? reply.code(409).send({ detail: "此会话尚无需要确认的同名冲突" });
     },
   );
-  app.get<{ Querystring: { device_code?: string; customer_id?: string; after_id?: string } }>("/api/v1/agent/messages", async (request, reply) => {
+  app.get<{ Querystring: { device_code?: string; customer_id?: string; after_id?: string; include_recontact?: string } }>("/api/v1/agent/messages", async (request, reply) => {
     const deviceCode = request.query.device_code ?? "";
     if (!canAccessDevice(getUserScope(db, request.auth!), deviceCode)) return reply.code(403).send({ detail: "Device scope required" });
     bridgeStore.expireClaims(deviceCode);
@@ -728,7 +728,13 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
       db.prepare("UPDATE agent_conversations SET unread=0 WHERE device_code=? AND customer_id=? AND unread<>0").run(deviceCode, customerId);
     }
     // 会话页按 role 决定气泡左右；agent_messages 只有 direction，这里补一层映射。
-    return { items: rows.map((row) => ({ ...row, role: row.direction === "inbound" ? "customer" : "agent" })), takeover: false };
+    let recontact;
+    if (request.query.include_recontact === "1" && Number.isSafeInteger(customerId) && customerId > 0) {
+      try { recontact = conversationRecontactStatus(db,deviceCode,customerId); }
+      catch (error) { request.log.warn({err:error, deviceCode, customerId},"读取复聊状态失败"); }
+    }
+    return { items: rows.map((row) => ({ ...row, role: row.direction === "inbound" ? "customer" : "agent" })), takeover: false,
+      ...(recontact ? { recontact } : {}) };
   });
   app.post<{ Body: { device_code?: string; customer_id?: number; takeover?: boolean } }>("/api/v1/agent/takeover", async (request, reply) => {
     const deviceCode = request.body?.device_code ?? "";

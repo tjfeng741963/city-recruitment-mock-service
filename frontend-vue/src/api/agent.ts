@@ -203,6 +203,7 @@ export interface ConversationListResult {
 export interface MessageListResult {
   items: AgentMessage[]
   takeover?: boolean
+  recontact?: { status: string; reason: string; due_at: number | null; round: number | null }
 }
 
 export const conversationsApi = {

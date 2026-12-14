@@ -169,7 +169,11 @@
               <template #default="{ row }">{{ row.stage === 'interview_reminder' ? '面试前提醒' : row.source === 'auto' || row.source === 'automatic' ? 'AI 自动复聊' : '人工选择复聊' }}</template>
             </el-table-column>
             <el-table-column label="预计发送" min-width="148">
-              <template #default="{ row }">{{ recontactTime(row.due_at) }}</template>
+              <template #default="{ row }">
+                {{ recontactTime(row.due_at) }}
+                <div v-if="row.stage !== 'interview_reminder' && row.next_round && row.source === 'auto'" class="job-reason">第 {{ row.next_round }} 轮</div>
+                <div v-if="row.overdue_since" class="job-reason">到期后已等待 {{ overdueDuration(row.overdue_since) }}</div>
+              </template>
             </el-table-column>
             <el-table-column label="状态" min-width="130">
               <template #default="{ row }">
@@ -471,6 +475,9 @@ const accountNotice = computed(() => positionId.value && (rules.value.some(rule 
 const candidates = ref<RecontactCandidate[]>([])
 const selected = ref<RecontactCandidate[]>([])
 const jobs = ref<RecontactJob[]>([])
+function overdueDuration(since: number) {
+  return waitLabel(Math.max(1,Math.floor((Date.now() - since) / 60_000)))
+}
 const templates = ref<RecontactTemplate[]>([])
 const templateChoices = ref<Record<number, number | undefined>>({})
 const selectedPositions = computed(() => [...new Set(selected.value.map(row => row.position_id))])

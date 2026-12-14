@@ -480,7 +480,9 @@ HTTP 仍是 200——调用方按 `ok` 判断，不要按状态码。模型输�
 | GET | `/candidates?position_id=&device_code=&days=&intent=` | 筛选人工复聊会话。`days` 默认 3。意愿筛选值为 `low`、`do_not_contact`、`unclassified`，可省略。返回 `intent`、`intent_evidence` 和不可选原因 `reason`。 |
 | POST | `/batches/preview` | 提交 `conversation_ids`、`days` 和 `template_ids`（按岗位编号映射模板编号）或单个 `template_id`。返回逐人消息组、不可选原因及确认令牌。 |
 | POST | `/batches` | 提交预览返回的 `token`。创建前重新核对岗位、会话、最近消息与素材。返回 `{created,skipped:[{id,reason}]}`。同一用户重复确认取回已保存的结果。 |
-| GET | `/jobs?position_id=&device_code=&status=&q=` | 返回复聊任务及逐条发送状态。`q` 匹配候选人昵称或完整客户编号。 |
+| GET | `/jobs?position_id=&device_code=&status=&q=` | 返回复聊任务及逐条发送状态。`q` 匹配候选人昵称或完整客户编号。`next_round` 为当前待处理轮次。`overdue_since` 为到期未发的轮次原定时间，尚未到期或任务已结束时为 null。 |
+
+对话详情请求 `GET /api/v1/agent/messages` 时可传 `include_recontact=1`。有岗位规则时，响应附带最近一轮的 `recontact: {status,reason,due_at,round}`，供坐席查看排期或未排期原因。未记录到触发证据时，页面如实显示证据缺失。已确认发送的轮次随同次邀约保留。旧发送任务等待回执期间保留新排期依据，核对完成后按剩余轮次继续。
 | POST | `/jobs/:id/review` | 提交 `resolution` 为 `sent`、`not_sent` 或 `cancel`，处理待核对任务。确认未发并重新排队时沿用原轮有效期和累计次数。仍无客户端执行回执、有效期已过、已达次数上限或任务条件已变化时返回 409，`detail` 提供原因。 |
 | PATCH | `/jobs/:id` | 有该岗位和设备权限的管理员/招聘者提交 `{action,revision,steps?}`；`action=edit/pause/resume`。只处理待发送/运营暂停任务。`edit` 的 `steps` 为全部尚未发送的文字轮次，每项 `{seq,due_at,text}`，时间为毫秒时间戳，须在未来7天、该任务允许时段内严格递增。发送中/未知/版本变化返回409，非法内容返回422。变更保留操作人及前后快照。 |
 
