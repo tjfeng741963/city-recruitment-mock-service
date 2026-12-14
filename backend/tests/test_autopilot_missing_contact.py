@@ -288,8 +288,8 @@ def client(monkeypatch, tmp_path):
     return agent, WeComSnapshot(tmp_path), ledger
 
 
-@pytest.mark.parametrize("nickname", ["风", "A", "Z.", "-", "😔", "   "])
-def test_short_nickname_only_holds_its_own_reply_before_calling_agent(client, monkeypatch, tmp_path, nickname):
+def _short_nickname_drain(client, monkeypatch, tmp_path, nickname):
+    """短昵称 + 另一位候选人各一条来信，跑一轮 drain。"""
     agent, store, ledger = client
     other, cid = "other_peer", f"S:{ACCOUNT}_other_peer"
     store.names = {PEER: nickname, other: "另一位候选人"}
@@ -314,6 +314,32 @@ def test_short_nickname_only_holds_its_own_reply_before_calling_agent(client, mo
     monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
 
     result = agent.drain(store, {**CFG, "cooldown": 0})
+    return store, ledger, brain, send, cid, result
+
+
+@pytest.mark.parametrize("nickname", ["风", "A", "Z.", "-", "😔"])
+def test_unique_short_nickname_replies_to_its_own_conversation(client, monkeypatch, tmp_path, nickname):
+    """2026-12-14 e97172a：本机唯一的单字/符号/表情昵称允许原样作为搜索词。
+
+    旧实现把这类昵称一律 held；新规则只在同名或互为子串（「青」与「青冥」）时
+    仍 held，见 backend/tests/test_recipient_search_signature.py。这里锁端到端结果：
+    回复落到本人的会话，而不是被拦在队列里等人工。
+    """
+    store, ledger, brain, send, cid, result = _short_nickname_drain(
+        client, monkeypatch, tmp_path, nickname)
+
+    assert (result["blocked"], result["sent"]) == (0, 1)
+    brain.chat.assert_called_once()
+    assert brain.chat.call_args.args == ("岗位还有吗", CID)
+    send.assert_called_once()
+    assert send.call_args.args[2] == CID
+    assert ledger.recipient_blocked(CID) is None
+
+
+def test_blank_short_nickname_only_holds_its_own_reply_before_calling_agent(client, monkeypatch, tmp_path):
+    """全空白昵称没有可搜索签名，仍然 held，且不影响其他会话的回复。"""
+    store, ledger, brain, send, cid, result = _short_nickname_drain(
+        client, monkeypatch, tmp_path, "   ")
 
     assert (result["blocked"], result["sent"]) == (1, 1)
     brain.chat.assert_called_once()
@@ -344,7 +370,12 @@ def test_opening_losing_its_search_name_after_reservation_does_not_stop_next_con
 
     def dispatch(store, name, target, body, **kwargs):
         if target == CID:
+            # 2026-12-14：改成与他人重名，即「失去了唯一可搜索的名字」。
+            # 单字/符号昵称在本机唯一时现在允许原样搜索（e97172a），只有同名
+            # 或互为子串才 held。重名的是另一个没有来信的联系人，
+            # 这样只拦住 PEER，不会连累下一位候选人。
             store.names[PEER] = "Z."
+            store.names["rival_peer"] = "Z."
             return original(store, name, target, body, **kwargs)
         sent.append(target)
         return "sent", "confirmed", "3"
@@ -506,7 +537,10 @@ def test_empty_new_contact_event_resumes_with_existing_remark_without_repeating_
     agent, store, ledger = client
     stamp = int(time.time()) - 10
     trigger = {**message(1, stamp, kind=1011, text=""), "id": f"contact-added:{CID}", "conv_name": "Z."}
-    store.names = {PEER: "Z."}
+    # 2026-12-14：加一个同名联系人，让「Z.」失去唯一性——e97172a 之后唯一的
+    # 短昵称可以直接搜索并发送。本用例要验证的是「没有可用名称时 held，
+    # 补上备注后恢复且不重复开场」，所以需要它仍然无名称可用。
+    store.names = {PEER: "Z.", "twin_peer": "Z."}
     assert ledger.record_incoming(trigger)
     brain = MagicMock(reply_provider="agent")
     brain.flow.return_value = {"nodes": []}
