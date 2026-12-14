@@ -137,6 +137,35 @@ function offerSegments(text: string): { text: string; index: number }[] {
   });
 }
 
+/** Only for the latest delivered Agent text: a dated arrival instruction can be an offer without a question. */
+function deliveredArrivalSlot(prompt: string, day: string, configured: string): AppointmentSlot | undefined {
+  const text = normalize(prompt);
+  if (/[?？]|能不能|可不可以|是否|确认了吗|已(?:经)?(?:确认|约好|预约成功)/u.test(text)) return;
+  const clauses = offerSegments(text).map(part => part.text.trim());
+  if (clauses.some(clause => /(?:吗|么|可以不|行不行|好不好|怎么样)[~～\s]*$/u.test(clause))) return;
+  const offers = clauses.filter(clause => /^面试(?:安排|时间)?\s*(?:是|为|在|:)/u.test(clause)
+    && /(?:准时到|请(?:准时|按时)?到)(?:厂|场|集合点)/u.test(clause) && statesSchedule(clause));
+  if (offers.length !== 1) return;
+  const offer = offers[0];
+  const dates = dateCandidates(offer, day);
+  if (dates.size !== 1 || /如果|要是|可能|暂定|待定|以后再/u.test(offer)) return;
+  const [date] = dates;
+  const times = new Set(textPoints(offer).map(point => point.minutes));
+  if (times.size !== 2 || clauses.some(clause => {
+    if (excludesAppointment(clause) || /(?:别|不要)(?:再|过)?来|暂停面试|面试暂停/u.test(clause)) return true;
+    const points = textPoints(clause);
+    const days = dateCandidates(clause, day);
+    return points.some(point => !times.has(point.minutes)) || [...days].some(candidate => candidate !== date)
+      || ((points.length > 0 || days.size > 0) && /或|二选一|也(?:可以|能|行|可)|改到|改约/u.test(clause));
+  })) return;
+  const weekday = /(?:\d月\d{1,2}[日号]|\d{4}-\d\d-\d\d)\s*[(（]?\s*(?:周|星期)([日一二三四五六天])/u.exec(offer)?.[1];
+  if (weekday && weekday.replace("天", "日") !== "日一二三四五六"[new Date(date + "T00:00:00Z").getUTCDay()]) return;
+  const start = rangeStart(offer, configured, date);
+  if (start === undefined) return;
+  const time = clockText(start);
+  if (Number.isFinite(appointmentTime(date, time))) return { date, time, configuredRange: true };
+}
+
 /** Read one concrete slot, including intervals that match the saved interview hours. */
 export function appointmentSlotFromPrompt(prompt: string, day: string, configured = ""): AppointmentSlot | undefined {
   const attendance = attendanceClause(prompt);
@@ -288,10 +317,21 @@ export function recentAgentAppointment(db: DatabaseSync, code: string, session: 
   if (!prompts.length) return;
   const candidates = new Set(prompts.map(normalize));
   const outbounds = appointmentOutbounds(db, code, session, turnId);
-  const invitations = outbounds.flatMap(row => {
+  const inboundId = eventNumber(session, `${session}:${turnId}`);
+  const invitations = outbounds.flatMap((row, index) => {
     if (!row.observed || !candidates.has(row.content)) return [];
-    const slot = appointmentSlotFromPrompt(row.content, localDate(row.millis), configured);
-    return slot && appointmentTime(slot.date, slot.time) > Date.now() ? [{ row, slot }] : [];
+    const day = localDate(row.millis);
+    const questionSlot = appointmentSlotFromPrompt(row.content, day, configured);
+    const outboundId = eventNumber(session, row.eventId);
+    const verifiedOrder = inboundId !== undefined && outboundId !== undefined && outboundId < inboundId;
+    let arrivalSlot: AppointmentSlot | undefined;
+    if (!questionSlot && index === 0 && verifiedOrder) {
+      const instruction = deliveredArrivalSlot(row.content, day, configured);
+      // A newer delivery receipt can reach the server before its synced outbound.
+      if (instruction && latestRecruitmentOutbound(db, code, session, turnId)?.text === row.content) arrivalSlot = instruction;
+    }
+    const slot = questionSlot ?? arrivalSlot;
+    return slot && appointmentTime(slot.date, slot.time) > Date.now() ? [{ row, slot, arrivalInstruction: Boolean(arrivalSlot) }] : [];
   });
   const latest = invitations[0];
   if (!latest) return;
@@ -301,5 +341,5 @@ export function recentAgentAppointment(db: DatabaseSync, code: string, session: 
     && normalize(row.content).split(/[,，。！？?；;!]/u).some(part => rulesOutSlot(part, localDate(row.millis), latest.slot.date, minutes)))) return;
   const immediate = latestIndex === 0;
   if (!immediate && invitations.some(item => item.slot.date !== latest.slot.date || item.slot.time !== latest.slot.time)) return;
-  return { ...latest.slot, immediate, deliveredText: latest.row.content };
+  return { ...latest.slot, immediate, deliveredText: latest.row.content, arrivalInstruction: latest.arrivalInstruction };
 }

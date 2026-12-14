@@ -268,6 +268,51 @@ describe("agent chat routes", () => {
     expect(clarify.reply.messages[0].content).toContain("姓名和手机号");
   });
 
+  it.each([
+    { name: "prior verified delivery", receipt: "454", confirms: true },
+    { name: "positive emoji after verified delivery", receipt: "454", input: "👍", confirms: true },
+    { name: "receipt alone is not attendance", receipt: "454", input: "收到", confirms: false, clarify: true },
+    { name: "not delivered", receipt: "", confirms: false },
+    { name: "delivery after the acknowledgement", receipt: "457", confirms: false },
+    { name: "inbound order unavailable", receipt: "454", turnId: "", confirms: false },
+    { name: "outbound order unavailable", receipt: "legacy", confirms: false },
+    { name: "cancelled appointment", receipt: "454", suffix: "刚收到通知，这场已取消。", confirms: false },
+    { name: "alternative appointment", receipt: "454", suffix: "后天下午2点也可以。", confirms: false },
+    { name: "separate question", receipt: "454", suffix: "这个工资你能接受吗？", confirms: false, ordinaryFollowup: true },
+    { name: "separate question without punctuation", receipt: "454", suffix: "这个工资你能接受吗", confirms: false, ordinaryFollowup: true },
+    { name: "newer wage reply with a delivery receipt", receipt: "454", newerWageReceipt: true, confirms: false, ordinaryFollowup: true },
+    { name: "range differs from the job settings", receipt: "454", configured: "每天12:00-13:00", confirms: false },
+  ])("handles an acknowledgement of arrival instructions: $name", async ({ receipt, suffix, confirms, ordinaryFollowup, configured, turnId, newerWageReceipt, input, clarify }) => {
+    const fixture = recontactFixture(input ?? "好");
+    const date = new Date(Date.now() + 86_400_000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const prompt = `面试是${date}中午12点到12点半准时到厂，现在约车的话时间有点紧，你算一下路程，能赶在12点半前到就行，到了厂门口直接给我打电话或发信息哈~。${suffix || ""}`;
+    const weekday = "日一二三四五六"[new Date(date + "T00:00:00Z").getUTCDay()];
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_time',?) WHERE id=?")
+      .run(configured || `周${weekday} 下午12点-12点半准时到`, positionId);
+    app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)")
+      .run(fixture.contact, positionId, JSON.stringify([{ role: "agent", reply: { messages: [{ type: "text", content: prompt }] } }]));
+    if (receipt) observeRecruitmentText(fixture, prompt, receipt);
+    if (newerWageReceipt) {
+      app.db.prepare(`INSERT INTO agent_execution_trace(trace_id,session_key,device_code,position_id,status,delivery_status,delivery_message_id,delivery_at,reply_json)
+        VALUES ('wage-receipt',?,?,?,'succeeded','sent',?,CURRENT_TIMESTAMP,?)`)
+        .run(fixture.contact, fixture.code, positionId, fixture.contact + ":455", JSON.stringify({ messages: [{ type: "text", content: "工资22元/小时。" }] }));
+    }
+    mockAgentReply({ skip: true });
+    const result = (await fixture.chat(turnId === undefined ? {} : { turn_id: turnId })).json();
+    if (confirms) {
+      expect(result).toMatchObject({ ok: true, archive: { interview_date: date, interview_time: "12:00", interview_confirmed: true },
+        reply: { skip: false, messages: [{ type: "text", content: "麻烦发一下你的姓名和手机号，我帮你登记面试。" }] } });
+    } else if (ordinaryFollowup) {
+      expect(result).toMatchObject({ ok: true, archive: { interview_confirmed: false },
+        reply: { skip: false, messages: [{ type: "text", content: "你有意向报名这个岗位吗？我可以帮你登记面试。" }] } });
+    } else if (clarify) {
+      expect(result).toMatchObject({ ok: true, archive: { interview_confirmed: false },
+        reply: { skip: false, messages: [{ type: "text", content: expect.stringContaining("你确定能来吗") }] } });
+    } else {
+      expect(result).toMatchObject({ ok: true, archive: { interview_confirmed: false }, reply: { skip: true, messages: [] } });
+    }
+  });
+
   it("ignores an acknowledgement that was sent before the invitation reached WeCom", async () => {
     const fixture = recontactFixture("好的");
     const bridge = new DeviceBridgeStore(app.db);

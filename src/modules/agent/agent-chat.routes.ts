@@ -1694,7 +1694,10 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           if (archive.interview_time && !Number.isFinite(appointmentTime(today, archive.interview_time))) archive.interview_time = "";
         }
         const scheduleComplete = stamp > Date.now();
-        const pending = Boolean(invitation && (invitation.immediate || signal === "accept")
+        // "收到" can acknowledge arrival instructions without agreeing to attend.
+        const acceptsArrivalInstruction = !invitation?.arrivalInstruction || signal !== "ack"
+          || recruitmentAcknowledgement(consentQuery) === "affirmative";
+        const pending = Boolean(invitation && acceptsArrivalInstruction && (invitation.immediate || signal === "accept")
           && stamp === appointmentTime(invitation.date, invitation.time));
         const changed = Boolean(samePositionArchive && (archive.interview_date !== samePositionArchive.interview_date || archive.interview_time !== samePositionArchive.interview_time));
         archive.interview_confirmed = resolveAppointmentConsent({ query: consentQuery, pending, scheduleComplete,
