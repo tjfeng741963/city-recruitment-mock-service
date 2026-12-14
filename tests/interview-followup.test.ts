@@ -193,6 +193,36 @@ describe("pending interview follow-up",()=>{
       .toEqual({status:"scheduled",due_at:now+HOUR});
     expect(claim(HOUR)?.content).toBe("固定话术2");
   });
+  it.each(["unsent","sent"] as const)("rechecks the last reserved round once its result is %s",outcome=>{
+    db.prepare("UPDATE recontact_rules SET schedule_json=?").run(JSON.stringify({...schedule,rounds:[schedule.rounds[0]]}));
+    incoming();mark();delivered();
+    const first=claim(HOUR)!;
+    expect(first.kind).toBe("recontact");
+    incoming("再考虑一下");
+    expect(pendingInterviewStage(db,code,cid,9,"再考虑一下")).toBe("interview_invite");
+    expect(mark("agent","再考虑一下")).toBe(true);
+    delivered();
+    expect(claim()).toBeNull();
+    if (outcome==="sent") bridge.receipt(code,first.id,first.lease_token,"succeeded",cid+":late");
+    else bridge.receipt(code,first.id,first.lease_token,"failed","",false,"recontact-deferred:normal_reply");
+    const next=claim(HOUR);
+    if (outcome==="unsent") expect(next?.content).toBe("固定话术1");
+    else {
+      expect(next).toBeNull();
+      expect(db.prepare("SELECT COUNT(*) AS n FROM recontact_jobs").get()?.n).toBe(1);
+    }
+  });
+  it("reports an expired deferred plan after the old receipt finally settles",()=>{
+    incoming();mark();delivered();
+    const first=claim(HOUR)!;
+    expect(claim(60_001)).toBeNull();
+    incoming("再考虑一下");mark("agent","再考虑一下");delivered();
+    expect(conversationRecontactStatus(db,code,customer)?.reason).toBe("等待上一条复聊结果核对");
+    now+=25*HOUR;
+    bridge.receipt(code,first.id,first.lease_token,"succeeded",cid+":late");
+    expect(claim()).toBeNull();
+    expect(conversationRecontactStatus(db,code,customer)).toMatchObject({status:"expired",reason:"跟进已过期，不补发"});
+  });
   it("shows the current round, original overdue time and missing original delivery",()=>{
     incoming();
     expect(conversationRecontactStatus(db,code,customer)?.reason).toContain("未记录到");

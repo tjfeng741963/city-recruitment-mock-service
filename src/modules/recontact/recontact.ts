@@ -497,11 +497,23 @@ function latestCycle(db:DatabaseSync,device:string,contact:string,position:numbe
     ORDER BY c.created_at DESC,c.rowid DESC LIMIT 1`).get(device,contact,position) as InterviewCycle|undefined;
 }
 
+function cycleCanContinueAfterReceipt(db: DatabaseSync, cycle: InterviewCycle): boolean {
+  if (cycle.attempts < cycle.max_sends) return true;
+  // A reserved attempt may be returned by a definite pre-send veto.
+  return Boolean(db.prepare(`SELECT 1 FROM recontact_jobs j
+    JOIN recontact_steps s ON s.job_id=j.id
+    JOIN bridge_commands b ON b.id=s.command_id
+    WHERE j.cycle_id=? AND j.status IN ('sending','unknown')
+      AND s.status IN ('queued','unknown') AND b.status IN ('queued','claimed','unknown')
+    LIMIT 1`).get(cycle.id));
+}
+
 /** Only continue an already delivered invitation; an ordinary answer cannot create a new cycle. */
 export function pendingInterviewStage(db:DatabaseSync,device:string,contact:string,position:number,question:string):RecontactStage|undefined {
   const rule=ruleOf(db,position,"interview_invite"), cycle=latestCycle(db,device,contact,position);
-  if (!rule?.enabled || !rule.schedule_json || !cycle || cycle.state!=="pending" || cycle.attempts>=cycle.max_sends
-    || cycle.created_at<rule.enabled_at || Date.now()-cycle.created_at>INTERVIEW_CYCLE_MS || interviewResolved(db,device,contact,question)) return;
+  if (!rule?.enabled || !rule.schedule_json || !cycle || cycle.state!=="pending"
+    || cycle.created_at<rule.enabled_at || Date.now()-cycle.created_at>INTERVIEW_CYCLE_MS || interviewResolved(db,device,contact,question)
+    || !cycleCanContinueAfterReceipt(db,cycle)) return;
   return db.prepare("SELECT 1 FROM recontact_anchors WHERE cycle_id=? AND delivered_at IS NOT NULL LIMIT 1").get(cycle.id)
     ? "interview_invite" : undefined;
 }
@@ -583,7 +595,7 @@ export function markRecontactAnchor(db: DatabaseSync, input: RecontactAnchorInpu
       const prior=latestCycle(db,input.deviceCode,input.sessionKey,input.positionId);
       let active=prior?.state==="pending" && prior.created_at>=rule.enabled_at && Date.now()-prior.created_at<=INTERVIEW_CYCLE_MS
         && prior.device_code===input.deviceCode && prior.provider===input.provider && prior.mode_generation===generation ? prior:undefined;
-      if (active && active.attempts>=active.max_sends) {
+      if (active && !cycleCanContinueAfterReceipt(db,active)) {
         if (!renewedInterest.test(question) || active.first_inbound_source===inboundSource) return false;
         db.prepare("UPDATE recontact_interview_cycles SET state='closed' WHERE id=?").run(active.id);
         active=undefined;
@@ -704,8 +716,13 @@ function prepareRecontactAnchors(db:DatabaseSync,device:string,now:number) {
           } catch { parts=[]; }
           if (schedule) {
             if (a.cycle_id) {
-              const times=remainingInterviewRounds(db,schedule,a.cycle_id,delivered,rule.start_minute,rule.end_minute);
-              if (times.length) enqueueJob(db,target,[],"auto:"+a.trace_id,"auto",a.stage,times[0].due_at,now,undefined,schedule,a.cycle_id,delivered,rule.start_minute,rule.end_minute);
+              const cycle = db.prepare(`SELECT 1 FROM recontact_interview_cycles
+                WHERE id=? AND state='pending' AND attempts<max_sends AND created_at>=?`)
+                .get(a.cycle_id,now-INTERVIEW_CYCLE_MS);
+              if (cycle) {
+                const times=remainingInterviewRounds(db,schedule,a.cycle_id,delivered,rule.start_minute,rule.end_minute);
+                if (times.length) enqueueJob(db,target,[],"auto:"+a.trace_id,"auto",a.stage,times[0].due_at,now,undefined,schedule,a.cycle_id,delivered,rule.start_minute,rule.end_minute);
+              }
             }
           } else if (parts.length) {
             const due=nextWindow(delivered+rule.wait_minutes*60_000,rule.start_minute,rule.end_minute);
@@ -1127,11 +1144,12 @@ export function recontactJobs(db:DatabaseSync,scope:UserScope,filters:{positionI
 }
 
 export function conversationRecontactStatus(db: DatabaseSync, deviceCode: string, customerId: number) {
+  const now = Date.now();
   const conversation = db.prepare(`SELECT c.id FROM agent_conversations c
     JOIN bridge_devices b ON b.device_code=c.device_code AND b.tenant_id=c.tenant_id
     WHERE c.device_code=? AND c.customer_id=?`).get(deviceCode,customerId);
   if (!conversation) return;
-  const target = recontactTarget(db,Number(conversation.id),0,Date.now(),"auto",true);
+  const target = recontactTarget(db,Number(conversation.id),0,now,"auto",true);
   if (!target || !db.prepare("SELECT 1 FROM recontact_rules WHERE position_id=?").get(target.position_id)) return;
   const inbound = db.prepare("SELECT source_event_id FROM agent_messages WHERE id=?").get(target.baseline_inbound_id);
   const anchor = inbound?.source_event_id && db.prepare(`SELECT a.delivered_at,a.consumed,a.cycle_id,t.delivery_status
@@ -1150,6 +1168,8 @@ export function conversationRecontactStatus(db: DatabaseSync, deviceCode: string
     return { status:job.status, reason:job.stop_reason || job.reason, due_at:active ? job.due_at : null,
       round:next ? next.followup_round??next.round : null };
   }
+  if (anchor && !anchor.consumed && anchor.delivered_at && Number(anchor.delivered_at)<now-ANCHOR_RECOVERY_MS)
+    return {status:"expired",reason:FOLLOWUP_EXPIRED,due_at:null,round:null};
   let reason = target.reason;
   if (!reason && anchor && !anchor.consumed && anchor.delivered_at && anchor.cycle_id && activeJob(db,target))
     reason = WAITING_ON_PREVIOUS_FOLLOWUP;
