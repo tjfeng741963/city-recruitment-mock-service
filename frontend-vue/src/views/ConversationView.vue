@@ -240,6 +240,7 @@
             </div>
           </div>
 
+          <div v-if="recontactSummary" class="conversation-recontact">自动复聊 · {{ recontactSummary }}</div>
           <div v-if="recipientBinding && recipientBlocked" class="recipient-alert" role="status">
             <div>
               <strong>{{ recipientBinding.status === 'awaiting' ? '等待企微核验' : '待确认发送对象' }}</strong>
@@ -351,6 +352,7 @@ import {
   type AgentConversation,
   type AgentDeviceItem,
   type AgentMessage,
+  type MessageListResult,
   type SendOption,
 } from '../api/agent'
 import { getAiControl, getCatchup, type AiControlState } from '../api/ai-control'
@@ -358,7 +360,7 @@ import { oldCustomersApi } from '../api/old-customers'
 import { createAgentStream } from '../api/realtime'
 import { formatDateTime } from '../utils/format'
 import { deviceOnline, isWebTestDevice } from '../components/agent/device-workflow-entry'
-import { recontactReturnRoute } from '../components/recontact/recontact-view'
+import { recontactReturnRoute, recontactTime } from '../components/recontact/recontact-view'
 
 const router = useRouter()
 const route = useRoute()
@@ -390,6 +392,14 @@ let searchRequest: AbortController | undefined
 
 const activeConversation = ref<AgentConversation | null>(null)
 const messages = ref<AgentMessage[]>([])
+const conversationRecontact = ref<MessageListResult['recontact']>()
+const recontactSummary = computed(() => {
+  const state = conversationRecontact.value
+  if (!state) return ''
+  const labels: Record<string, string> = { scheduled: '待发送', sending: '发送中', paused: '已暂停', sent: '已发出', cancelled: '已取消', failed: '发送失败', unknown: '待核对' }
+  return [labels[state.status], state.round && `第 ${state.round} 轮`, state.due_at && `预计 ${recontactTime(state.due_at)}`, state.reason]
+    .filter(Boolean).join(' · ')
+})
 const msgLoading = ref(false)
 const msgError = ref('')
 const visibleCount = ref(50)
@@ -402,6 +412,7 @@ const optionsError = ref('')
 let optionsRequest = 0
 let sendAttempt: { fingerprint: string; key: string } | undefined
 watch(() => [activeDevice.value?.device_code, activeConversation.value?.customer_id].join(':'), () => {
+  conversationRecontact.value = undefined
   optionsRequest += 1
   attachmentKey.value = ''
   sendOptions.value = []
@@ -870,8 +881,11 @@ async function loadMessages(reset = false, refreshReceipts = false): Promise<voi
       device_code: device.device_code,
       customer_id: conversation.customer_id,
       after_id: afterId,
+      include_recontact: 1,
     })
     if (seq !== msgSeq) return
+    if (activeDevice.value?.device_code !== device.device_code || activeConversation.value?.customer_id !== conversation.customer_id) return
+    conversationRecontact.value = data.recontact
     const chronological = (left: AgentMessage, right: AgentMessage) =>
       Date.parse(left.created_at) - Date.parse(right.created_at) || left.id - right.id
     const incoming = [...(data.items || [])].sort(chronological)
@@ -1691,6 +1705,12 @@ onBeforeUnmount(() => {
   flex-direction: column;
   flex: 1;
   min-width: 0;
+}
+
+.conversation-recontact {
+  padding: 6px 16px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
 }
 
 .recipient-alert {

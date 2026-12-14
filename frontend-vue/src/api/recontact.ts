@@ -87,6 +87,8 @@ export interface RecontactJob {
   editable: boolean
   due_at: RecontactTime
   reason: string
+  next_round?: number | null
+  overdue_since?: number | null
   steps: {
     seq: number
     kind: RecontactKind
