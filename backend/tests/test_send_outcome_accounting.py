@@ -87,6 +87,38 @@ def test_reply_delivery_resumes_card_after_text_without_replaying_text(agent, mo
     agent._brain.log_delivery.assert_called_once()
 
 
+def test_held_picker_search_does_not_take_the_delivery_turn(agent, monkeypatch):
+    account, first, second = "self", "S:self_first", "S:self_second"
+    now = agent.time.time()
+    cfg = {**CFG, "target": "all"}
+    agent.rlog.queue_context(account, "worker")
+    for cid, mid, peer in ((first, "20", "first"), (second, "30", "second")):
+        agent.rlog.record_incoming({"id": mid, "conv_id": cid, "conv_name": peer, "text": "发个位置",
+                                    "time": now - 10, "type": 2})
+        assert agent.rlog.stage_reply_delivery(account, cid, mid, "intent", mid, "Agent", [
+            {"kind": "location", "card": {"name": "正门", "address": "地址", "lng": 113.2, "lat": 23.8}}])
+    agent.rlog.hold_picker_search(account, first, agent._picker_search_digest("First Customer"))
+    monkeypatch.setattr(agent, "_delivery_history",
+                        lambda store, owner, cid, mid, ts: [(int(mid), ts, cid.rsplit("_", 1)[-1], 2, "发个位置")])
+    monkeypatch.setattr(agent, "_reply_plan_identity", lambda *_: "intent")
+    monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("agent", "version"))
+    monkeypatch.setattr(agent, "_recipient_term_for_send",
+                        lambda store, cid, **kw: "First Customer" if cid == first else "Second Customer")
+    monkeypatch.setattr(agent, "_recipient_search_term", lambda store, peer, term, **kw: term)
+    monkeypatch.setattr(agent, "_check_reply_mode", lambda *_: True)
+    monkeypatch.setattr(agent, "_location_outbound", lambda *_: {})
+    monkeypatch.setattr(agent, "_send_opening_card", MagicMock(return_value=("sent", "", second + ":31")))
+    send_text = MagicMock(side_effect=lambda store, term, cid, body, **kw:
+                          ("blocked", "held", "") if cid == first else ("ready", "", ""))
+    monkeypatch.setattr(agent, "_send_text", send_text)
+
+    assert agent._resume_reply_deliveries(MagicMock(), cfg, account)
+
+    assert [call.args[2] for call in send_text.call_args_list] == [second]
+    pending, = agent.rlog.active_reply_deliveries(account)
+    assert (pending["conv_id"], pending["started_at"], pending["retries"]) == (first, 0, 0)
+
+
 @pytest.mark.parametrize(("appointment", "followup", "keep_card", "permission"), [
     (True, "好的，谢谢！", True, "allow"),
     (True, "工厂工资按小时发吗", True, "allow"),

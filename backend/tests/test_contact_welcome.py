@@ -194,6 +194,69 @@ def test_opening_card_is_held_when_opening_is_disabled(agent, store):
     agent._brain.opening_card_permission.assert_not_called()
 
 
+@pytest.mark.parametrize("outbound,expected", [
+    ([(11, CID)], ("sent", f"{CID}:11", 0)),
+    ([(11, CID), (12, CID)], ("ready", "", 0)),
+    ([(11, "S:own_other")], ("ready", "", 0)),
+    ([(9, CID)], ("ready", "", 0)),
+])
+def test_ready_opening_card_reconciles_anchored_outbound_without_search(
+        agent, store, monkeypatch, outbound, expected):
+    path = location_messages(agent, store)
+    with sqlite3.connect(path) as con:
+        con.executemany("INSERT INTO message_table VALUES (?,?,'own',100,6,?)",
+                        [(mid, cid, location_body(agent, CARD)) for mid, cid in outbound])
+    add(store, "new", "。")
+    version = "a" * 64
+    agent.rlog.stage_opening_card(CID, 2, version, f"{CID}:10", agent.time.time())
+    agent._brain.opening.return_value = {"ok": True, "version": version,
+                                        "items": [{"seq": 2, "kind": "location", "location": CARD}]}
+    monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
+    search = MagicMock(return_value=None)
+    open_chat = MagicMock()
+    monkeypatch.setattr(agent, "_recipient_search_term", search)
+    monkeypatch.setattr(agent, "_send_text", open_chat)
+
+    agent._resume_opening_cards(store, CFG, "own")
+
+    assert read(agent.rlog.DB_PATH, "SELECT state,message_id,attempts FROM opening_cards") == [expected]
+    open_chat.assert_not_called()
+    agent._brain.opening_card_permission.assert_not_called()
+    if expected[0] == "sent":
+        search.assert_not_called()
+        agent._brain.log_receipt.assert_called_once_with(CID, 2, "location", "sent", "")
+    else:
+        agent._brain.log_receipt.assert_not_called()
+
+
+def test_held_picker_search_does_not_take_the_opening_card_turn(agent, store, monkeypatch):
+    other = "S:own_other"
+    add(store, "new", "First Customer")
+    add(store, "other", "Second Customer")
+    now = agent.time.time()
+    version = "a" * 64
+    agent.rlog.stage_opening_card(CID, 2, version, f"{CID}:10", now - 2)
+    agent.rlog.stage_opening_card(other, 2, version, f"{other}:20", now - 1)
+    agent.rlog.hold_picker_search("own", CID, agent._picker_search_digest("First Customer"))
+    agent._brain.opening.return_value = {"ok": True, "version": version,
+                                        "items": [{"seq": 2, "kind": "location", "location": CARD}]}
+    agent._brain.opening_card_permission.return_value = "allow"
+    monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
+    monkeypatch.setattr(agent, "_recipient_search_term", lambda store, peer, term, **kw: term)
+    monkeypatch.setattr(agent, "_location_outbound", lambda *_: {})
+    attempt = MagicMock()
+    monkeypatch.setattr(agent, "_attempt_opening_card", attempt)
+    open_chat = MagicMock(side_effect=lambda store, term, cid, body, **kw:
+                          ("blocked", "held", "") if cid == CID else ("ready", "", ""))
+    monkeypatch.setattr(agent, "_send_text", open_chat)
+
+    agent._resume_opening_cards(store, CFG, "own")
+
+    assert [call.args[2] for call in open_chat.call_args_list] == [other]
+    assert attempt.call_args.args[1] == other
+    assert read(agent.rlog.DB_PATH, "SELECT attempts FROM opening_cards WHERE conv_id=?", (CID,)) == [(0,)]
+
+
 def test_opening_card_does_not_bypass_an_earlier_failed_media(agent, store, monkeypatch):
     baseline(agent, store)
     add(store, "new")
