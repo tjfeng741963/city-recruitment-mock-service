@@ -19,7 +19,7 @@ function Get-NormalizedSha256([string]$Path) {
     }
 }
 $assets = @(
-    @{ Source = Join-Path $sourceRoot 'client_updater.py'; Name = 'client_updater.py'; Sha256 = '907a2f6a0be9e521922da17469b4ac69052a4e27d7c7788af73b67064b48a7f1' },
+    @{ Source = Join-Path $sourceRoot 'client_updater.py'; Name = 'client_updater.py'; Sha256 = '40a2196768f1272e0616486ffe1a3185a4c408e0769db2d4fadb7995c36ae351' },
     @{ Source = Join-Path $sourceRoot 'client-startup.cmd'; Name = 'client-startup.cmd'; Sha256 = '4057d85559265c872f32e75d0c5b582618a9280b3e01974c34d53f6e9155a1db' },
     @{ Source = Join-Path $sourceRoot 'frozen-core-sha256.json'; Name = 'frozen-core-sha256.json'; Sha256 = '61082634b8843eeb7c51db974b803bb0cf650ac21ed6df7e9fed9aacb51dbc6e' },
     @{ Source = Join-Path $sourceRoot 'client_manager.py'; Name = 'client_manager.py'; Sha256 = 'c73725532c535dc53115e9547d01e22b6350c78802b1472a761561a110e6ca1e' },
