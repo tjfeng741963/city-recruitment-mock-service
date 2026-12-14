@@ -53,6 +53,7 @@ import { openingVersion } from "../../shared/opening-version.js";
 import { parseOpeningLocation } from "../../shared/opening-location.js";
 import { acceptsInterviewRegistration, interviewRegistrationDetails, interviewRegistrationReply, recruitmentAcknowledgement, recruitmentAckReply } from "./recruitment-acknowledgement.js";
 import { recoverAppointmentGroupNotice } from "./appointment-group-recovery.js";
+import { prepareMultiApplicantRegistration, saveMultiApplicantRegistration } from "./multi-applicant-registration.js";
 
 /**
  * Agent 会话接口 + 调试台的后端（迁移 038 的消费侧）。
@@ -1451,6 +1452,22 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const binding = device?.account_id
         ? { accountId: device.account_id, modeGeneration: replyModeRow(db, deviceCode)?.generation ?? "" }
         : undefined;
+      const multiScope = binding && directAppointment && hasDeviceConversation && !sessionReset
+        && !isAdmin(request) && body.dry !== true && body.preview !== true && /^[0-9]{1,40}$/.test(turnId)
+        && db.prepare(`SELECT 1 FROM agent_conversations c JOIN bridge_contacts b USING(device_code,customer_id)
+          WHERE c.device_code=? AND c.external_conversation_id=? AND b.contact_id=c.external_conversation_id
+            AND c.state='active' AND c.takeover=0 AND c.recruit_status<>'disqualified'`).get(deviceCode,sessionKey)
+        ? { code: deviceCode, account: binding.accountId, session: sessionKey, position: positionId }
+        : undefined;
+      const multi = multiScope && prepareMultiApplicantRegistration(db, multiScope, input, turnId,
+        consentDraft && { ...consentDraft, name: text(consentDraft.name), phone: text(consentDraft.phone),
+          interview_date: consentDraft.interview_date, interview_time: consentDraft.interview_time, interview_confirmed: consentDraft.interview_confirmed },
+        activeInvitation);
+      if (multi?.obsolete) {
+        const reply = { skip: true, messages: [] };
+        saveTrace("succeeded", { reply });
+        return { ok: true, trace_id: traceId, evidence, session_key: sessionKey, reply };
+      }
       const acknowledgement = directAppointment && hasDeviceConversation && !activeInvitation && !consentDraft?.interview_confirmed
         ? recruitmentAcknowledgement(input) : undefined;
       const getRecruitmentContext = () => [...recentCustomerTurns, ...sessionEntries.filter(item => item.role === "customer").reverse()]
@@ -1481,7 +1498,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         name: registrationContact?.name ?? "",
         phoneReceived: registrationContact?.phone_received ?? false,
       });
-      const preparedText = confirmedShiftAnswer || (directRegistration
+      const preparedText = multi?.message || confirmedShiftAnswer || (directRegistration
         ? ((registrationAlreadyBooked || (acceptsRegistration && activeInvitation)) && registrationContact?.name && registrationContact.phone_received
           ? "收到，面试信息已登记。" : interviewRegistrationReply(registrationContact?.name ?? "", registrationContact?.phone_received ?? false))
         : unresolvedInvitation ? "我再确认一下面试场次，方便的话请告诉我你能到厂的日期和时间。" : recruitingReply);
@@ -1630,8 +1647,17 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const orderedReply = planned && { ...replyPayload, ...planned, delays_before_ms: difySendDelays(planned.messages) };
 
       // 补齐模型没有返回的字段，让答复和档案使用同一份已收到的资料。
-      replyPayload.capture.name ||= statedName || (savedContact?.name ? "" : contact.name);
-      if (!savedContact?.phone) replyPayload.capture.phone ||= contact.phone;
+      if (multi) {
+        // Each name and phone must come from the same submitted pair. Do not
+        // use the one-person history fallback for a multi-person registration.
+        if (multi.primary) {
+          replyPayload.capture.name = multi.primary.name;
+          replyPayload.capture.phone = multi.primary.phone;
+        }
+      } else {
+        replyPayload.capture.name ||= statedName || (savedContact?.name ? "" : contact.name);
+        if (!savedContact?.phone) replyPayload.capture.phone ||= contact.phone;
+      }
 
       if (body.preview === true) return {
         ok: true, preview: true, reply: orderedReply || replyPayload, facts, knowledge,
@@ -1661,7 +1687,9 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           return !value || (value !== replyPayload.capture.name && value !== replyPayload.capture.phone);
         }).join("\n") || input;
         const previousConfirmed = Boolean(samePositionArchive?.interview_confirmed);
-        const consentQuery = acceptsRegistration && !confirmedShiftAnswer ? "我可以来面试" : consentText;
+        const jointlyAccepted = multi?.accepted && !multi.ambiguous && multi.people.length === 2
+          && multi.people.every(person => Boolean(person.phone)) && multi.primary;
+        const consentQuery = jointlyAccepted || (!multi && acceptsRegistration && !confirmedShiftAnswer) ? "我可以来面试" : consentText;
         const signal = appointmentConsentSignal(consentQuery);
         const modelConfirmed = replyPayload.interview.confirmed === true;
         const ambiguousEmoji = signal === "other" && isEmojiOnly(consentText);
@@ -1702,6 +1730,10 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const changed = Boolean(samePositionArchive && (archive.interview_date !== samePositionArchive.interview_date || archive.interview_time !== samePositionArchive.interview_time));
         archive.interview_confirmed = resolveAppointmentConsent({ query: consentQuery, pending, scheduleComplete,
           modelConfirmed: modelConfirmed && !ambiguousEmoji, previousConfirmed, scheduleChanged: changed });
+        // A question or partial registration cannot confirm a new shared
+        // appointment. Existing confirmed private bookings remain subject to
+        // the usual cancellation rules.
+        if (multi && !jointlyAccepted && !previousConfirmed) archive.interview_confirmed = false;
         if (!keepBooking && (interviewTimeChanged || replyPayload.handoff || replyPayload.done)) archive.interview_confirmed = false;
         if (archive.interview_confirmed && !previousConfirmed && pending && invitation) {
           const offered = invitation.deliveredText;
@@ -1714,7 +1746,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           && (!replyPayload.interview.date && !replyPayload.interview.time || stamp === appointmentTime(invitation.date, invitation.time)));
         const invalidConfirmation = modelConfirmed && (scheduleComplete || changed || dispatchEnabled);
         if (!archive.interview_confirmed && (invalidConfirmation || recheck || (pending && ambiguousEmoji))
-            && !replyPayload.handoff && !replyPayload.done) {
+            && !multi && !replyPayload.handoff && !replyPayload.done) {
           if (signal === "ack" && !pending && !changed && !interviewTimeChanged && !recheck) { replyPayload.skip = true; replyPayload.messages = []; }
           else if (!locationCard && !clarify && !address) {
             const missingContact = [!archive.name && "姓名", !archive.phone && "手机号"].filter(Boolean).join("和");
@@ -1729,7 +1761,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         }
         replyPayload.interview = { date: archive.interview_date, time: archive.interview_time, confirmed: archive.interview_confirmed };
       }
-      if (directAppointment && archive?.interview_confirmed && appointmentTime(archive.interview_date, archive.interview_time) > Date.now()
+      if (!multi && directAppointment && archive?.interview_confirmed && appointmentTime(archive.interview_date, archive.interview_time) > Date.now()
           && !replyPayload.handoff && !replyPayload.done) {
         const details = [!archive.name && "姓名", !archive.phone && "手机号"].filter(Boolean).join("和");
         const newlyConfirmed = !samePositionArchive?.interview_confirmed;
@@ -1748,7 +1780,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         && !replyPayload.handoff && !replyPayload.done && !(samePositionArchive?.interview_confirmed
           && samePositionArchive.name && /^1\d{10}$/.test(samePositionArchive.phone));
       let confirmationDelivery: ReturnType<typeof privateAppointmentNotice>;
-      if (firstCompleteConfirmation) {
+      if (firstCompleteConfirmation || (multi && multiScope)) {
         db.exec("SAVEPOINT private_appointment_reply");
         confirmationTransaction = true;
       }
@@ -1793,7 +1825,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const registrationComplete = directAppointment
           ? archive.interview_confirmed && Boolean(archive.name && archive.interview_date && archive.interview_time)
           : Boolean(archive.interview_date || archive.interview_time);
-        if (archive.phone && registrationComplete && !notified.group_notified && deviceCode) {
+        if ((!multi || (!multi.ambiguous && multi.primary && multi.accepted))
+          && archive.phone && registrationComplete && !notified.group_notified && deviceCode) {
           const convRow = db.prepare("SELECT 1 FROM agent_conversations WHERE device_code=? AND external_conversation_id=?")
             .get(deviceCode, sessionKey);
           if (convRow) queueArchiveNotice(deviceCode, sessionKey, archive.interview_date, () => buildArchiveNoticeLine(db, {
@@ -1805,6 +1838,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
             interviewAddress: confirmedPoint?.address || archiveRow?.interview_address || "",
           }));
         }
+        if (multi && multiScope) saveMultiApplicantRegistration(db, multiScope, turnId, multi, archive,
+          confirmedPoint?.address || archiveRow?.interview_address || "");
       }
 
       // 保存经过预约确认校验后的输出，下一轮与实际回复保持一致。

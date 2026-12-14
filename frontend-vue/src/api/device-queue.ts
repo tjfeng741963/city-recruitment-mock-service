@@ -93,7 +93,7 @@ export interface ReplyControl {
   nickname: string
   conv_id: string
   version: string
-  action: ReplyQueueAction
+  action: ReplyQueueAction | 'reconcile_reply'
   status: string
   reason: string
   review_note?: string

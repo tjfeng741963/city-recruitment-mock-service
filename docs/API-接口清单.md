@@ -543,6 +543,8 @@ Windows 使用设备令牌。已有 `POST /api/v1/bridge/devices/:code/claim` �
 
 设备通过 `POST /api/v1/bridge/devices/:code/reply-queue/sync` 独立同步，使用设备 Bearer token；云电脑设备仍需可信HTTPS。正文为 `{account_id,epoch,sequence,observed_at,total,executable,items,receipts}`；observed_at 为客户端主循环实际观察的毫秒时间，queued_at 为秒。响应返回待执行 controls，不产生发送动作；review_opening 控制额外携带服务端认证的 operator_id、review_note、布尔 verified_unsent。sequence 必须递增，旧运行代次不可覆盖新快照；账号切换清理快照并作废旧操作。客户端回执支持 applied/expired/rejected，按ID幂等；操作超过120秒失效。实际发送与控制在本地事务中竞争，发送已开始时拒绝控制，不能远程撤回已经发送的内容。
 
+`PUT /api/v1/agent/conversations/:id/restart?device_code=...` 重置网页会话状态和未读数；对上报 `can_reconcile_reply` 的待核对轮次请求 `reconcile_reply`，不会解除接待流程的挂起。`controls` 返回待确认的指令；没有发出时，`controls_note` 说明原因。Win 对确认在发送前停止且符合现有接待规则的近一小时来信，只读核对同账号下的原来信和后续出站。历史记录不能证明企微当前打开的是同一条私聊，因此这项操作不重新排队或补发；`rejected` 的 `reason` 区分历史已核对、结果未知、已暂停等情况，原回复任务保持原状。人工暂停后的普通 `resume` 仍支持恢复。
+
 设备列表在有匹配当前企微账号的完整快照时返回 `client_queue_depth/client_queue_stale`，与服务端 `queue_depth` 分开统计；对话管理的队列入口展示两者合计，过期加星号并提示核对。账号暂停期间仍允许打开队列查看和整理，不恢复账号发送权限。
 
 待发快照由 `POST /api/v1/bridge/devices/:code/heartbeat` 的可选 `pending_items` 字段整表替换；不带该字段时保留上一次快照。字段非法或超过 20 条只截断跳过，不影响心跳结果。

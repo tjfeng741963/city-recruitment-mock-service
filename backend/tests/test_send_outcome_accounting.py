@@ -61,7 +61,7 @@ def test_reply_delivery_resumes_card_after_text_without_replaying_text(agent, mo
     assert agent.rlog.stage_reply_delivery(account, cid, mid, "intent", "trace", "Agent", parts)
     store = MagicMock()
     rows = [(20, 1690, "peer", 2, "发个位置")]
-    monkeypatch.setattr(agent, "_delivery_history", lambda *args: list(rows))
+    monkeypatch.setattr(agent, "_delivery_history", lambda *args, **kwargs: list(rows))
     monkeypatch.setattr(agent, "_reply_plan_identity", lambda *_: "intent")
     monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("agent", "version"))
     monkeypatch.setattr(agent, "_recipient_term_for_send", lambda *_, allow_session=True: "Customer")
@@ -151,7 +151,7 @@ def test_fresh_inbound_only_preserves_safe_appointment_card(agent, monkeypatch, 
     rows = [(20, 1690, "peer", 2, "好的，可以"), (21, 1693, account, 2, "面试通知正文")]
     rows.extend((22 + offset, 1695 + offset, "peer", 2, message) for offset, message in enumerate(followups))
     store = MagicMock()
-    monkeypatch.setattr(agent, "_delivery_history", lambda *args: list(rows))
+    monkeypatch.setattr(agent, "_delivery_history", lambda *args, **kwargs: list(rows))
     monkeypatch.setattr(agent, "_reply_plan_identity", lambda *_: "intent")
     monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("agent", "version"))
     monkeypatch.setattr(agent, "_recipient_term_for_send", lambda *_, allow_session=True: "Customer")
@@ -192,6 +192,85 @@ def test_readback_requires_unique_new_matching_outbound(agent):
     assert agent._delivery_readback(store, rows + [new, (23, 1720, "self", 2, "第二段")], "self", cid, plan, part) == ""
     others.fetchall.return_value = [(2, "第二段")]
     assert agent._delivery_readback(store, rows + [new], "self", cid, plan, part) == ""
+
+
+@pytest.mark.parametrize(("followup", "permission", "outcome"), [
+    ("位置发一下", "allow", "partial"),
+    ("", "allow", "sent"),
+    ("", "allow_then_cancel", "delivery-waiting"),
+    (None, "allow", "partial"),
+    ("我不来面试了", "allow", "partial"),
+    ("", "hold", "partial"),
+    ("", "retry", "delivery-waiting"),
+])
+def test_new_inbound_before_notice_preserves_appointment_work(agent, monkeypatch, followup, permission, outcome):
+    account, cid, mid, now = "self", "S:self_peer", "20", 1700
+    cfg = {**CFG, "target": "all"}
+    point = {"name": "正门", "address": "地址", "lng": 113.2, "lat": 23.8}
+    agent.rlog.queue_context(account, "worker")
+    monkeypatch.setattr(agent, "time", MagicMock(time=lambda: now))
+    monkeypatch.setattr(agent.rlog.time, "time", lambda: now)
+    agent.rlog.record_incoming({"id": mid, "conv_id": cid, "conv_name": "Customer", "text": "可以来",
+                                "time": now - 10, "type": 2})
+    parts = [{"kind": "text", "body": "面试通知正文"},
+             {"kind": "location", "card": point, "appointment_confirmation": True}]
+    assert agent.rlog.stage_reply_delivery(account, cid, mid, "intent", "trace", "Agent", parts)
+    rows = [(20, now - 10, "peer", 2, "可以来")]
+    if followup != "":
+        rows.append((21, now - 8, "peer", 2 if followup else None, followup))
+    def history(*args, include_unknown_type=False):
+        return [row for row in rows if include_unknown_type or row[3] is not None]
+    monkeypatch.setattr(agent, "_delivery_history", history)
+    monkeypatch.setattr(agent, "_reply_plan_identity", lambda *_: "intent")
+    monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("agent", "version"))
+    monkeypatch.setattr(agent, "_recipient_term_for_send", lambda *_, **kw: "Customer")
+    monkeypatch.setattr(agent, "_recipient_search_term", lambda *_, **kw: "Customer")
+    monkeypatch.setattr(agent, "_check_reply_mode", lambda *_: True)
+    def check_permission(*args):
+        if permission == "allow_then_cancel":
+            if agent._brain.appointment_delivery_permission.call_count == 2:
+                rows.append((22, now, "peer", 2, "我不来面试了"))
+            return "allow"
+        return permission
+    agent._brain.appointment_delivery_permission.side_effect = check_permission
+    def send(*args, **kwargs):
+        assert kwargs["dispatch_guard"]()
+        if permission == "allow_then_cancel":
+            assert not kwargs["authorize"]()
+            kwargs["evidence"]["unsent"] = True
+            return "blocked", "面试安排已变化", ""
+        assert kwargs["authorize"]()
+        return "sent", "", cid + ":22"
+    sender = MagicMock(side_effect=send)
+    monkeypatch.setattr(agent, "_send_text", sender)
+
+    attempted = outcome == "sent" or permission == "allow_then_cancel"
+    assert agent._resume_reply_deliveries(MagicMock(), cfg, account) is attempted
+    with closing(sqlite3.connect(agent.rlog.DB_PATH)) as con:
+        state = con.execute("SELECT last_step,error FROM reply_log WHERE conv_id=? AND message_id=?", (cid, mid)).fetchone()
+    if outcome == "sent":
+        sender.assert_called_once()
+        plan, = agent.rlog.active_reply_deliveries(account)
+        assert plan["step"] == 1 and plan["receipts"] == [cid + ":22"]
+    else:
+        assert sender.call_count == int(permission == "allow_then_cancel")
+        assert state[0] == outcome
+        assert "面试" in state[1]
+        if followup == "位置发一下":
+            assert "等待 Win 核对当前私聊" in state[1]
+            agent._brain.appointment_delivery_permission.assert_not_called()
+
+
+def test_appointment_card_after_notice_sent_following_safe_question(agent):
+    cid, now = "S:self_peer", 1700
+    plan = {"step": 1, "parts": [{"kind": "text", "body": "面试通知正文"},
+        {"kind": "location", "appointment_confirmation": True}], "receipts": [cid + ":22"]}
+    rows = [(20, 1690, "peer", 2, "确认来面试"), (21, 1691, "peer", 2, "位置发一下"),
+            (22, 1692, "self", 2, "面试通知正文"), (23, 1693, "peer", 2, "收到")]
+    assert not agent._appointment_card_after_inbound(rows, "self", cid, plan, now)
+    assert agent._appointment_card_after_inbound(rows, "self", cid, plan, now, for_reconciliation=True)
+    assert not agent._appointment_card_after_inbound(rows[:-1] + [(23, 1693, "peer", 2, "我想换个时间")],
+                                                    "self", cid, plan, now, for_reconciliation=True)
 
 
 def test_catchup_opening_receipt_does_not_supersede_its_own_answer(agent, monkeypatch):
@@ -258,6 +337,63 @@ def test_legacy_search_recovery_waits_for_unique_alias_and_original_inbound(agen
     unanswered.return_value = True
     agent._restore_catchup(store, config, account)
     assert [row["message_id"] for row in agent.rlog.pending()] == [mid]
+    agent.core_send.send.assert_not_called()
+
+
+@pytest.mark.parametrize("blocker", [None, "later-outbound", "unknown-record", "reverse-id", "different-second",
+                                   "changed-wal", "ambiguous", "quarantined", "disabled"])
+def test_restart_reconciliation_reads_history_without_sending_or_requeueing(agent, monkeypatch, tmp_path, blocker):
+    account, cid, mid = "self", "S:self_peer", "20"
+    stamp = int(agent.time.time()) - 20
+    bridge = MagicMock(device_code="test")
+    worker = agent.RuntimeHeartbeat(bridge)
+    worker.observe("online", account, "ready")
+    agent.rlog.record_incoming({"id": mid, "conv_id": cid, "conv_name": "Customer", "text": "岗位还有吗",
+                                "time": stamp, "type": 2})
+    assert agent.rlog.mark_recipient_blocked(mid, cid, agent.rlog.RECIPIENT_ALIAS_MISSING)
+    [item] = agent.rlog.queue_snapshot(account)["items"]
+    bridge._request.return_value = {"controls": [{"id": "reconcile-1", "action": "reconcile_reply",
+        "account_id": account, "epoch": worker.queue_epoch, "conv_id": cid, "version": item["version"],
+        "operator_id": 7, "created_at": agent.time.time() * 1000}]}
+    worker.sync_queue()
+    assert not agent.rlog.queue_receipts(account, worker.queue_epoch)
+    assert not agent.rlog.pending()
+
+    source = tmp_path / "message.db"
+    with closing(sqlite3.connect(source)) as connection, connection:
+        connection.execute("""CREATE TABLE message_table(conversation_id TEXT,message_id INTEGER,
+            send_time INTEGER,sender_id TEXT,content_type INTEGER,content TEXT)""")
+        connection.execute("INSERT INTO message_table VALUES (?,?,?,?,?,?)",
+                           (cid, 20, stamp + int(blocker == "different-second"), "peer", 2, "岗位还有吗"))
+        if blocker in ("later-outbound", "unknown-record", "reverse-id"):
+            connection.execute("INSERT INTO message_table VALUES (?,?,?,?,?,?)",
+                               ("S:peer_self" if blocker == "reverse-id" else cid, 21, stamp, account,
+                                None if blocker == "unknown-record" else 2, "人工回复"))
+    store = MagicMock(data_dir=tmp_path, _delivery_signature="test-database")
+    store.self_id.return_value = account
+    store._conn.side_effect = lambda db_name: sqlite3.connect(source)
+    monkeypatch.setattr(agent, "find_data_dir", lambda: tmp_path)
+    signature = iter(["test-database", "database-changed"])
+    monkeypatch.setattr(agent, "wal_signature", lambda *_:
+                        next(signature, "database-changed") if blocker == "changed-wal" else "test-database")
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_search_choice", lambda *_, **__:
+                        ("", "", True) if blocker == "ambiguous" else ("Customer", "Customer", False))
+    monkeypatch.setattr(agent, "_flow_store", dict)
+    monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("agent", "version"))
+    if blocker == "quarantined":
+        agent.rlog.hold_misrouted_search(account, "peer", agent._picker_search_digest("Customer"))
+
+    worker.reconcile_replies(store, {**CFG, "target": "all"}, enabled=blocker != "disabled")
+    [receipt] = agent.rlog.queue_receipts(account, worker.queue_epoch)
+    assert receipt["status"] == "rejected"
+    if not blocker:
+        assert "原私聊记录未见回复" in receipt["reason"]
+        assert "不能确认企微当前打开的私聊" in receipt["reason"]
+    if blocker in ("later-outbound", "unknown-record", "reverse-id", "different-second", "changed-wal"):
+        assert "原来信无法核对，或其后已有其他消息" in receipt["reason"]
+    assert not agent.rlog.pending()
+    assert agent.rlog.queue_snapshot(account)["items"][0]["state"] == "held"
     agent.core_send.send.assert_not_called()
 
 

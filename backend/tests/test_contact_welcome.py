@@ -834,6 +834,87 @@ def test_confirmed_unknown_opening_restores_held_question(agent, store, monkeypa
 
 
 
+@pytest.mark.parametrize("case,expected", [
+    ("unrelated_outbound", "held"), ("existing_card", "sent"), ("duplicate_cards", "held"),
+    ("card_other_chat", "held"),
+    ("missing_anchor", None), ("other_sender_anchor", None), ("before_anchor", None),
+    ("same_template_other_chat", None), ("same_template_twice", None), ("explicit_wrong_chat", None),
+])
+def test_ambiguous_opening_attempt_reconciles_only_anchored_same_chat(agent, store, monkeypatch, case, expected):
+    send_card = MagicMock()
+    monkeypatch.setattr(agent.location_card, "send_card", send_card)
+    path = location_messages(agent, store)
+    now = int(agent.time.time())
+    with sqlite3.connect(path) as con:
+        con.execute("UPDATE message_table SET send_time=?,content='Recruiting' WHERE message_id=10",
+                    (now - 15 if case == "before_anchor" else now - 8,))
+        if case != "missing_anchor":
+            con.execute("INSERT INTO message_table VALUES (9,?,?,?,2,'Can I work here?')",
+                        (CID, "other" if case == "other_sender_anchor" else "new", now - 14))
+        con.execute("INSERT INTO message_table VALUES (11,?,?,?,2,?)",
+                    (CID if case == "same_template_twice" else "S:own_other", "own", now - 7,
+                     "Recruiting" if case in {"same_template_other_chat", "same_template_twice"} else "Unrelated"))
+        for mid in (12, 13) if case == "duplicate_cards" else (12,) if case in {"existing_card", "card_other_chat"} else ():
+            con.execute("INSERT INTO message_table VALUES (?, ?, 'own', ?, 6, ?)",
+                        (mid, "S:own_other" if case == "card_other_chat" else CID, now - 6, location_body(agent, CARD)))
+    monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
+    agent._brain.opening.return_value = {"ok": True, "version": "a" * 64, "items": [
+        {"seq": 1, "kind": "text", "content": "Recruiting", "delay_ms": 0},
+        {"seq": 2, "kind": "location", "location": CARD, "delay_ms": 0},
+    ]}
+    agent.rlog.record_incoming({"id": "9", "conv_id": CID, "conv_name": "Customer",
+                               "text": "Can I work here?", "type": 2, "time": now - 14})
+    reason = ("回读发现消息落到其他会话，请核对实际落点" if case == "explicit_wrong_chat" else
+              "同一发送时段有多条新增出站，需核对实际落点")
+    agent.rlog.mark_unknown("9", CID, f"开场第 1 项未完成，已有 0 项执行成功：{reason}", "开场", "Recruiting")
+    with sqlite3.connect(agent.rlog.DB_PATH) as con:
+        con.execute("UPDATE reply_log SET replied_at=? WHERE message_id='9'", (now - 6,))
+
+    agent._reconcile_unconfirmed_openings(store, CFG, "own", set())
+
+    assert read(agent.rlog.DB_PATH, "SELECT status FROM reply_log WHERE message_id='9'") == [
+        ("sent" if expected else "unknown",)]
+    assert read(agent.rlog.DB_PATH, "SELECT state,text_id,message_id FROM opening_cards") == (
+        [(expected, f"{CID}:10", f"{CID}:12" if expected == "sent" else "")] if expected else [])
+    assert not agent.rlog.pending_opening_cards(now + 60)
+    card_receipts = [call for call in agent._brain.log_receipt.call_args_list if call.args[2] == "location"]
+    assert len(card_receipts) == (1 if expected == "sent" else 0)
+    agent.core_send.send.assert_not_called()
+    send_card.assert_not_called()
+
+
+@pytest.mark.parametrize("existing_hold,expired", [(False, False), (True, False), (False, True)])
+def test_confirmed_opening_with_no_pending_inbound_restores_only_missing_card(agent, store, monkeypatch,
+                                                                           existing_hold, expired):
+    send_card = MagicMock()
+    monkeypatch.setattr(agent.location_card, "send_card", send_card)
+    path = location_messages(agent, store)
+    now = int(agent.time.time())
+    with sqlite3.connect(path) as con:
+        con.execute("UPDATE message_table SET send_time=?,content='Recruiting' WHERE message_id=10",
+                    (now - (agent.RECOVERY_REPLY_MAX_AGE + 12 if expired else 12),))
+    monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
+    agent._brain.opening.return_value = {"ok": True, "version": "a" * 64, "items": [
+        {"seq": 1, "kind": "text", "content": "Recruiting", "delay_ms": 0},
+        {"seq": 2, "kind": "location", "location": CARD, "delay_ms": 0},
+    ]}
+    agent.rlog.record_opening_evidence(CID, f"{CID}:10", "9", 1, "Recruiting", [])
+    if existing_hold:
+        # A newer opening configuration cannot silently replace a historical hold.
+        agent.rlog.stage_opening_card(CID, 2, "b" * 64, f"{CID}:10", now)
+        agent.rlog.defer_opening_card(CID, 2, "b" * 64, hold=True, detail="重复位置卡待核对")
+
+    agent.drain(store, CFG)
+
+    expected_detail = ("超过位置卡恢复时限，保留待核对" if expired else "重复位置卡待核对" if existing_hold
+                       else "等待 Win 核对当前私聊，未重发开场文字")
+    assert read(agent.rlog.DB_PATH, "SELECT state,text_id,error FROM opening_cards") == [
+        ("held", f"{CID}:10", expected_detail)]
+    assert not agent.rlog.pending_opening_cards(now + 60)
+    agent.core_send.send.assert_not_called()
+    send_card.assert_not_called()
+
+
 def test_successful_fixed_opening_has_durable_text_receipt_even_without_a_card(agent, store):
     baseline(agent, store)
     add(store, "new", "New customer")

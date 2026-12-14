@@ -19,11 +19,11 @@ describe("重启会话：清未读 + 下发重跑指令", () => {
   let app: FastifyInstance;
   let sequence = 0;
 
-  const sync = (state: string) => {
+  const sync = (state: string, canReconcile = true, receipts: object[] = []) => {
     sequence += 1;
-    syncReplyQueue(app.db, device, {
+    return syncReplyQueue(app.db, device, {
       account_id: "owner", epoch: "run-1", sequence, observed_at: Date.now(),
-      items: [item(state)], total: 1,
+      items: [{ ...item(state), can_reconcile_reply: canReconcile }], total: 1, receipts,
       executable: ["pending", "generating", "sending", "failed"].includes(state) ? 1 : 0,
     });
   };
@@ -49,7 +49,7 @@ describe("重启会话：清未读 + 下发重跑指令", () => {
 
   afterAll(async () => { await app.close(); });
 
-  it("held 轮次：清未读、下发 resume 指令、解除发送失败导致的 held", async () => {
+  it("held 轮次：请求客户端核对，不能把待核对说成已恢复", async () => {
     sync("held");
     setPhase("held", "开场发送失败，暂停本轮，待人工核对");
     app.db.prepare("UPDATE agent_conversations SET unread=3 WHERE device_code=? AND customer_id=?").run(device, customer);
@@ -61,15 +61,19 @@ describe("重启会话：清未读 + 下发重跑指令", () => {
       success: true,
       ok: true,
       unread_cleared: true,
-      phase_reset: true,
-      controls: [{ conv_id: conv, action: "resume", status: "pending" }],
+      phase_reset: false,
+      controls: [{ conv_id: conv, action: "reconcile_reply", status: "pending" }],
     });
     expect(app.db.prepare("SELECT state,recruit_status,unread FROM agent_conversations WHERE device_code=? AND customer_id=?")
       .get(device, customer)).toMatchObject({ state: "active", recruit_status: "none", unread: 0 });
     expect(app.db.prepare("SELECT phase,last_error FROM agent_conversation_state WHERE device_code=? AND session_key=?")
-      .get(device, conv)).toMatchObject({ phase: "idle", last_error: "" });
-    expect(app.db.prepare("SELECT action,status FROM client_reply_controls WHERE device_code=? AND conv_id=?")
-      .get(device, conv)).toMatchObject({ action: "resume", status: "pending" });
+      .get(device, conv)).toMatchObject({ phase: "held", last_error: "开场发送失败，暂停本轮，待人工核对" });
+    const [command] = sync("held").controls;
+    expect(command).toMatchObject({ conv_id: conv, action: "reconcile_reply" });
+    expect((await restart()).json()).toMatchObject({ controls: [{ id: command.id }] });
+    sync("held", true, [{ id: command.id, status: "rejected", reason: "未能确认本轮未发出" }]);
+    expect(app.db.prepare("SELECT action,status,reason FROM client_reply_controls WHERE id=?")
+      .get(command.id)).toMatchObject({ action: "reconcile_reply", status: "rejected", reason: "未能确认本轮未发出" });
     // 客户端上报的快照是事实，服务端不能改写成 pending 冒充客户端已重排队。
     const snapshot = app.db.prepare("SELECT items_json FROM client_reply_queue WHERE device_code=?").get(device) as { items_json: string };
     expect(JSON.parse(snapshot.items_json)[0]).toMatchObject({ state: "held" });
@@ -82,18 +86,31 @@ describe("重启会话：清未读 + 下发重跑指令", () => {
     const body = (await restart()).json();
 
     expect(body).toMatchObject({ ok: true, unread_cleared: false, controls: [] });
-    expect(body.controls_note).toContain("没有卡住");
+    expect(body.controls_note).toContain("没有需要核对");
   });
 
   it("收件人待核验的 held 不解除：重跑无效且可能误发", async () => {
-    sync("held");
+    sync("held", false);
     setPhase("held", "待确认发送对象，请先核对企微备注");
 
     const body = (await restart()).json();
 
-    expect(body.phase_reset).toBe(false);
+    expect(body).toMatchObject({ phase_reset: false, controls: [] });
+    expect(body.controls_note).toContain("暂未上报重启核对能力");
     expect(app.db.prepare("SELECT phase FROM agent_conversation_state WHERE device_code=? AND session_key=?")
       .get(device, conv)).toMatchObject({ phase: "held" });
+  });
+
+  it("结果未知时只请求核对，保留挂起；回执失效不占用后续请求", async () => {
+    sync("unknown");
+    setPhase("held", "发送结果未知，出站回读超时");
+    const body = (await restart()).json();
+    expect(body).toMatchObject({ phase_reset: false, controls: [{ action: "reconcile_reply", status: "pending" }] });
+    const id = body.controls[0].id;
+    sync("unknown", true, [{ id, status: "expired", reason: "来信已变化" }]);
+    expect((await restart()).json().controls[0].id).not.toBe(id);
+    const next = sync("unknown").controls;
+    sync("unknown", true, [{ id: next[0].id, status: "rejected", reason: "结果仍未知" }]);
   });
 
   it("老客户端没有队列快照时仍成功，老字段照写并说明未下发原因", async () => {

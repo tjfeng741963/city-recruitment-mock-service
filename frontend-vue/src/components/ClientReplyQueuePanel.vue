@@ -44,7 +44,7 @@
     <p v-if="queue?.truncated" class="reply-reason">仅展示前 {{ queue.items.length }} 项，共 {{ queue.total }} 项。</p>
     <ul v-if="queue?.controls.length" class="control-history">
       <li v-for="control in queue.controls.slice(0,8)" :key="control.id">
-        {{ control.nickname || control.conv_id }} · {{ actionLabels[control.action] }} · {{ controlLabels[control.status] || control.status }}
+        {{ control.nickname || control.conv_id }} · {{ actionLabels[control.action] }} · {{ control.action === 'reconcile_reply' && control.status === 'rejected' ? '未补发' : controlLabels[control.status] || control.status }}
         <span v-if="control.reason && control.reason !== '客户端已应用'">{{ control.reason }}</span>
         <span v-if="control.review_note">核对说明：{{ control.review_note }}</span>
       </li>
@@ -73,7 +73,7 @@ const props=defineProps<{code:string}>()
 const emit=defineEmits<{'open-conversation':[number]}>()
 const queue=ref<ClientReplyQueue|null>(null),loading=ref(false),error=ref(''),submitting=ref('')
 let serial=0,disposed=false,timer:ReturnType<typeof setTimeout>|undefined
-const actionLabels:Record<ReplyQueueAction,string>={top:'置顶',pause:'暂停本轮',skip:'本轮不回复',resume:'恢复本轮',review_opening:'核对后恢复开场'}
+const actionLabels:Record<ReplyQueueAction | 'reconcile_reply',string>={top:'置顶',pause:'暂停本轮',skip:'本轮不回复',resume:'恢复本轮',review_opening:'核对后恢复开场',reconcile_reply:'重启前核对回复'}
 const reviewOpen=ref(false),reviewConfirmed=ref(false),reviewNote=ref('')
 const reviewDraft=ref<{row:ClientReplyItem;code:string;epoch:string;account:string}|null>(null)
 const controlLabels:Record<string,string>={pending:'待客户端确认',applied:'客户端已应用',expired:'已失效',rejected:'未执行'}

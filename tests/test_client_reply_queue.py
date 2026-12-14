@@ -219,6 +219,69 @@ def test_unknown_held_and_sending_cannot_be_resumed_or_skipped(state):
     assert q.apply_queue_control(cmd("resume"),ACCOUNT,EPOCH)["status"]=="rejected"
 
 
+def test_reconcile_reports_exact_unsent_history_without_authorizing_dispatch():
+    add(stamp=int(time.time()) - 60)
+    assert q.mark_recipient_blocked("1", CID, q.RECIPIENT_ALIAS_MISSING)
+    operation = cmd("reconcile_reply", operator_id=7)
+    assert q.apply_queue_control(operation, ACCOUNT, EPOCH)["status"] == "rejected"
+    assert not q.pending()
+    operation = cmd("reconcile_reply", operator_id=7)
+    result = q.apply_queue_control(operation, ACCOUNT, EPOCH, reconcile=lambda row: (row["message_id"] == "1", ""))
+    assert result["status"] == "rejected"
+    assert "原私聊记录未见回复" in result["reason"]
+    assert "不能确认企微当前打开的私聊" in result["reason"]
+    assert not q.pending()
+    assert q.queue_snapshot(ACCOUNT)["items"][0]["state"] == "held"
+    assert q.apply_queue_control(operation, ACCOUNT, EPOCH) == result
+    assert not q.recent_reply_recoveries()
+
+
+def test_reconcile_allows_queue_writes_during_evidence_read_and_rechecks_version():
+    stamp = int(time.time()) - 60
+    add(stamp=stamp)
+    assert q.mark_recipient_blocked("1", CID, q.RECIPIENT_ALIAS_MISSING)
+    operation = cmd("reconcile_reply", operator_id=7)
+
+    def now_superseded(_row):
+        # A different connection can insert a new message while history is being read.
+        add("2", stamp=stamp)
+        return True, ""
+
+    assert q.apply_queue_control(operation, ACCOUNT, EPOCH, reconcile=now_superseded)["status"] == "expired"
+    assert [row["message_id"] for row in q.pending()] == ["2"]
+    assert not q.recent_reply_recoveries()
+
+
+@pytest.mark.parametrize("case", ["unknown", "in_flight", "operator_paused", "partial", "already_sent", "generic_hold", "past_cutoff"])
+def test_reconcile_keeps_ambiguous_or_protected_states(case):
+    stamp = int(time.time()) - (25 * 3600 if case == "past_cutoff" else 60)
+    add(stamp=stamp)
+    if case == "operator_paused":
+        assert q.apply_queue_control(cmd(), ACCOUNT, EPOCH)["status"] == "applied"
+    assert q.mark_recipient_blocked("1", CID, q.RECIPIENT_ALIAS_MISSING)
+    operation = cmd("reconcile_reply", operator_id=7)
+    if case == "unknown":
+        q.mark_unknown("1", CID, "结果未知")
+    elif case == "in_flight":
+        with q._conn() as conn:
+            conn.execute("UPDATE reply_log SET last_step='sending' WHERE message_id='1'")
+    elif case == "partial":
+        with q._conn() as conn:
+            conn.execute("UPDATE reply_log SET status='unknown',last_step='partial' WHERE message_id='1'")
+    elif case == "already_sent":
+        q.mark_sent("1", CID, "Agent", "回复", verified=True)
+    elif case == "generic_hold":
+        q.mark_held("1", CID, "发送结果未知，重试超时")
+
+    def must_not_check(row):
+        pytest.fail(f"automation attempted to authorize a protected turn: {row['last_step']}")
+
+    result = q.apply_queue_control(operation, ACCOUNT, EPOCH, reconcile=must_not_check)
+    assert result["status"] == ("expired" if case == "already_sent" else "rejected")
+    assert not q.pending(include_failed=False)
+    assert not q.recent_reply_recoveries()
+
+
 def test_receipts_are_idempotent_after_restarting_runtime():
     add();operation=cmd()
     first=q.apply_queue_control(operation,ACCOUNT,EPOCH)

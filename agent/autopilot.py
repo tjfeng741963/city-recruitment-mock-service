@@ -748,6 +748,8 @@ class RuntimeHeartbeat:
         self.queue_epoch = uuid4().hex
         self.queue_sequence = 0
         self.queue_supported = True
+        self._reconcile_lock = threading.Lock()
+        self._reconcile_commands = {}
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="bridge-heartbeat")
 
@@ -758,7 +760,10 @@ class RuntimeHeartbeat:
         self._stop.set()
 
     def observe(self, wecom, account="", reason="starting", reporter=None):
-        self.sample = (wecom, account, reason, time.monotonic(), reporter)
+        with self._reconcile_lock:
+            if self.sample[1] != account:
+                self._reconcile_commands.clear()
+            self.sample = (wecom, account, reason, time.monotonic(), reporter)
         rlog.queue_context(account, self.queue_epoch)
 
     def sync_queue(self):
@@ -775,7 +780,13 @@ class RuntimeHeartbeat:
             response = self.bridge._request("POST", path, payload)
             for command in response.get("controls") or []:
                 if isinstance(command, dict):
-                    rlog.apply_queue_control(command, account, self.queue_epoch)
+                    if command.get("action") == "reconcile_reply":
+                        with self._reconcile_lock:
+                            if (self.sample[1] == account and command.get("account_id") == account
+                                    and command.get("epoch") == self.queue_epoch and command.get("id")):
+                                self._reconcile_commands[command["id"]] = command
+                    else:
+                        rlog.apply_queue_control(command, account, self.queue_epoch)
         except HTTPError as exc:
             if exc.code == 404:  # Older server: normal replies and heartbeat keep working.
                 self.queue_supported = False
@@ -783,6 +794,23 @@ class RuntimeHeartbeat:
                 log(f"[队列同步] HTTP {exc.code}，保留本地状态", level="warning")
         except Exception as exc:
             log(f"[队列同步] {type(exc).__name__}，保留本地状态", level="warning")
+
+    def reconcile_replies(self, store, cfg, *, enabled):
+        """Read decrypted history only on the worker thread, never on the heartbeat thread."""
+        account = _recipient_account(store)
+        if not account or self.sample[1] != account:
+            return
+        enabled = enabled and self.sample[0] == "online"
+        with self._reconcile_lock:
+            identifiers = list(self._reconcile_commands)[:5]
+            commands = [self._reconcile_commands.pop(identifier) for identifier in identifiers]
+        for command in commands:
+            try:
+                rlog.apply_queue_control(command, account, self.queue_epoch, reconcile=lambda row:
+                    _restart_reply_evidence(store, cfg, account, row, enabled=enabled))
+            except Exception as exc:
+                # Server keeps this request pending and offers it again until its normal deadline.
+                log(f"[回复核对] {type(exc).__name__}，保留本地状态", level="warning")
 
     def payload(self) -> dict:
         wecom, account, reason, observed, reporter = self.sample
@@ -3452,7 +3480,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 if len(new_outbound) > 1:
                     reason = "target_message_ambiguous"
                     if route == "opening":
-                        detail = "同一发送时段有多条新增出站，需核对实际落点"
+                        detail = rlog.OPENING_MULTIPLE_OUTBOUND
                     break
     else:
         after = (_outbound_snapshot(store, cid, include_type_zero=True)
@@ -4672,18 +4700,23 @@ def _opening_card_entries(opening: dict, index: int, cooldown: float,
 
 
 def _record_historical_opening(cid: str, greeted: set[str], opening: dict, history, match: tuple,
-                               trigger_id: str, cooldown: float, *, attempt=False, reply_id="") -> bool:
+                               trigger_id: str, cooldown: float, *, attempt=False, reply_id="",
+                               strictly_anchored=False) -> bool:
     mid, stamp = match
     text_id = f"{cid}:{mid}"
     item = opening["items"][0]
-    prior = _opening_text_match(history, item["content"], until=stamp)
-    oldest = min((timestamp, int(message_id)) for message_id, timestamp in (prior or [match]))
-    after_opening = [row for row in history if (row[1], int(row[0])) > oldest]
-    cards = _opening_card_entries(opening, 0, cooldown, history=after_opening, cid=cid,
-                                  allow_missing=time.time() - stamp <= RECOVERY_REPLY_MAX_AGE and len(history) < 500)
+    cards = []
+    if not strictly_anchored:
+        prior = _opening_text_match(history, item["content"], until=stamp)
+        oldest = min((timestamp, int(message_id)) for message_id, timestamp in (prior or [match]))
+        after_opening = [row for row in history if (row[1], int(row[0])) > oldest]
+        cards = _opening_card_entries(opening, 0, cooldown, history=after_opening, cid=cid,
+                                      allow_missing=time.time() - stamp <= RECOVERY_REPLY_MAX_AGE and len(history) < 500)
     if not rlog.record_opening_evidence(cid, text_id, trigger_id, int(item["seq"]), item["content"], cards,
                                         resolve_attempt=attempt, reply_id=reply_id):
         return False
+    if strictly_anchored:
+        _register_historical_opening_card(cid, opening, history, match, cooldown, trigger_id)
     greeted.add(cid)
     _save_greeted(greeted)
     trace = _brain.log_receipt(cid, int(item["seq"]), "text", "sent")
@@ -4699,35 +4732,141 @@ def _first_opening_text(opening):
     return ""
 
 
+def _register_historical_opening_card(cid, opening, history, match, cooldown, trigger_id=""):
+    """Record history or a missing card; historical evidence cannot authorize another send."""
+    items = opening["items"]
+    if (len(items) < 2 or items[1]["kind"] != "location"
+            or (len(items) > 2 and items[2]["kind"] == "location")
+            or len(history) >= 500 or _opening_text_match(history, items[0]["content"]) != [match]):
+        return
+    mid, stamp = match
+    age = time.time() - stamp
+    if not 0 <= age <= REPORT_FIRST_WINDOW:
+        return
+    after_text = [row for row in history if (row[1], int(row[0])) > (stamp, int(mid))]
+    cards = _opening_card_entries(opening, 0, cooldown, history=after_text, cid=cid)
+    if not cards:
+        return
+    seq, version, due, state, card_id = cards[0]
+    detail = ""
+    if state == "held":
+        detail = "目标会话已有多条匹配位置卡，需核对落点"
+    elif state == "ready":
+        state = "held"
+        detail = ("超过位置卡恢复时限，保留待核对" if age > RECOVERY_REPLY_MAX_AGE
+                  else "等待 Win 核对当前私聊，未重发开场文字")
+    registered = rlog.register_missing_opening_card(cid, f"{cid}:{mid}", (seq, version, due, state, card_id),
+                                                   stamp, trigger_id, detail)
+    if registered and state == "sent":
+        _report_opening_card(cid, seq, "sent", "从企微出站补核到该位置卡", card_id)
+    elif registered and state == "held":
+        log("opening_card_history_held", scope="send", conv_id=cid, part=seq, detail=detail)
+
+
+def _anchored_ambiguous_opening(store, account, attempt, expected, finished):
+    """The attempt saw several outbounds; require the original inbound and one exact candidate globally."""
+    cid, mid, stamp = attempt["conv_id"], str(attempt["message_id"]), attempt["msg_time"]
+    peer = _recipient_other(account, cid)
+    if not peer or not mid.isdigit() or not stamp or not 0 <= time.time() - finished <= REPORT_FIRST_WINDOW:
+        return None
+    try:
+        conn = store._conn("message.db")
+        if conn is None:
+            return None
+        with closing(conn):
+            anchor = conn.execute("""SELECT 1 FROM message_table WHERE conversation_id=? AND message_id=?
+                AND send_time=? AND CAST(sender_id AS TEXT)=? AND content_type IN (0,2,573)""",
+                (cid, mid, stamp, peer)).fetchone()
+            if anchor is None:
+                return None
+            rows = conn.execute("""SELECT conversation_id,message_id,send_time,content FROM message_table
+                WHERE CAST(sender_id AS TEXT)=? AND send_time BETWEEN ? AND ?
+                  AND (send_time,message_id)>(?,?) AND content_type IN (0,2,573)
+                ORDER BY send_time,message_id LIMIT 101""",
+                (account, finished - 15, finished + 2, stamp, int(mid))).fetchall()
+        if len(rows) >= 101:
+            return None
+        wanted = _normalize_outbound_text(expected)
+        matches = []
+        for target, out_id, at, raw in rows:
+            decoded = _opening_outbound_text(raw)
+            if decoded == wanted or _decoded_outbound_text(raw) == wanted:
+                matches.append((target, str(out_id), at, decoded))
+        if len(matches) == 1 and matches[0][0] == cid and matches[0][3] == wanted:
+            return matches[0][1:3]
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        pass
+    return None
+
+
+_last_opening_card_backfill_at = float("-inf")
+
+
 def _reconcile_unconfirmed_openings(store: Store, cfg: dict, account: str, greeted: set[str]) -> None:
+    global _last_opening_card_backfill_at
     if not _brain or getattr(_brain, "reply_provider", "") != "agent":
         return
-    attempts = rlog.unconfirmed_opening_attempts()
-    if not attempts or not _opening_account_matches(store, account):
+    scan_confirmed = monotonic() - _last_opening_card_backfill_at >= 60
+    attempts = rlog.unconfirmed_opening_attempts(time.time() - REPORT_FIRST_WINDOW if scan_confirmed else None)
+    if (not attempts and not scan_confirmed) or not _opening_account_matches(store, account):
         return
     opening = _brain.opening()
     expected = _first_opening_text(opening)
-    if not expected:
+    if not _normalize_outbound_text(expected) or opening.get("pending") or opening.get("blocked"):
+        return
+    item = opening["items"][0]
+    confirmed = []
+    if scan_confirmed:
+        _last_opening_card_backfill_at = monotonic()
+        if (opening.get("version") and len(opening["items"]) >= 2
+                and opening["items"][1]["kind"] == "location"):
+            confirmed = rlog.confirmed_opening_without_cards(
+                account, int(item["seq"]), expected, time.time() - REPORT_FIRST_WINDOW)
+    if not attempts and not confirmed:
         return
     try:
+        signature = wal_signature(store.data_dir)
         refresh_store(store)
     except (OSError, RuntimeError, sqlite3.Error):
         return
-    if not _opening_account_matches(store, account):
+    if not _opening_account_matches(store, account) or wal_signature(store.data_dir) != signature:
         return
+    for row in confirmed:
+        cid = row["conv_id"]
+        mid = row["message_id"].removeprefix(f"opening:{item['seq']}:{cid}:")
+        if not mid.isdigit() or rlog.has_unconfirmed_opening(cid):
+            continue
+        history = _opening_history(store, account, cid)
+        matches = _opening_text_match(history or (), expected)
+        if not _opening_account_matches(store, account) or wal_signature(store.data_dir) != signature:
+            return
+        if len(matches) == 1 and matches[0][0] == mid:
+            _register_historical_opening_card(cid, opening, history, matches[0], float(cfg["cooldown"]))
     for attempt in attempts:
         cid, finished = attempt["conv_id"], float(attempt["replied_at"] or 0)
         if not finished or _normalize_outbound_text(attempt["reply_text"]) != _normalize_outbound_text(expected):
             continue
-        history = _opening_history(store, account, cid, since=finished - 15)
-        matches = _opening_text_match(history or [], expected, until=finished + 2)
-        if len(matches) != 1 or len(history) >= 500:
-            continue
+        strict = (attempt["error"] or "").endswith(rlog.OPENING_MULTIPLE_OUTBOUND)
+        if strict:
+            if attempt["error"] not in (rlog.OPENING_MULTIPLE_OUTBOUND,
+                    f"开场第 {item['seq']} 项未完成，已有 0 项执行成功：{rlog.OPENING_MULTIPLE_OUTBOUND}"):
+                continue
+            match = _anchored_ambiguous_opening(store, account, attempt, expected, finished)
+            if match is None:
+                continue
+        else:
+            history = _opening_history(store, account, cid, since=finished - 15)
+            matches = _opening_text_match(history or [], expected, until=finished + 2)
+            if len(matches) != 1 or len(history) >= 500:
+                continue
+            match = matches[0]
         # Include the earlier card when this attempt was itself a duplicate.
         # An unreadable history cannot prove the customer is missing a card.
         full_history = _opening_history(store, account, cid)
-        if full_history is None:
+        if not full_history:
             continue
+        if strict and (not _opening_account_matches(store, account) or wal_signature(store.data_dir) != signature):
+            return
         question = rlog.opening_held_question(cid)
         reply_id = ""
         if (question and cid not in remote_cfg.takeover_sessions() and cid not in remote_cfg.abandoned_sessions()
@@ -4735,8 +4874,8 @@ def _reconcile_unconfirmed_openings(store: Store, cfg: dict, account: str, greet
             msg_id = str(question["message_id"])
             if msg_id.isdigit() and (int(question["msg_time"]), int(msg_id)) > (full_history[0][1], full_history[0][0]):
                 reply_id = msg_id
-        _record_historical_opening(cid, greeted, opening, full_history, matches[0], attempt["message_id"],
-                                   float(cfg["cooldown"]), attempt=True, reply_id=reply_id)
+        _record_historical_opening(cid, greeted, opening, full_history, match, attempt["message_id"],
+                                   float(cfg["cooldown"]), attempt=True, reply_id=reply_id, strictly_anchored=strict)
 
 
 def _opening_needed(cid: str, greeted: set[str]) -> bool:
@@ -4890,7 +5029,7 @@ def _reply_delivery_parts(parts, card, medias, ordered_plan, *, appointment_conf
     return [{"kind": "text", "body": body} for body in parts] + ([location] if location else [])
 
 
-def _delivery_history(store, account, cid, mid, stamp):
+def _delivery_history(store, account, cid, mid, stamp, *, include_unknown_type=False):
     peer = _recipient_other(account, cid)
     if not peer or not str(mid).isdigit() or not stamp:
         return None
@@ -4916,9 +5055,11 @@ def _delivery_history(store, account, cid, mid, stamp):
                 return None
             rows = db.execute("""SELECT message_id,send_time,CAST(sender_id AS TEXT),content_type,content
                 FROM message_table WHERE conversation_id=? AND (send_time,message_id)>=(?,?)
-                AND content_type<>1011 ORDER BY send_time,message_id LIMIT 101""",
-                (cid, stamp, int(mid))).fetchall()
-        if not rows or len(rows) >= 101 or str(rows[0][0]) != str(mid) or rows[0][2] != peer:
+                AND (content_type<>1011 OR (? AND content_type IS NULL)) ORDER BY send_time,message_id LIMIT 101""",
+                (cid, stamp, int(mid), include_unknown_type)).fetchall()
+        if (not rows or len(rows) >= 101 or str(rows[0][0]) != str(mid) or rows[0][2] != peer
+                or (include_unknown_type and (wal_signature(store.data_dir) != current_signature
+                                              or not _opening_account_matches(store, account)))):
             return None
         return rows
     except (OSError, RuntimeError, TypeError, ValueError, AttributeError, sqlite3.Error):
@@ -4966,39 +5107,55 @@ def _delivery_readback(store, rows, account, cid, plan, part):
     return f"{cid}:{mid}"
 
 
-def _appointment_card_after_inbound(rows, account, cid, plan, now):
-    """A real delivered notice can still complete its location step after a safe new message."""
-    if rows is None or plan["step"] != 1 or len(plan["parts"]) != 2 or len(plan["receipts"]) != 1:
+def _is_appointment_delivery(plan):
+    parts = plan["parts"]
+    return (len(parts) == 2 and parts[0]["kind"] == "text" and parts[1]["kind"] == "location"
+            and parts[1].get("appointment_confirmation") is True)
+
+
+def _appointment_safe_followup(row, peer, *, for_reconciliation=False):
+    _, _, who, kind, raw = row
+    if not peer or who != peer or kind not in (0, 2, 573):
         return False
-    text_part, card_part = plan["parts"]
-    if text_part["kind"] != "text" or card_part["kind"] != "location" or card_part.get("appointment_confirmation") is not True:
-        return False
-    out = rows[1:2]
-    if not out:
-        return False
-    mid, sent_at, sender, kind, raw = out[0]
-    if (sender != account or [f"{cid}:{mid}"] != plan["receipts"] or not 0 <= now - sent_at <= 120
-            or not _delivery_part_matches(text_part, kind, raw)):
+    text = unicodedata.normalize("NFKC", _opening_outbound_text(raw))
+    compact = re.sub(r"[,。.!\s\ufe0e\ufe0f]", "", text)
+    if re.fullmatch(r"(?:好(?:的|呀|啊)?|行(?:的|啊)?|可以(?:的|啊)?|收到|知道了|了解了|明白(?:了)?|嗯+|没问题|ok(?:ay)?|谢谢(?:你|您|提醒)?|辛苦了|👍|👌|🆗)+", compact, re.I):
+        return True
+    if for_reconciliation and re.fullmatch(
+        r"(?:(?:面试(?:地点|地址)|地址|位置)(?:在哪里|在哪|发一下)|发(?:个|一下)?(?:定位|位置)|定位发一下)[?]?",
+        text.strip(),
+    ):
+        return True
+    # Match complete questions only. A mention of wages can also be part of a cancellation.
+    return bool(re.fullmatch(
+        r"(?:请问|想问一下)?(?:这边|这个岗位|工厂)?(?:"
+        r"(?:的)?(?:工资|工价|薪资)(?:是多少|多少|怎么算|怎么发|按小时发吗|按月发吗)(?:呢|啊)?"
+        r"|(?:工资|薪资)是(?:你们?(?:这边)?|劳务|中介)(?:全部)?发还是工厂(?:直接)?发(?:呢|啊)?"
+        r"|(?:是)?(?:长白班|两班倒)(?:吗|呢|还是(?:长白班|两班倒))"
+        r"|(?:工时|班次)(?:怎么安排|是怎么排的)(?:呢|啊)?)[?]?$", text.strip()))
+
+
+def _appointment_card_after_inbound(rows, account, cid, plan, now, *, for_reconciliation=False):
+    """A reconciliation match explains a hold; it never authorizes an additional send."""
+    if not rows or not _is_appointment_delivery(plan):
         return False
     peer = _recipient_other(account, cid)
-    for _, _, who, kind, raw in rows[2:]:
-        if who != peer or kind not in (0, 2, 573):
-            return False
-        text = unicodedata.normalize("NFKC", _opening_outbound_text(raw))
-        compact = re.sub(r"[,。.!\s\ufe0e\ufe0f]", "", text)
-        if re.fullmatch(r"(?:好(?:的|呀|啊)?|行(?:的|啊)?|可以(?:的|啊)?|收到|知道了|了解了|明白(?:了)?|嗯+|没问题|ok(?:ay)?|谢谢(?:你|您|提醒)?|辛苦了|👍|👌|🆗)+", compact, re.I):
-            continue
-        # Recognize a few complete job questions, not arbitrary sentences that
-        # merely mention wages or shifts (e.g. "工资不合适我就不参加了").
-        if re.fullmatch(
-                r"(?:请问|想问一下)?(?:这边|这个岗位|工厂)?(?:"
-                r"(?:的)?(?:工资|工价|薪资)(?:是多少|多少|怎么算|怎么发|按小时发吗|按月发吗)(?:呢|啊)?"
-                r"|(?:工资|薪资)是(?:你们?(?:这边)?|劳务|中介)(?:全部)?发还是工厂(?:直接)?发(?:呢|啊)?"
-                r"|(?:是)?(?:长白班|两班倒)(?:吗|呢|还是(?:长白班|两班倒))"
-                r"|(?:工时|班次)(?:怎么安排|是怎么排的)(?:呢|啊)?)[?]?$", text.strip()):
-            continue
+    if not peer or rows[0][2] != peer:
         return False
-    return bool(rows[2:])
+    after = rows[1:]
+    if plan["step"] == 0 and not plan["receipts"]:
+        return for_reconciliation and bool(after) and 0 <= now - rows[0][1] <= 120 and all(
+            _appointment_safe_followup(row, peer, for_reconciliation=True) for row in after)
+    if plan["step"] != 1 or len(plan["receipts"]) != 1:
+        return False
+    outbound = [row for row in after if row[2] == account]
+    if len(outbound) != 1 or (not for_reconciliation and after[0] != outbound[0]):
+        return False
+    mid, sent_at, _, kind, raw = outbound[0]
+    return ([f"{cid}:{mid}"] == plan["receipts"] and 0 <= now - sent_at <= 120
+            and _delivery_part_matches(plan["parts"][0], kind, raw) and len(after) > 1
+            and all(row[2] == account or _appointment_safe_followup(row, peer, for_reconciliation=for_reconciliation)
+                    for row in after))
 
 
 def _resume_reply_deliveries(store, cfg, account):
@@ -5012,8 +5169,13 @@ def _resume_reply_deliveries(store, cfg, account):
         authorized = plan["identity"] == _reply_plan_identity(cfg, hint, account)
         if not plan["started_at"] and now < plan["retry_at"]:
             continue
+        appointment = _is_appointment_delivery(plan)
+
         def current_history():
-            history = _delivery_history(store, account, cid, mid, plan["msg_time"])
+            history = (_delivery_history(store, account, cid, mid, plan["msg_time"], include_unknown_type=True)
+                       if appointment else _delivery_history(store, account, cid, mid, plan["msg_time"]))
+            if appointment and history and history[0][1] != plan["msg_time"]:
+                return None
             return _exclude_confirmed_opening(history, account, cid) if plan.get("catchup") else history
 
         rows = current_history()
@@ -5028,10 +5190,15 @@ def _resume_reply_deliveries(store, cfg, account):
                 continue
         if rows is not None and not plan["started_at"] and any(
                 sender == _recipient_other(account, cid) for _, _, sender, _, _ in rows[1:]) and not _appointment_card_after_inbound(rows, account, cid, plan, now):
-            if part.get("appointment_confirmation") is True and plan["receipts"]:
-                detail = "面试通知已发，收到无法安全续发定位卡的新来信，已保留待核对"
+            if appointment:
+                remaining = "定位卡" if plan["receipts"] else "面试通知和定位卡"
+                if _appointment_card_after_inbound(rows, account, cid, plan, now, for_reconciliation=True):
+                    detail = f"{remaining}已保留，等待 Win 核对当前私聊"
+                else:
+                    detail = f"收到可能影响面试安排的新来信，{remaining}已保留待核对"
                 rlog.close_reply_delivery(account, cid, mid, detail)
-                _brain.log_delivery(plan["trace_id"], "failed", session_key=cid, detail=detail)
+                _brain.log_delivery(plan["trace_id"], "unknown" if plan["receipts"] else "failed",
+                                    session_key=cid, detail=detail)
             else:
                 rlog.close_reply_delivery(account, cid, mid, "收到新来信，旧回复的未发部分停止", superseded=True)
             continue
@@ -5060,7 +5227,12 @@ def _resume_reply_deliveries(store, cfg, account):
             return history_is_current(current_history())
 
         if not history_is_current(rows):
-            rlog.close_reply_delivery(account, cid, mid, "企微已出现其他消息，旧回复停止", superseded=True)
+            if appointment:
+                detail = "原私聊出现未归账的消息，面试通知的剩余步骤已保留待核对"
+                rlog.close_reply_delivery(account, cid, mid, detail)
+                _brain.log_delivery(plan["trace_id"], "unknown", session_key=cid, detail=detail)
+            else:
+                rlog.close_reply_delivery(account, cid, mid, "企微已出现其他消息，旧回复停止", superseded=True)
             continue
         binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
         if binding and binding.get("status") != "verified":
@@ -5079,25 +5251,31 @@ def _resume_reply_deliveries(store, cfg, account):
         evidence = {}
         if not rlog.begin_delivery_part(account, cid, mid, index, time.time()):
             continue
-        appointment_card = part.get("appointment_confirmation") is True
-        if appointment_card:
+        if appointment:
             permission = _brain.appointment_delivery_permission(plan["trace_id"], cid)
             if permission != "allow":
                 if permission == "hold":
-                    detail = "面试安排或接待状态已变化，定位卡未发送，已保留待核对"
+                    detail = "面试安排或接待状态已变化，剩余步骤未发送，已保留待核对"
                     rlog.close_reply_delivery(account, cid, mid, detail)
-                    _brain.log_delivery(plan["trace_id"], "failed", session_key=cid, detail=detail)
+                    _brain.log_delivery(plan["trace_id"], "unknown" if plan["receipts"] else "failed",
+                                        session_key=cid, detail=detail)
                 else:
                     rlog.defer_delivery_part(account, cid, mid, index, time.time() + 30,
-                                             "暂时无法复核面试安排，位置卡已延后", count_failure=False)
+                                             "暂时无法复核面试安排，剩余步骤已延后", count_failure=False)
                 continue
+
+        def appointment_still_active():
+            if not appointment or _brain.appointment_delivery_permission(plan["trace_id"], cid) == "allow":
+                return True
+            evidence["unsent"] = True
+            return False
 
         _last_reply_at = time.time()
         try:
             if part["kind"] == "text":
                 status, detail, receipt = _send_text(
                     store, term, cid, part["body"], route="auto", log_fn=log, require_recipient=True,
-                    authorize=lambda: still_current() and _check_reply_mode("online"),
+                    authorize=lambda: appointment_still_active() and _check_reply_mode("online") and still_current(),
                     authorize_before_paste=still_current, dispatch_guard=still_current,
                     evidence=evidence, message_id=mid, part=index + 1, parts=len(plan["parts"]))
             else:
@@ -5112,8 +5290,7 @@ def _resume_reply_deliveries(store, cfg, account):
                     else:
                         status, detail, receipt = _send_opening_card(
                             store, cid, part["card"], before, "", still_current,
-                            lambda: (not appointment_card or _brain.appointment_delivery_permission(plan["trace_id"], cid) == "allow")
-                            and still_current() and _check_reply_mode("online"))
+                            lambda: appointment_still_active() and _check_reply_mode("online") and still_current())
             if status == "sent":
                 if rlog.confirm_delivery_part(account, cid, mid, index, receipt) and index + 1 == len(plan["parts"]):
                     _brain.log_delivery(plan["trace_id"], "sent", session_key=cid, detail=detail, message_id=receipt)
@@ -5130,7 +5307,7 @@ def _resume_reply_deliveries(store, cfg, account):
     return False
 
 
-def _catchup_still_unanswered(store, account, row, *, after_opening=False):
+def _catchup_still_unanswered(store, account, row, *, after_opening=False, exact=False):
     cid = row["conv_id"]
     peer = _recipient_other(account, cid)
     if not peer:
@@ -5138,18 +5315,54 @@ def _catchup_still_unanswered(store, account, row, *, after_opening=False):
     alternate = f"S:{peer}_{account}" if cid == f"S:{account}_{peer}" else f"S:{account}_{peer}"
     if alternate != cid and rlog.recipient_recovery_other_order_uncertain(alternate, float(row["msg_time"] or 0)):
         return False
-    history = _delivery_history(store, account, row["conv_id"], row["message_id"], row["msg_time"])
+    target = (store, account, row["conv_id"], row["message_id"], row["msg_time"])
+    history = _delivery_history(*target, include_unknown_type=True) if exact else _delivery_history(*target)
     if after_opening:
         history = _exclude_confirmed_opening(history, account, row["conv_id"])
     if history is None or len(history) != 1:
         return False
-    _, _, _, kind, raw = history[0]
+    _, stamp, _, kind, raw = history[0]
+    if exact and (stamp != row["msg_time"] or kind != row["in_type"] or kind not in (0, 2, 573)):
+        return False
     if kind == 38 and row["in_type"] == 38:
         return bool(raw)
     expected = _normalize_outbound_text(row["in_text"] or "")
     if not expected or kind not in (0, 2, 573):
         return False
     return expected in (_opening_outbound_text(raw), _normalize_outbound_text(_pb_text(raw) or ""))
+
+
+def _restart_reply_evidence(store, cfg, account, row, *, enabled):
+    cid = row["conv_id"]
+    if not enabled or _reply_source_identity()[0] != "agent":
+        return False, "当前未启用系统 Agent 自动回复，未重新排队"
+    if cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions():
+        return False, "本会话已由人工接管或已结束，未重新排队"
+    peer = _recipient_other(account, cid)
+    if not peer or (_recipient_binding_enabled and not remote_cfg.recipient_binding_account_active(account)):
+        return False, "当前企微账号或私聊无法核对，未重新排队"
+    binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
+    if binding:
+        name, _ = _resolve_recipient(store, cid, binding)
+        search = _recipient_search_term(store, peer, name, preserve=True) if binding.get("status") == "verified" else ""
+    else:
+        name, search, _ = _recipient_search_choice(store, cid, allow_session=not _recipient_binding_enabled)
+    if (not name or not search or is_system_conv(cid, name) or is_system_conv(cid, row["conv_name"])
+            or not match_target({"conv_id": cid, "conv_name": name}, cfg["target"])):
+        return False, "当前没有符合规则的私聊搜索方式，未重新排队"
+    digest = _picker_search_digest(search)
+    # Unavailable quarantine data is insufficient to authorize a retry.
+    if (account, peer, digest) in _pending_misroute_holds or rlog.misrouted_search_held(account, peer, digest) is not False:
+        return False, "当前搜索曾发错会话或无法核对，未重新排队"
+    if rlog.picker_search_held(account, cid, digest) is not False:
+        return False, "当前搜索曾打开选人框或无法核对，未重新排队"
+    flow = _flow_store().get(cid)
+    if flow and flow["phase"] not in ("expired", "followup_sent", "replied"):
+        return False, "该会话的接待流程仍需核对，未重新排队"
+    if not _catchup_still_unanswered(store, account, row, exact=True):
+        return False, "原来信无法核对，或其后已有其他消息，未重新排队"
+    # This is history evidence only; it cannot prove the identity of the active chat.
+    return True, ""
 
 
 def _restore_catchup(store, cfg, account):
@@ -8156,6 +8369,8 @@ def main() -> int:
         ready = reception_ready(wecom_state)
         scan_added_contacts(store, cfg)
         scan(store, cfg)
+        if runtime_heartbeat is not None:
+            runtime_heartbeat.reconcile_replies(store, cfg, enabled=ready and not cfg["dry_run"])
         if ready:
             result = drain(store, cfg, dry=cfg["dry_run"], wecom_state=wecom_state)
             if reception_ready(wecom_state):
@@ -8242,6 +8457,8 @@ def main() -> int:
             n += scan(store, cfg)
             if n:
                 log(f"新登记 {n} 条")
+            if runtime_heartbeat is not None:
+                runtime_heartbeat.reconcile_replies(store, cfg, enabled=ready and not cfg["dry_run"])
             if ready:
                 drain(store, cfg, dry=cfg["dry_run"], wecom_state=wecom_state)
                 if reception_ready(wecom_state):

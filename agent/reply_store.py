@@ -294,7 +294,9 @@ def queue_snapshot(account: str, limit: int = 500) -> dict:
                   "queued_at": row["queued_at"], "state": row["state"], "count": row["count"],
                   "error": row["error"] or "", "reply_preview": row["reply_preview"],
                   "priority": row["priority"], "order": index + 1,
-                  "can_review_opening": _reviewable_opening(con, row)} for index, row in enumerate(rows[:limit])]
+                   "can_review_opening": _reviewable_opening(con, row),
+                   "can_reconcile_reply": row["state"] in ("held", "unknown")}
+                  for index, row in enumerate(rows[:limit])]
         return {"items": items, "total": len(rows),
                 "executable": sum(row["state"] in ("pending", "failed", "generating", "sending") for row in rows)}
     finally:
@@ -311,27 +313,43 @@ def queue_receipts(account: str, epoch: str) -> list[dict]:
         con.close()
 
 
-def apply_queue_control(command: dict, account: str, epoch: str) -> dict:
+def _queue_control_target(con, command, account, epoch):
+    if not (command.get("id") and command.get("account_id") == account and command.get("epoch") == epoch
+            and _queue_account == account and _queue_epoch == epoch
+            and 0 <= time.time() * 1000 - float(command.get("created_at") or 0) < 120_000):
+        return None
+    return next((row for row in _queue_rounds(con, account)
+                 if row["conv_id"] == command.get("conv_id") and row["version"] == command.get("version")), None)
+
+
+def apply_queue_control(command: dict, account: str, epoch: str, *, reconcile=None) -> dict:
     identifier = str(command.get("id") or "")
+    action = command.get("action")
+    receipt_query = "SELECT id,status,reason FROM reply_queue_controls WHERE id=?"
     con = _conn()
     try:
+        proof = None
+        if action == "reconcile_reply" and reconcile is not None:
+            prior = con.execute(receipt_query, (identifier,)).fetchone()
+            if prior:
+                return dict(prior)
+            candidate = _queue_control_target(con, command, account, epoch)
+            if candidate and not _reply_reconciliation_blocker(con, account, candidate):
+                # Read/decrypt outside the write lock; recheck the version before recording the result.
+                proof = reconcile(candidate)
         con.execute("BEGIN IMMEDIATE")
-        prior = con.execute("SELECT id,status,reason FROM reply_queue_controls WHERE id=?", (identifier,)).fetchone()
+        prior = con.execute(receipt_query, (identifier,)).fetchone()
         if prior:
             return dict(prior)
         status, reason = "expired", "账号、运行代次或来信已变化"
-        target = None
-        if (identifier and command.get("account_id") == account and command.get("epoch") == epoch
-                and _queue_account == account and _queue_epoch == epoch
-                and 0 <= time.time() * 1000 - float(command.get("created_at") or 0) < 120_000):
-            target = next((row for row in _queue_rounds(con, account)
-                           if row["conv_id"] == command.get("conv_id") and row["version"] == command.get("version")), None)
-        action = command.get("action")
+        target = _queue_control_target(con, command, account, epoch)
         if target:
             state = target["state"]
             allowed = (_reviewable_opening(con, target) if action == "review_opening" else
                        state == "paused" if action == "resume" else state in ("pending", "failed", "generating", "waiting"))
-            if action not in ("top", "pause", "skip", "resume", "review_opening") or not allowed:
+            if action == "reconcile_reply":
+                status, reason = _reply_reconciliation_result(con, account, target, proof)
+            elif action not in ("top", "pause", "skip", "resume", "review_opening") or not allowed:
                 status, reason = "rejected", "已经发送、被拦截或待核对，操作未执行"
             elif action == "review_opening":
                 note = str(command.get("review_note") or "").strip()
@@ -381,6 +399,44 @@ def apply_queue_control(command: dict, account: str, epoch: str) -> dict:
         return {"id": identifier, "status": status, "reason": reason}
     finally:
         con.close()
+
+
+def _reply_reconciliation_blocker(con, account, target):
+    if target["last_step"] == "partial" or target["status"] == "unknown":
+        return "本轮可能已发出部分或全部消息，未重新排队"
+    if target["state"] == "sending":
+        return "本轮正在发送，未重新排队"
+    if target["state"] == "paused" or con.execute(
+        "SELECT 1 FROM reply_queue_overrides WHERE account_id=? AND conv_id=? AND paused=1",
+        (account, target["conv_id"]),
+    ).fetchone():
+        return "本轮已暂停，未重新排队"
+    # Only this persisted stage is written when no input was dispatched. A generic hold,
+    # zero attempts alone, or a matching error message cannot authorize another send.
+    if target["status"] != "held" or target["last_step"] != "recipient-blocked":
+        return "未能确认本轮在发送前停止，未重新排队"
+    if not con.execute(f"""SELECT 1 FROM reply_log AS selected WHERE id=? AND {_CATCHUP_ELIGIBLE}
+        AND NOT EXISTS (SELECT 1 FROM reply_deliveries d WHERE d.account_id=?
+          AND d.conv_id=selected.conv_id AND d.message_id=selected.message_id)
+        AND NOT EXISTS (SELECT 1 FROM opening_cards card WHERE card.conv_id=selected.conv_id
+          AND card.trigger_id=selected.message_id)""",
+        (target["id"], time.time() - 3600, account, account),
+    ).fetchone():
+        return "来信已变化、已过恢复时限或有其他发件记录，未重新排队"
+    return ""
+
+
+def _reply_reconciliation_result(con, account, target, proof):
+    blocker = _reply_reconciliation_blocker(con, account, target)
+    if blocker:
+        return "rejected", blocker
+    proved, reason = proof or (False, "")
+    if not proved:
+        return "rejected", reason or "未能确认本轮未发出，未重新排队"
+    # Decrypted history proves which incoming message was examined, not which conversation
+    # is open after search. Keep the original queue entry untouched until Windows can
+    # independently observe the active private-chat ID before dispatch.
+    return "rejected", "原私聊记录未见回复；还不能确认企微当前打开的私聊就是原会话，本次未重新排队"
 
 
 _OPENING_FAILED_HOLD = "开场发送失败，暂停本轮，待人工核对"
@@ -785,14 +841,50 @@ def stage_opening_card(cid: str, seq: int, version: str, text_id: str, due_at: f
                        VALUES (?,?,?,?,?,?,?)""", (cid, seq, version, text_id, trigger_id, time.time(), due_at))
 
 
-def unconfirmed_opening_attempts() -> list[dict]:
+OPENING_MULTIPLE_OUTBOUND = "同一发送时段有多条新增出站，需核对实际落点"
+
+
+def unconfirmed_opening_attempts(ambiguous_since: float | None = None) -> list[dict]:
     with _welcome_conn() as con:
         return [dict(row) for row in con.execute(
             """SELECT * FROM reply_log WHERE scene='开场' AND status='unknown'
                AND last_step='unknown' AND COALESCE(reply_text,'')<>''
                AND (error LIKE '%已执行发送，企微库未确认目标会话%'
-                    OR error LIKE '%未回读到目标会话中唯一的新消息%')
-               ORDER BY replied_at DESC""")]
+                    OR error LIKE '%未回读到目标会话中唯一的新消息%'
+                    OR (replied_at>=? AND (error=? OR error LIKE ?)))
+               ORDER BY replied_at DESC""", (ambiguous_since, OPENING_MULTIPLE_OUTBOUND, "%：" + OPENING_MULTIPLE_OUTBOUND))]
+
+
+def confirmed_opening_without_cards(account: str, seq: int, body: str, since: float) -> list[dict]:
+    with _welcome_conn() as con:
+        return [dict(row) for row in con.execute(
+            """SELECT r.conv_id,r.message_id FROM reply_log r
+               WHERE r.status='sent' AND r.last_step='sent-confirmed' AND r.scene='开场'
+                 AND r.reply_text=? AND r.replied_at>=?
+                 AND substr(r.message_id,1,length(? || r.conv_id || ':'))=(? || r.conv_id || ':')
+                 AND (substr(r.conv_id,1,length(?))=? OR
+                      (substr(r.conv_id,1,2)='S:' AND substr(r.conv_id,-length(?))=?))
+                 AND NOT EXISTS (SELECT 1 FROM opening_cards c WHERE c.conv_id=r.conv_id)
+               ORDER BY r.replied_at DESC LIMIT 25""",
+            (body, since, f"opening:{seq}:", f"opening:{seq}:",
+             f"S:{account}_", f"S:{account}_", f"_{account}", f"_{account}"))]
+
+
+def register_missing_opening_card(cid: str, text_id: str, card: tuple,
+                                  text_sent_at: float, trigger_id: str = "", detail: str = "") -> bool:
+    seq, version, due, state, card_id = card
+    if not (state == "held" and not card_id
+            or state == "sent" and card_id.startswith(cid + ":") and card_id[len(cid) + 1:].isdigit()):
+        return False
+    with _welcome_conn() as con:
+        # Any existing lifecycle (including another version's hold) takes
+        # precedence over a historical repair. Never reopen or replace it.
+        return con.execute(
+            """INSERT OR IGNORE INTO opening_cards
+               (conv_id,seq,version,text_id,trigger_id,created_at,retry_at,state,message_id,error)
+               SELECT ?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (
+                   SELECT 1 FROM opening_cards WHERE conv_id=?)""",
+            (cid, seq, version, text_id, trigger_id, text_sent_at, due, state, card_id, detail, cid)).rowcount == 1
 
 
 def record_opening_evidence(cid: str, text_id: str, trigger_id: str, seq: int, body: str,
