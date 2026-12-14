@@ -1646,8 +1646,8 @@ def _conversation_peer_name(store: Store, cid: str) -> str:
     return ""
 
 
-def _recipient_search_choice(store: Store, cid: str, names=None, *, allow_session: bool = True
-                             ) -> tuple[str, str, bool]:
+def _recipient_search_choice(store: Store, cid: str, names=None, *, allow_session: bool = True,
+                             allow_short: bool = True) -> tuple[str, str, bool]:
     """Return the existing name, its native search term, and known name conflict."""
     peer = _recipient_other(_recipient_account(store), cid)
     if not peer:
@@ -1661,12 +1661,14 @@ def _recipient_search_choice(store: Store, cid: str, names=None, *, allow_sessio
         return "", "", True
     if not primary and allow_session:
         primary = _conversation_peer_name(store, cid)
-    search = _recipient_search_term(store, peer, primary, names=names)
+    search = _recipient_search_term(store, peer, primary, names=names, allow_short=allow_short)
     return (primary, search, False) if search else ("", "", False)
 
 
-def _recipient_term_for_send(store: Store, cid: str, names=None, *, allow_session: bool = True) -> str:
-    return _recipient_search_choice(store, cid, names, allow_session=allow_session)[0]
+def _recipient_term_for_send(store: Store, cid: str, names=None, *, allow_session: bool = True,
+                             allow_short: bool = True) -> str:
+    return _recipient_search_choice(store, cid, names, allow_session=allow_session,
+                                    allow_short=allow_short)[0]
 
 
 def _needs_direct_name(cid: str, name: object) -> bool:
@@ -2216,7 +2218,7 @@ def _flow_search_held(store: Store, cid: str) -> bool:
 
 
 def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool = False,
-                           names=None) -> str:
+                           names=None, allow_short: bool = True) -> str:
     """Choose a distinctive alias from the recipient's contacts or exact session."""
     if not peer or not name:
         return ""
@@ -2273,10 +2275,12 @@ def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool
     rival_signatures.update(
         _recipient_search_signature(alias) for alias, owner in session_aliases if owner != peer
     )
-    # 带空格/多段的名字不放行：企微会把多词搜索变成「选择联系人」弹窗，
+    # 放行范围由调用方给（allow_short）：回复、开场、补发都允许，因为客户昵称
+    # 就是表情时没有任何其它可搜的词；同名/互为子串/含空格仍然 held。
+    # 带空格/多段的名字也不放行：企微会把多词搜索变成「选择联系人」弹窗，
     # 那不是唯一性问题，是搜索框行为问题，仍然交给 held 人工。
     visible = name.strip()
-    if (signature and not any(char.isspace() for char in visible)
+    if (allow_short and signature and not any(char.isspace() for char in visible)
             and not any(rival and (signature in rival or rival in signature)
                         for rival in rival_signatures)):
         return visible
@@ -3072,7 +3076,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if not name:
             return "blocked", _RECIPIENT_BLOCKED, ""
     elif use_native_search or guard:
-        name, search_name, conflict = _recipient_search_choice(store, cid, allow_session=not managed)
+        # 2026-12-14 用户要求：纯表情/单字昵称也要能发，包括补发开场白。
+        # 唯一性由 _recipient_search_term 把关（同名、互为子串、含空格仍 held），
+        # 发送后仍有 target_match 回读兜底；这里按路由开关，附件与预约指令走各自通道。
+        allow_short = route in ("auto", "opening", "recontact") or recovery_dispatch
+        name, search_name, conflict = _recipient_search_choice(
+            store, cid, allow_session=not managed, allow_short=allow_short)
         if not name:
             if conflict and managed:
                 _queue_recipient_report(account, cid, "conflict")
@@ -3083,7 +3092,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 outcome="blocked", sender_pid=os.getpid(), **context)
             return "blocked", _RECIPIENT_BLOCKED if conflict else _RECIPIENT_ALIAS_MISSING, ""
     if not search_name:
-        search_name = _recipient_search_term(store, peer, name, preserve=bool(binding)) if use_native_search else name
+        search_name = (_recipient_search_term(store, peer, name, preserve=bool(binding),
+                                             allow_short=(route in ("auto", "opening", "recontact")
+                                                          or recovery_dispatch))
+                       if use_native_search else name)
     if not search_name:
         if evidence is not None:
             evidence["unsent"] = True
@@ -5539,11 +5551,21 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         opening_recovery = recovery_step == "opening-confirmed"
         guarded_opening_reply = pending_opening or opening_recovery
         confirmed_term = ""
+        confirmed_search = ""
         if guarded_opening_reply and _reader_can_reconcile_opening(store, account, cid):
             chosen_binding = bindings.get(cid)
             confirmed_term = (_resolve_recipient(store, cid, chosen_binding)[0] if chosen_binding
-                              else _recipient_term_for_send(store, cid, allow_session=not managed))
-        if guarded_opening_reply and (not _opening_recovery_term_safe(confirmed_term)
+                              else _recipient_term_for_send(store, cid, allow_session=not managed,
+                                                            allow_short=True))
+            if confirmed_term:
+                # 2026-12-14：补发开场白也要能用纯表情/单字昵称。旧的长度门槛
+                # 会把「😔」判成没有可搜索名，这类开场永远补不出去；唯一性仍由
+                # _recipient_search_term 把关，同名/互为子串照样返回空。
+                confirmed_search = _recipient_search_term(
+                    store, _recipient_other(account, cid), confirmed_term, allow_short=True)
+        # 旧的长度门槛仍然生效；只有它拒绝时才看唯一性搜索词（纯表情/单字）。
+        if guarded_opening_reply and (not (_opening_recovery_term_safe(confirmed_term)
+                                           or confirmed_search)
                                       or not (it.get("in_text") or "").strip()):
             rlog.mark_held(mid, cid, "该会话开场结果待人工核对")
             stats["blocked"] += 1

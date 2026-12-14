@@ -28,9 +28,9 @@ def search(tmp_path):
     return agent, store
 
 
-def term(agent, store, peer: str, contacts: dict[str, str]) -> str:
+def term(agent, store, peer: str, contacts: dict[str, str], *, allow_short: bool = True) -> str:
     store.contacts.return_value = contacts
-    return agent._recipient_search_term(store, peer, contacts.get(peer, ""))
+    return agent._recipient_search_term(store, peer, contacts.get(peer, ""), allow_short=allow_short)
 
 
 def test_single_chinese_character_is_searchable_when_unique(search):
@@ -79,3 +79,10 @@ def test_blank_nickname_never_produces_a_term(search):
 def test_plain_long_name_keeps_old_behaviour(search):
     agent, store = search
     assert term(agent, store, "one", {"one": "王经理"}) == "王经理"
+
+
+def test_short_or_emoji_name_is_not_used_for_openings(search):
+    """开场/新联系人事件保持保守：没有正文，只凭短名去开场等于问候陌生人。"""
+    agent, store = search
+    assert term(agent, store, "one", {"one": "青"}, allow_short=False) == ""
+    assert term(agent, store, "one", {"one": "🐴"}, allow_short=False) == ""
