@@ -906,8 +906,12 @@ def test_search_identity_is_checked_again_after_contact_trigger_is_queued(agent,
     assert agent.scan_added_contacts(store, CFG) == 1
     add(store, "old" if change == "duplicate" else "new", "Original name" if change == "duplicate" else "Changed name")
     agent.drain(store, CFG)
-    # 2026-12-15：同名（duplicate）与改昵称（rename）都不再拦发送，靠发后回读校验落点
-    agent.core_send.send.assert_called()
+    if change == "duplicate":
+        # Contact-only events have no unread cursor to prove a duplicate recipient.
+        agent.core_send.send.assert_not_called()
+    else:
+        agent.core_send.send.assert_called()
+        assert agent.core_send.send.call_args.args[1] == "Changed"
 
 
 def test_external_contact_sharing_employee_name_is_not_searched_ambiguously(agent, store):

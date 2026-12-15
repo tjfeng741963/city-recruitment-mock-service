@@ -321,6 +321,30 @@ def test_outbound_failure_is_durable_and_retried_after_restart(tmp_path):
     assert restarted._bridge_pending == {}
 
 
+def test_bridge_keeps_full_date_and_one_symbol_from_native_text(tmp_path):
+    import sqlite3
+    import time
+    agent = _load_autopilot()
+    reporter = make_reporter(agent, None, FakeBridge(), tmp_path)
+    path = tmp_path / "message.db"
+    def envelope(value):
+        text = value.encode()
+        return bytes([10, len(text) + 6, 8, 0, 18, len(text) + 2, 10, len(text)]) + text
+
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE message_table(message_id,conversation_id,sender_id,send_time,content_type,content)")
+        db.executemany("INSERT INTO message_table VALUES (?, 'S:fixture', 'other', ?, ?, ?)", [
+            (1, int(time.time()), 0, envelope("?")),
+            (2, int(time.time()), 2, envelope("12月21日中午12点半")),
+            (3, int(time.time()), 16, envelope("?")),
+        ])
+    reporter.store._conn.side_effect = lambda _: sqlite3.connect(path)
+    agent._pb_text = lambda _: "月21日中午12点半"
+    agent.direction_of = lambda *_: "inbound"
+    rows = reporter._collect_bridge_page()["messages"]
+    assert [r["content"] for r in rows] == ["?", "12月21日中午12点半", ""]
+
+
 def test_paged_bridge_catches_250_messages_after_lost_ack_and_restart(tmp_path):
     import sqlite3
     import time

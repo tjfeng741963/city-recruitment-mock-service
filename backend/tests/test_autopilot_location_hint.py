@@ -81,6 +81,10 @@ def test_location_is_recorded_and_yields_a_hint_end_to_end(agent):
     (0, "fragment", "👍"),
     (0, "fragment", "好的"),
     (0, "fragment", "OK"),
+    (0, "fragment", "?"),
+    (2, "fragment", "？"),
+    (573, "fragment", "！?"),
+    (2, "fragment", "好"),
     (29, "plain", ""),
     (1011, "plain", ""),
     (2, "truncated", ""),
@@ -111,6 +115,16 @@ def test_scan_recovers_only_verified_text(agent, tmp_path, kind, shape, expected
     agent.core_send.send.assert_not_called()
 
 
+@pytest.mark.parametrize("kind,raw", [
+    (16, b"\x0a\x07\x08\x00\x12\x03\x0a\x01?"),
+    (2, b"\x0a\x07\x08\x00\x12\x03\x0a\x01?\x10\x01"),
+    (0, b"\x0a\x07\x08\x00\x12\x03\x0a\x01\x00"),
+    (573, b"\x0a\x07\x08\x00\x12\x03\x0a\x01\xff"),
+])
+def test_symbol_recovery_requires_complete_printable_text(agent, kind, raw):
+    assert agent._decode_unreadable_text(raw, kind) == ""
+
+
 def test_unread_scan_prefers_recovered_emoji_to_an_older_text(agent, tmp_path):
     path = tmp_path / "messages.db"
     with sqlite3.connect(path) as db:
@@ -132,3 +146,18 @@ def test_unread_scan_prefers_recovered_emoji_to_an_older_text(agent, tmp_path):
     assert agent.scan_unread(store, {"target": "all"}) == 1
     row, = agent.rlog.pending()
     assert (row["message_id"], row["in_text"]) == ("2", "👍")
+
+
+@pytest.mark.parametrize("full,parsed", [("12月21日中午12点半", "月21日中午12点半"), ("[烟花]你好", "烟花]你好")])
+def test_scan_restores_the_complete_text_instead_of_a_truncated_prefix(agent, tmp_path, full, parsed):
+    path = tmp_path / "messages.db"
+    text = full.encode()
+    payload = bytes([10, len(text)+6, 8, 0, 18, len(text)+2, 10, len(text)]) + text
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE message_table(conversation_id, message_id INTEGER, content_type, content)")
+        db.execute("INSERT INTO message_table VALUES ('S:customer', 1, 2, ?)", (payload,))
+        db.execute("INSERT INTO message_table VALUES ('S:customer', 2, 2, ?)", (payload[:-1],))
+    store = MagicMock()
+    store.recent.return_value = [inbound(1, parsed, 2), inbound(2, "保留", 2)]
+    store._conn.side_effect = lambda name: sqlite3.connect(path)
+    assert [row["text"] for row in agent._scan_recent_inbounds(store)] == [full, "保留"]

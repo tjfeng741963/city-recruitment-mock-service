@@ -178,6 +178,13 @@ def test_held_picker_search_does_not_take_the_delivery_turn(agent, monkeypatch):
 
 @pytest.mark.parametrize(("appointment", "followup", "keep_card", "permission"), [
     (True, "好的，谢谢！", True, "allow"),
+    (True, "我不会去了不要我吧", True, "allow"),
+    (True, "我不会去了不要我吧？", True, "allow"),
+    (True, "我不会去了", False, None),
+    (True, "我不会去了不要我吧？我改天去", False, None),
+    (True, "我不会去了不要我吧", False, "hold"),
+    (True, "哦", True, "allow"),
+    (True, "?", True, "allow"),
     (True, "工厂工资按小时发吗", True, "allow"),
     (True, ("工资是你这边全部发还是工厂发？", "明白，谢谢提醒"), True, "allow"),
     (True, "工资是你这边全部发还是工厂发？我改天再来", False, None),
@@ -187,9 +194,12 @@ def test_held_picker_search_does_not_take_the_delivery_turn(agent, monkeypatch):
     (True, "工资不合适我就不参加了可以吗", False, None),
     (True, "好的，谢谢！", False, "hold"),
     (True, "好的，谢谢！", False, "retry"),
-    (False, "好的，谢谢！", False, None),
+    (False, "好的，谢谢！", True, None),
+    (False, "？", True, None),
+    (False, "我想换个厂", False, None),
+    (False, "不要发定位了", False, None),
 ])
-def test_fresh_inbound_only_preserves_safe_appointment_card(agent, monkeypatch, appointment, followup, keep_card, permission):
+def test_fresh_inbound_only_preserves_safe_location_card(agent, monkeypatch, appointment, followup, keep_card, permission):
     account, cid, mid = "self", "S:self_peer", "20"
     cfg = {**CFG, "target": "all"}
     now = 1700.0
@@ -199,13 +209,14 @@ def test_fresh_inbound_only_preserves_safe_appointment_card(agent, monkeypatch, 
                                 "time": now - 10, "type": 2})
     monkeypatch.setattr(agent, "time", MagicMock(time=lambda: now))
     monkeypatch.setattr(agent.rlog.time, "time", lambda: now - 35)
-    parts = [{"kind": "text", "body": "面试通知正文"},
+    body = "面试通知正文" if appointment else "正门：地址"
+    parts = [{"kind": "text", "body": body},
              {"kind": "location", "card": point, "appointment_confirmation": appointment}]
     assert agent.rlog.stage_reply_delivery(account, cid, mid, "intent", "trace", "Agent", parts)
     assert agent.rlog.begin_delivery_part(account, cid, mid, 0, now - 30)
     assert agent.rlog.confirm_delivery_part(account, cid, mid, 0, cid + ":21")
     followups = (followup,) if isinstance(followup, str) else followup
-    rows = [(20, 1690, "peer", 2, "好的，可以"), (21, 1693, account, 2, "面试通知正文")]
+    rows = [(20, 1690, "peer", 2, "好的，可以"), (21, 1693, account, 2, body)]
     rows.extend((22 + offset, 1695 + offset, "peer", 2, message) for offset, message in enumerate(followups))
     store = MagicMock()
     monkeypatch.setattr(agent, "_delivery_history", lambda *args: list(rows))
@@ -229,7 +240,7 @@ def test_fresh_inbound_only_preserves_safe_appointment_card(agent, monkeypatch, 
     assert card.call_count == int(keep_card)
     assert [call.args[3] for call in send.call_args_list] == ([""] if keep_card else [])
     assert len(agent.rlog.active_reply_deliveries(account)) == int(permission == "retry")
-    assert agent._brain.appointment_delivery_permission.call_count == (2 if keep_card else int(permission is not None))
+    assert agent._brain.appointment_delivery_permission.call_count == (2 if keep_card and appointment else int(permission is not None))
     if keep_card:
         agent._brain.log_delivery.assert_called_once_with("trace", "sent", session_key=cid, detail="已回读", message_id=card_receipt)
 

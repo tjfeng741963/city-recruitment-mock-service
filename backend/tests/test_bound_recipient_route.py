@@ -28,6 +28,14 @@ def recipient(tmp_path):
     return agent, store, path
 
 
+def confirm_target_cursor(agent, monkeypatch, cid):
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "stable"))
+    monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", MagicMock(side_effect=[
+        {cid: (1, 2, 1)}, {cid: (1, 2, 0)},
+    ]))
+
+
 @pytest.mark.parametrize("status", ["awaiting", "verified"])
 def test_contact_id_owns_the_only_searchable_remark_even_after_rename(recipient, status):
     agent, store, _ = recipient
@@ -82,7 +90,7 @@ def test_unbound_nickname_shared_with_another_contacts_remark_is_searchable(reci
         ("", "", "sent", 2),
         ("\u3164", "", "sent", 2),
         ("Same", "", "sent", 2),
-        # 2026-12-15：同名/备注被多人共用不再判冲突，照常搜索发送
+        # 同名时仅原会话未读归零，窗口指纹保持一致。
         ("Same", "moved", "sent", 2),
         ("Same", "duplicate_remark", "sent", 2),
         ("Same", "nickname_collision", "sent", 2),
@@ -100,6 +108,7 @@ def test_nonpilot_send_uses_only_the_current_peer_unique_remark(
     agent, store, path = recipient
     cid, remark = "S:self_one", "RCP8K6AXH"
     store.contacts.return_value["one"] = nickname
+    confirm_target_cursor(agent, monkeypatch, cid)
     if change in {"moved", "duplicate_remark"}:
         with sqlite3.connect(path) as db:
             db.execute("UPDATE external_user_relation_v3 SET real_remarks=? WHERE user_id='two'", (remark,))
@@ -111,7 +120,7 @@ def test_nonpilot_send_uses_only_the_current_peer_unique_remark(
     monkeypatch.setattr(agent, "_recipient_binding_enabled", False)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: (
-        "Other contact" if change == "wrong_title" else remark
+        "Other contact" if change == "wrong_title" else "Same" if change == "moved" else remark
     ))
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(
         side_effect=[(1, b"before"), (1, b"after"), (1, b"after"), None],
@@ -492,6 +501,7 @@ def test_short_special_search_term_never_replaces_full_recipient_proof(
     with sqlite3.connect(path) as db:
         db.execute("UPDATE external_user_relation_v3 SET real_remarks='' WHERE user_id='one'")
     store.contacts.return_value = {"one": name, "two": other_nickname}
+    confirm_target_cursor(agent, monkeypatch, cid)
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
     monkeypatch.setattr(agent, "_recognize_recipient_heading", lambda *_: visible_heading)
@@ -531,10 +541,10 @@ def test_short_search_does_not_drop_underscores_ignored_by_the_title_guard(recip
     # 2026-12-15：同名/互为子串不再判冲突，拆出的词照常使用
     ("😔 梦醒时分 °", "梦醒时分招聘", "梦醒时分"),
     ("郑启江 Andy", "", "Andy"),
-    ("郑启江 Andy", "Andy招聘", "Andy"),
+    ("郑启江 Andy", "Andy招聘", "郑启江"),
     ("郑启江 Andy", "Andy招聘 郑启江同城", "Andy"),
     ("Mira Orion", "", "Orion"),
-    ("Mira Orion", "ORION 招聘", "Orion"),
+    ("Mira Orion", "ORION 招聘", "Mira"),
     ("Mira Orion", "ORION 招聘 MIRA", "Orion"),
     ("A B C", "", ""),
     # 2026-12-14：唯一昵称不再因字符类型被判死，`0℃` 原样搜索。
@@ -655,6 +665,7 @@ def test_encrypted_peer_session_alias_is_searchable_with_same_name_contact(recip
     """2026-12-15：会话名与其他联系人同名不再判冲突，加密 peer 照常搜索发送。"""
     agent, store, _ = recipient
     cid = "S:self_encrypted-peer"
+    confirm_target_cursor(agent, monkeypatch, cid)
     store.contacts.return_value = {"one": "Tadpole"}
     store.sessions.return_value = [{"id": cid, "name": "Tadpole"}]
     monkeypatch.setattr(agent, "_guard_recipient", True)

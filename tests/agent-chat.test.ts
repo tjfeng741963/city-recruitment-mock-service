@@ -793,6 +793,38 @@ describe("agent chat routes", () => {
       .get(`group-notify:${fixture.contact}`)).toMatchObject({ n: 1 });
   });
 
+  it.each(["verified", "simulated", "other-account", "other-time", "other-question", "later-decline"])(
+    "checks an account-bound reminder outside model history before accepting a short reply (%s)", async scenario => {
+      const fixture = recontactFixture("报名");
+      const bridge = new DeviceBridgeStore(app.db);
+      const date = new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+      const point = { name: "工厂正门", address: "测试集合点", lng: 113.3, lat: 23.1 };
+      app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_time','每天12:00-12:30','$.interview_points',json(?)) WHERE id=?")
+        .run(JSON.stringify([point]), positionId);
+      const customerId = bridge.contact(fixture.code, fixture.contact, "测试候选人");
+      app.db.prepare("INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time) VALUES (?,?,?,?,?,?)")
+        .run(fixture.contact, positionId, "张小明", "13800138000", date, "12:30");
+      app.db.prepare("UPDATE agent_messages SET created_at=datetime('now','-2 minutes') WHERE device_code=? AND customer_id=?")
+        .run(fixture.code, customerId);
+      const time = scenario === "other-time" ? "12:00" : "12:30";
+      const prompt = `你的姓名和手机号已经登记了。${date} ${time}，工厂正门，你确定能来面试吗？`;
+      const attachment = { kind: "text", account_id: scenario === "other-account" ? "other" : "account" };
+      app.db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,status,
+        message_id,simulated,receipt_at,created_at,kind,attachment_json)
+        VALUES ('reminder',?,?,?,?,'manual-reply:reminder','succeeded',?,?,?,?,'manual_attachment',?)`)
+        .run(fixture.code, customerId, fixture.contact, prompt, `${fixture.contact}:457`, Number(scenario === "simulated"),
+          Date.now() - 59000, Date.now() - 61000, JSON.stringify(attachment));
+      observeRecruitmentText(fixture, prompt, "457");
+      if (scenario === "other-question") observeRecruitmentText(fixture, "工资是按小时计的，你看可以吗？", "458");
+      if (scenario === "later-decline") fixture.recordInbound("458", "我去不了");
+      fixture.recordInbound("459", "好的");
+      mockAgentReply({ skip: true });
+      const result = (await fixture.chat({ text: "好的", turn_id: "459", ordered_reply: true, durable_appointment_delivery: true })).json();
+      expect(result.archive.interview_confirmed).toBe(scenario === "verified");
+      if (scenario === "verified") expect(result).toMatchObject({ appointment_confirmation: true, location_card: point });
+    },
+  );
+
   it("asks for attendance against a saved slot when an informal arrival reply was followed by a short acknowledgement", async () => {
     const fixture = recontactFixture("好");
     const date = new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });

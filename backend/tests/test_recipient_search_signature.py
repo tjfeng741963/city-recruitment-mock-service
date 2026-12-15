@@ -1,14 +1,4 @@
-"""单字 / 表情 / 符号 / 同名昵称的搜索词选择（2026-12-15 更新）。
-
-2026-12-14 的规则是「本机全部会话与联系人里唯一才允许原样搜索」，
-同名、互为子串（`青` 与 `青冥`）仍然 held。2026-12-15 用户确认取消
-同名/互为子串冲突判断：企微搜索虽是子串包含匹配，但队列只处理每个
-会话最新一条消息，同一时间十分钟内不会并发处理两个同名会话，搜索
-默认落到最近会话，发送后仍有 target_match 回读兜底。
-
-因此单字、表情、同名、互为子串都允许搜索发送；只有纯标点/符号
-（如 `¯`、`？`）和全不可见字符（如 `ㅤ \\xa0ㅤ`）仍不可搜、交人工。
-"""
+"""同名或搜索词重叠允许查询，发送前需核对目标会话。"""
 
 import sqlite3
 
@@ -46,6 +36,26 @@ def set_wecom_contacts(path, rows):
 def test_single_chinese_character_is_searchable(search):
     agent, store, _ = search
     assert term(agent, store, "one", {"one": "青"}) == "青"
+
+
+@pytest.mark.parametrize("route", ["reply_card_recovery", "opening_card_recovery", "manual_attachment"])
+@pytest.mark.parametrize("name,other,allowed", [
+    ("離", "其他", True), ("🐴", "其他", True), ("青", "青冥", False),
+    ("¯", "其他", False), ("9", "9", False), ("小刘", "小刘", False),
+])
+def test_verified_recovery_uses_the_same_unique_search_as_the_original_reply(search, route, name, other, allowed):
+    agent, store, _ = search
+    store.contacts.return_value = {"one": name, "two": other}
+    opening = route != "manual_attachment"
+    agent._send_text(store, name, "S:self_one", "" if opening else "回复", route=route,
+                     log_fn=MagicMock(), require_recipient=True, open_only=opening,
+                     authorize=lambda: True, recovery_term=name if route == "opening_card_recovery" else "")
+    if allowed:
+        agent.core_send.send.assert_called_once()
+        assert agent.core_send.send.call_args.args[1] == name
+        assert agent.core_send.send.call_args.kwargs["expect_id"] == "S:self_one"
+    else:
+        agent.core_send.send.assert_not_called()
 
 
 def test_emoji_only_nickname_is_searchable(search):
@@ -159,3 +169,55 @@ def test_wecom_substring_two_letter_ascii_name_is_searchable(search):
     set_wecom_contacts(path, [("one", "ik"), ("two", "Niko")])
     store.contacts.return_value = {"one": "ik", "two": "Niko"}
     assert agent._recipient_search_term(store, "one", "ik") == "ik"
+
+
+@pytest.mark.parametrize("change", ["target", "wrong", "both", "unread", "window", "renamed", "account", "no-frame"])
+@pytest.mark.parametrize("open_only", [False, True])
+def test_ambiguous_search_requires_original_unread_and_stable_frame(search, monkeypatch, change, open_only):
+    agent, store, _ = search
+    cid, other = "S:self_one", "S:self_two"
+    store.contacts.return_value = {"one": "🐟", "two": "🐟"}
+    before = {cid: (1, 2, 1), other: (1, 3, 1)}
+    after = {cid: (1, 2, int(change in ("wrong", "unread"))), other: (1, 3, int(change not in ("wrong", "both")))}
+    monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", MagicMock(side_effect=[before, after]))
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: store.self_id() == "self")
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_guard_recipient", False)
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1, b"pre"), (1, b"term"), (1, b"term"), None]))
+    frame = None if change == "no-frame" else (1, "initial")
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: frame)
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"3": "答复"}]))
+    monkeypatch.setattr(agent.win, "tap", MagicMock(), raising=False)
+    monkeypatch.setattr(agent.win, "hotkey", MagicMock(), raising=False)
+
+    def sender(*args, log, **kwargs):
+        nonlocal frame
+        log("步骤0 前台就位")
+        agent.win.hotkey("ctrl", "v")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        if change == "window":
+            frame = (1, "switched")
+        if change == "renamed":
+            store.contacts.return_value["one"] = "新名字"
+        if change == "account":
+            store.self_id.return_value = "switched"
+        if not open_only:
+            agent.win.hotkey("ctrl", "v")
+            log("步骤3 输入框校验通过")
+            agent.win.tap("enter")
+        return {"ok": True, "conversation_id": cid}
+
+    agent.core_send.send.side_effect = sender
+    result = agent._send_text(store, "🐟", cid, "答复", route="reply_card_recovery" if open_only else "auto",
+                              open_only=open_only, authorize=lambda: True, log_fn=MagicMock())
+    if change == "target":
+        assert result[0] == ("ready" if open_only else "sent")
+        if open_only:
+            frame = (1, "changed-before-card")
+            assert not agent._recipient_unchanged(store, cid)
+    else:
+        assert result[0] in ("blocked", "failed")
+        assert agent.win.tap.call_count == 1
+        assert agent.win.hotkey.call_count == 1

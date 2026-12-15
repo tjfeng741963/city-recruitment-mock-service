@@ -247,12 +247,16 @@ const eventNumber = (session: string, eventId: string) => {
   return /^\d+$/.test(id) ? BigInt(id) : undefined;
 };
 
+function inboundSource(code: string, session: string, turnId: string) {
+  return "bridge-inbound:" + createHash("sha256").update(JSON.stringify([code, `${session}:${turnId}`])).digest("hex");
+}
+
 function appointmentOutbounds(db: DatabaseSync, code: string, session: string, turnId = "", days = 1) {
   if (!code || !session) return [];
   const conversations = db.prepare("SELECT customer_id FROM agent_conversations WHERE device_code=? AND external_conversation_id=?").all(code, session);
   if (conversations.length !== 1) return [];
   const customer = conversations[0].customer_id!;
-  const source = "bridge-inbound:" + createHash("sha256").update(JSON.stringify([code, `${session}:${turnId}`])).digest("hex");
+  const source = inboundSource(code, session, turnId);
   const inbound = turnId && db.prepare(`SELECT julianday(created_at) AS stamp FROM agent_messages
     WHERE device_code=? AND customer_id=? AND direction='inbound' AND source_event_id=?`).get(code, customer, source);
   return db.prepare(`SELECT m.content,julianday(m.created_at) AS stamp,b.event_id FROM agent_messages m
@@ -316,6 +320,36 @@ export function latestRecruitmentOutbound(db: DatabaseSync, code: string, sessio
     }
   }
   return undefined;
+}
+
+/** A reminder sent outside model history must be the actual question this customer answered. */
+export function deliveredReminderForDraft(db: DatabaseSync, code: string, session: string, account: string,
+  turnId: string, input: string, draft: AppointmentSlot, configured: string, prompt: string): boolean {
+  if (!isAppointmentConfirmationPrompt(prompt)) return false;
+  const latest = appointmentOutbounds(db, code, session, turnId)[0];
+  const outboundId = latest && eventNumber(session, latest.eventId);
+  const inboundId = eventNumber(session, `${session}:${turnId}`);
+  if (!latest || latest.content !== prompt || outboundId === undefined || inboundId === undefined || outboundId >= inboundId) return false;
+  const slot = appointmentSlotFromPrompt(prompt, localDate(latest.millis), configured);
+  if (!slot || slot.date !== draft.date || slot.time !== draft.time) return false;
+  const row = db.prepare(`SELECT c.content, m.content AS observed, i.content AS answer
+    FROM bridge_commands c JOIN bridge_outbound o ON o.device_code=c.device_code
+      AND o.contact_id=c.contact_id AND o.event_id=c.message_id
+    JOIN agent_messages m ON m.device_code=c.device_code AND m.customer_id=c.customer_id
+      AND m.source_event_id=o.source_event_id AND m.direction='outbound' AND m.status='sent'
+    JOIN agent_messages i ON i.device_code=c.device_code AND i.customer_id=c.customer_id
+      AND i.source_event_id=? AND i.direction='inbound' AND i.status='received'
+    WHERE c.device_code=? AND c.contact_id=? AND c.message_id=? AND c.kind='manual_attachment'
+      AND c.status='succeeded' AND c.simulated=0 AND c.receipt_at IS NOT NULL
+      AND json_extract(c.attachment_json,'$.kind')='text' AND json_extract(c.attachment_json,'$.account_id')=?
+      AND julianday(i.created_at)>=julianday(m.created_at)
+      AND NOT EXISTS (SELECT 1 FROM agent_messages other
+        WHERE other.device_code=c.device_code AND other.customer_id=c.customer_id
+          AND (julianday(other.created_at),other.id)>(julianday(m.created_at),m.id)
+          AND (julianday(other.created_at),other.id)<(julianday(i.created_at),i.id))`)
+    .get(inboundSource(code, session, turnId), code, session, latest.eventId, account);
+  return Boolean(row && normalize(String(row.content)) === prompt && normalize(String(row.observed)) === prompt
+    && normalize(String(row.answer)) === normalize(input));
 }
 
 /** A draft and an actual matching arrival message justify asking for consent again. */

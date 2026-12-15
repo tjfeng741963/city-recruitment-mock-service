@@ -949,19 +949,47 @@ def test_reviewed_title_recovery_reaches_resident_send_only_for_same_unanswered_
     monkeypatch.setattr(agent, "_send_location_to_recipient", native_card)
     monkeypatch.setattr(agent, "_send_media", send_media)
 
-    result = agent.drain(store, {**CFG, "cooldown": 0})
+    cfg = {**CFG, "cooldown": 0}
+    if changed == "location-card":
+        cfg["_reply_mode_enabled"] = True
+        brain.plan_identity.return_value = {"provider": "agent"}
+        monkeypatch.setattr(agent, "_check_reply_mode", lambda *_: True)
+        monkeypatch.setattr(agent, "_location_outbound", lambda *_: {})
+        monkeypatch.setattr(agent, "_last_reply_at", 0)
+        def deliver(_store, _name, cid, body, *, authorize, **kwargs):
+            assert authorize()
+            if not body:
+                return "ready", "", ""
+            store.add(message(2, int(time.time()), sender=ACCOUNT, text=body))
+            return "sent", "confirmed", cid + ":2"
+        send.side_effect = deliver
+        def dispatch_card(_store, cid, point, before, anchor, allowed, enter):
+            assert allowed() and enter()
+            assert point == brain.chat.return_value["location_card"]
+            return "sent", "已回读", cid + ":3"
+        native_card = MagicMock(side_effect=dispatch_card)
+        monkeypatch.setattr(agent, "_send_opening_card", native_card)
+    result = agent.drain(store, cfg)
+    if changed == "location-card":
+        assert [call.args[3] for call in send.call_args_list] == ["Office address"]
+        assert ledger.active_reply_deliveries(ACCOUNT)[0]["step"] == 1
+        monkeypatch.setattr(agent, "_last_reply_at", 0)
+        assert agent._resume_reply_deliveries(store, cfg, ACCOUNT)
+        assert not agent._resume_reply_deliveries(store, cfg, ACCOUNT)
+        assert [call.args[3] for call in send.call_args_list] == ["Office address", ""]
+        native_card.assert_called_once()
+        assert ledger.recent()[0]["status"] == "sent"
+        return
     brain.opening.assert_not_called()
     native_card.assert_not_called()
     send_media.assert_not_called()
-    if changed and changed != "location-card":
+    if changed:
         assert send.call_count == (1 if changed == "before-enter" else 0)
         assert result["blocked"] == 1
         assert ledger.recent()[0]["status"] == "held"
     else:
         assert result["sent"] == 1
         body = "Office address"
-        if changed == "location-card":
-            body += "\nInterviews：100 Main St\n导航：https://uri.amap.com/marker?position=113.3,23.1"
         assert send.call_args.args[1:] == (name, CID, body)
         assert send.call_args.kwargs["authorize"]()
         assert ledger.recent()[0]["last_step"] == "sent-confirmed"
