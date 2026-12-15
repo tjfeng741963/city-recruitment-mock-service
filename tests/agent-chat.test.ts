@@ -742,6 +742,34 @@ describe("agent chat routes", () => {
   });
 
   it.each([
+    ["这个是在哪里的呢", "23.1,113.4", 502, true],
+    ["这个是在哪里的呢", "", 503, true],
+    ["这个是在哪里的呢？要上夜班吗？", "23.1,113.4", 502, false],
+    ["这个是在哪里的呢", "23.1,113.4", 401, false],
+  ])("uses configured location when suitable for %s (coordinates %s, upstream HTTP %i)", async (question, coordinates, status, fallback) => {
+    const fixture = recontactFixture(question);
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.work_coordinates',?) WHERE id=?")
+      .run(coordinates, positionId);
+    process.env.AGENT_LLM_API_KEY = "fixture-only";
+    const model = vi.fn(async () => new Response("upstream failure", { status }));
+    vi.stubGlobal("fetch", model);
+
+    const result = (await fixture.chat()).json();
+    expect(model).toHaveBeenCalledTimes(1);
+    expect(result.ok).toBe(fallback);
+    if (fallback) {
+      expect(result.reply).toMatchObject({ skip: false, messages: [{ type: "text", content: expect.stringContaining("陈村基地") }] });
+      expect(result.location_card).toEqual(coordinates ? expect.objectContaining({ lng: 113.4, lat: 23.1 }) : undefined);
+      expect(app.db.prepare("SELECT status,model,delivery_status FROM agent_execution_trace WHERE trace_id=?").get(result.trace_id))
+        .toMatchObject({ status: "succeeded", model: "", delivery_status: "" });
+      expect(jobs()).toEqual([]);
+    } else {
+      expect(result.error).toContain(`HTTP ${status}`);
+      expect(result.location_card).toBeUndefined();
+    }
+  });
+
+  it.each([
     ["然后把工作地点发一下", true, "岗位工作地点"],
     ["然后把工作地点发一下", false, undefined],
     ["公司在哪？", true, "岗位工作地点"],

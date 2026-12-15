@@ -151,6 +151,10 @@ type AgentLocation = {
   direct?: boolean;
 };
 
+// A fallback may answer a standalone location question without losing other intents.
+const standaloneLocationQuestion = /^(?:(?:这个(?:岗位|工作)?|公司|工厂|厂区)\s*)?(?:是\s*)?(?:在(?:哪里|哪儿|哪边|哪)|哪里|哪儿|哪边)的?[呢啊呀吗么]?[?？。]*$/u;
+const unavailableModelGateway = /^模型(?:供应商)?返回 HTTP 50[234](?:[：:]|$)/u;
+
 function chooseAgentLocation(question: string, facts: Record<string, unknown>, previousQuestion: string): AgentLocation {
   const q = question.normalize("NFC").trim();
   if (otherLocationRequest.test(q) || locationSendRefused.test(q) || /工资|薪资|待遇/.test(q)) return {};
@@ -1508,10 +1512,19 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         : unresolvedInvitation ? "我再确认一下面试场次，方便的话请告诉我你能到厂的日期和时间。" : recruitingReply);
       const confirmsSentSlot = directAppointment && activeInvitation?.immediate
         && activeInvitation.configuredRange && appointmentConsentSignal(input) === "ack";
+      let gatewayFallbackLocation: AgentLocation | undefined;
       const result = preparedText || acknowledgement || confirmsSentSlot
         ? { content: JSON.stringify({ skip: !preparedText, messages: preparedText ? [{ type: "text", content: preparedText }] : [] }),
             model: "", usage: null, latency_ms: 0 }
-        : await complete(messages, { db });
+        : await complete(messages, { db }).catch((error: unknown) => {
+            if (!(error instanceof Error) || !unavailableModelGateway.test(error.message)
+              || !standaloneLocationQuestion.test(input.normalize("NFC").trim())) throw error;
+            const choice = chooseAgentLocation(input, safeJson(positionRow(db, positionId)?.data_json ?? ""), previousQuestion);
+            if (!choice.location && !choice.address && !choice.clarify) throw error;
+            gatewayFallbackLocation = choice;
+            request.log.warn({ event: "agent_location_model_gateway_fallback", trace_id: traceId }, "模型网关不可用，使用岗位地点配置生成答复");
+            return { content: JSON.stringify({ skip: true, messages: [] }), model: "", usage: null, latency_ms: 0 };
+          });
       if (oldReplyPaused()) {
         saveTrace("failed", oldCustomerPaused);
         return { ...oldCustomerPaused, trace_id: traceId, evidence };
@@ -1626,7 +1639,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       }
 
       const locationChoice = !replyPayload.handoff && !replyPayload.done
-        ? chooseAgentLocation(input, safeJson(positionRow(db, positionId)?.data_json ?? ""), previousQuestion) : {};
+        ? gatewayFallbackLocation ?? chooseAgentLocation(input, safeJson(positionRow(db, positionId)?.data_json ?? ""), previousQuestion) : {};
       const { location, clarify, address, direct } = locationChoice;
       const locationCard = location && { name: location.name, address: location.address, lng: location.lng, lat: location.lat };
       const claimsLocationSent = asksForLocation(input) && replyPayload.messages.some(message => message.type === "text"
