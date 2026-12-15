@@ -683,6 +683,35 @@ describe("agent chat routes", () => {
       expect(result.location_card).toEqual(question === "厂门口怎么找你" ? point : undefined);
     });
 
+  it.each([
+    ["松下万宝(广州)空调有限公司-正大门（万宝北28号,36号）", true],
+    ["松下万宝（广州）空调有限公司-正大门 (万宝北28号，36号)", true],
+    ["松下万宝(广州)空调有限公司-正大门: 万宝北28号,36号", true],
+    ["松下万宝(广州)空调有限公司-正大门（万宝北28号,37号）", false],
+    ["其他厂门（万宝北28号,36号）", false],
+    ["松下万宝(广州)空调有限公司-正大门：万宝北28号,36号之二", false],
+  ] as const)("preserves the interview answer and checks both gate and address in %s", async (label, matched) => {
+    const fixture = recontactFixture("面试几点？面试需要准备什么东西吗？");
+    const point = { name: "松下万宝(广州)空调有限公司-正大门", address: "万宝北28号,36号", lat: 23.1, lng: 113.4 };
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?")
+      .run(JSON.stringify({ interview_points: [{ ...point, location_message: "从正门进" }] }), positionId);
+    const content = `面试是周一中午12点，地点在${label}。带上身份证原件。`;
+    mockAgentReply({ messages: [{ type: "text", content }] });
+    const result = (await fixture.chat()).json();
+    expect(result.location_card).toEqual(matched ? point : undefined);
+    expect(result.reply.messages).toEqual([{ type: "text", content }]);
+  });
+
+  it("avoids promising a reserved place when the candidate will decide later", async () => {
+    const fixture = recontactFixture("看看先吧，到时没找工作再联系你呗。");
+    mockAgentReply({ messages: [{ type: "text", content: "好的，没问题，你先看看，有想法随时联系我，名额我先帮你留着，祝你顺利~" }] });
+    const result = (await fixture.chat()).json();
+    expect(result.archive.interview_confirmed).toBe(false);
+    expect(result.reply.messages[0].content).toContain("随时联系");
+    expect(result.reply.messages[0].content).not.toMatch(/留着|报名信息已收到|预约成功/);
+    expect(result.appointment_delivery).toBeUndefined();
+  });
+
   it("keeps the recruitment answer but corrects an invitation on a non-interview weekday", async () => {
     const fixture = recontactFixture("明天还招吗");
     const tomorrow = new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });

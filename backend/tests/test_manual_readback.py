@@ -219,7 +219,9 @@ def test_automatic_sends_also_require_unique_new_target_row(database, route, new
 
 
 @pytest.mark.parametrize("case", ["same-chat", "competing-chat", "wrong-chat"])
-def test_opening_confirms_complete_fragmented_text_after_unguarded_send(database, case, monkeypatch):
+@pytest.mark.parametrize("route", ["opening", "manual_attachment"])
+@pytest.mark.parametrize("core_matched", [False, True])
+def test_confirm_complete_fragmented_text_only_in_target_chat(database, case, route, core_matched, monkeypatch):
     agent = load_autopilot()
     cid = COMMAND["contact_id"]
     text = "招聘内容包含多段\n第二段有班次和位置说明"
@@ -246,10 +248,10 @@ def test_opening_confirms_complete_fragmented_text_after_unguarded_send(database
                 con.execute("INSERT INTO message_table VALUES (103,?,?,?,2,?)",
                             (other, ACCOUNT_ID, timestamp, payload))
         kwargs["log"]("步骤4 已回车发送")
-        return {"ok": True, "conversation_id": "", "detail": "未回读"}
+        return {"ok": True, "conversation_id": cid if core_matched else "", "detail": "回读"}
 
     agent.core_send.send.side_effect = sender
     outcome, _, message_id = agent._send_text(database.store, COMMAND["nickname"], cid, text,
-                                              route="opening", log_fn=MagicMock())
+                                              route=route, log_fn=MagicMock())
     assert (outcome, message_id) == (("sent", f"{cid}:102") if case == "same-chat" else ("unknown", ""))
     agent.core_send.send.assert_called_once()
