@@ -301,6 +301,22 @@ _OPENING_PICKER_RETRY_SECONDS = 60.0
 _opening_picker_retry: dict[tuple[str, str], float | None] = {}
 
 
+def _opening_picker_deferred_conversations(account: str, *, desktop_ready: bool = False) -> set[str]:
+    if not account or not _opening_picker_retry:
+        return set()
+    now = monotonic()
+    deferred = set()
+    for key, retry_at in list(_opening_picker_retry.items()):
+        owner, cid = key
+        if owner != account or (retry_at is not None and retry_at <= now):
+            _opening_picker_retry.pop(key)
+            continue
+        if retry_at is None and desktop_ready:
+            _opening_picker_retry[key] = now + _OPENING_PICKER_RETRY_SECONDS
+        deferred.add(cid)
+    return deferred
+
+
 def _record_failed_send(key: tuple[str, str, str], started: float) -> None:
     now = time.monotonic()
     duration, tries, _ = _send_stall.get(key, (0.0, 0, now))
@@ -5301,10 +5317,15 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         _refresh_recipient_recoveries(store)
     if not dry and (managed or not _recipient_binding_enabled):
         _recover_missing_direct_names(store, cfg, account, bound=bindings)
-    items = rlog.pending(include_failed=True)
-    if not items and account and cfg.get("_reply_mode_enabled") and _reply_source_identity()[0] == "agent":
+    snapshot_deferred = _opening_picker_deferred_conversations(account)
+    items = rlog.pending(include_failed=True, exclude_conversations=snapshot_deferred)
+    if (not items and account and cfg.get("_reply_mode_enabled") and _reply_source_identity()[0] == "agent"
+            and (not snapshot_deferred or not rlog.pending(limit=1))):
         _restore_catchup(store, cfg, account)
-        items = rlog.pending(include_failed=True)
+        items = rlog.pending(include_failed=True, exclude_conversations=snapshot_deferred)
+    if not items and snapshot_deferred and desktop_send_ready("health")[0]:
+        # A deferred-only queue still observes desktop recovery and starts the retry delay.
+        _opening_picker_deferred_conversations(account, desktop_ready=True)
     # 每个会话选一条作为回复目标：优先「有文本」的最新一条。
     # 企业微信在加好友、撤回、系统提示时会插入 type=1011 之类的空文本记录，
     # 它们时间更晚；若只按时间取最新，真正要回的文本就被挤掉，知识库拿到
@@ -5348,10 +5369,6 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
     _stale_after = SEND_STALL_SECONDS * 10
     for _key in [k for k, (_, _, last_at) in _send_stall.items() if time.monotonic() - last_at > _stale_after]:
         _send_stall.pop(_key, None)
-    if account:
-        for key in list(_opening_picker_retry):
-            if key[0] != account or key[1] not in newest:
-                _opening_picker_retry.pop(key)
     # 一轮只发一条：2026-12-09 实测「连续发出第 2 条 → 企微退回登录页」
     # 三次全中（09:21 #739/#740、10:15 #747/#748、13:39 #765/#766），
     # 与 AGENTS.md 记的 11-04 事故同一模式（发 2 条 → 退回登录页）。
@@ -5374,18 +5391,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         if not dry and not desktop_send_ready("health")[0]:
             stats["blocked"] += len(remaining)
             break
-        # Do not spend the retry delay while a modal still owns the desktop.
-        # Ignore a deferred recipient's priority as well as its pending item.
-        retry_now = monotonic()
-        deferred_openings = set()
-        if account:
-            for key, retry_at in list(_opening_picker_retry.items()):
-                if retry_at is None:
-                    _opening_picker_retry[key] = retry_now + _OPENING_PICKER_RETRY_SECONDS
-                elif retry_at <= retry_now:
-                    _opening_picker_retry.pop(key)
-                    continue
-                deferred_openings.add(key[1])
+        # A recipient omitted from the capped snapshot must not preempt it via priority.
+        deferred_openings = snapshot_deferred | _opening_picker_deferred_conversations(account, desktop_ready=True)
         eligible = [row for row in remaining if row["conv_id"] not in deferred_openings]
         if not eligible:
             break

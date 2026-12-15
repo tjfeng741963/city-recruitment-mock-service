@@ -74,6 +74,15 @@ def baseline(agent, store):
     assert agent.rlog.pending() == []
 
 
+def prioritize(agent, cid):
+    agent.rlog.queue_context("own", "run")
+    row = next(row for row in agent.rlog.queue_snapshot("own")["items"] if row["conv_id"] == cid)
+    request = {"id": "prioritize-" + cid, "account_id": "own", "epoch": "run",
+               "conv_id": cid, "version": row["version"], "created_at": agent.time.time() * 1000,
+               "action": "top"}
+    assert agent.rlog.apply_queue_control(request, "own", "run")["status"] == "applied"
+
+
 def location_messages(agent, store):
     path = store.data_dir / "message.db"
     with sqlite3.connect(path) as con:
@@ -368,12 +377,7 @@ def test_opening_picker_before_search_paste_yields_only_that_conversation(
     add(store, "second", "Second applicant")
     assert agent.scan_added_contacts(store, CFG) == 1
     if prioritized:
-        agent.rlog.queue_context("own", "run")
-        first_row = next(row for row in agent.rlog.queue_snapshot("own")["items"] if row["conv_id"] == first)
-        request = {"id": "prioritize-first", "account_id": "own", "epoch": "run",
-                   "conv_id": first, "version": first_row["version"], "created_at": agent.time.time() * 1000,
-                   "action": "top"}
-        assert agent.rlog.apply_queue_control(request, "own", "run")["status"] == "applied"
+        prioritize(agent, first)
     agent._brain.opening.return_value["items"] = [{"seq": 1, "kind": "text", "content": "Welcome", "delay_ms": 0}]
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
@@ -444,6 +448,32 @@ def test_opening_picker_before_search_paste_yields_only_that_conversation(
     clock += 120
     agent.drain(store, CFG)
     assert submitted == [second, first]
+
+
+def test_opening_picker_deferral_does_not_fill_the_pending_snapshot(agent, store):
+    baseline(agent, store)
+    first, second = "S:own_first", "S:own_second"
+    for peer, name in (("first", "First applicant"), ("second", "Second applicant")):
+        add(store, peer, name)
+        assert agent.scan_added_contacts(store, CFG) == 1
+    for index in range(205):
+        assert agent.rlog.record_incoming({"id": f"{index + 1}", "conv_id": first,
+                                          "conv_name": "First applicant", "text": "岗位咨询",
+                                          "type": 2, "time": int(agent.time.time())})
+    prioritize(agent, first)
+    capped = agent.rlog.pending()
+    assert len(capped) == 200 and {row["conv_id"] for row in capped} == {first}
+    ledger = agent.rlog.DB_PATH
+    state_sql = "SELECT message_id,status,last_step,attempts FROM reply_log WHERE conv_id=? ORDER BY id"
+    deferred_rows = read(ledger, state_sql, (first,))
+    agent._opening_picker_retry["own", first] = None
+    agent._brain.opening.return_value["items"] = [{"seq": 1, "kind": "text", "content": "Welcome", "delay_ms": 0}]
+
+    agent.drain(store, CFG)
+
+    agent.core_send.send.assert_called_once()
+    assert agent.core_send.send.call_args.kwargs["expect_id"] == second
+    assert read(ledger, state_sql, (first,)) == deferred_rows
 
 
 def test_new_contact_can_start_enabled_flow_without_customer_text(agent, store):
