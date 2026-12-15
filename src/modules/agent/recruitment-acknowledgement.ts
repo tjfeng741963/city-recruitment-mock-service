@@ -6,7 +6,10 @@ const clarifyRegistration = "你是想报名面试吗？有意向的话，我可
 const reminderPrefix = "方便时把你的";
 const recruitmentTopic = /招聘|岗位|工厂|厂区|工作内容|上班|下班|薪资|工资|待遇|工价|小时工|元\/小时|块每小时|宿舍|食堂|住宿|包吃住|班次|长白班|两班倒|早班|晚班|夜班|面试.{0,3}(?:地点|集合点)/u;
 const ending = /(?:已经|已|帮你)(?:登记好了|登记完成|登记成功|约好了|约好面试|安排好了)|(?:面试|报名|登记)(?:已|已经)(?:安排|确认|登记|完成|成功)|祝你|再见|不打扰|先聊到这/u;
-const collectingDetails = /(?:发|给|填|留|告诉|提供).{0,18}(?:姓名|名字|手机号|手机号码|联系电话)/u;
+const contactFields = "(?:姓名|名字|手机号|手机号码|联系电话)";
+export const requestsRegistrationDetails = new RegExp(
+  `(?:发|给|填|留|告诉|提供)[^。！？!?]{0,18}${contactFields}|(?:把|将)[^。！？!?]{0,8}${contactFields}[^。！？!?]{0,14}(?:发|给|填|留|提供)`, "u",
+);
 const registrationPrompt = /(?:有意向|有兴趣|愿意|想|要不要|需要(?:我)?)[^，,。.!！？?]{0,12}(?:报名|登记面试)(?:这个岗位|这个职位|面试)?(?:吗|么|不|呢)?[？?]/u;
 const decliningRegistration = /不(?:想|用|要|考虑|打算|准备)(?:再|了|这次)?(?:报名|登记|面试|找(?:工作)?|考虑)|不感兴趣|没兴趣|不考虑了|不用了|拜拜|再见|晚点再联系/u;
 const normalize = (value: string) => value.normalize("NFKC").trim().replace(/\s+/gu, " ");
@@ -35,7 +38,8 @@ export function acceptsInterviewRegistration(input: string, deliveredQuestion = 
 }
 
 export function interviewRegistrationDetails(input: string, deliveredText: string, name: string, phone: string): boolean {
-  return registrationDetails.test(normalize(deliveredText)) && onlyRegistrationDetails(input, name, phone);
+  return (registrationDetails.test(normalize(deliveredText)) || requestsRegistrationDetails.test(deliveredText))
+    && onlyRegistrationDetails(input, name, phone);
 }
 
 export function interviewRegistrationReply(name: string, phoneReceived: boolean): string {
@@ -64,7 +68,7 @@ export function recruitmentAckReply(input: {
   if (!latestOutbound || decliningRegistration.test(previousQuestion)) return;
   const lastCustomerSignal = appointmentConsentSignal(previousQuestion);
   if (lastCustomerSignal === "decline" || lastCustomerSignal === "tentative") return;
-  if (latestOutbound.opening) return registrationQuestion;
+  if (latestOutbound.opening) return name && phoneReceived ? undefined : registrationQuestion;
   const previousText = latestOutbound.text;
   if (ending.test(previousText) || isAppointmentConfirmationPrompt(previousText)) return;
 
@@ -72,18 +76,19 @@ export function recruitmentAckReply(input: {
   const askedInterest = !clarified && registrationPrompt.test(previousText);
   const missing = [!name && "姓名", !phoneReceived && "手机号"].filter(Boolean);
   if (askedInterest || clarified) {
+    if (!missing.length) return acknowledgement === "affirmative" ? "你方便哪天来面试？" : undefined;
     if (acknowledgement !== "affirmative") return askedInterest ? clarifyRegistration : undefined;
-    return missing.length ? "麻烦发一下你的" + missing.join("和") + "，我帮你登记面试。" : "你方便哪天来面试？";
+    return "麻烦发一下你的" + missing.join("和") + "，我帮你登记面试。";
   }
 
   if (previousText.startsWith(reminderPrefix)) return;
   const isOpening = opening.some(item => item.kind === "text" && normalize(item.content ?? "") === previousText);
-  if (isOpening) return registrationQuestion;
-  if (collectingDetails.test(previousText)) {
+  if (isOpening) return name && phoneReceived ? undefined : registrationQuestion;
+  if (requestsRegistrationDetails.test(previousText)) {
     if (missing.length && /报名|登记|面试/u.test(previousText)) {
       return reminderPrefix + missing.join("和") + "发给我，我帮你登记面试。";
     }
     return;
   }
-  if (recruitmentTopic.test(previousText)) return registrationQuestion;
+  if (recruitmentTopic.test(previousText) && !(name && phoneReceived)) return registrationQuestion;
 }

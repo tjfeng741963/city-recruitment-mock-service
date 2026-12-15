@@ -636,6 +636,37 @@ describe("agent chat routes", () => {
     expect(result.reply.messages).toEqual([{ type: "text", content: expect.stringContaining("你问的是万宝正门吗") }]);
   });
 
+  it.each([
+    "工厂在哪里？\n临时工多少钱一个小时",
+    "临时工多少钱一个小时？上班地址在哪里？",
+  ])("returns the work card and keeps the wage answer for %s", async query => {
+    const fixture = recontactFixture(query);
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
+      work_address: "测试厂区", work_coordinates: "23.1,113.4",
+    }), positionId);
+    mockAgentReply({ messages: [{ type: "text", content: "定位发你了。临时工的工价以岗位公示为准。" }] });
+    const result = (await fixture.chat()).json();
+    expect(result.location_card).toMatchObject({ address: "测试厂区", lat: 23.1, lng: 113.4 });
+    expect(result.reply.messages).toEqual([
+      { type: "text", content: "临时工的工价以岗位公示为准。" },
+      { type: "text", content: "岗位工作地点：测试厂区" },
+    ]);
+    const row = app.db.prepare("SELECT reply_json,delivery_status FROM agent_execution_trace WHERE trace_id=?").get(result.trace_id);
+    expect(JSON.parse(String(row?.reply_json)).location_card).toEqual(result.location_card);
+    expect(row?.delivery_status).toBe("");
+  });
+
+  it("does not attach the factory card to a question about the dormitory", async () => {
+    const fixture = recontactFixture("宿舍在哪里？\n工资是怎么发的？");
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.work_coordinates','23.1,113.4') WHERE id=?")
+      .run(positionId);
+    const answer = "宿舍地址请以入职通知为准。";
+    mockAgentReply({ messages: [{ type: "text", content: answer }] });
+    const result = (await fixture.chat()).json();
+    expect(result.location_card).toBeUndefined();
+    expect(result.reply.messages).toEqual([{ type: "text", content: answer }]);
+  });
+
   it.each(["？", "...", "＊"])("replies to an unclear symbol %j without booking an interview", async symbol => {
     const fixture = recontactFixture(symbol);
     const date = new Date(Date.now() + 86_400_000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
@@ -666,6 +697,44 @@ describe("agent chat routes", () => {
     expect((await readConversations()).json().items).toEqual([expect.objectContaining({ name: "人工校正", phone: "13800138000" })]);
     app.db.prepare("UPDATE agent_conversations SET account_id='old-account' WHERE external_conversation_id=?").run(fixture.contact);
     expect((await readConversations()).json().items).toEqual([expect.objectContaining({ name: "人工校正", phone: "" })]);
+  });
+
+  it("keeps saved registration details and asks for consent before claiming a slot or notifying the group", async () => {
+    const fixture = recontactFixture("要下周一才招聘吗？");
+    const date = new Date(Date.now() + 86_400_000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const point = { name: "工厂正门", address: "测试集合点", lng: 113.3, lat: 23.1 };
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_time','每天12:00-12:30','$.interview_points',json(?)) WHERE id=?")
+      .run(JSON.stringify([point]), positionId);
+    new DeviceBridgeStore(app.db).saveGroups(fixture.code, [{ conv_id: "R:registration", name: "预约报名群" }], "account");
+    app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.group_chat','R:registration') WHERE json_extract(data_json,'$.device_code')=?")
+      .run(fixture.code);
+    app.db.prepare("INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time) VALUES (?,?,?,?,?,?)")
+      .run(fixture.contact, positionId, "张小明", "13800138000", date, "12:30");
+    const notice = () => app.db.prepare("SELECT contact_id,status,content FROM bridge_commands WHERE idempotency_key=?")
+      .get(`group-notify:${fixture.contact}`);
+    mockAgentReply({
+      capture: { name: "错误姓名", phone: "13900139000" },
+      messages: [
+        { type: "text", content: "把名字和手机号发我一下。" },
+        { type: "text", content: "你的面试名额也帮你预留好了。" },
+      ],
+    });
+    const awaiting = (await fixture.chat()).json();
+    expect(awaiting.archive).toMatchObject({ name: "张小明", phone: "13800138000", interview_confirmed: false });
+    const prompt = awaiting.reply.messages[0].content;
+    expect(awaiting.reply.messages).toEqual([{ type: "text", content: `报名信息已收到。面试安排是${date} 12:30，你确定能来吗？` }]);
+    expect(notice()).toBeUndefined();
+    observeRecruitmentText(fixture, prompt, "457");
+    fixture.recordInbound("458", "好");
+    mockAgentReply({ skip: true });
+    const accepted = { text: "好", turn_id: "458", ordered_reply: true, durable_appointment_delivery: true };
+    const confirmed = (await fixture.chat(accepted)).json();
+    expect(confirmed.archive.interview_confirmed).toBe(true);
+    expect(confirmed).toMatchObject({ appointment_confirmation: true, location_card: point });
+    expect(notice()).toMatchObject({ contact_id: "R:registration", status: "queued", content: expect.stringContaining("张小明 13800138000") });
+    expect((await fixture.chat(accepted)).json()).toMatchObject({ location_card: point, trace_id: confirmed.trace_id });
+    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands WHERE idempotency_key=?")
+      .get(`group-notify:${fixture.contact}`)).toMatchObject({ n: 1 });
   });
 
   it("asks for attendance against a saved slot when an informal arrival reply was followed by a short acknowledgement", async () => {
@@ -744,6 +813,7 @@ describe("agent chat routes", () => {
   it.each([
     ["这个是在哪里的呢", "23.1,113.4", 502, true],
     ["这个是在哪里的呢", "", 503, true],
+    ["你好把位置发给我，我现在在佛山这边", "23.1,113.4", 504, true],
     ["这个是在哪里的呢？要上夜班吗？", "23.1,113.4", 502, false],
     ["这个是在哪里的呢", "23.1,113.4", 401, false],
   ])("uses configured location when suitable for %s (coordinates %s, upstream HTTP %i)", async (question, coordinates, status, fallback) => {
