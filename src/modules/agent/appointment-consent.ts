@@ -247,7 +247,7 @@ const eventNumber = (session: string, eventId: string) => {
   return /^\d+$/.test(id) ? BigInt(id) : undefined;
 };
 
-function appointmentOutbounds(db: DatabaseSync, code: string, session: string, turnId = "") {
+function appointmentOutbounds(db: DatabaseSync, code: string, session: string, turnId = "", days = 1) {
   if (!code || !session) return [];
   const conversations = db.prepare("SELECT customer_id FROM agent_conversations WHERE device_code=? AND external_conversation_id=?").all(code, session);
   if (conversations.length !== 1) return [];
@@ -262,7 +262,7 @@ function appointmentOutbounds(db: DatabaseSync, code: string, session: string, t
     const stamp = Number(row.stamp);
     const millis = Math.round((stamp - 2440587.5) * 86_400_000);
     const age = Date.now() - millis;
-    if (!Number.isFinite(age) || age < -60_000 || age >= 86_400_000) return [];
+    if (!Number.isFinite(age) || age < -60_000 || age >= days * 86_400_000) return [];
     const eventId = String(row.event_id || "");
     const outboundId = eventNumber(session, eventId);
     const inboundId = eventNumber(session, `${session}:${turnId}`);
@@ -275,7 +275,7 @@ function appointmentOutbounds(db: DatabaseSync, code: string, session: string, t
   });
 }
 
-export function latestRecruitmentOutbound(db: DatabaseSync, code: string, session: string, turnId: string): { text: string; opening?: true } | undefined {
+export function latestRecruitmentOutbound(db: DatabaseSync, code: string, session: string, turnId: string, emoji = false): { text: string; opening?: true } | undefined {
   const row = appointmentOutbounds(db, code, session, turnId)
     .find(item => item.content && !/^\[(?:位置|图片|视频|链接|文件|视频号|引用|系统)\]$/u.test(item.content));
   const inboundId = eventNumber(session, session + ":" + turnId);
@@ -305,7 +305,17 @@ export function latestRecruitmentOutbound(db: DatabaseSync, code: string, sessio
     }
     if (result) return result;
   }
-  return row?.observed && row.content !== "[媒体]" ? { text: row.content } : undefined;
+  if (row?.observed && row.content !== "[媒体]") return { text: row.content };
+  // Delayed reactions can refer to a video. Never use this extended window to accept an appointment.
+  if (emoji && inboundId !== undefined) {
+    const [media, caption] = appointmentOutbounds(db, code, session, turnId, 7);
+    if (media?.observed && caption?.observed && /^\[(?:视频|媒体)\]$/u.test(media.content)
+        && media.millis >= caption.millis && media.millis - caption.millis <= 120_000
+        && /(?:岗位|面试|工作内容).{0,12}视频/u.test(caption.content)) {
+      return { text: caption.content };
+    }
+  }
+  return undefined;
 }
 
 /** A draft and an actual matching arrival message justify asking for consent again. */

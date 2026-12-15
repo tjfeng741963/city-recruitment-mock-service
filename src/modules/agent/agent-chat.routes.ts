@@ -140,8 +140,9 @@ export function asksForLocation(question: string): boolean {
 }
 
 const locationClauses = (text: string) => text.split(/[\r\n，,。！？!?；;]+/u).map(part => part.trim()).filter(Boolean);
+const factoryQuestion = /哪(?:个|家)(?:工厂|厂区|厂)(?:啊|呀|呢|吗|的|上班)?$/u;
 const isLocationClause = (text: string) => !otherLocationRequest.test(text) && !/工资|薪资|待遇/u.test(text)
-  && /定位|导航|地图|怎么走|怎么去|怎么到|怎么过去|在哪|哪里|哪边|地址|工作地点|上班地点|面试地点|面试点|集合点|集合地点|路线|坐地铁|坐车|发[^，。！？!?]{0,8}位置|位置[^，。！？!?]{0,5}发/u.test(text);
+  && (factoryQuestion.test(text) || /定位|导航|地图|怎么走|怎么去|怎么到|怎么过去|在哪|哪里|哪边|地址|工作地点|上班地点|面试地点|面试点|集合点|集合地点|路线|坐地铁|坐车|发[^，。！？!?]{0,8}位置|位置[^，。！？!?]{0,5}发/u.test(text));
 const currentLocation = /(?:我(?:现在|目前|人|刚刚?|已经)?(?:在|到)|(?:现在|目前)(?:我|人)?在)[\p{L}\d]{2,16}?(?:那边|这边|那里|这里)(?=[\s,，。！？!?；;]|$)/gu;
 const removeCurrentLocation = (text: string) => text.replace(currentLocation, "").trim();
 const locationHasOtherQuestion = (input: string) => locationClauses(removeCurrentLocation(input))
@@ -178,7 +179,7 @@ function chooseAgentLocation(question: string, facts: Record<string, unknown>, p
   const mentioned = points.filter(point => destination.includes(point.name)
     || (alias && (point.name.includes(alias) || point.address.includes(alias))));
   if (!asksForLocation(q) && !alias && !(mentioned.length && /[吗么？?]/.test(q))) return {};
-  const asksWork = workLocationRequest.test(destination);
+  const asksWork = workLocationRequest.test(destination) || locationParts.some(part => factoryQuestion.test(part));
   const asksInterview = interviewLocationRequest.test(destination);
   const clarifyKind = "你要的是上班地点还是面试集合点？";
   const clarifyPoint = `你要哪个面试集合点？${points.map(point => point.name).join("、")}`;
@@ -1365,7 +1366,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       ? db.prepare("SELECT interview_date,interview_time,interview_confirmed,name,phone FROM agent_archive WHERE session_key=? AND position_id=?").get(sessionKey, positionId) : undefined;
     const turnId = text(body.turn_id);
     const deliveredRecruitment = directAppointment && hasDeviceConversation && !sessionReset
-      ? latestRecruitmentOutbound(db, deviceCode, sessionKey, turnId) : undefined;
+      ? latestRecruitmentOutbound(db, deviceCode, sessionKey, turnId, isEmojiOnly(input)) : undefined;
     const contact = contactFromHistory(history, input, directAppointment, deliveredRecruitment?.text ?? "");
     const savedContact = directAppointment && hasDeviceConversation ? consentDraft : undefined;
     const statedName = backfillNameCandidates(input, false)[0];
@@ -1648,8 +1649,19 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         replyPayload.messages = resolved;
       }
 
+      const positionData = safeJson(positionRow(db, positionId)?.data_json ?? "");
       const locationChoice = !replyPayload.handoff && !replyPayload.done
-        ? gatewayFallbackLocation ?? chooseAgentLocation(input, safeJson(positionRow(db, positionId)?.data_json ?? ""), previousQuestion) : {};
+        ? gatewayFallbackLocation ?? chooseAgentLocation(input, positionData, previousQuestion) : {};
+      // A complete navigation label in the reply must travel with its configured map point.
+      if (!locationChoice.location && !locationChoice.clarify && !locationChoice.address && !replyPayload.skip
+          && !replyPayload.handoff && !replyPayload.done && !locationSendRefused.test(input)
+          && !otherLocationRequest.test(input) && !/不用导航|不要定位|别发位置/u.test(input)) {
+        const matches = flowLocationOptions(positionData).filter(point => replyPayload.messages.some(message =>
+          message.type === "text" && message.content?.includes(`${point.name}：${point.address}`)));
+        if (matches.length && matches.every(point => point.lng === matches[0].lng && point.lat === matches[0].lat)) {
+          locationChoice.location = matches[0];
+        }
+      }
       const { location, clarify, address, direct } = locationChoice;
       const locationCard = location && { name: location.name, address: location.address, lng: location.lng, lat: location.lat };
       const claimsLocationSent = asksForLocation(input) && replyPayload.messages.some(message => message.type === "text"
