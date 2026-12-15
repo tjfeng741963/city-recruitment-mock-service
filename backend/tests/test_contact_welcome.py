@@ -74,6 +74,15 @@ def baseline(agent, store):
     assert agent.rlog.pending() == []
 
 
+def prioritize(agent, cid):
+    agent.rlog.queue_context("own", "run")
+    row = next(row for row in agent.rlog.queue_snapshot("own")["items"] if row["conv_id"] == cid)
+    request = {"id": "prioritize-" + cid, "account_id": "own", "epoch": "run",
+               "conv_id": cid, "version": row["version"], "created_at": agent.time.time() * 1000,
+               "action": "top"}
+    assert agent.rlog.apply_queue_control(request, "own", "run")["status"] == "applied"
+
+
 def location_messages(agent, store):
     path = store.data_dir / "message.db"
     with sqlite3.connect(path) as con:
@@ -399,6 +408,115 @@ def test_unverified_opening_only_holds_its_contact(agent, store, monkeypatch, pi
     sent_to = ["S:own_first"] if blocked_part == 2 else []
     assert [call.kwargs["expect_id"] for call in agent.core_send.send.call_args_list] == sent_to + ["S:own_second"] * 2
     agent._brain.chat.assert_not_called()
+
+
+@pytest.mark.parametrize("persistent,prioritized", [(False, False), (False, True), (True, True)])
+def test_opening_picker_before_search_paste_yields_only_that_conversation(
+        agent, store, monkeypatch, persistent, prioritized):
+    baseline(agent, store)
+    first, second = "S:own_first", "S:own_second"
+    add(store, "first", "First applicant")
+    assert agent.scan_added_contacts(store, CFG) == 1
+    add(store, "second", "Second applicant")
+    assert agent.scan_added_contacts(store, CFG) == 1
+    if prioritized:
+        prioritize(agent, first)
+    agent._brain.opening.return_value["items"] = [{"seq": 1, "kind": "text", "content": "Welcome", "delay_ms": 0}]
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    search_frame = None
+    monkeypatch.setattr(agent, "_recipient_search_field", lambda: search_frame)
+    clock = 1000
+    monkeypatch.setattr(agent, "monotonic", lambda: clock)
+    picker_open = False
+    caused_picker = False
+    main = {"foreground_pid": 8, "window_class": "WeWorkWindow"}
+    picker = {"foreground_pid": 8, "window_class": "WeWorkSelectUser"}
+
+    def sample():
+        nonlocal picker_open
+        if not picker_open:
+            return main
+        if not persistent:
+            picker_open = False
+        return picker
+
+    monkeypatch.setattr(agent, "_foreground_sample", sample)
+    agent.desktop_send_ready.side_effect = lambda _route: (
+        (False, agent._RECIPIENT_PICKER_BLOCKED) if picker_open else (True, ""))
+    keyboard = MagicMock()
+    monkeypatch.setattr(agent.win, "hotkey", keyboard.hotkey)
+    monkeypatch.setattr(agent.win, "tap", keyboard.tap)
+    submitted = []
+
+    def sender(_store, _term, _body, *, expect_id, log, **_kwargs):
+        nonlocal picker_open, caused_picker, search_frame
+        search_frame = (8, b"empty")
+        log("步骤0 前台就位、窗口可见")
+        agent.win.hotkey("ctrl", "f")
+        if expect_id == first and not caused_picker:
+            caused_picker = picker_open = True
+            agent.win.hotkey("ctrl", "v")
+            pytest.fail("picker guard let the search term paste")
+        agent.win.hotkey("ctrl", "v")
+        search_frame = (8, b"term")
+        agent.win.tap("enter")
+        search_frame = None
+        log("步骤1 已回车进入会话")
+        agent.win.hotkey("ctrl", "v")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        submitted.append(expect_id)
+        log("步骤4 已回车发送")
+        return {"ok": True, "conversation_id": expect_id, "detail": "isolated readback"}
+
+    agent.core_send.send.side_effect = sender
+    first_poll = agent.drain(store, CFG)
+    assert first_poll["deferred"] == 1
+    if persistent:
+        assert submitted == []
+        assert keyboard.tap.call_count == 0
+        assert [call.args for call in keyboard.hotkey.call_args_list] == [("ctrl", "f")]
+        clock += 120
+        assert agent.drain(store, CFG)["deferred"] == 0
+        assert agent.core_send.send.call_count == 1
+        picker_open = False
+        agent.drain(store, CFG)
+    assert submitted == [second]
+    assert [call.kwargs["expect_id"] for call in agent.core_send.send.call_args_list] == [first, second]
+    assert [row["conv_id"] for row in agent.rlog.pending()] == [first]
+    assert read(agent.rlog.DB_PATH, "SELECT count(*) FROM recipient_picker_holds") == [(0,)]
+    agent.drain(store, CFG)
+    assert agent.core_send.send.call_count == 2
+    clock += 120
+    agent.drain(store, CFG)
+    assert submitted == [second, first]
+
+
+def test_opening_picker_deferral_does_not_fill_the_pending_snapshot(agent, store):
+    baseline(agent, store)
+    first, second = "S:own_first", "S:own_second"
+    for peer, name in (("first", "First applicant"), ("second", "Second applicant")):
+        add(store, peer, name)
+        assert agent.scan_added_contacts(store, CFG) == 1
+    for index in range(205):
+        assert agent.rlog.record_incoming({"id": f"{index + 1}", "conv_id": first,
+                                          "conv_name": "First applicant", "text": "岗位咨询",
+                                          "type": 2, "time": int(agent.time.time())})
+    prioritize(agent, first)
+    capped = agent.rlog.pending()
+    assert len(capped) == 200 and {row["conv_id"] for row in capped} == {first}
+    ledger = agent.rlog.DB_PATH
+    state_sql = "SELECT message_id,status,last_step,attempts FROM reply_log WHERE conv_id=? ORDER BY id"
+    deferred_rows = read(ledger, state_sql, (first,))
+    agent._opening_picker_retry["own", first] = None
+    agent._brain.opening.return_value["items"] = [{"seq": 1, "kind": "text", "content": "Welcome", "delay_ms": 0}]
+
+    agent.drain(store, CFG)
+
+    agent.core_send.send.assert_called_once()
+    assert agent.core_send.send.call_args.kwargs["expect_id"] == second
+    assert read(ledger, state_sql, (first,)) == deferred_rows
 
 
 def test_new_contact_can_start_enabled_flow_without_customer_text(agent, store):

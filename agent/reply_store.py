@@ -1222,7 +1222,8 @@ def restore_recipient_blocked(conv_id: str, message_id: str, *, conv_name: str,
     return changed == 1
 
 
-def pending(include_failed: bool = True, limit: int = 200) -> list[dict]:
+def pending(include_failed: bool = True, limit: int = 200, *,
+            exclude_conversations: set[str] | None = None) -> list[dict]:
     """待发送的条目，按消息时间正序（失败的可一起补发）。"""
     statuses = ("pending", "failed") if include_failed else ("pending",)
     marks = ",".join("?" * len(statuses))
@@ -1249,6 +1250,8 @@ def pending(include_failed: bool = True, limit: int = 200) -> list[dict]:
                 row["id"] in rounds.get(row["conv_id"], {}).get("active_ids", set())
                 and rounds[row["conv_id"]]["state"] in ("pending", "failed", "generating"))]
             result.sort(key=lambda row: (-rounds.get(row["conv_id"], {}).get("priority", 0), row["msg_time"] or 0, row["id"]))
+        if exclude_conversations:
+            result = [row for row in result if row["conv_id"] not in exclude_conversations]
         return result[:limit]
     finally:
         con.close()
