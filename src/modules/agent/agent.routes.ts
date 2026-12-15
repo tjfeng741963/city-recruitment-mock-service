@@ -14,7 +14,7 @@ import { NOOP_NOTIFIER, type StreamNotifier } from "../messaging/stream-events.j
 import { readWeComConfig } from "../wecom/wecom-config.js";
 import { listReminderTasks } from "./followup.js";
 import { cancelInvalidRecontacts, conversationRecontactStatus } from "../recontact/recontact.js";
-import { loadFactories, parseDeviceData, readDeviceFactoryIds, receptionFactoryIds, resolveDevicePosition } from "../../shared/device-factories.js";
+import { devicePositionId, loadFactories, parseDeviceData, readDeviceFactoryIds, receptionFactoryIds, resolveDevicePosition } from "../../shared/device-factories.js";
 import { resolveDeviceInviteGroup, selectableDeviceInviteGroups } from "../../shared/invite-group.js";
 import { validateAppointmentSettings } from "./appointment-dispatch.js";
 import { readStatusDashboard } from "./status-dashboard.js";
@@ -671,6 +671,14 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
       }
     }
     const rows = db.prepare("SELECT * FROM agent_conversations WHERE device_code=? ORDER BY updated_at DESC").all(deviceCode);
+    const registrationBySession = new Map(db.prepare(`SELECT a.session_key,a.name,a.phone FROM agent_archive a
+      JOIN agent_conversations c ON c.external_conversation_id=a.session_key
+      WHERE c.device_code=? AND c.account_id=? AND c.tenant_id=? AND a.position_id=?
+        AND (a.dify_device_code='' OR (a.dify_device_code=c.device_code AND a.dify_account_id=c.account_id))
+        AND (SELECT COUNT(*) FROM agent_conversations same WHERE same.external_conversation_id=a.session_key)=1`)
+      .all(deviceCode, account, device?.tenant_id ?? 0, devicePositionId(db, deviceCode))
+      .filter(row => isDirectRecipient(account, String(row.session_key)))
+      .map(row => [String(row.session_key), row]));
     const items = rows.map((row) => {
       const binding = bindings.get(String(row.external_conversation_id ?? ""));
       // 回复归属与后端拦截共用 replyOwner：账号暂停优先于人工接管，
@@ -683,7 +691,9 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
         ? { id: hit.id, allowed: hit.allowed }
         : undefined;
       const owner = replyOwner(paused, Number(row.takeover ?? 0), member);
-      return { ...row, ...(binding ? { recipient_binding: binding } : {}), ...owner };
+      const registration = registrationBySession.get(String(row.external_conversation_id));
+      return { ...row, name: row.name || registration?.name || "", phone: row.phone || registration?.phone || "",
+        ...(binding ? { recipient_binding: binding } : {}), ...owner };
     });
     return { items, total_unread: rows.reduce((sum, row) => sum + Number(row.unread ?? 0), 0) };
   });

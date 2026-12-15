@@ -149,7 +149,7 @@ Agent 的下发配置带当前单岗 `position_id`（已绑定时），岗位话
 
 `GET /api/v1/bridge/devices/:code/config` 增加 `ai_paused: boolean`。客户端读到 true 停止 AI 生成与发送，但仍继续扫描入库；人工指令不受影响。
 
-会话列表 `GET /api/v1/agent/conversations` 每项增加 `reply_owner` 与 `reply_owner_reason`。优先级：`account_paused`（账号已暂停）> `human`（人工接管）> `old_customer_paused`（老客户暂停）> `old_customer_allowed`（老客户允许）> `ai`（AI 接待中）。账号暂停时所有会话统一显示 `account_paused`。
+会话列表 `GET /api/v1/agent/conversations` 每项增加 `reply_owner` 与 `reply_owner_reason`。优先级：`account_paused`（账号已暂停）> `human`（人工接管）> `old_customer_paused`（老客户暂停）> `old_customer_allowed`（老客户允许）> `ai`（AI 接待中）。账号暂停时所有会话统一显示 `account_paused`。 当前账号、岗位和原私聊均匹配时，缺失的姓名与手机号读取已有面试登记资料，已填的会话资料优先。
 
 ## 企微同名会话核验
 
