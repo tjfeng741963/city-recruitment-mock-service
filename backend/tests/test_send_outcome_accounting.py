@@ -605,6 +605,46 @@ def test_location_card_does_not_start_while_picker_blocks_desktop(monkeypatch):
     send_card.assert_not_called()
 
 
+@pytest.mark.parametrize(("box", "switch_after_click", "expected_actions"), [
+    ((310, 485, 580, 590), False, [("click", 445, 537), ("ctrl", "v"), ("enter",)]),
+    (None, False, []),
+    ((310, 485, 580, 590), True, [("click", 445, 537)]),
+])
+def test_location_card_uses_verified_input_box(monkeypatch, box, switch_after_click, expected_actions):
+    agent = load_autopilot()
+    actions = []
+    selected = (101, "original")
+
+    def click(x, y):
+        nonlocal selected
+        actions.append(("click", x, y))
+        if switch_after_click:
+            selected = (101, "other")
+
+    def send_card(*args, **kwargs):
+        try:
+            agent.win.click(268, 533)
+            agent.win.hotkey("ctrl", "v")
+            agent.win.tap("enter")
+            return True, "已回车"
+        except agent._RecipientUnverified:
+            return False, "发送已被中止"
+
+    monkeypatch.setattr(agent, "_recipient_unchanged", lambda *_: True)
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: selected)
+    monkeypatch.setattr(agent.compat, "input_box_rect", lambda hwnd: box)
+    monkeypatch.setattr(agent.win, "click", click)
+    monkeypatch.setattr(agent.win, "hotkey", lambda *keys: actions.append(keys))
+    monkeypatch.setattr(agent.win, "tap", lambda key: actions.append((key,)))
+    monkeypatch.setattr(agent.location_card, "send_card", send_card)
+
+    result = agent._send_location_to_recipient(MagicMock(), "S:own_one", 1, 2, "address", "site")
+
+    assert result[0] is (box is not None and not switch_after_click)
+    assert actions == expected_actions
+    assert agent.win.click is click
+
+
 def test_process_exit_during_send_leaves_a_durable_unknown(agent):
     def exit_during_send(*args, **kwargs):
         assert _status_of(agent.rlog) == "unknown"

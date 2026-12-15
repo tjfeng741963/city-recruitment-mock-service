@@ -2583,6 +2583,7 @@ _TitleRaster = tuple[int, int, bytes]
 _RecipientHeading = tuple[int, bytes, bytes, _TitleRaster, bool]
 _recipient_proof: tuple[str, _RecipientHeading] | None = None
 _RECIPIENT_BLOCKED = "发送前无法核对企微当前会话，已保留待回复记录"
+_LOCATION_INPUT_UNVERIFIED = "无法核对企微位置卡输入框，位置卡未粘贴"
 _UNSTARTED_OPENING_RECIPIENT_BLOCKED = "开场尚未认领，收件人待核对"
 _RECIPIENT_ALIAS_MISSING = rlog.RECIPIENT_ALIAS_MISSING
 _RECOVERED_FLOW_FIRST_DISPATCH = "恢复的流程尚未确认第一段发送"
@@ -3703,20 +3704,44 @@ def _send_location_to_recipient(store: Store, cid: str, *args, authorize=None, a
     ready, detail = desktop_send_ready("health")
     if not ready:
         return False, detail
+    frame = _chat_header_frame()
+    if frame is None:
+        return False, _RECIPIENT_BLOCKED
     vetoed = False
+    input_unverified = False
 
     def permitted(check) -> bool:
         nonlocal vetoed
-        vetoed = not ((check is None or check()) and _recipient_unchanged(store, cid))
+        vetoed = not ((check is None or check()) and _recipient_unchanged(store, cid)
+                      and _chat_header_frame() == frame)
         return not vetoed
 
     if not permitted(authorize):
         return False, _RECIPIENT_BLOCKED
-    guarded = _recipient_guard_enabled(cid) or _recipient_proof is not None or authorize is not None
+    click = win.click
 
-    with _check_recipient_at_enter(guarded, lambda: permitted(authorize_enter or authorize),
+    def click_composer(_x: int, _y: int) -> None:
+        nonlocal input_unverified
+        # Redirect the card sender's existing click to the same input box
+        # detector used for text. The old ratio can hit the conversation list.
+        box = compat.input_box_rect(frame[0])
+        if not box:
+            input_unverified = True
+            raise _RecipientUnverified
+        if not permitted(None):
+            raise _RecipientUnverified
+        left, top, right, bottom = box
+        click((left + right) // 2, (top + bottom) // 2)
+
+    with _check_recipient_at_enter(True, lambda: permitted(authorize_enter or authorize),
                                    before_paste=lambda: permitted(authorize)):
-        ok, detail = location_card.send_card(*args, **kwargs)
+        win.click = click_composer
+        try:
+            ok, detail = location_card.send_card(*args, **kwargs)
+        finally:
+            win.click = click
+    if input_unverified:
+        return False, _LOCATION_INPUT_UNVERIFIED
     return (False, _RECIPIENT_BLOCKED) if vetoed else (ok, detail)
 
 
@@ -4199,7 +4224,7 @@ def _send_opening_card(store: Store, cid: str, card: dict, before: dict[str, byt
     if not ok:
         if pasted or detail == "企微窗口持续隐藏，位置卡发送中止":
             return "unknown", "位置卡可能留在输入框或已发送，需核对落点", ""
-        if detail == _RECIPIENT_BLOCKED:
+        if detail in (_RECIPIENT_BLOCKED, _LOCATION_INPUT_UNVERIFIED):
             return "deferred", detail, ""
         if detail in {"没找到企业微信窗口", "抢不到前台，位置卡中止", "写剪贴板失败",
                       "企微窗口持续隐藏，位置卡中止"}:
