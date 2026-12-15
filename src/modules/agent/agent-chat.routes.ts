@@ -2,7 +2,7 @@ import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js
 import { archiveCandidates, type InterviewState } from './archive-candidates.js';
 import { buildArchiveNoticeLine, groupNoticeAlreadyQueued, markGroupNoticeQueued } from './archive-notify.js';
 import { appointmentSettings, appointmentDispatchState, noteAppointmentConfirmation, privateAppointmentNotice, queueAppointmentDispatch } from './appointment-dispatch.js';
-import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, hasDeliveredArrivalForDraft, isAppointmentConfirmationPrompt, isEmojiOnly, isUnrelatedAppointmentQuestion, latestRecruitmentOutbound, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
+import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, deliveredReminderForDraft, hasDeliveredArrivalForDraft, isAppointmentConfirmationPrompt, isEmojiOnly, isUnrelatedAppointmentQuestion, latestRecruitmentOutbound, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
 import { followupChatLines, generateFollowupSummary } from "./archive-followup-summary.js";
 import { recruitmentCandidates, candidateConversation } from './recruitment-candidates.js';
 import { randomUUID } from "node:crypto";
@@ -1391,14 +1391,19 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       }
     }
     const interviewHours = facts.interview_time || facts.interview_time_text;
+    const draftSlot = consentDraft && !consentDraft.interview_confirmed
+      && appointmentTime(String(consentDraft.interview_date || ""), String(consentDraft.interview_time || "")) > Date.now()
+      ? { date: String(consentDraft.interview_date), time: String(consentDraft.interview_time) } : undefined;
+    if (confirmationIdentity && draftSlot && deliveredRecruitment?.text
+        && deliveredReminderForDraft(db, deviceCode, sessionKey, confirmationIdentity.account_id, turnId,
+          input, draftSlot, interviewHours || "", deliveredRecruitment.text)) {
+      recentPrompts.push(deliveredRecruitment.text);
+    }
     const recentInvitation = () => consentEnabled && !sessionReset
       ? recentAgentAppointment(db, deviceCode, sessionKey, turnId, recentPrompts, interviewHours) : undefined;
     const activeInvitation = recentInvitation();
     const recentCustomerTurns = history.filter(item => item.role === "customer").reverse();
     const previousQuestion = recentCustomerTurns[0]?.text || "";
-    const draftSlot = consentDraft && !consentDraft.interview_confirmed
-      && appointmentTime(String(consentDraft.interview_date || ""), String(consentDraft.interview_time || "")) > Date.now()
-      ? { date: String(consentDraft.interview_date), time: String(consentDraft.interview_time) } : undefined;
     const offeredSlot = activeInvitation || draftSlot;
     const { messages, scripts } = buildOrchestration({ persona, facts, opening, now: nowLabel, history, input, sentSummary, knowledge, mediaFaqAnswer: faqMatch?.answer, customerName: String(customerName).trim(),
       registrationContact,

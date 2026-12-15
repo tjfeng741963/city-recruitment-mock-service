@@ -154,6 +154,7 @@ compat.apply_input_focus_retry()
 
 from wecom_io_core import send as core_send  # noqa: E402
 from wecom_io_core.store import Store, find_data_dir, _pb_text, direction_of  # noqa: E402
+import recipient_locator  # noqa: E402
 import location_card  # noqa: E402  # 原生位置卡：按坐标生成并粘贴发送
 import remark as remark_ui  # noqa: E402  # 给客户设置备注（同名撞车时用）
 
@@ -586,7 +587,7 @@ def _inbound_hint(item: dict) -> str:
 
 
 def _decode_unreadable_text(raw: object, kind: int) -> str:
-    """Read short type-0 text and Emoji-only text missed by the normal reader."""
+    """Recover short messages only from known text types and complete text fields."""
     if kind not in (0, 2, 573):
         return ""
     if isinstance(raw, str):
@@ -595,6 +596,8 @@ def _decode_unreadable_text(raw: object, kind: int) -> str:
         if not isinstance(raw, (bytes, bytearray)) or len(raw) > 256:
             return ""
         value = _fragmented_outbound_text(raw, single=True)
+        if value is not None and 0 < len(value.strip()) <= 32 and value.strip().isprintable():
+            return value.strip()
         # Legacy plain text field. Require a complete field, never scan media bytes.
         if value is None and kind in (2, 573):
             if len(raw) < 3 or raw[0] != 0x0A or raw[1] >= 0x80 or raw[1] != len(raw) - 2:
@@ -614,16 +617,22 @@ def _decode_unreadable_text(raw: object, kind: int) -> str:
 def _recover_inbound_text(connection, cid: str, message: dict) -> str:
     current = str(message.get("text") or "")
     kind = message.get("type")
-    if current.strip() or kind not in (0, 2, 573) or not str(message.get("id") or "").isdigit():
+    if kind not in (0, 2, 573) or not str(message.get("id") or "").isdigit():
         return current
     try:
         row = connection.execute(
             "SELECT content FROM message_table WHERE conversation_id=? AND message_id=? AND content_type=?",
             (cid, int(message["id"]), kind),
         ).fetchone()
-        return _decode_unreadable_text(row[0], kind) if row else ""
-    except (sqlite3.Error, OverflowError, AttributeError):
-        return ""
+        if row:
+            complete = _fragmented_outbound_text(row[0], single=True)
+            if complete and complete.strip() and not any(ord(c) < 32 and c not in "\n\r\t" for c in complete):
+                return complete.strip()
+            if not current.strip():
+                return _decode_unreadable_text(row[0], kind)
+    except (sqlite3.Error, OverflowError, AttributeError, TypeError):
+        pass
+    return current
 
 
 # ── 企微状态自检（只读探测，绝不激活窗口）─────────────────────────────────────
@@ -1130,7 +1139,11 @@ class Reporter:
         for message_id, cid, stamp, sender, kind, content in rows:
             if not cid or message_id is None or is_system_conv(cid, names.get(cid, "")):
                 continue
-            text = _pb_text(content) if kind in (2, 573) else ""
+            text = ""
+            if kind in (0, 2, 573):
+                text = _fragmented_outbound_text(content, single=True) or ""
+                if not text:
+                    text = _pb_text(content) if kind in (2, 573) else _decode_unreadable_text(content, kind)
             direction = direction_of(str(sender), account, cid)
             conversations.append({"external_id": cid, "name": names.get(cid, "")})
             messages.append({
@@ -1702,13 +1715,14 @@ def _needs_direct_name(cid: str, name: object) -> bool:
 
 def _scan_recent_inbounds(store: Store) -> list[dict]:
     inbounds = [message for message in store.recent(limit=60) if not message.get("is_self")]
-    undecoded = [message for message in inbounds if str(message.get("conv_id") or "").startswith("S:")
-                 and not (message.get("text") or "").strip() and message.get("type") in (0, 2, 573)]
-    if undecoded:
+    # A nonempty legacy parse can still have lost a leading date or emoji bracket.
+    text_rows = [message for message in inbounds if str(message.get("conv_id") or "").startswith("S:")
+                 and message.get("type") in (0, 2, 573)]
+    if text_rows:
         connection = store._conn("message.db")
         if connection is not None:
             try:
-                for message in undecoded:
+                for message in text_rows:
                     message["text"] = _recover_inbound_text(connection, message["conv_id"], message)
             finally:
                 connection.close()
@@ -2244,17 +2258,15 @@ def _flow_search_held(store: Store, cid: str) -> bool:
     return _misrouted_search_held(account, cid, search)
 
 
+def _session_aliases(account, sessions):
+    return [(str(session.get("name") or ""), _recipient_other(account, cid) or cid)
+                       for session in sessions if (cid := str(session.get("id") or ""))
+                       and session.get("name") != cid]
+
+
 def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool = False,
                            names=None, allow_short: bool = True) -> str:
-    """Choose a searchable alias from the recipient's contacts or exact session.
-
-    2026-12-15 用户确认：不再按同名/互为子串拦发送。企微搜索是子串包含匹配，
-    搜「想」会带出「心想事陈」，搜「晴天」会带出「晴天🌞」；但队列只处理每个
-    会话最新一条消息（旧消息合并不回），同一时间十分钟内不会并发处理两个同名
-    会话，搜索框默认落到最近会话，发送后仍有 target_match 回读兜底。因此单字、
-    表情、同名、互为子串都搜索发送；只有纯标点/符号和全不可见字符无法可靠搜索，
-    仍返回空交人工。`allow_short` 仅为兼容旧调用保留，不再限制放行范围。
-    """
+    """Choose a native search term. Ambiguous matches need evidence after navigation."""
     if not peer or not name:
         return ""
     if names is None:
@@ -2267,9 +2279,7 @@ def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool
         sessions = store.sessions(limit=-1, with_names=False)
     except (OSError, sqlite3.Error, AttributeError, TypeError):
         return ""
-    session_aliases = [(str(session.get("name") or ""), _recipient_other(account, cid) or cid)
-                       for session in sessions if (cid := str(session.get("id") or ""))
-                       and session.get("name") != cid]
+    session_aliases = _session_aliases(account, sessions)
     key = _recipient_key(name)
     if peer not in owners.get(key, ()) and not any(
         owner == peer and _recipient_key(alias) == key for alias, owner in session_aliases
@@ -2290,11 +2300,15 @@ def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool
                       for char in name)
     if split_search or (not preserve and punctuation and not has_remark):
         terms[:0] = pieces
-    for term in terms:
-        search = _recipient_search_key(term)
-        if not _opening_recovery_term_safe(search) or not any(char.isalpha() for char in search):
-            continue
-        return term
+    candidates = [term for term in terms if _opening_recovery_term_safe(_recipient_search_key(term))
+                  and any(char.isalpha() for char in term)]
+    if len(candidates) > 1:
+        # Prefer a distinguishing word over a shared suffix such as “applicant”.
+        for term in candidates:
+            if not _search_has_competitor(peer, term, owners, session_aliases):
+                return term
+    if candidates:
+        return candidates[0]
     # 旧路径挑不出词（单字「想」、单字英文「D」、纯表情「🐴」、两位「GG」等）：
     # 只要昵称里至少有一个字母/数字或表情（Unicode So），且不含空格，就原样搜。
     # 纯标点/符号（「¯」「？」）与全不可见字符（「ㅤ \xa0ㅤ」）在企微搜索里
@@ -2364,7 +2378,9 @@ def _missing_name_recovery_history(store: Store, account: str, cid: str, row: di
             if latest[2] not in (0, 2, 573) or not latest[3]:
                 return None
             if reviewed:
-                text = _fragmented_outbound_text(latest[3]) if latest[2] == 0 else _pb_text(latest[3])
+                text = _fragmented_outbound_text(latest[3], single=True)
+                if not text and latest[2] != 0:
+                    text = _pb_text(latest[3])
                 if not text or text.strip() != (row["in_text"] or "").strip():
                     return None
             return float(outbound[0] or 0) if outbound else None
@@ -2545,6 +2561,7 @@ _recipient_ocr_enabled = False
 _TitleRaster = tuple[int, int, bytes]
 _RecipientHeading = tuple[int, bytes, bytes, _TitleRaster, bool]
 _recipient_proof: tuple[str, _RecipientHeading] | None = None
+_recipient_cursor_frame: tuple[int, str] | None = None
 _RECIPIENT_BLOCKED = "发送前无法核对企微当前会话，已保留待回复记录"
 _LOCATION_INPUT_UNVERIFIED = "无法核对企微位置卡输入框，位置卡未粘贴"
 _UNSTARTED_OPENING_RECIPIENT_BLOCKED = "开场尚未认领，收件人待核对"
@@ -3089,6 +3106,8 @@ def _recipient_unchanged(store: Store, cid: str) -> bool:
     表现就是客户问到地址了、位置卡发不出去。
     """
     proof = _recipient_proof
+    if _recipient_cursor_frame and _chat_header_frame() != _recipient_cursor_frame:
+        return False
     if not proof:
         return not _recipient_guard_enabled(cid) or not _recipient_ocr_enabled
     current = _recipient_heading()
@@ -3115,6 +3134,45 @@ def _needs_exact_recipient_heading(store: Store, peer: str, name: str) -> bool:
     return False
 
 
+def _search_has_competitor(peer: str, term: str, owners: dict, session_aliases) -> bool:
+    key = _recipient_search_key(term) or _recipient_search_signature(term)
+
+    def competes(alias: str) -> bool:
+        return key in _recipient_search_key(alias) or key in _recipient_search_signature(alias)
+
+    return (any(ids - {peer} and competes(alias) for alias, ids in owners.items())
+            or any(owner != peer and competes(alias) for alias, owner in session_aliases))
+
+
+def _search_needs_cursor(store: Store, account: str, peer: str, term: str) -> bool:
+    """Search can also select a different contact's remark or a group title."""
+    names = _recipient_names(store, allow_missing_remarks=True)
+    if names is None:
+        return True
+    try:
+        sessions = store.sessions(limit=-1, with_names=False)
+        return _search_has_competitor(peer, term, names[2], _session_aliases(account, sessions))
+    except (OSError, sqlite3.Error, AttributeError, TypeError):
+        return True
+
+
+def _fresh_cursors(store: Store, account: str) -> dict:
+    try:
+        refresh_store(store)
+        if _opening_account_matches(store, account):
+            return recipient_locator.cursor_snapshot(store)
+    except (OSError, RuntimeError, sqlite3.Error, AttributeError):
+        pass
+    return {}
+
+
+def _only_target_opened(before: dict, after: dict, cid: str) -> bool:
+    if cid not in after or after[cid][2] != 0 or not recipient_locator.advanced(before, after, cid):
+        return False
+    return all(other in after and not recipient_locator.advanced(before, after, other)
+               and after[other][2] >= previous[2] for other, previous in before.items() if other != cid)
+
+
 def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                log_fn, readback_before: dict[str, str] | None = None,
                require_recipient: bool = False, authorize=None, authorize_before_paste=None, open_only: bool = False,
@@ -3122,7 +3180,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                retry_missing_heading: bool = False, recovery_term: str = "", recovery_dispatch: bool = False,
                **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
-    global _recipient_proof
+    global _recipient_proof, _recipient_cursor_frame
+    _recipient_cursor_frame = None
     if evidence is not None:
         evidence.clear()
     core_step = -1
@@ -3160,12 +3219,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if not name:
             return "blocked", _RECIPIENT_BLOCKED, ""
     elif use_native_search or guard:
-        # 2026-12-14 用户要求：纯表情/单字昵称也要能发，包括补发开场白。
-        # 唯一性由 _recipient_search_term 把关（同名、互为子串、含空格仍 held），
-        # 发送后仍有 target_match 回读兜底；这里按路由开关，附件与预约指令走各自通道。
-        allow_short = route in ("auto", "opening", "recontact") or recovery_dispatch
         name, search_name, conflict = _recipient_search_choice(
-            store, cid, allow_session=not managed, allow_short=allow_short)
+            store, cid, allow_session=not managed)
         if not name:
             if conflict and managed:
                 _queue_recipient_report(account, cid, "conflict")
@@ -3176,9 +3231,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 outcome="blocked", sender_pid=os.getpid(), **context)
             return "blocked", _RECIPIENT_BLOCKED if conflict else _RECIPIENT_ALIAS_MISSING, ""
     if not search_name:
-        search_name = (_recipient_search_term(store, peer, name, preserve=bool(binding),
-                                             allow_short=(route in ("auto", "opening", "recontact")
-                                                          or recovery_dispatch))
+        search_name = (_recipient_search_term(store, peer, name, preserve=bool(binding))
                        if use_native_search else name)
     if not search_name:
         if evidence is not None:
@@ -3186,11 +3239,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         log("wecom_send", scope="send", route=route, phase="result", outcome="blocked",
             reason_code="recipient_alias_unverified", **context)
         return "blocked", _RECIPIENT_BLOCKED, ""
-    # 2026-12-14：补发开场白也要能用纯表情/单字昵称。search_name 非空即已通过
-    # 唯一性判断（同名/互为子串/含空格返回空），长度门槛不再是唯一护栏。
-    if recovery_term and (name != recovery_term
-                          or not (_opening_recovery_term_safe(search_name) or search_name)):
+    if recovery_term and name != recovery_term:
         return "blocked", _RECIPIENT_BLOCKED, ""
+    cursor_guard = use_native_search and _search_needs_cursor(store, account, peer, search_name)
+    search_guard = search_guard or cursor_guard
+    strict_search = strict_search or cursor_guard
+    cursors_before = {}
     heading = None
     header_frame = None
     search_before = None
@@ -3270,9 +3324,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             if current_name != name or current_search != search_name:
                 return False
         if use_native_search and not use_binding_cache:
-            current = _local_recipient_term(store, cid) or _conversation_peer_name(store, cid)
-            if current != name:
+            current_name, current_search, _ = _recipient_search_choice(store, cid)
+            if current_name != name or current_search != search_name:
                 return False
+        if cursor_guard and (not header_frame or not _opening_account_matches(store, account)
+                             or _chat_header_frame() != header_frame):
+            return False
         return not heading or _recipient_heading() == heading
 
     def authorize_enter() -> bool:
@@ -3398,6 +3455,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                     reject_picker(foreground, "recipient_picker_open")
             if search_enter_frame is not None and _recipient_search_field() == search_enter_frame:
                 raise _RecipientUnverified("search_did_not_close")
+            if cursor_guard:
+                header_frame = _chat_header_frame()
+                if (not header_frame or not search_enter_frame or header_frame[0] != search_enter_frame[0]
+                        or not _only_target_opened(cursors_before, _fresh_cursors(store, account), cid)):
+                    raise _RecipientUnverified("ambiguous_search_target")
             if guard and retry_missing_heading:
                 # Search already proved which main window was used. Allow its
                 # header to finish rendering without repeating any input.
@@ -3494,6 +3556,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             evidence.update(unsent=True, picker_hold=True)
         event("result", outcome="blocked", reason_code="recipient_picker_search_held")
         return "blocked", _RECIPIENT_BLOCKED, ""
+    if cursor_guard:
+        cursors_before = _fresh_cursors(store, account)
+        if cid not in cursors_before or cursors_before[cid][2] <= 0:
+            if evidence is not None:
+                evidence["unsent"] = True
+            event("result", outcome="blocked", reason_code="ambiguous_search_no_unread")
+            return "blocked", _RECIPIENT_BLOCKED, ""
     try:
         with _check_recipient_at_enter(True, authorize_enter, before_paste=authorize_body_paste):
             if open_only:
@@ -3504,6 +3573,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 result = core_send.send(store, search_name, body, expect_id=cid if cid.startswith(("S:", "R:")) else "",
                                         verify_db=True, log=on_step)
     except _ExistingComposerPrepared:
+        _recipient_cursor_frame = header_frame if cursor_guard else None
         _recipient_proof = (cid, heading)
         return "ready", "已核对企微会话和输入框", ""
     except _ReplyRoundChanged:
@@ -3544,6 +3614,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
 
     if open_only:
         if not prepare_draft and result.get("ok") and recipient_still_current():
+            _recipient_cursor_frame = header_frame if cursor_guard else None
             _recipient_proof = (cid, heading)
             return "ready", "已核对企微会话", ""
         return "failed", _RECIPIENT_BLOCKED, ""
@@ -5126,13 +5197,17 @@ def _delivery_readback(store, rows, account, cid, plan, part):
     return f"{cid}:{mid}"
 
 
-def _appointment_card_after_inbound(rows, account, cid, plan, now):
-    """A real delivered notice can still complete its location step after a safe new message."""
+def _location_card_after_inbound(rows, account, cid, plan, now):
+    """Complete the original address or interview card after a harmless follow-up."""
     if rows is None or plan["step"] != 1 or len(plan["parts"]) != 2 or len(plan["receipts"]) != 1:
         return False
     text_part, card_part = plan["parts"]
-    if text_part["kind"] != "text" or card_part["kind"] != "location" or card_part.get("appointment_confirmation") is not True:
+    if text_part["kind"] != "text" or card_part["kind"] != "location":
         return False
+    if not card_part.get("appointment_confirmation"):
+        point = _location_value(card_part.get("card"))
+        if not point or not any(point[key] in text_part["body"] for key in ("name", "address")):
+            return False
     out = rows[1:2]
     if not out:
         return False
@@ -5147,6 +5222,14 @@ def _appointment_card_after_inbound(rows, account, cid, plan, now):
         text = unicodedata.normalize("NFKC", _opening_outbound_text(raw))
         compact = re.sub(r"[,。.!\s\ufe0e\ufe0f]", "", text)
         if re.fullmatch(r"(?:好(?:的|呀|啊)?|行(?:的|啊)?|可以(?:的|啊)?|收到|知道了|了解了|明白(?:了)?|嗯+|没问题|ok(?:ay)?|谢谢(?:你|您|提醒)?|辛苦了|👍|👌|🆗)+", compact, re.I):
+            continue
+        if re.fullmatch(r"(?:哦+|嗯+)[?!.。]*|[?!]+", text.strip()):
+            continue
+        if not card_part.get("appointment_confirmation"):
+            return False
+        # The candidate may ask about being turned away while the notice is being sent.
+        # Match the whole question so a cancellation or date change still stops delivery.
+        if re.fullmatch(r"我?(?:不会|会不会)(?:去|过来|过去|到厂)了?(?:就)?不要我(?:吧|啊|吗)?[?!.。]*", text.strip()):
             continue
         # Recognize a few complete job questions, not arbitrary sentences that
         # merely mention wages or shifts (e.g. "工资不合适我就不参加了").
@@ -5193,7 +5276,7 @@ def _resume_reply_deliveries(store, cfg, account, *,
                                         detail="企微已确认全部回复步骤", message_id=receipt)
                 continue
         if rows is not None and not plan["started_at"] and any(
-                sender == _recipient_other(account, cid) for _, _, sender, _, _ in rows[1:]) and not _appointment_card_after_inbound(rows, account, cid, plan, now):
+                sender == _recipient_other(account, cid) for _, _, sender, _, _ in rows[1:]) and not _location_card_after_inbound(rows, account, cid, plan, now):
             if part.get("appointment_confirmation") is True and plan["receipts"]:
                 detail = "面试通知已发，收到无法安全续发定位卡的新来信，已保留待核对"
                 rlog.close_reply_delivery(account, cid, mid, detail)
@@ -5213,12 +5296,23 @@ def _resume_reply_deliveries(store, cfg, account, *,
             continue
 
         def history_is_current(current):
-            if _appointment_card_after_inbound(current, account, cid, plan, time.time()):
+            if _location_card_after_inbound(current, account, cid, plan, time.time()):
                 return True
             return current is not None and all(m[2] == account for m in current[1:]) and [
                 f"{cid}:{m[0]}" for m in current[1:]] == plan["receipts"]
 
         def still_current():
+            if "reviewed_title_requested_at" in part:
+                reviewed_at = part["reviewed_title_requested_at"]
+                if not 0 <= time.time() - reviewed_at < REVIEWED_TITLE_RETRY_WINDOW:
+                    return False
+                if term != plan["conv_name"] or _recipient_term_for_send(store, cid) != term:
+                    return False
+                if index == 0:
+                    reviewed = {**plan, "last_step": "reviewed-title-recovery-queued",
+                                "reviewed_title_requested_at": reviewed_at}
+                    if not _recovered_name_still_safe(store, account, cid, reviewed, term):
+                        return False
             if (cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions()
                     or rlog.delivery_paused(account, cid, mid)
                     or _reply_plan_identity(cfg, hint, account) != plan["identity"]):
@@ -5237,6 +5331,9 @@ def _resume_reply_deliveries(store, cfg, account, *,
         if (not term or is_system_conv(cid, term)
                 or not match_target({"conv_id": cid, "conv_name": term}, cfg["target"])
                 or not search or _picker_search_held(account, cid, search) or _misrouted_search_held(account, cid, search)):
+            continue
+        if "reviewed_title_requested_at" in part and not still_current():
+            rlog.close_reply_delivery(account, cid, mid, "复核的会话或授权已变化，保留未完成步骤")
             continue
         gap = max(_LOCATION_MIN_GAP, float(cfg.get("cooldown") or 0))
         if now - _last_reply_at < gap:
@@ -6372,10 +6469,13 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         if reviewed_title_recovery:
             point = _location_value(agent_card) if agent_card else None
             body = parts[0] if len(parts) == 1 else ""
-            if body and point:
-                body = f"{body}\n{_location_navigation_text(point)}"
             try:
                 plain_text = bool(body) and not (dify_plan or agent_medias or core_send.split_media_marks(body)[1])
+                if agent_card:
+                    plain_text = bool(plain_text and point and cfg.get("_reply_mode_enabled") and plan_identity
+                                      and chat_source and chat_source[0] == "agent" and not guarded_opening_reply
+                                      and str(mid).isdigit() and not dry
+                                      and not core_send.split_media_marks(point["name"] + point["address"])[1])
             except Exception:
                 plain_text = False
             if not plain_text or (agent_card and not point):
@@ -6387,13 +6487,15 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 continue
             text = body
             parts = [text]
-            agent_card = None
 
         if (not dry and cfg.get("_reply_mode_enabled") and plan_identity and chat_source and chat_source[0] == "agent"
-                and not guarded_opening_reply and not reviewed_title_recovery):
+                and not guarded_opening_reply and (not reviewed_title_recovery or agent_card)):
             delivery_parts = _reply_delivery_parts(parts, agent_card, agent_medias, dify_plan,
                                                    appointment_confirmation=res.get("appointment_confirmation") is True)
             if delivery_parts and _recipient_other(account, cid) and str(mid).isdigit():
+                if reviewed_title_recovery:
+                    for part in delivery_parts:
+                        part["reviewed_title_requested_at"] = it["reviewed_title_requested_at"]
                 if rlog.stage_reply_delivery(account, cid, mid, plan_identity, agent_trace_id, scene, delivery_parts):
                     if _resume_reply_deliveries(store, cfg, account):
                         return stats
