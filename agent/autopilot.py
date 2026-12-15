@@ -295,6 +295,10 @@ SEND_STALL_SECONDS = 60.0
 SEND_STALL_MAX_FAILURES = 3
 SEND_STALLED = "多次实际发送失败，已保留待核对"
 _send_stall: dict[tuple[str, str, str], tuple[float, int, float]] = {}
+# A picker seen before search paste did not submit anything. Yield only this
+# opening once the shared desktop is usable; the durable item stays pending.
+_OPENING_PICKER_RETRY_SECONDS = 60.0
+_opening_picker_retry: dict[tuple[str, str], float | None] = {}
 
 
 def _record_failed_send(key: tuple[str, str, str], started: float) -> None:
@@ -3120,6 +3124,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     search_from_main = False
     search_paste_authorized = False
     picker_seen_during_search = False
+    opening_picker_before_search_paste = False
     phase = "start"
     send_enter_verified = False
     send_enter_dispatched = False
@@ -3159,9 +3164,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return True
 
     def reject_picker(foreground: dict, stage: str) -> None:
-        nonlocal picker_seen_during_search
-        picker_seen_during_search = bool(search_paste_authorized and search_from_main and search_pid
-                                         and foreground.get("foreground_pid") == search_pid)
+        nonlocal picker_seen_during_search, opening_picker_before_search_paste
+        same_search_process = (search_from_main and search_pid
+                               and foreground.get("foreground_pid") == search_pid)
+        picker_seen_during_search = bool(search_paste_authorized and same_search_process)
+        opening_picker_before_search_paste = bool(
+            route == "opening" and peer and same_search_process and core_step == 0
+            and stage == "recipient_picker_before_search_paste" and not search_paste_authorized)
         raise _RecipientUnverified(stage)
 
     def recipient_still_current() -> bool:
@@ -3423,6 +3432,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         elif stage.startswith("recipient_picker_") and not send_enter_verified:
             if evidence is not None:
                 evidence.update(unsent=True, deferred="desktop")
+                if opening_picker_before_search_paste:
+                    evidence["opening_picker_before_search_paste"] = True
             return "blocked", _RECIPIENT_PICKER_BLOCKED, ""
         detail = _RECIPIENT_BLOCKED
         if retry_missing_heading:
@@ -5337,6 +5348,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
     _stale_after = SEND_STALL_SECONDS * 10
     for _key in [k for k, (_, _, last_at) in _send_stall.items() if time.monotonic() - last_at > _stale_after]:
         _send_stall.pop(_key, None)
+    if account:
+        for key in list(_opening_picker_retry):
+            if key[0] != account or key[1] not in newest:
+                _opening_picker_retry.pop(key)
     # 一轮只发一条：2026-12-09 实测「连续发出第 2 条 → 企微退回登录页」
     # 三次全中（09:21 #739/#740、10:15 #747/#748、13:39 #765/#766），
     # 与 AGENTS.md 记的 11-04 事故同一模式（发 2 条 → 退回登录页）。
@@ -5359,9 +5374,25 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         if not dry and not desktop_send_ready("health")[0]:
             stats["blocked"] += len(remaining)
             break
+        # Do not spend the retry delay while a modal still owns the desktop.
+        # Ignore a deferred recipient's priority as well as its pending item.
+        retry_now = monotonic()
+        deferred_openings = set()
+        if account:
+            for key, retry_at in list(_opening_picker_retry.items()):
+                if retry_at is None:
+                    _opening_picker_retry[key] = retry_now + _OPENING_PICKER_RETRY_SECONDS
+                elif retry_at <= retry_now:
+                    _opening_picker_retry.pop(key)
+                    continue
+                deferred_openings.add(key[1])
+        eligible = [row for row in remaining if row["conv_id"] not in deferred_openings]
+        if not eligible:
+            break
         priorities = {row["conv_id"]: row["priority"] for row in rlog.queue_snapshot(account)["items"]
-                      if row["state"] in ("pending", "failed", "generating")} if account else {}
-        it = min(remaining, key=lambda x: (-priorities.get(x["conv_id"], 0), int(x["msg_time"] or 0)))
+                      if row["state"] in ("pending", "failed", "generating")
+                      and row["conv_id"] not in deferred_openings} if account else {}
+        it = min(eligible, key=lambda x: (-priorities.get(x["conv_id"], 0), int(x["msg_time"] or 0)))
         if priorities and max(priorities.values()) > priorities.get(it["conv_id"], 0):
             # A newly prioritized contact outside this batch enters the next scan.
             break
@@ -5842,6 +5873,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         sent_items = 0
                         opening_uncertain = False
                         recipient_held = False
+                        opening_deferred = False
                         opening_source = _reply_source_identity()
                         opening_target_verified = False
                         opening_text_id = ""
@@ -5960,6 +5992,12 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                             not reviewed_opening or opening_evidence["deferred"] == "desktop"):
                                         rlog.defer_reply_attempt(mid, cid, recovery_step)
                                         stats["deferred"] += 1
+                                        if account and opening_evidence.get("opening_picker_before_search_paste"):
+                                            _opening_picker_retry[account, cid] = None
+                                            opening_deferred = True
+                                            log("opening_picker_recipient_deferred", level="warning", scope="queue",
+                                                conv_id=cid, message_id=mid)
+                                            break
                                         return stats
                                     elif status == "blocked" and not reviewed_opening:
                                         if detail in (_RECIPIENT_ALIAS_MISSING, _RECIPIENT_BLOCKED):
@@ -6084,7 +6122,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                 rlog.mark_skipped(fake_id, cid, f"开场项类型 {kind} 无内容")
                                 opening_trace = _brain.log_receipt(cid, seq, kind, "skipped", "无内容")
                                 _brain.log_delivery(opening_trace, "skipped", session_key=cid, detail="无内容")
-                        if recipient_held:
+                        if recipient_held or opening_deferred:
                             continue
                         greeted.add(cid)
                         _save_greeted(greeted)
