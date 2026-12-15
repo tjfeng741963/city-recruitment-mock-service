@@ -51,7 +51,7 @@ import {
 import { devicePositionId } from "../../shared/device-factories.js";
 import { openingVersion } from "../../shared/opening-version.js";
 import { parseOpeningLocation } from "../../shared/opening-location.js";
-import { acceptsInterviewRegistration, interviewRegistrationDetails, interviewRegistrationReply, recruitmentAcknowledgement, recruitmentAckReply } from "./recruitment-acknowledgement.js";
+import { acceptsInterviewRegistration, interviewRegistrationDetails, interviewRegistrationReply, recruitmentAcknowledgement, recruitmentAckReply, requestsRegistrationDetails } from "./recruitment-acknowledgement.js";
 import { recoverAppointmentGroupNotice } from "./appointment-group-recovery.js";
 
 /**
@@ -136,12 +136,17 @@ function safeJson(raw: string | null | undefined): Record<string, unknown> {
  */
 export function asksForLocation(question: string): boolean {
   const q = question.normalize("NFC").trim();
-  // 客户只要问到「怎么去 / 在哪 / 地址 / 面试地点」就补一张能点开导航的原生卡。
-  // 2026-11-26：「面试地点」这类最常问的说法原先没命中，只有「定位/地址」才发卡。
-  if (!/定位|导航|地图|怎么走|怎么去|怎么到|怎么过去|在哪|哪里|哪边|地址|工作地点|上班地点|面试地点|面试点|集合点|集合地点|路线|坐地铁|坐车|发[^，。！？!?]{0,8}位置|位置[^，。！？!?]{0,5}发/.test(q)) return false;
-  // 问宿舍/工资时顺带提了「在哪」不算问路，别把面试卡糊上去。
-  return !/宿舍|住宿|食堂|餐厅|工资|薪资|待遇/.test(q);
+  return !locationSendRefused.test(q) && locationClauses(q).some(isLocationClause);
 }
+
+const locationClauses = (text: string) => text.split(/[\r\n，,。！？!?；;]+/u).map(part => part.trim()).filter(Boolean);
+const isLocationClause = (text: string) => !otherLocationRequest.test(text) && !/工资|薪资|待遇/u.test(text)
+  && /定位|导航|地图|怎么走|怎么去|怎么到|怎么过去|在哪|哪里|哪边|地址|工作地点|上班地点|面试地点|面试点|集合点|集合地点|路线|坐地铁|坐车|发[^，。！？!?]{0,8}位置|位置[^，。！？!?]{0,5}发/u.test(text);
+const currentLocation = /(?:我(?:现在|目前|人|刚刚?|已经)?(?:在|到)|(?:现在|目前)(?:我|人)?在)[\p{L}\d]{2,16}?(?:那边|这边|那里|这里)(?=[\s,，。！？!?；;]|$)/gu;
+const removeCurrentLocation = (text: string) => text.replace(currentLocation, "").trim();
+const locationHasOtherQuestion = (input: string) => locationClauses(removeCurrentLocation(input))
+  .some(part => !isLocationClause(part) && !/^(?:你?好|谢谢|麻烦你|请问|在吗)$/u.test(part));
+const locationSentClaim = /(?:定位|位置卡|导航卡).{0,8}(?:发(?:给)?你了|已经发|已发|请查收)|(?:已|已经|刚刚)发.{0,8}(?:定位|位置卡|导航卡)/u;
 
 type AgentLocation = {
   location?: ReturnType<typeof flowLocationOptions>[number];
@@ -152,19 +157,23 @@ type AgentLocation = {
 };
 
 // A fallback may answer a standalone location question without losing other intents.
-const standaloneLocationQuestion = /^(?:(?:这个(?:岗位|工作)?|公司|工厂|厂区)\s*)?(?:是\s*)?(?:在(?:哪里|哪儿|哪边|哪)|哪里|哪儿|哪边)的?[呢啊呀吗么]?[?？。]*$/u;
 const unavailableModelGateway = /^模型(?:供应商)?返回 HTTP 50[234](?:[：:]|$)/u;
 
 function chooseAgentLocation(question: string, facts: Record<string, unknown>, previousQuestion: string): AgentLocation {
   const q = question.normalize("NFC").trim();
-  if (otherLocationRequest.test(q) || locationSendRefused.test(q) || /工资|薪资|待遇/.test(q)) return {};
+  if (locationSendRefused.test(q)) return {};
   const locations = flowLocationOptions(facts);
   const work = locations.find(location => location.key === WORK_LOCATION_KEY);
   const workAddress = text(facts.work_address).trim();
   const points = normalizeInterviewPoints(facts.interview_points);
   // A candidate's current location is the starting point, not the requested destination.
-  const currentLocation = /(?:我(?:现在|目前|人|刚刚?|已经)?(?:在|到)|(?:现在|目前)(?:我|人)?在)[\p{L}\d]{2,16}?(?:那边|这边|那里|这里)(?=[\s,，。！？!?；;]|$)/gu;
-  const destination = q.replace(currentLocation, "").trim();
+  const request = removeCurrentLocation(q);
+  const clauses = locationClauses(request);
+  const locationParts = clauses.filter(isLocationClause);
+  if (!locationParts.length && (otherLocationRequest.test(request) || /工资|薪资|待遇/u.test(request))) return {};
+  // Keep the whole question when asking whether a named point is correct.
+  const destination = locationParts.length && locationParts.length < clauses.length
+    ? locationParts.join("，") : request.replace(/^[，,\s]+|[，,\s]+$/gu, "");
   const alias = /(?:是在|是|在|到)([\p{L}\d]{2,16}?)(?:那边|这边|那里|这里)(?:吗|么)?[？?。！!\s]*$/u.exec(destination)?.[1];
   const mentioned = points.filter(point => destination.includes(point.name)
     || (alias && (point.name.includes(alias) || point.address.includes(alias))));
@@ -1360,6 +1369,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     const contact = contactFromHistory(history, input, directAppointment, deliveredRecruitment?.text ?? "");
     const savedContact = directAppointment && hasDeviceConversation ? consentDraft : undefined;
     const statedName = backfillNameCandidates(input, false)[0];
+    const statedPhone = new Set(backfillPhoneCandidates(input));
     const registrationContact = directAppointment && hasDeviceConversation ? {
       name: statedName || text(savedContact?.name) || contact.name,
       phone_received: Boolean(contact.phone || savedContact?.phone),
@@ -1518,7 +1528,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
             model: "", usage: null, latency_ms: 0 }
         : await complete(messages, { db }).catch((error: unknown) => {
             if (!(error instanceof Error) || !unavailableModelGateway.test(error.message)
-              || !standaloneLocationQuestion.test(input.normalize("NFC").trim())) throw error;
+              || !asksForLocation(input) || locationHasOtherQuestion(input)) throw error;
             const choice = chooseAgentLocation(input, safeJson(positionRow(db, positionId)?.data_json ?? ""), previousQuestion);
             if (!choice.location && !choice.address && !choice.clarify) throw error;
             gatewayFallbackLocation = choice;
@@ -1643,12 +1653,20 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const { location, clarify, address, direct } = locationChoice;
       const locationCard = location && { name: location.name, address: location.address, lng: location.lng, lat: location.lat };
       const claimsLocationSent = asksForLocation(input) && replyPayload.messages.some(message => message.type === "text"
-        && /(?:定位|位置卡|导航卡).{0,8}(?:发(?:给)?你了|已经发|已发|请查收)|(?:已|已经|刚刚)发.{0,8}(?:定位|位置卡|导航卡)/u.test(message.content || ""));
+        && locationSentClaim.test(message.content || ""));
       if (clarify || direct || claimsLocationSent || location?.location_message
         || ((locationCard || address) && (replyPayload.skip || !replyPayload.messages.some(message => message.type === "text")))) {
-        replyPayload.skip = false;
         const content = clarify || (location ? locationReplyText(location) : address || "你想确认哪个地点？发一下地点名称，我帮你核对。");
-        replyPayload.messages = [{ type: "text", content }];
+        const otherAnswers = !replyPayload.skip && locationHasOtherQuestion(input)
+          ? replyPayload.messages.flatMap<(typeof replyPayload.messages)[number]>(message => {
+              if (message.type !== "text") return [message];
+              const answer = (message.content || "").split(/(?<=[。！？!?\n])/u)
+                .filter(part => !locationSentClaim.test(part)).join("").trim();
+              return answer ? [{ type: "text", content: answer }] : [];
+            }) : [];
+        replyPayload.skip = false;
+        replyPayload.messages = otherAnswers.some(message => message.type === "text" && message.content?.includes(content))
+          ? otherAnswers : [...otherAnswers, { type: "text", content }];
       }
 
       const currentFaq = faqMatch && faqMediaForQuestion(db, positionId, input,
@@ -1669,6 +1687,13 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       // 补齐模型没有返回的字段，让答复和档案使用同一份已收到的资料。
       replyPayload.capture.name ||= statedName || (savedContact?.name ? "" : contact.name);
       if (!savedContact?.phone) replyPayload.capture.phone ||= contact.phone;
+      if (registrationContact) {
+        // Previously supplied data survives unrelated model replies. Only the
+        // candidate's current message can replace a saved field.
+        if (statedName || savedContact?.name) replyPayload.capture.name = statedName || text(savedContact?.name);
+        if (statedPhone.size === 1) replyPayload.capture.phone = [...statedPhone][0];
+        else if (savedContact?.phone) replyPayload.capture.phone = text(savedContact.phone);
+      }
 
       if (body.preview === true) return {
         ok: true, preview: true, reply: orderedReply || replyPayload, facts, knowledge,
@@ -1764,6 +1789,30 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           }
         }
         replyPayload.interview = { date: archive.interview_date, time: archive.interview_time, confirmed: archive.interview_confirmed };
+      }
+      if (directAppointment && archive?.name && /^1\d{10}$/.test(archive.phone)
+          && !replyPayload.skip && !replyPayload.handoff && !replyPayload.done) {
+        let askedAgain = false;
+        let claimedBooking = false;
+        replyPayload.messages = replyPayload.messages.flatMap<(typeof replyPayload.messages)[number]>(message => {
+          if (message.type !== "text") return [message];
+          const content = (message.content || "").split(/(?<=[。！？!?\n])/u).filter(sentence => {
+            const requestsDetails = requestsRegistrationDetails.test(sentence);
+            const claimsBooking = !archive.interview_confirmed
+              && /(?:名额|场次|面试).{0,22}(?:预留|约好|定好|确认|安排|预约)(?:好(?:了)?|好了|成功|完成)|(?:已经|已|帮你).{0,4}(?:预约成功|确认了面试|定下了面试)/u.test(sentence);
+            askedAgain ||= requestsDetails;
+            claimedBooking ||= claimsBooking;
+            return !requestsDetails && !claimsBooking;
+          }).join("").trim();
+          return content ? [{ type: "text", content }] : [];
+        });
+        if (claimedBooking || (askedAgain && !replyPayload.messages.length)) {
+          const slot = appointmentTime(archive.interview_date, archive.interview_time) > Date.now();
+          const content = archive.interview_confirmed ? "收到，面试信息已登记。" : slot
+            ? `报名信息已收到。面试安排是${archive.interview_date} ${archive.interview_time}，你确定能来吗？`
+            : interviewRegistrationReply(archive.name, true);
+          replyPayload.messages.push({ type: "text", content });
+        }
       }
       if (directAppointment && archive?.interview_confirmed && appointmentTime(archive.interview_date, archive.interview_time) > Date.now()
           && !replyPayload.handoff && !replyPayload.done) {
@@ -1889,12 +1938,14 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         && JSON.stringify(orderedReply.messages[0]) === JSON.stringify(replyPayload.messages[0])
         ? { ...replyPayload, messages: orderedReply.messages, faq: orderedReply.faq, delays_before_ms: orderedReply.delays_before_ms }
         : replyPayload;
+      const outgoingLocation = confirmationDelivery ? confirmationDelivery.location : locationCard;
       saveTrace("succeeded", {
         model: result.model,
         usage: result.usage,
         latency_ms: result.latency_ms,
         reply: {
           ...finalReply,
+          ...(outgoingLocation && { location_card: outgoingLocation }),
           ...(followup && !confirmationDelivery && { followup }),
           ...(confirmationDelivery && { appointment_delivery: { ...confirmationDelivery, ...confirmationIdentity } }),
         },
@@ -1928,7 +1979,6 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
             provider: "agent", turnId: text(body.turn_id), stage: recontactStage, binding, question:input });
         }
       },error=>request.log.warn({event:"agent_recontact_anchor_failed",traceId,err:error},"自动复聊触发记录写入失败"));
-      const outgoingLocation = confirmationDelivery ? confirmationDelivery.location : locationCard;
       return {
         ok: true,
         trace_id: traceId,
