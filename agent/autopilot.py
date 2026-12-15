@@ -258,6 +258,8 @@ GREET_STATE = ROOT / ".greeted.json"
 GREET_STATE_LIMIT = 2000                     # 只留最近 N 个会话，文件不会无限长
 REPORT_INTERVAL = 30.0                       # 心跳/上报间隔（按时间戳判断，不 sleep）
 RECOVERY_REPLY_MAX_AGE = 3600
+OPENING_RESTART_CARD_EVIDENCE_SECONDS = 90
+_MAX_WECOM_SECONDS_TIMESTAMP = 32_503_680_000
 REVIEWED_TITLE_RETRY_WINDOW = 15 * 60
 # 合并等待上限（2026-11-29）：客户一直在打字时不能无限等，超过这个秒数就
 # 按当前最新一条先回。只在 merge_delay>0 或「被更新消息覆盖」时生效。
@@ -295,6 +297,26 @@ SEND_STALL_SECONDS = 60.0
 SEND_STALL_MAX_FAILURES = 3
 SEND_STALLED = "多次实际发送失败，已保留待核对"
 _send_stall: dict[tuple[str, str, str], tuple[float, int, float]] = {}
+# A picker seen before search paste did not submit anything. Yield only this
+# opening once the shared desktop is usable; the durable item stays pending.
+_OPENING_PICKER_RETRY_SECONDS = 60.0
+_opening_picker_retry: dict[tuple[str, str], float | None] = {}
+
+
+def _opening_picker_deferred_conversations(account: str, *, desktop_ready: bool = False) -> set[str]:
+    if not account or not _opening_picker_retry:
+        return set()
+    now = monotonic()
+    deferred = set()
+    for key, retry_at in list(_opening_picker_retry.items()):
+        owner, cid = key
+        if owner != account or (retry_at is not None and retry_at <= now):
+            _opening_picker_retry.pop(key)
+            continue
+        if retry_at is None and desktop_ready:
+            _opening_picker_retry[key] = now + _OPENING_PICKER_RETRY_SECONDS
+        deferred.add(cid)
+    return deferred
 
 
 def _record_failed_send(key: tuple[str, str, str], started: float) -> None:
@@ -691,7 +713,7 @@ def _to_ts(value: object) -> int:
         return 0
     if ts <= 0:
         return 0
-    while ts > 32_503_680_000:
+    while ts > _MAX_WECOM_SECONDS_TIMESTAMP:
         ts /= 1000
     return int(ts)
 
@@ -3120,6 +3142,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     search_from_main = False
     search_paste_authorized = False
     picker_seen_during_search = False
+    opening_picker_before_search_paste = False
     phase = "start"
     send_enter_verified = False
     send_enter_dispatched = False
@@ -3159,9 +3182,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return True
 
     def reject_picker(foreground: dict, stage: str) -> None:
-        nonlocal picker_seen_during_search
-        picker_seen_during_search = bool(search_paste_authorized and search_from_main and search_pid
-                                         and foreground.get("foreground_pid") == search_pid)
+        nonlocal picker_seen_during_search, opening_picker_before_search_paste
+        same_search_process = (search_from_main and search_pid
+                               and foreground.get("foreground_pid") == search_pid)
+        picker_seen_during_search = bool(search_paste_authorized and same_search_process)
+        opening_picker_before_search_paste = bool(
+            route == "opening" and peer and same_search_process and core_step == 0
+            and stage == "recipient_picker_before_search_paste" and not search_paste_authorized)
         raise _RecipientUnverified(stage)
 
     def recipient_still_current() -> bool:
@@ -3423,6 +3450,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         elif stage.startswith("recipient_picker_") and not send_enter_verified:
             if evidence is not None:
                 evidence.update(unsent=True, deferred="desktop")
+                if opening_picker_before_search_paste:
+                    evidence["opening_picker_before_search_paste"] = True
             return "blocked", _RECIPIENT_PICKER_BLOCKED, ""
         detail = _RECIPIENT_BLOCKED
         if retry_missing_heading:
@@ -3919,10 +3948,12 @@ def _location_navigation_text(point: dict) -> str:
     return f"{point['name']}：{point['address']}\n导航：https://uri.amap.com/marker?position={point['lng']},{point['lat']}"
 
 
-def _location_outbound(store: Store, cid: str, text_id: str) -> dict[str, bytes] | None:
+def _location_outbound(store: Store, cid: str, text_id: str, *,
+                       seconds_after_text: int | None = None) -> dict[str, bytes] | None:
     account = _recipient_account(store)
     prefix = cid + ":"
-    if not account or (text_id and (not text_id.startswith(prefix) or not text_id[len(prefix):])):
+    if (not account or (seconds_after_text is not None and not text_id)
+            or (text_id and (not text_id.startswith(prefix) or not text_id[len(prefix):]))):
         return None
     try:
         con = store._conn("message.db")
@@ -3933,13 +3964,24 @@ def _location_outbound(store: Store, cid: str, text_id: str) -> dict[str, bytes]
                 rows = con.execute("""SELECT message_id,content FROM message_table WHERE conversation_id=? AND sender_id=?
                     AND content_type IN (6,48) ORDER BY send_time DESC,message_id DESC LIMIT 100""", (cid, account)).fetchall()
                 return {str(mid): body for mid, body in rows}
-            text = con.execute("""SELECT send_time,message_id FROM message_table WHERE conversation_id=? AND sender_id=?
+            stamp_sql = "send_time"
+            if seconds_after_text is not None:
+                # Compare both sides in milliseconds to preserve ordering across units.
+                stamp_sql = f"""CASE WHEN typeof(send_time) NOT IN ('real','integer') OR send_time<=0 THEN NULL
+                                     WHEN send_time>{_MAX_WECOM_SECONDS_TIMESTAMP} THEN send_time
+                                     ELSE send_time*1000 END"""
+            text = con.execute(f"""SELECT {stamp_sql},message_id FROM message_table WHERE conversation_id=? AND sender_id=?
                  AND message_id=? AND content_type IN (0,2,573)""", (cid, account, text_id[len(prefix):])).fetchone()
-            if text is None:
+            if text is None or (seconds_after_text is not None and not isinstance(text[0], (int, float))):
                 return None
-            rows = con.execute("""SELECT message_id,content FROM message_table WHERE conversation_id=? AND sender_id=?
-                AND content_type IN (6,48) AND (send_time,message_id)>(?,?)
-                ORDER BY send_time DESC,message_id DESC LIMIT 101""", (cid, account, *text)).fetchall()
+            limit_by_time = ""
+            args = (cid, account, *text)
+            if seconds_after_text is not None:
+                limit_by_time = f" AND ({stamp_sql})<=?"
+                args += (text[0] + seconds_after_text * 1000,)
+            rows = con.execute(f"""SELECT message_id,content FROM message_table WHERE conversation_id=? AND sender_id=?
+                AND content_type IN (6,48) AND (({stamp_sql}),message_id)>(?,?){limit_by_time}
+                ORDER BY ({stamp_sql}) DESC,message_id DESC LIMIT 101""", args).fetchall()
             if len(rows) > 100:
                 return None
             return {str(mid): body for mid, body in rows}
@@ -4133,22 +4175,29 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
             hold_reason = "岗位位置卡配置已变化"
         if row["state"] == "unknown":
             if hold_reason:
-                rlog.reconcile_opening_card(cid, seq, version, "held", hold_reason)
+                rlog.reconcile_opening_card(cid, seq, version, "held", hold_reason, text_id=row["text_id"])
                 continue
             if not _opening_account_matches(store, account):
                 return
             try:
                 refresh_store(store)
-                outbound = _location_outbound(store, cid, row["text_id"])
+                # The old ledger did not record when the card attempt started.
+                # A later card may belong to an interview, not the welcome.
+                outbound = _location_outbound(
+                    store, cid, row["text_id"], seconds_after_text=OPENING_RESTART_CARD_EVIDENCE_SECONDS)
             except (OSError, RuntimeError, sqlite3.Error):
                 outbound = None
-            matches = _opening_card_matches(cid, card, outbound or {})
+            if not _opening_account_matches(store, account):
+                return
+            # Restart reconciliation uses the same historical format as ready cards.
+            matches = _opening_card_matches(cid, card, outbound or {}, historical=True)
             if len(matches) == 1:
                 detail = "从企微出站补核到该位置卡"
-                rlog.reconcile_opening_card(cid, seq, version, "sent", detail, matches[0])
-                _report_opening_card(cid, seq, "sent", detail, matches[0])
-            else:
-                rlog.reconcile_opening_card(cid, seq, version, "unknown", row["error"])
+                if rlog.confirm_reconciled_opening_card(cid, seq, version, row["text_id"], matches[0], detail,
+                                                        expected_state="unknown"):
+                    _report_opening_card(cid, seq, "sent", detail, matches[0])
+                    continue
+            rlog.reconcile_opening_card(cid, seq, version, "unknown", row["error"], text_id=row["text_id"])
             continue
         if hold_reason:
             rlog.defer_opening_card(cid, seq, version, hold=True, detail=hold_reason)
@@ -4172,7 +4221,8 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
             matches = _opening_card_matches(cid, card, outbound or {}, historical=True)
             if len(matches) == 1:
                 detail = "从企微出站补核到该位置卡"
-                if rlog.confirm_ready_opening_card(cid, seq, version, row["text_id"], matches[0], detail):
+                if rlog.confirm_reconciled_opening_card(cid, seq, version, row["text_id"], matches[0], detail,
+                                                        expected_state="ready"):
                     _report_opening_card(cid, seq, "sent", detail, matches[0])
                 continue
             if matches:
@@ -5290,10 +5340,15 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         _refresh_recipient_recoveries(store)
     if not dry and (managed or not _recipient_binding_enabled):
         _recover_missing_direct_names(store, cfg, account, bound=bindings)
-    items = rlog.pending(include_failed=True)
-    if not items and account and cfg.get("_reply_mode_enabled") and _reply_source_identity()[0] == "agent":
+    snapshot_deferred = _opening_picker_deferred_conversations(account)
+    items = rlog.pending(include_failed=True, exclude_conversations=snapshot_deferred)
+    if (not items and account and cfg.get("_reply_mode_enabled") and _reply_source_identity()[0] == "agent"
+            and (not snapshot_deferred or not rlog.pending(limit=1))):
         _restore_catchup(store, cfg, account)
-        items = rlog.pending(include_failed=True)
+        items = rlog.pending(include_failed=True, exclude_conversations=snapshot_deferred)
+    if not items and snapshot_deferred and desktop_send_ready("health")[0]:
+        # A deferred-only queue still observes desktop recovery and starts the retry delay.
+        _opening_picker_deferred_conversations(account, desktop_ready=True)
     # 每个会话选一条作为回复目标：优先「有文本」的最新一条。
     # 企业微信在加好友、撤回、系统提示时会插入 type=1011 之类的空文本记录，
     # 它们时间更晚；若只按时间取最新，真正要回的文本就被挤掉，知识库拿到
@@ -5359,9 +5414,15 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         if not dry and not desktop_send_ready("health")[0]:
             stats["blocked"] += len(remaining)
             break
+        # A recipient omitted from the capped snapshot must not preempt it via priority.
+        deferred_openings = snapshot_deferred | _opening_picker_deferred_conversations(account, desktop_ready=True)
+        eligible = [row for row in remaining if row["conv_id"] not in deferred_openings]
+        if not eligible:
+            break
         priorities = {row["conv_id"]: row["priority"] for row in rlog.queue_snapshot(account)["items"]
-                      if row["state"] in ("pending", "failed", "generating")} if account else {}
-        it = min(remaining, key=lambda x: (-priorities.get(x["conv_id"], 0), int(x["msg_time"] or 0)))
+                      if row["state"] in ("pending", "failed", "generating")
+                      and row["conv_id"] not in deferred_openings} if account else {}
+        it = min(eligible, key=lambda x: (-priorities.get(x["conv_id"], 0), int(x["msg_time"] or 0)))
         if priorities and max(priorities.values()) > priorities.get(it["conv_id"], 0):
             # A newly prioritized contact outside this batch enters the next scan.
             break
@@ -5842,6 +5903,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         sent_items = 0
                         opening_uncertain = False
                         recipient_held = False
+                        opening_deferred = False
                         opening_source = _reply_source_identity()
                         opening_target_verified = False
                         opening_text_id = ""
@@ -5960,6 +6022,12 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                             not reviewed_opening or opening_evidence["deferred"] == "desktop"):
                                         rlog.defer_reply_attempt(mid, cid, recovery_step)
                                         stats["deferred"] += 1
+                                        if account and opening_evidence.get("opening_picker_before_search_paste"):
+                                            _opening_picker_retry[account, cid] = None
+                                            opening_deferred = True
+                                            log("opening_picker_recipient_deferred", level="warning", scope="queue",
+                                                conv_id=cid, message_id=mid)
+                                            break
                                         return stats
                                     elif status == "blocked" and not reviewed_opening:
                                         if detail in (_RECIPIENT_ALIAS_MISSING, _RECIPIENT_BLOCKED):
@@ -6084,7 +6152,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                 rlog.mark_skipped(fake_id, cid, f"开场项类型 {kind} 无内容")
                                 opening_trace = _brain.log_receipt(cid, seq, kind, "skipped", "无内容")
                                 _brain.log_delivery(opening_trace, "skipped", session_key=cid, detail="无内容")
-                        if recipient_held:
+                        if recipient_held or opening_deferred:
                             continue
                         greeted.add(cid)
                         _save_greeted(greeted)

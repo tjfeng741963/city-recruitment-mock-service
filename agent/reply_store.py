@@ -887,22 +887,34 @@ def confirmed_opening_outbounds(cid: str) -> set[str]:
         return texts | cards
 
 
-def reconcile_opening_card(cid: str, seq: int, version: str, state: str, detail: str, message_id: str = "") -> None:
+def reconcile_opening_card(cid: str, seq: int, version: str, state: str, detail: str, *, text_id: str) -> None:
     with _welcome_conn() as con:
-        con.execute("""UPDATE opening_cards SET state=?,retry_at=?,error=?,message_id=?
-                       WHERE conv_id=? AND seq=? AND version=? AND state='unknown'""",
-                    (state, time.time()+60, detail[:500], message_id, cid, seq, version))
+        con.execute("""UPDATE opening_cards SET state=?,retry_at=?,error=?
+                       WHERE conv_id=? AND seq=? AND version=? AND state='unknown' AND text_id=?""",
+                    (state, time.time()+60, detail[:500], cid, seq, version, text_id))
 
 
-def confirm_ready_opening_card(cid: str, seq: int, version: str, text_id: str,
-                               message_id: str, detail: str) -> bool:
+def confirm_reconciled_opening_card(cid: str, seq: int, version: str, text_id: str,
+                                    message_id: str, detail: str, *, expected_state: str) -> bool:
     """Record anchored evidence without reserving or counting a desktop attempt."""
+    prefix = cid + ":"
+    if (expected_state not in ("ready", "unknown")
+            or not text_id.startswith(prefix) or not text_id[len(prefix):]
+            or not message_id.startswith(prefix) or not message_id[len(prefix):]):
+        return False
     with _welcome_conn() as con:
-        return con.execute("""UPDATE opening_cards SET state='sent',error=?,message_id=?
-            WHERE conv_id=? AND seq=? AND version=? AND state='ready' AND text_id=?
+        # An inferred receipt for an interrupted attempt must not unblock later sends.
+        return con.execute("""UPDATE opening_cards AS task SET state='sent',error=?,message_id=?
+            WHERE conv_id=? AND seq=? AND version=? AND state=? AND text_id=?
               AND NOT EXISTS (SELECT 1 FROM opening_cards AS confirmed
-                              WHERE confirmed.conv_id=? AND confirmed.state='sent' AND confirmed.message_id=?)""",
-                           (detail[:500], message_id, cid, seq, version, text_id, cid, message_id)).rowcount == 1
+                              WHERE confirmed.conv_id=task.conv_id AND confirmed.state='sent'
+                                AND confirmed.message_id=?)
+              AND (task.state='ready' OR NOT EXISTS (
+                   SELECT 1 FROM opening_cards AS next
+                   WHERE next.conv_id=task.conv_id AND next.version=task.version AND next.seq>task.seq
+                     AND next.state IN ('ready','sending','unknown')))""",
+                           (detail[:500], message_id, cid, seq, version, expected_state, text_id,
+                            message_id)).rowcount == 1
 
 
 def opening_card_pending_count() -> int:
@@ -1210,7 +1222,8 @@ def restore_recipient_blocked(conv_id: str, message_id: str, *, conv_name: str,
     return changed == 1
 
 
-def pending(include_failed: bool = True, limit: int = 200) -> list[dict]:
+def pending(include_failed: bool = True, limit: int = 200, *,
+            exclude_conversations: set[str] | None = None) -> list[dict]:
     """待发送的条目，按消息时间正序（失败的可一起补发）。"""
     statuses = ("pending", "failed") if include_failed else ("pending",)
     marks = ",".join("?" * len(statuses))
@@ -1237,6 +1250,8 @@ def pending(include_failed: bool = True, limit: int = 200) -> list[dict]:
                 row["id"] in rounds.get(row["conv_id"], {}).get("active_ids", set())
                 and rounds[row["conv_id"]]["state"] in ("pending", "failed", "generating"))]
             result.sort(key=lambda row: (-rounds.get(row["conv_id"], {}).get("priority", 0), row["msg_time"] or 0, row["id"]))
+        if exclude_conversations:
+            result = [row for row in result if row["conv_id"] not in exclude_conversations]
         return result[:limit]
     finally:
         con.close()

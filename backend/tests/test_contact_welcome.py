@@ -74,6 +74,15 @@ def baseline(agent, store):
     assert agent.rlog.pending() == []
 
 
+def prioritize(agent, cid):
+    agent.rlog.queue_context("own", "run")
+    row = next(row for row in agent.rlog.queue_snapshot("own")["items"] if row["conv_id"] == cid)
+    request = {"id": "prioritize-" + cid, "account_id": "own", "epoch": "run",
+               "conv_id": cid, "version": row["version"], "created_at": agent.time.time() * 1000,
+               "action": "top"}
+    assert agent.rlog.apply_queue_control(request, "own", "run")["status"] == "applied"
+
+
 def location_messages(agent, store):
     path = store.data_dir / "message.db"
     with sqlite3.connect(path) as con:
@@ -89,6 +98,24 @@ def location_messages(agent, store):
 
 CARD = {"lng": 113.3, "lat": 23.1, "name": "正门", "address": "园区正门"}
 CID = "S:own_new"
+
+
+@pytest.mark.parametrize(("text_unit", "card_unit"), [(1, 1), (1000, 1000), (1, 1000), (1000, 1)])
+def test_restart_card_readback_normalizes_both_timestamp_units(agent, store, text_unit, card_unit):
+    path = location_messages(agent, store)
+    text_time = 1_797_300_000
+    card = location_body(agent, CARD)
+    with sqlite3.connect(path) as con:
+        con.execute("UPDATE message_table SET send_time=? WHERE message_id=10", (text_time * text_unit,))
+        con.executemany(
+            "INSERT INTO message_table VALUES (?,?,'own',?,6,?)",
+            [(mid, CID, (text_time + offset) * card_unit, card)
+             for mid, offset in [(9, 0), (11, -1), (12, 0), (13, 2), (14, 90), (15, 91)]],
+        )
+
+    assert agent._location_outbound(store, CID, f"{CID}:10", seconds_after_text=90) == {
+        "12": card, "13": card, "14": card,
+    }
 
 
 def test_historical_card_can_match_same_coordinates_with_legacy_punctuation(agent):
@@ -154,8 +181,13 @@ def test_opening_card_renewal_denial_stops_enter_even_if_sender_catches(agent, s
     tap.assert_not_called()
 
 
-@pytest.mark.parametrize("landed", [False, True])
-def test_opening_card_restart_reconciles_without_replay(agent, store, monkeypatch, landed):
+@pytest.mark.parametrize(("outcome", "landed"), [
+    ("missing", False), ("exact", True), ("legacy_punctuation", True),
+    ("duplicate", False), ("wrong_conversation", False), ("wrong_location", False),
+    ("no_anchor", False), ("receipt_already_used", False), ("anchor_replaced", False), ("later_card", False),
+    ("subsequent_card_pending", False),
+])
+def test_opening_card_restart_reconciles_without_replay(agent, store, monkeypatch, outcome, landed):
     path = location_messages(agent, store)
     now = agent.time.time()
     version = "a" * 64
@@ -165,11 +197,24 @@ def test_opening_card_restart_reconciles_without_replay(agent, store, monkeypatc
     trigger_id = agent.rlog.pending()[0]["message_id"]
     assert agent.rlog.begin_reply_attempt(trigger_id, CID, "开场")
     assert agent.rlog.has_unconfirmed_opening(CID)
-    agent.rlog.stage_opening_card(CID, 2, version, f"{CID}:10", now, trigger_id=trigger_id)
+    anchor = "" if outcome == "no_anchor" else f"{CID}:10"
+    agent.rlog.stage_opening_card(CID, 2, version, anchor, now, trigger_id=trigger_id)
     assert agent.rlog.begin_opening_card(CID, 2, version)
-    if landed:
+    if outcome == "subsequent_card_pending":
+        agent.rlog.stage_opening_card(CID, 3, version, anchor, now, trigger_id=trigger_id)
+    card = {**CARD, "address": "万宝北28号,36号", "name": "松下万宝(广州)-正门"}
+    legacy = {**card, "address": "万宝北28号、36号", "name": "松下万宝广州-正门"}
+    if outcome != "missing":
+        stored = card if outcome == "exact" else legacy
+        if outcome == "wrong_location":
+            stored = {**stored, "lng": stored["lng"] + .01}
+        target = "S:own_other" if outcome == "wrong_conversation" else CID
         with sqlite3.connect(path) as con:
-            con.execute("INSERT INTO message_table VALUES (11,?,'own',101,6,?)", (CID, location_body(agent, CARD)))
+            con.execute("INSERT INTO message_table VALUES (11,?,'own',?,6,?)",
+                        (target, 250 if outcome == "later_card" else 101, location_body(agent, stored)))
+            if outcome == "duplicate":
+                con.execute("INSERT INTO message_table VALUES (12,?,'own',102,6,?)",
+                            (target, location_body(agent, card)))
     agent.rlog = load_reply_store(agent.rlog.DB_PATH)
     agent.rlog.recover_interrupted_replies()
     assert not agent.rlog.has_unconfirmed_opening(CID)
@@ -177,13 +222,38 @@ def test_opening_card_restart_reconciles_without_replay(agent, store, monkeypatc
     monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
     monkeypatch.setattr(agent.time, "time", lambda: now + 120)
     agent._brain.opening.return_value = {"ok": True, "version": version,
-                                        "items": [{"seq": 2, "kind": "location", "location": CARD}]}
+                                        "items": [{"seq": 2, "kind": "location", "location": card}]}
     send = MagicMock()
     monkeypatch.setattr(agent.location_card, "send_card", send)
+    open_chat = MagicMock()
+    monkeypatch.setattr(agent, "_send_text", open_chat)
+
+    if outcome in ("receipt_already_used", "anchor_replaced"):
+        match = agent._opening_card_matches
+
+        def change_ledger(*args, **kwargs):
+            result = match(*args, **kwargs)
+            assert len(result) == 1
+            with sqlite3.connect(agent.rlog.DB_PATH) as con:
+                if outcome == "receipt_already_used":
+                    con.execute("""INSERT INTO opening_cards
+                        (conv_id,seq,version,state,text_id,message_id,trigger_id,created_at,retry_at)
+                        VALUES (?,3,?,'sent',?,?,?,?,?)""", (CID, "b" * 64, anchor, result[0], "", now, now))
+                else:
+                    con.execute("UPDATE opening_cards SET text_id=? WHERE seq=2", (f"{CID}:99",))
+            return result
+
+        monkeypatch.setattr(agent, "_opening_card_matches", change_ledger)
     agent._resume_opening_cards(store, CFG, "own")
     send.assert_not_called()
-    assert read(agent.rlog.DB_PATH, "SELECT state,message_id FROM opening_cards") == (
+    open_chat.assert_not_called()
+    assert read(agent.rlog.DB_PATH, "SELECT state,message_id FROM opening_cards WHERE seq=2") == (
         [("sent", f"{CID}:11")] if landed else [("unknown", "")])
+    if not landed:
+        agent._brain.log_receipt.assert_not_called()
+    if outcome == "subsequent_card_pending":
+        assert not agent.rlog.pending_opening_cards(now + 120)
+        assert [row["seq"] for row in agent.rlog.pending_opening_cards(now + 181)] == [2]
 
 
 def test_opening_card_is_held_when_opening_is_disabled(agent, store):
@@ -243,7 +313,7 @@ def test_held_picker_search_does_not_take_the_opening_card_turn(agent, store, mo
     agent._brain.opening_card_permission.return_value = "allow"
     monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
     monkeypatch.setattr(agent, "_recipient_search_term", lambda store, peer, term, **kw: term)
-    monkeypatch.setattr(agent, "_location_outbound", lambda *_: {})
+    monkeypatch.setattr(agent, "_location_outbound", lambda *_a, **_kw: {})
     attempt = MagicMock()
     monkeypatch.setattr(agent, "_attempt_opening_card", attempt)
     open_chat = MagicMock(side_effect=lambda store, term, cid, body, **kw:
@@ -284,7 +354,7 @@ def test_opening_card_is_recovered_without_replaying_recruitment_text(agent, sto
         {"seq": 1, "kind": "text", "content": "Recruiting", "delay_ms": 0},
         {"seq": 2, "kind": "location", "location": card, "delay_ms": 0},
     ]}
-    monkeypatch.setattr(agent, "_location_outbound", lambda *_: {})
+    monkeypatch.setattr(agent, "_location_outbound", lambda *_a, **_kw: {})
     send_card = MagicMock(side_effect=[("unknown" if may_have_sent else "blocked", "失败", ""),
                                        ("sent", "已回读", "S:own_new:123")])
     monkeypatch.setattr(agent, "_send_opening_card", send_card)
@@ -356,6 +426,115 @@ def test_unverified_opening_only_holds_its_contact(agent, store, monkeypatch, pi
     sent_to = ["S:own_first"] if blocked_part == 2 else []
     assert [call.kwargs["expect_id"] for call in agent.core_send.send.call_args_list] == sent_to + ["S:own_second"] * 2
     agent._brain.chat.assert_not_called()
+
+
+@pytest.mark.parametrize("persistent,prioritized", [(False, False), (False, True), (True, True)])
+def test_opening_picker_before_search_paste_yields_only_that_conversation(
+        agent, store, monkeypatch, persistent, prioritized):
+    baseline(agent, store)
+    first, second = "S:own_first", "S:own_second"
+    add(store, "first", "First applicant")
+    assert agent.scan_added_contacts(store, CFG) == 1
+    add(store, "second", "Second applicant")
+    assert agent.scan_added_contacts(store, CFG) == 1
+    if prioritized:
+        prioritize(agent, first)
+    agent._brain.opening.return_value["items"] = [{"seq": 1, "kind": "text", "content": "Welcome", "delay_ms": 0}]
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    search_frame = None
+    monkeypatch.setattr(agent, "_recipient_search_field", lambda: search_frame)
+    clock = 1000
+    monkeypatch.setattr(agent, "monotonic", lambda: clock)
+    picker_open = False
+    caused_picker = False
+    main = {"foreground_pid": 8, "window_class": "WeWorkWindow"}
+    picker = {"foreground_pid": 8, "window_class": "WeWorkSelectUser"}
+
+    def sample():
+        nonlocal picker_open
+        if not picker_open:
+            return main
+        if not persistent:
+            picker_open = False
+        return picker
+
+    monkeypatch.setattr(agent, "_foreground_sample", sample)
+    agent.desktop_send_ready.side_effect = lambda _route: (
+        (False, agent._RECIPIENT_PICKER_BLOCKED) if picker_open else (True, ""))
+    keyboard = MagicMock()
+    monkeypatch.setattr(agent.win, "hotkey", keyboard.hotkey)
+    monkeypatch.setattr(agent.win, "tap", keyboard.tap)
+    submitted = []
+
+    def sender(_store, _term, _body, *, expect_id, log, **_kwargs):
+        nonlocal picker_open, caused_picker, search_frame
+        search_frame = (8, b"empty")
+        log("步骤0 前台就位、窗口可见")
+        agent.win.hotkey("ctrl", "f")
+        if expect_id == first and not caused_picker:
+            caused_picker = picker_open = True
+            agent.win.hotkey("ctrl", "v")
+            pytest.fail("picker guard let the search term paste")
+        agent.win.hotkey("ctrl", "v")
+        search_frame = (8, b"term")
+        agent.win.tap("enter")
+        search_frame = None
+        log("步骤1 已回车进入会话")
+        agent.win.hotkey("ctrl", "v")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        submitted.append(expect_id)
+        log("步骤4 已回车发送")
+        return {"ok": True, "conversation_id": expect_id, "detail": "isolated readback"}
+
+    agent.core_send.send.side_effect = sender
+    first_poll = agent.drain(store, CFG)
+    assert first_poll["deferred"] == 1
+    if persistent:
+        assert submitted == []
+        assert keyboard.tap.call_count == 0
+        assert [call.args for call in keyboard.hotkey.call_args_list] == [("ctrl", "f")]
+        clock += 120
+        assert agent.drain(store, CFG)["deferred"] == 0
+        assert agent.core_send.send.call_count == 1
+        picker_open = False
+        agent.drain(store, CFG)
+    assert submitted == [second]
+    assert [call.kwargs["expect_id"] for call in agent.core_send.send.call_args_list] == [first, second]
+    assert [row["conv_id"] for row in agent.rlog.pending()] == [first]
+    assert read(agent.rlog.DB_PATH, "SELECT count(*) FROM recipient_picker_holds") == [(0,)]
+    agent.drain(store, CFG)
+    assert agent.core_send.send.call_count == 2
+    clock += 120
+    agent.drain(store, CFG)
+    assert submitted == [second, first]
+
+
+def test_opening_picker_deferral_does_not_fill_the_pending_snapshot(agent, store):
+    baseline(agent, store)
+    first, second = "S:own_first", "S:own_second"
+    for peer, name in (("first", "First applicant"), ("second", "Second applicant")):
+        add(store, peer, name)
+        assert agent.scan_added_contacts(store, CFG) == 1
+    for index in range(205):
+        assert agent.rlog.record_incoming({"id": f"{index + 1}", "conv_id": first,
+                                          "conv_name": "First applicant", "text": "岗位咨询",
+                                          "type": 2, "time": int(agent.time.time())})
+    prioritize(agent, first)
+    capped = agent.rlog.pending()
+    assert len(capped) == 200 and {row["conv_id"] for row in capped} == {first}
+    ledger = agent.rlog.DB_PATH
+    state_sql = "SELECT message_id,status,last_step,attempts FROM reply_log WHERE conv_id=? ORDER BY id"
+    deferred_rows = read(ledger, state_sql, (first,))
+    agent._opening_picker_retry["own", first] = None
+    agent._brain.opening.return_value["items"] = [{"seq": 1, "kind": "text", "content": "Welcome", "delay_ms": 0}]
+
+    agent.drain(store, CFG)
+
+    agent.core_send.send.assert_called_once()
+    assert agent.core_send.send.call_args.kwargs["expect_id"] == second
+    assert read(ledger, state_sql, (first,)) == deferred_rows
 
 
 def test_new_contact_can_start_enabled_flow_without_customer_text(agent, store):
