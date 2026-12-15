@@ -154,8 +154,13 @@ def test_opening_card_renewal_denial_stops_enter_even_if_sender_catches(agent, s
     tap.assert_not_called()
 
 
-@pytest.mark.parametrize("landed", [False, True])
-def test_opening_card_restart_reconciles_without_replay(agent, store, monkeypatch, landed):
+@pytest.mark.parametrize(("outcome", "landed"), [
+    ("missing", False), ("exact", True), ("legacy_punctuation", True),
+    ("duplicate", False), ("wrong_conversation", False), ("wrong_location", False),
+    ("no_anchor", False), ("receipt_already_used", False), ("anchor_replaced", False), ("later_card", False),
+    ("subsequent_card_pending", False),
+])
+def test_opening_card_restart_reconciles_without_replay(agent, store, monkeypatch, outcome, landed):
     path = location_messages(agent, store)
     now = agent.time.time()
     version = "a" * 64
@@ -165,11 +170,24 @@ def test_opening_card_restart_reconciles_without_replay(agent, store, monkeypatc
     trigger_id = agent.rlog.pending()[0]["message_id"]
     assert agent.rlog.begin_reply_attempt(trigger_id, CID, "开场")
     assert agent.rlog.has_unconfirmed_opening(CID)
-    agent.rlog.stage_opening_card(CID, 2, version, f"{CID}:10", now, trigger_id=trigger_id)
+    anchor = "" if outcome == "no_anchor" else f"{CID}:10"
+    agent.rlog.stage_opening_card(CID, 2, version, anchor, now, trigger_id=trigger_id)
     assert agent.rlog.begin_opening_card(CID, 2, version)
-    if landed:
+    if outcome == "subsequent_card_pending":
+        agent.rlog.stage_opening_card(CID, 3, version, anchor, now, trigger_id=trigger_id)
+    card = {**CARD, "address": "万宝北28号,36号", "name": "松下万宝(广州)-正门"}
+    legacy = {**card, "address": "万宝北28号、36号", "name": "松下万宝广州-正门"}
+    if outcome != "missing":
+        stored = card if outcome == "exact" else legacy
+        if outcome == "wrong_location":
+            stored = {**stored, "lng": stored["lng"] + .01}
+        target = "S:own_other" if outcome == "wrong_conversation" else CID
         with sqlite3.connect(path) as con:
-            con.execute("INSERT INTO message_table VALUES (11,?,'own',101,6,?)", (CID, location_body(agent, CARD)))
+            con.execute("INSERT INTO message_table VALUES (11,?,'own',?,6,?)",
+                        (target, 250 if outcome == "later_card" else 101, location_body(agent, stored)))
+            if outcome == "duplicate":
+                con.execute("INSERT INTO message_table VALUES (12,?,'own',102,6,?)",
+                            (target, location_body(agent, card)))
     agent.rlog = load_reply_store(agent.rlog.DB_PATH)
     agent.rlog.recover_interrupted_replies()
     assert not agent.rlog.has_unconfirmed_opening(CID)
@@ -177,13 +195,38 @@ def test_opening_card_restart_reconciles_without_replay(agent, store, monkeypatc
     monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
     monkeypatch.setattr(agent.time, "time", lambda: now + 120)
     agent._brain.opening.return_value = {"ok": True, "version": version,
-                                        "items": [{"seq": 2, "kind": "location", "location": CARD}]}
+                                        "items": [{"seq": 2, "kind": "location", "location": card}]}
     send = MagicMock()
     monkeypatch.setattr(agent.location_card, "send_card", send)
+    open_chat = MagicMock()
+    monkeypatch.setattr(agent, "_send_text", open_chat)
+
+    if outcome in ("receipt_already_used", "anchor_replaced"):
+        match = agent._opening_card_matches
+
+        def change_ledger(*args, **kwargs):
+            result = match(*args, **kwargs)
+            assert len(result) == 1
+            with sqlite3.connect(agent.rlog.DB_PATH) as con:
+                if outcome == "receipt_already_used":
+                    con.execute("""INSERT INTO opening_cards
+                        (conv_id,seq,version,state,text_id,message_id,trigger_id,created_at,retry_at)
+                        VALUES (?,3,?,'sent',?,?,?,?,?)""", (CID, "b" * 64, anchor, result[0], "", now, now))
+                else:
+                    con.execute("UPDATE opening_cards SET text_id=? WHERE seq=2", (f"{CID}:99",))
+            return result
+
+        monkeypatch.setattr(agent, "_opening_card_matches", change_ledger)
     agent._resume_opening_cards(store, CFG, "own")
     send.assert_not_called()
-    assert read(agent.rlog.DB_PATH, "SELECT state,message_id FROM opening_cards") == (
+    open_chat.assert_not_called()
+    assert read(agent.rlog.DB_PATH, "SELECT state,message_id FROM opening_cards WHERE seq=2") == (
         [("sent", f"{CID}:11")] if landed else [("unknown", "")])
+    if not landed:
+        agent._brain.log_receipt.assert_not_called()
+    if outcome == "subsequent_card_pending":
+        assert not agent.rlog.pending_opening_cards(now + 120)
+        assert [row["seq"] for row in agent.rlog.pending_opening_cards(now + 181)] == [2]
 
 
 def test_opening_card_is_held_when_opening_is_disabled(agent, store):
@@ -243,7 +286,7 @@ def test_held_picker_search_does_not_take_the_opening_card_turn(agent, store, mo
     agent._brain.opening_card_permission.return_value = "allow"
     monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
     monkeypatch.setattr(agent, "_recipient_search_term", lambda store, peer, term, **kw: term)
-    monkeypatch.setattr(agent, "_location_outbound", lambda *_: {})
+    monkeypatch.setattr(agent, "_location_outbound", lambda *_a, **_kw: {})
     attempt = MagicMock()
     monkeypatch.setattr(agent, "_attempt_opening_card", attempt)
     open_chat = MagicMock(side_effect=lambda store, term, cid, body, **kw:
@@ -284,7 +327,7 @@ def test_opening_card_is_recovered_without_replaying_recruitment_text(agent, sto
         {"seq": 1, "kind": "text", "content": "Recruiting", "delay_ms": 0},
         {"seq": 2, "kind": "location", "location": card, "delay_ms": 0},
     ]}
-    monkeypatch.setattr(agent, "_location_outbound", lambda *_: {})
+    monkeypatch.setattr(agent, "_location_outbound", lambda *_a, **_kw: {})
     send_card = MagicMock(side_effect=[("unknown" if may_have_sent else "blocked", "失败", ""),
                                        ("sent", "已回读", "S:own_new:123")])
     monkeypatch.setattr(agent, "_send_opening_card", send_card)

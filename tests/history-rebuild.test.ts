@@ -47,7 +47,7 @@ describe("rebuildHistory 历史重建", () => {
   });
 
   it("同一条客户消息不会重复出现", () => {
-    // session 里也存了客户那句；重建只认消息流水，不能叠加成两条。
+    // 流水和 session 中的同一条原话只保留一次。
     const sessionEntries: DialogueItem[] = [
       { role: "customer", text: "你好", at: at(0) },
       { role: "agent", at: at(1), reply: { messages: [{ type: "text", content: "你好，在的。" }] } },
@@ -55,6 +55,42 @@ describe("rebuildHistory 历史重建", () => {
     const messages = [inbound("你好", 0), outbound("你好，在的。", 1)];
     const history = rebuildHistory({ sessionEntries, messages });
     expect(history.filter((item) => item.role === "customer" && item.text === "你好")).toHaveLength(1);
+  });
+
+  it("分段报名的姓名尚未同步时，问手机号仍能接上原话", () => {
+    const sessionEntries: DialogueItem[] = [
+      { role: "customer", text: "你好\n我叫李深", at: at(1) },
+      { role: "agent", at: at(2), reply: { messages: [{ type: "text", content: "请发手机号。" }] } },
+    ];
+    const input = "13800138000";
+    const messages = [inbound("你好", 0), outbound("请发手机号。", 2), inbound(input, 3)];
+    const history = rebuildHistory({ sessionEntries, messages, input });
+    const { messages: prompt } = buildOrchestration({ persona: "招聘顾问", facts: {}, history, input });
+    const userText = prompt.filter((item) => item.role === "user").map((item) => item.content).join("\n");
+    expect(history.filter((item) => item.role === "customer").map((item) => item.text)).toEqual(["你好", "我叫李深"]);
+    expect(userText).toContain("我叫李深");
+    expect(userText.match(/13800138000/g)).toHaveLength(1);
+  });
+
+  it.each([
+    [3, [1, 3]],
+    [1, [1, 4]],
+  ])("相同短回复只和时间最近的旧来信去重（同步时间为 %i）", (synced, remaining) => {
+    const sessionEntries: DialogueItem[] = [
+      { role: "customer", text: "行", at: at(1) },
+      { role: "customer", text: "行", at: at(4) },
+    ];
+    const messages = [outbound("可以参加吗？", 0), inbound("行", synced), inbound("行", 5)];
+    const history = rebuildHistory({ sessionEntries, messages, input: "行" });
+    expect(history.filter((item) => item.role === "customer").map((item) => item.at)).toEqual(remaining.map(at));
+  });
+
+  it("已同步的整条多行报名消息不拆开或重复", () => {
+    const content = "我叫李深\n手机 13800138000";
+    const sessionEntries: DialogueItem[] = [{ role: "customer", text: content, at: at(1) }];
+    const messages = [inbound(content, 0), outbound("资料已收到。", 2)];
+    const history = rebuildHistory({ sessionEntries, messages });
+    expect(history.filter((item) => item.role === "customer").map((item) => item.text)).toEqual([content]);
   });
 
   it("assistant 轮次匹配上时回灌完整 JSON 信封，capture/interview 仍在", () => {

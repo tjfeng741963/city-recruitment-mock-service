@@ -182,6 +182,8 @@ export type MessageFlowRow = {
   created_at?: string | null;
 };
 
+const HISTORY_SYNC_WINDOW_MS = 5 * 60_000;
+
 /** 文本归一化：匹配「包含关系」时忽略空白，客服文案里的换行/空格不稳定。 */
 function normalizeForMatch(text: string): string {
   return String(text || "").replace(/\s+/g, "");
@@ -232,10 +234,8 @@ function hasReplyContent(item: DialogueItem): boolean {
  *   2. 每条 outbound → 匹配 `agent_session` 里对应的 assistant 轮次，匹配上就
  *      回灌**完整 JSON 信封**（保住 capture/interview，见 assistantEnvelope 注释）；
  *      匹配不上才退化成纯文本信封（降级路径，保证不丢消息）；
- *   3. 把 `agent_session` 里有、流水里没有的 assistant 轮次（例如开场注入）补回来；
+ *   3. 补回会话中已处理但尚未同步的客户原话，以及流水没有的 assistant 轮次；
  *   4. 按时间升序排好，取最后 limit 条。
- *
- * 客户消息只从流水取，不再叠加 `agent_session` 里的客户条目，避免同一句出现两次。
  */
 export function rebuildHistory(options: {
   sessionEntries: DialogueItem[];
@@ -325,6 +325,53 @@ export function rebuildHistory(options: {
     if (!text) return;
     timeline.push({ item: { role: "agent", text, at }, time: rowTime ?? Number.NEGATIVE_INFINITY, seq: index });
   });
+
+  // 客户端可能合并多条来信，而流水逐条同步。只去掉同期重复的原话，
+  // 不用已排除的本轮输入抹掉上一轮碰巧一样的「好」或「行」。
+  type CustomerText = { text: string; time: number | null };
+  const syncedByText = new Map<string, CustomerText[]>();
+  for (const row of rows) {
+    const text = String(row.content ?? "").trim();
+    if (row.direction !== "inbound" || !text) continue;
+    const synced = syncedByText.get(text) ?? [];
+    synced.push({ text, time: parseMoment(row.created_at) });
+    syncedByText.set(text, synced);
+  }
+  const storedCustomers = sessionEntries.slice(-limit).flatMap((item, index) => {
+    const text = String(item.text ?? "").trim();
+    return item.role === "customer" && text ? [{ item, text, time: parseMoment(item.at), index }] : [];
+  });
+  const usedSynced = new Set<CustomerText>();
+  const matchSynced = (stored: CustomerText[], allowUntimed: boolean) => {
+    const pairs = stored.flatMap(entry => (syncedByText.get(entry.text) ?? []).flatMap(synced => {
+      if (usedSynced.has(synced)) return [];
+      if (entry.time === null || synced.time === null) {
+        return allowUntimed ? [{ entry, synced, distance: Number.MAX_SAFE_INTEGER }] : [];
+      }
+      const distance = Math.abs(entry.time - synced.time);
+      return distance <= HISTORY_SYNC_WINDOW_MS ? [{ entry, synced, distance }] : [];
+    }));
+    pairs.sort((a, b) => a.distance - b.distance);
+    const matched = new Set<CustomerText>();
+    for (const { entry, synced } of pairs) {
+      if (matched.has(entry) || usedSynced.has(synced)) continue;
+      matched.add(entry);
+      usedSynced.add(synced);
+    }
+    return matched;
+  };
+  const matchedWhole = matchSynced(storedCustomers, true);
+  const unmatched = storedCustomers.filter(entry => !matchedWhole.has(entry)).map(entry => ({
+    ...entry,
+    lines: entry.text.split(/\r?\n/u).map(line => line.trim()).filter(Boolean).map(text => ({ text, time: entry.time })),
+  }));
+  const matchedLines = matchSynced(unmatched.flatMap(entry => entry.lines.length > 1 ? entry.lines : []), false);
+  for (const { item, text, time, index, lines } of unmatched) {
+    const missing = lines.filter(line => !matchedLines.has(line));
+    if (!missing.length) continue;
+    const restored = missing.length === lines.length ? text : missing.map(line => line.text).join("\n");
+    timeline.push({ item: { ...item, text: restored }, time: time ?? Number.NEGATIVE_INFINITY, seq: index - limit });
+  }
 
   // 补回 session 里有、流水里没有的 assistant 轮次（例如开场注入的）。空回复没有内容，跳过。
   assistantEntries.forEach((entry, index) => {
