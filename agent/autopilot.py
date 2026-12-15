@@ -259,6 +259,7 @@ GREET_STATE_LIMIT = 2000                     # 只留最近 N 个会话，文件
 REPORT_INTERVAL = 30.0                       # 心跳/上报间隔（按时间戳判断，不 sleep）
 RECOVERY_REPLY_MAX_AGE = 3600
 OPENING_RESTART_CARD_EVIDENCE_SECONDS = 90
+_MAX_WECOM_SECONDS_TIMESTAMP = 32_503_680_000
 REVIEWED_TITLE_RETRY_WINDOW = 15 * 60
 # 合并等待上限（2026-11-29）：客户一直在打字时不能无限等，超过这个秒数就
 # 按当前最新一条先回。只在 merge_delay>0 或「被更新消息覆盖」时生效。
@@ -712,7 +713,7 @@ def _to_ts(value: object) -> int:
         return 0
     if ts <= 0:
         return 0
-    while ts > 32_503_680_000:
+    while ts > _MAX_WECOM_SECONDS_TIMESTAMP:
         ts /= 1000
     return int(ts)
 
@@ -3963,17 +3964,24 @@ def _location_outbound(store: Store, cid: str, text_id: str, *,
                 rows = con.execute("""SELECT message_id,content FROM message_table WHERE conversation_id=? AND sender_id=?
                     AND content_type IN (6,48) ORDER BY send_time DESC,message_id DESC LIMIT 100""", (cid, account)).fetchall()
                 return {str(mid): body for mid, body in rows}
-            text = con.execute("""SELECT send_time,message_id FROM message_table WHERE conversation_id=? AND sender_id=?
+            stamp_sql = "send_time"
+            if seconds_after_text is not None:
+                # Compare both sides in milliseconds to preserve ordering across units.
+                stamp_sql = f"""CASE WHEN typeof(send_time) NOT IN ('real','integer') OR send_time<=0 THEN NULL
+                                     WHEN send_time>{_MAX_WECOM_SECONDS_TIMESTAMP} THEN send_time
+                                     ELSE send_time*1000 END"""
+            text = con.execute(f"""SELECT {stamp_sql},message_id FROM message_table WHERE conversation_id=? AND sender_id=?
                  AND message_id=? AND content_type IN (0,2,573)""", (cid, account, text_id[len(prefix):])).fetchone()
             if text is None or (seconds_after_text is not None and not isinstance(text[0], (int, float))):
                 return None
-            limit_by_time = " AND send_time<=?" if seconds_after_text is not None else ""
+            limit_by_time = ""
             args = (cid, account, *text)
             if seconds_after_text is not None:
-                args += (text[0] + seconds_after_text,)
+                limit_by_time = f" AND ({stamp_sql})<=?"
+                args += (text[0] + seconds_after_text * 1000,)
             rows = con.execute(f"""SELECT message_id,content FROM message_table WHERE conversation_id=? AND sender_id=?
-                AND content_type IN (6,48) AND (send_time,message_id)>(?,?){limit_by_time}
-                ORDER BY send_time DESC,message_id DESC LIMIT 101""", args).fetchall()
+                AND content_type IN (6,48) AND (({stamp_sql}),message_id)>(?,?){limit_by_time}
+                ORDER BY ({stamp_sql}) DESC,message_id DESC LIMIT 101""", args).fetchall()
             if len(rows) > 100:
                 return None
             return {str(mid): body for mid, body in rows}

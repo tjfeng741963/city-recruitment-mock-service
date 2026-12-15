@@ -100,6 +100,24 @@ CARD = {"lng": 113.3, "lat": 23.1, "name": "正门", "address": "园区正门"}
 CID = "S:own_new"
 
 
+@pytest.mark.parametrize(("text_unit", "card_unit"), [(1, 1), (1000, 1000), (1, 1000), (1000, 1)])
+def test_restart_card_readback_normalizes_both_timestamp_units(agent, store, text_unit, card_unit):
+    path = location_messages(agent, store)
+    text_time = 1_797_300_000
+    card = location_body(agent, CARD)
+    with sqlite3.connect(path) as con:
+        con.execute("UPDATE message_table SET send_time=? WHERE message_id=10", (text_time * text_unit,))
+        con.executemany(
+            "INSERT INTO message_table VALUES (?,?,'own',?,6,?)",
+            [(mid, CID, (text_time + offset) * card_unit, card)
+             for mid, offset in [(9, 0), (11, -1), (12, 0), (13, 2), (14, 90), (15, 91)]],
+        )
+
+    assert agent._location_outbound(store, CID, f"{CID}:10", seconds_after_text=90) == {
+        "12": card, "13": card, "14": card,
+    }
+
+
 def test_historical_card_can_match_same_coordinates_with_legacy_punctuation(agent):
     card = {**CARD, "address": "万宝北28号,36号", "name": "松下万宝(广州)-正门"}
     legacy = {**card, "address": "万宝北28号、36号", "name": "松下万宝广州-正门"}
