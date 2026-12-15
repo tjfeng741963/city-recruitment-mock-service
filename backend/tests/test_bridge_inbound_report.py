@@ -337,12 +337,14 @@ def test_bridge_keeps_full_date_and_one_symbol_from_native_text(tmp_path):
             (1, int(time.time()), 0, envelope("?")),
             (2, int(time.time()), 2, envelope("12月21日中午12点半")),
             (3, int(time.time()), 16, envelope("?")),
+            (4, int(time.time()), 2, b"\x0a\x01?"),
+            (5, int(time.time()), 0, "？"),
         ])
     reporter.store._conn.side_effect = lambda _: sqlite3.connect(path)
-    agent._pb_text = lambda _: "月21日中午12点半"
+    agent._pb_text = lambda raw: "月21日中午12点半" if len(raw) > 4 else ""
     agent.direction_of = lambda *_: "inbound"
     rows = reporter._collect_bridge_page()["messages"]
-    assert [r["content"] for r in rows] == ["?", "12月21日中午12点半", ""]
+    assert [r["content"] for r in rows] == ["?", "12月21日中午12点半", "", "?", "？"]
 
 
 def test_paged_bridge_catches_250_messages_after_lost_ack_and_restart(tmp_path):

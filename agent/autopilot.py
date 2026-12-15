@@ -596,22 +596,33 @@ def _decode_unreadable_text(raw: object, kind: int) -> str:
         if not isinstance(raw, (bytes, bytearray)) or len(raw) > 256:
             return ""
         value = _fragmented_outbound_text(raw, single=True)
-        if value is not None and 0 < len(value.strip()) <= 32 and value.strip().isprintable():
-            return value.strip()
         # Legacy plain text field. Require a complete field, never scan media bytes.
-        if value is None and kind in (2, 573):
+        if value is None:
             if len(raw) < 3 or raw[0] != 0x0A or raw[1] >= 0x80 or raw[1] != len(raw) - 2:
                 return ""
             try:
                 value = raw[2:].decode("utf-8")
             except UnicodeDecodeError:
                 return ""
-    value = (value or "").strip()
-    if kind == 0 and len(value) <= 32 and any(char.isalnum() for char in value):
+    # Keep control bytes visible to validation even at field boundaries.
+    value = value.strip(" ")
+    # Legacy single-field texts may contain just one letter, digit or question
+    # mark. Accept complete printable fields only, never bytes from a media row.
+    if value.isprintable() and 0 < len(value) <= 32:
         return value
     return value if re.fullmatch(
         r"[\U0001F170-\U0001FAFF\u2600-\u27BF][\U0001F170-\U0001FAFF\u2600-\u27BF\uFE0E\uFE0F\u200D ]{0,31}", value
     ) else ""
+
+
+def _read_message_text(content: object, kind: int) -> str:
+    """Read the same text for bridge reporting and reviewed reply recovery."""
+    if kind not in (0, 2, 573):
+        return ""
+    text = _fragmented_outbound_text(content, single=True)
+    if not text and kind in (2, 573):
+        text = _pb_text(content)
+    return text if text and text.strip() else _decode_unreadable_text(content, kind)
 
 
 def _recover_inbound_text(connection, cid: str, message: dict) -> str:
@@ -1139,11 +1150,7 @@ class Reporter:
         for message_id, cid, stamp, sender, kind, content in rows:
             if not cid or message_id is None or is_system_conv(cid, names.get(cid, "")):
                 continue
-            text = ""
-            if kind in (0, 2, 573):
-                text = _fragmented_outbound_text(content, single=True) or ""
-                if not text:
-                    text = _pb_text(content) if kind in (2, 573) else _decode_unreadable_text(content, kind)
+            text = _read_message_text(content, kind)
             direction = direction_of(str(sender), account, cid)
             conversations.append({"external_id": cid, "name": names.get(cid, "")})
             messages.append({
@@ -2397,9 +2404,7 @@ def _missing_name_recovery_history(store: Store, account: str, cid: str, row: di
             if latest[2] not in (0, 2, 573) or not latest[3]:
                 return None
             if reviewed:
-                text = _fragmented_outbound_text(latest[3], single=True)
-                if not text and latest[2] != 0:
-                    text = _pb_text(latest[3])
+                text = _read_message_text(latest[3], latest[2])
                 if not text or text.strip() != (row["in_text"] or "").strip():
                     return None
             return float(outbound[0] or 0) if outbound else None

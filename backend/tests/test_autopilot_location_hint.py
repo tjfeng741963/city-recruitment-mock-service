@@ -77,6 +77,11 @@ def test_location_is_recorded_and_yields_a_hint_end_to_end(agent):
 
 @pytest.mark.parametrize("kind,shape,expected", [
     (2, "plain", "👍"),
+    (2, "plain", "?"),
+    (573, "plain", "？"),
+    (573, "plain", "好"),
+    (2, "plain", "1"),
+    (0, "plain", "."),
     (573, "plain", "🙂"),
     (0, "fragment", "👍"),
     (0, "fragment", "好的"),
@@ -120,6 +125,10 @@ def test_scan_recovers_only_verified_text(agent, tmp_path, kind, shape, expected
     (2, b"\x0a\x07\x08\x00\x12\x03\x0a\x01?\x10\x01"),
     (0, b"\x0a\x07\x08\x00\x12\x03\x0a\x01\x00"),
     (573, b"\x0a\x07\x08\x00\x12\x03\x0a\x01\xff"),
+    (2, b"\x0a\x03\x0a\x01?"),
+    (573, b"\x0a\x02\x0a?"),
+    (0, b"\x0a\x02?\x1c"),
+    (2, b"\x0a\x02?\xff"),
 ])
 def test_symbol_recovery_requires_complete_printable_text(agent, kind, raw):
     assert agent._decode_unreadable_text(raw, kind) == ""
