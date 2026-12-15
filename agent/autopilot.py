@@ -2582,6 +2582,7 @@ _recipient_ocr_enabled = False
 _TitleRaster = tuple[int, int, bytes]
 _RecipientHeading = tuple[int, bytes, bytes, _TitleRaster, bool]
 _recipient_proof: tuple[str, _RecipientHeading] | None = None
+_confirmed_text_card_frame: tuple[str, tuple[int, str]] | None = None
 _RECIPIENT_BLOCKED = "发送前无法核对企微当前会话，已保留待回复记录"
 _LOCATION_INPUT_UNVERIFIED = "无法核对企微位置卡输入框，位置卡未粘贴"
 _UNSTARTED_OPENING_RECIPIENT_BLOCKED = "开场尚未认领，收件人待核对"
@@ -3159,11 +3160,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                retry_missing_heading: bool = False, recovery_term: str = "", recovery_dispatch: bool = False,
                **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
-    global _recipient_proof
+    global _recipient_proof, _confirmed_text_card_frame
     if evidence is not None:
         evidence.clear()
     core_step = -1
     _recipient_proof = None
+    _confirmed_text_card_frame = None
     require_recipient = require_recipient or open_only or recovery_dispatch
     account = _recipient_account(store)
     peer = _recipient_other(account, cid)
@@ -3671,6 +3673,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         _recipient_proof = (cid, heading)
     elif capture_recipient and status == "sent" and heading and _recipient_heading() == heading:
         _recipient_proof = (cid, heading)
+    if capture_recipient and status == "sent" and message_id and header_frame and _chat_header_frame() == header_frame:
+        # The exact outbox ID establishes who received the text. The unchanged
+        # chat frame only carries that evidence to the card in this open chat.
+        _confirmed_text_card_frame = (cid, header_frame)
     event("result", level="info" if status == "sent" else "warning", outcome=status, reason_code=reason,
           has_conversation=bool(observed_cid), target_match=target_match, outbound_id=message_id.rpartition(":")[2],
           duration_ms=int((monotonic() - started) * 1000))
@@ -3707,12 +3713,16 @@ def _send_location_to_recipient(store: Store, cid: str, *args, authorize=None, a
     frame = _chat_header_frame()
     if frame is None:
         return False, _RECIPIENT_BLOCKED
+    confirmed_frame = _confirmed_text_card_frame
+    if confirmed_frame is not None and confirmed_frame != (cid, frame):
+        return False, _RECIPIENT_BLOCKED
     vetoed = False
     input_unverified = False
 
     def permitted(check) -> bool:
         nonlocal vetoed
-        vetoed = not ((check is None or check()) and _recipient_unchanged(store, cid)
+        vetoed = not ((check is None or check())
+                      and (confirmed_frame is not None or _recipient_unchanged(store, cid))
                       and _chat_header_frame() == frame)
         return not vetoed
 
@@ -4178,12 +4188,18 @@ def _opening_account_matches(store: Store, account: str) -> bool:
 
 def _opening_card_guard(store: Store, cid: str, account: str, source: tuple, version: str, seq: int):
     proof = _recipient_proof
+    confirmed_frame = _confirmed_text_card_frame
     bound = _recipient_binding_enabled
     binding = deepcopy(remote_cfg.recipient_bindings(account).get(cid)) if bound else None
     checked = float("-inf")
 
     def locally_allowed() -> bool:
-        return bool(proof and proof[0] == cid and proof == _recipient_proof
+        if confirmed_frame is not None:
+            same_session = (_confirmed_text_card_frame == confirmed_frame
+                            and confirmed_frame == (cid, _chat_header_frame()))
+        else:
+            same_session = bool(proof and proof[0] == cid and proof == _recipient_proof)
+        return bool(same_session
                     and _opening_account_matches(store, account) and _reply_source_identity() == source
                     and _recipient_binding_enabled == bound
                     and (not bound or (remote_cfg.recipient_binding_account_active(account)

@@ -31,7 +31,7 @@ def recipient(tmp_path):
     return agent, store
 
 
-def send_with_frames(agent, store, monkeypatch, frames):
+def send_with_frames(agent, store, monkeypatch, frames, *, capture_recipient=False):
     monkeypatch.setattr(agent, "_guard_recipient", False)
     monkeypatch.setattr(agent, "_recipient_binding_enabled", False)
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
@@ -55,7 +55,7 @@ def send_with_frames(agent, store, monkeypatch, frames):
 
     agent.core_send.send.side_effect = desktop_sender
     result = agent._send_text(store, "Same", "S:self_one", "response", route="auto",
-                              log_fn=MagicMock())
+                              log_fn=MagicMock(), capture_recipient=capture_recipient)
     return result, events
 
 
@@ -86,6 +86,24 @@ def test_stable_header_frame_still_sends(recipient, monkeypatch):
     result, _ = send_with_frames(agent, store, monkeypatch, frames)
     assert result[0] == "sent"
     agent.core_send.send.assert_called_once()
+
+
+def test_verified_outbound_keeps_the_card_route_open_when_heading_is_unavailable(recipient, monkeypatch):
+    agent, store = recipient
+    cid = "S:self_one"
+    frame = (101, "original")
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    result, _ = send_with_frames(agent, store, monkeypatch, [frame] * 4, capture_recipient=True)
+    assert result[0] == "sent"
+    assert agent._recipient_proof is None
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: frame)
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "_brain", MagicMock())
+    agent._brain.opening_card_permission.return_value = "allow"
+    start, enter = agent._opening_card_guard(store, cid, "self", agent._reply_source_identity(), "v1", 2)
+    assert start()
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: (101, "other"))
+    assert not enter()
 
 
 def test_missing_header_frame_never_blocks(recipient, monkeypatch):
