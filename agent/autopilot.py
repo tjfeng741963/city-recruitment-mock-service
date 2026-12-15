@@ -54,6 +54,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path, PureWindowsPath
 from time import monotonic
+from typing import Callable, NamedTuple
 from urllib.parse import quote
 from urllib.error import HTTPError
 from uuid import uuid4
@@ -2530,7 +2531,24 @@ _recipient_ocr_enabled = False
 _TitleRaster = tuple[int, int, bytes]
 _RecipientHeading = tuple[int, bytes, bytes, _TitleRaster, bool]
 _recipient_proof: tuple[str, _RecipientHeading] | None = None
+
+
+class _ChatObservation(NamedTuple):
+    account: str
+    cid: str
+    hwnd: int
+    focus: str
+
+
+# Only an in-process, independently validated Windows reader may supply this
+# observation. A name, unread cursor, outbound receipt, or web task is not one.
+# Set the requirement once at process startup during the lab pilot. Losing
+# the reader must block a send rather than re-enable the legacy guard.
+_require_active_private_chat = False
+_active_private_chat_reader: Callable[[], _ChatObservation | None] | None = None
 _RECIPIENT_BLOCKED = "发送前无法核对企微当前会话，已保留待回复记录"
+_TEXT_PASTE_UNVERIFIED = "正文可能留在企微输入框，需核对落点"
+_ATTACHMENT_PASTE_UNVERIFIED = "素材可能留在企微输入框，需核对落点"
 _UNSTARTED_OPENING_RECIPIENT_BLOCKED = "开场尚未认领，收件人待核对"
 _RECIPIENT_ALIAS_MISSING = rlog.RECIPIENT_ALIAS_MISSING
 _RECOVERED_FLOW_FIRST_DISPATCH = "恢复的流程尚未确认第一段发送"
@@ -2965,34 +2983,83 @@ def _recipient_heading_verdict(heading: _RecipientHeading | None, name: str,
     return _RECIPIENT_VERDICT_CONFLICT
 
 
+def _observe_chat(store: Store, account: str, hwnd: int) -> _ChatObservation | None:
+    reader = _active_private_chat_reader
+    if reader is None or not account:
+        return None
+    try:
+        foreground = win.win32gui.GetForegroundWindow()
+        if (not isinstance(foreground, int) or foreground <= 0 or (hwnd and hwnd != foreground)
+                or _foreground_sample().get("window_class", "").casefold() != "weworkwindow"
+                or _recipient_account(store) != account):
+            return None
+        actual = reader()
+        if (not isinstance(actual, _ChatObservation) or actual.account != account or actual.hwnd != foreground
+                or reader is not _active_private_chat_reader
+                or _recipient_account(store) != account or win.win32gui.GetForegroundWindow() != foreground):
+            return None
+        return actual
+    except Exception:
+        # A disappearing window, provider failure or unavailable account is
+        # absence of proof, never permission to fall back to a title or name.
+        return None
+
+
+def _active_private_chat(store: Store, account: str, cid: str, hwnd: int = 0, *, composer=False) -> int:
+    """Require an independent observation of the selected chat and, for typing, composer focus."""
+    if not _recipient_other(account, cid):
+        return 0
+    observed = _observe_chat(store, account, hwnd)
+    if observed is None or observed.cid != cid or (composer and observed.focus != "composer"):
+        return 0
+    return observed.hwnd
+
+
 @contextmanager
-def _check_recipient_at_enter(enabled, check, *, before_paste=None):
+def _check_recipient_at_enter(enabled, check, *, before_paste=None, before_draft_action=None, before_click=None,
+                              before_search=None):
     """Gate existing input events on the current recipient."""
     if not enabled:
         yield
         return
     tap = win.tap
     hotkey = win.hotkey
+    click = win.click if before_click else None
 
     def checked_tap(key: str) -> None:
         if key == "enter" and not check():
             raise _RecipientUnverified
+        if key == "delete" and before_draft_action and not before_draft_action():
+            raise _RecipientUnverified("active_recipient_before_draft_action")
         tap(key)
 
     def checked_hotkey(*keys: str) -> None:
-        if keys == ("ctrl", "v") and not before_paste():
+        if keys == ("ctrl", "f") and before_search and not before_search():
+            raise _RecipientUnverified("foreground_changed_before_search")
+        if keys == ("ctrl", "v") and before_paste and not before_paste():
             raise _RecipientUnverified
+        if keys in (("ctrl", "a"), ("ctrl", "c")) and before_draft_action and not before_draft_action():
+            raise _RecipientUnverified("active_recipient_before_draft_action")
         hotkey(*keys)
 
+    def checked_click(*args, **kwargs):
+        if not before_click():
+            raise _RecipientUnverified("active_recipient_before_click")
+        return click(*args, **kwargs)
+
     win.tap = checked_tap
-    if before_paste:
+    if before_paste or before_draft_action or before_search:
         win.hotkey = checked_hotkey
+    if before_click:
+        win.click = checked_click
     try:
         yield
     finally:
         win.tap = tap
-        if before_paste:
+        if before_paste or before_draft_action or before_search:
             win.hotkey = hotkey
+        if before_click:
+            win.click = click
 
 
 def _recipient_guard_enabled(cid: str) -> bool:
@@ -3010,6 +3077,8 @@ def _recipient_unchanged(store: Store, cid: str) -> bool:
     恒不等于 proof[1]，于是位置卡和素材发送在「标题读不出」时一律被拦，
     表现就是客户问到地址了、位置卡发不出去。
     """
+    if _require_active_private_chat:
+        return bool(_active_private_chat(store, _recipient_account(store), cid))
     proof = _recipient_proof
     if not proof:
         return not _recipient_guard_enabled(cid) or not _recipient_ocr_enabled
@@ -3052,6 +3121,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     require_recipient = require_recipient or open_only or recovery_dispatch
     account = _recipient_account(store)
     peer = _recipient_other(account, cid)
+    active_guard = _require_active_private_chat
+    if active_guard and not peer:
+        if evidence is not None:
+            evidence["unsent"] = True
+        return "blocked", _RECIPIENT_BLOCKED, ""
+    active_hwnd = 0
     guard = _recipient_guard_enabled(cid) or require_recipient
     special_name = cid.startswith("S:") and _needs_exact_recipient_heading(
         store, peer, name if name != cid else "")
@@ -3061,7 +3136,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     if private_notice and authorize is None:
         return "blocked", _RECIPIENT_BLOCKED, ""
     use_binding_cache = _recipient_binding_enabled and not private_notice
-    use_native_search = bool(peer and (guard or special_name or not _recipient_ocr_enabled))
+    use_native_search = bool(peer and (active_guard or guard or special_name or not _recipient_ocr_enabled))
     search_guard = guard or (special_name and not _recipient_ocr_enabled)
     strict_search = (_recipient_binding_enabled or open_only or special_name or private_notice
                      or recovery_dispatch or route == "manual_attachment")
@@ -3070,6 +3145,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     search_name = ""
     if use_binding_cache and guard and not managed:
         return "blocked", _RECIPIENT_BLOCKED, ""
+    allow_short = route in ("auto", "opening", "recontact") or recovery_dispatch or (
+        active_guard and route in ("opening_card_recovery", "reply_card_recovery")
+    )
     if guard and binding:
         name, report = _resolve_recipient(store, cid, binding)
         if report and report != binding["status"]:
@@ -3085,7 +3163,6 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         # 2026-12-14 用户要求：纯表情/单字昵称也要能发，包括补发开场白。
         # 唯一性由 _recipient_search_term 把关（同名、互为子串、含空格仍 held），
         # 发送后仍有 target_match 回读兜底；这里按路由开关，附件与预约指令走各自通道。
-        allow_short = route in ("auto", "opening", "recontact") or recovery_dispatch
         name, search_name, conflict = _recipient_search_choice(
             store, cid, allow_session=not managed, allow_short=allow_short)
         if not name:
@@ -3098,9 +3175,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 outcome="blocked", sender_pid=os.getpid(), **context)
             return "blocked", _RECIPIENT_BLOCKED if conflict else _RECIPIENT_ALIAS_MISSING, ""
     if not search_name:
-        search_name = (_recipient_search_term(store, peer, name, preserve=bool(binding),
-                                             allow_short=(route in ("auto", "opening", "recontact")
-                                                          or recovery_dispatch))
+        search_name = (_recipient_search_term(store, peer, name, preserve=bool(binding), allow_short=allow_short)
                        if use_native_search else name)
     if not search_name:
         if evidence is not None:
@@ -3117,8 +3192,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     search_before = None
     search_enter_frame = None
     search_pid = None
+    search_hwnd = 0
     search_from_main = False
     search_paste_authorized = False
+    body_paste_attempted = False
     picker_seen_during_search = False
     phase = "start"
     send_enter_verified = False
@@ -3128,7 +3205,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     message_watermark = None
     dispatch_after = None
     attempt_id = uuid4().hex
-    if route != "manual" and not open_only:
+    if (active_guard or route != "manual") and not open_only:
         if private_notice or route == "opening":
             readback_before = _outbound_snapshot(store, cid, include_type_zero=True)
         else:
@@ -3181,6 +3258,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if use_binding_cache and (not remote_cfg.recipient_binding_account_active(account)
                                   or remote_cfg.recipient_bindings(account).get(cid) != binding):
             return False
+        if active_guard:
+            return bool(active_hwnd and _active_private_chat(store, account, cid, active_hwnd,
+                                                            composer=not open_only or prepare_draft))
         if use_binding_cache and not binding and use_native_search:
             current_name, current_search, _ = _recipient_search_choice(store, cid, allow_session=False)
             if current_name != name or current_search != search_name:
@@ -3191,6 +3271,21 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 return False
         return not heading or _recipient_heading() == heading
 
+    def search_window_still_current() -> bool:
+        foreground = _foreground_sample()
+        return bool(search_hwnd and search_pid and foreground.get("foreground_pid") == search_pid
+                    and foreground.get("window_class", "").casefold() == "weworkwindow"
+                    and win.win32gui.GetForegroundWindow() == search_hwnd)
+
+    def search_control_still_current() -> bool:
+        if not search_window_still_current():
+            return False
+        observed = _observe_chat(store, account, search_hwnd)
+        return observed is not None and observed.focus == "search"
+
+    def authorize_draft_action() -> bool:
+        return search_control_still_current() if phase == "search" else recipient_still_current()
+
     def authorize_enter() -> bool:
         nonlocal send_enter_verified, search_enter_frame, dispatch_after
         foreground = _foreground_sample()
@@ -3200,7 +3295,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 reject_picker(foreground, "recipient_picker_before_search_enter")
             raise _RecipientUnverified("recipient_picker_before_send_enter")
         if phase == "send":
-            if not search_guard:
+            if not search_guard and not active_guard:
                 dispatch_after = time.time()
                 return True
             if recovery_dispatch and dispatch_guard is not None and not dispatch_guard():
@@ -3216,6 +3311,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             return send_enter_verified
         if phase == "search":
             event("search_before_enter", foreground=foreground)
+            if active_guard:
+                return (authorize is None or not open_only or authorize()) and search_control_still_current()
             if not search_guard or not strict_search:
                 return True
         if not search_guard:
@@ -3229,7 +3326,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         # 搜索词是 send 用 Ctrl+V 粘贴进去的、我们自己的 name，库里也有权威值，
         # 没必要再用 OCR 把像素猜回文字（客户名可能是 `，`、`1`、`🐒`、`ㅤ`，
         # 猜不对反而把正确流程拦死）。真正发错会在发送后回读 conversation_id 暴露。
-        if _recipient_ocr_enabled and not special_name and _recipient_key(
+        if not active_guard and _recipient_ocr_enabled and not special_name and _recipient_key(
                 _recognize_recipient_heading(search, name)) != _recipient_key(name):
             return False
         if open_only and authorize is not None and not authorize():
@@ -3240,16 +3337,18 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return True
 
     def authorize_body_paste() -> bool:
-        nonlocal search_paste_authorized
+        nonlocal search_paste_authorized, body_paste_attempted
         foreground = _foreground_sample()
         if _is_recipient_picker(foreground):
             if phase == "search":
                 reject_picker(foreground, "recipient_picker_before_search_paste")
             raise _RecipientUnverified("recipient_picker_before_body_paste")
         if phase == "search":
+            if active_guard and not search_control_still_current():
+                return False
             search_paste_authorized = True
             return True
-        if not search_guard:
+        if not search_guard and not active_guard:
             return True
         if prepare_draft and phase != "search":
             return False
@@ -3259,28 +3358,35 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             if route == "recontact" and evidence is not None:
                 evidence["unsent"] = True
             return False
-        return phase == "search" or (
-            phase == "chat" and recipient_still_current()
-        )
+        permitted = phase == "chat" and recipient_still_current()
+        if active_guard and permitted:
+            body_paste_attempted = True
+        return permitted
 
     def on_step(message: str) -> None:
         nonlocal heading, search_before, search_enter_frame, search_pid, search_from_main, search_paste_authorized, phase
         nonlocal send_enter_dispatched, core_step, sent_after, message_watermark
+        nonlocal active_hwnd, search_hwnd
         # The core's start message contains the entire body. Keep only the
         # structured start event and avoid the clipboard hint in step 3.
         if message.startswith("开始发送 ->"):
             return
+        if active_guard and body_paste_attempted and "整段重试" in message:
+            raise _RecipientUnverified("attempt_to_retry_pasted_draft")
         step, _, _ = message.partition(" ")
         if step in ("步骤0", "步骤1", "步骤2", "步骤3", "步骤4", "步骤5"):
             core_step = max(core_step, int(step[-1]))
         if step == "步骤0":
             heading = None
+            active_hwnd = 0
             phase = "search"
             search_enter_frame = None
             search_paste_authorized = False
             foreground = _foreground_sample()
             search_pid = foreground.get("foreground_pid")
             search_from_main = foreground.get("window_class", "").casefold() == "weworkwindow"
+            if active_guard:
+                search_hwnd = win.win32gui.GetForegroundWindow()
             if _is_recipient_picker(foreground):
                 reject_picker(foreground, "recipient_picker_before_search")
         elif step == "步骤3" and _is_recipient_picker(_foreground_sample()):
@@ -3288,7 +3394,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if step in ("步骤0", "步骤3") and dispatch_guard is not None and not dispatch_guard():
             raise _ReplyRoundChanged()
         if step == "步骤0":
-            search_before = _recipient_search_field() if search_guard and strict_search else None
+            search_before = _recipient_search_field() if not active_guard and search_guard and strict_search else None
         if step == "步骤1":
             phase = "chat"
             foreground = _foreground_sample()
@@ -3313,7 +3419,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                     reject_picker(foreground, "recipient_picker_open")
             if search_enter_frame is not None and _recipient_search_field() == search_enter_frame:
                 raise _RecipientUnverified("search_did_not_close")
-            if guard and retry_missing_heading:
+            if active_guard:
+                active_hwnd = _active_private_chat(store, account, cid, search_hwnd) if search_hwnd else 0
+                if not active_hwnd or not recipient_still_current():
+                    raise _RecipientUnverified("active_recipient_before_clear")
+            elif guard and retry_missing_heading:
                 # Search already proved which main window was used. Allow its
                 # header to finish rendering without repeating any input.
                 hwnd = search_before[0] if search_before else 0
@@ -3331,7 +3441,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                         break
             elif guard:
                 heading = _recipient_heading()
-            if guard and not heading:
+            if not active_guard and guard and not heading:
                 # 2026-12-08 产品决定：标题识别整条路线不再参与发送判定。
                 # 见 docs/收件人核验-OCR路线废弃-20261208.md。真实昵称里的 emoji、
                 # 结尾 `.`、`℃`、U+3164 占位符让「绿色徽章 + 文字边界」这套像素判据
@@ -3343,20 +3453,20 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             # 截到标题也不再调 OCR：这里唯一的用途是下面 recipient_still_current()
             # 的像素帧比对（挡会话在粘贴前被切走）。认字结果一律丢弃、不落库、不判定。
 
-            if search_guard and not recipient_still_current():
+            if not active_guard and search_guard and not recipient_still_current():
                 raise _RecipientUnverified("changed_after_heading")
         if prepare_draft and step == "步骤2":
             if (authorize is not None and not authorize()) or not recipient_still_current():
                 raise _RecipientUnverified("changed_after_preparation")
             raise _ExistingComposerPrepared()
-        if search_guard and step == "步骤3":
+        if not active_guard and search_guard and step == "步骤3":
             phase = "send"
             # 只挡「标题帧真的换了」——同一窗口的像素比对，不认字。
             # heading 为 None 表示这一轮压根没截到标题，必须静默放行，
             # 否则拦截只是从 heading_capture 挪到了「回车前」。
             if heading and _recipient_heading() not in (None, heading):
                 raise _RecipientUnverified("heading_changed_before_send")
-        elif capture_recipient and step == "步骤3":
+        elif not active_guard and capture_recipient and step == "步骤3":
             heading = _recipient_heading()
         if step == "步骤3":
             phase = "send"
@@ -3394,7 +3504,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         event("result", outcome="blocked", reason_code="recipient_picker_search_held")
         return "blocked", _RECIPIENT_BLOCKED, ""
     try:
-        with _check_recipient_at_enter(True, authorize_enter, before_paste=authorize_body_paste):
+        with _check_recipient_at_enter(True, authorize_enter, before_paste=authorize_body_paste,
+                                       before_search=search_window_still_current if active_guard else None,
+                                       before_draft_action=authorize_draft_action if active_guard else None):
             if open_only:
                 # Attachment sends reuse the standard composer cleanup, stopping before any text paste.
                 result = core_send.send(store, search_name, search_name, expect_id=cid, dry=not prepare_draft,
@@ -3406,12 +3518,18 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         _recipient_proof = (cid, heading)
         return "ready", "已核对企微会话和输入框", ""
     except _ReplyRoundChanged:
+        if active_guard and body_paste_attempted:
+            return "unknown", _TEXT_PASTE_UNVERIFIED, ""
         if evidence is not None:
             evidence["unsent"] = True
             evidence["deferred"] = "round_changed"
         return "blocked", _RECOVERY_ROUND_CHANGED, ""
     except _RecipientUnverified as exc:
         stage = str(exc) or phase
+        if active_guard and body_paste_attempted:
+            event("result", level="warning", outcome="unknown", reason_code="recipient_unverified_after_paste",
+                  verification_stage=stage, duration_ms=int((monotonic() - started) * 1000))
+            return "unknown", _TEXT_PASTE_UNVERIFIED, ""
         if evidence is not None and not send_enter_verified and core_step < 4:
             evidence["unsent"] = True
         event("result", level="warning", outcome="blocked", reason_code="recipient_unverified",
@@ -3465,7 +3583,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             reason = "foreground_unavailable"
         elif "窗口持续隐藏" in detail:
             reason = "window_hidden"
-    elif (route == "opening" and core_step >= 4) or (not target_match and route != "manual"):
+    elif (route == "opening" and core_step >= 4) or (not target_match and (active_guard or route != "manual")):
         status, reason = "unknown", "target_conversation_missing"
         detail = "已执行发送，企微库未确认目标会话，请核对实际落点"
         # Step 4 is emitted after the existing sender presses Enter, including
@@ -3527,7 +3645,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             detail = "未回读到目标会话中唯一的新消息，请核对实际落点"
     if evidence is not None and status == "failed" and core_step < 3 and not send_enter_dispatched:
         evidence["unsent"] = reason in ("foreground_unavailable", "input_validation_failed", "window_hidden")
-    if guard and status == "sent" and heading:
+    if active_guard and status == "sent":
+        # Downstream bookkeeping keeps the existing marker shape. It is not
+        # write authorization: each attachment reads the live identity again.
+        _recipient_proof = (cid, None)
+    elif guard and status == "sent" and heading:
         _recipient_proof = (cid, heading)
     elif capture_recipient and status == "sent" and heading and _recipient_heading() == heading:
         _recipient_proof = (cid, heading)
@@ -3538,6 +3660,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
 
 
 def _send_media(store: Store, cid: str, name: str, log_fn, *, route: str, authorize=None) -> tuple[str, str]:
+    if _require_active_private_chat:
+        ok, detail = _send_verified_attachment(store, cid, lambda: core_send.paste_media(name, log=log_fn),
+                                               route=route, authorize=authorize)
+        if detail == _RECIPIENT_BLOCKED:
+            return "blocked", detail
+        return ("sent" if ok else "unknown"), detail
     if not _recipient_unchanged(store, cid):
         return "blocked", _RECIPIENT_BLOCKED
     ready, detail = desktop_send_ready(route)
@@ -3561,6 +3689,9 @@ def _send_media(store: Store, cid: str, name: str, log_fn, *, route: str, author
 
 
 def _send_location_to_recipient(store: Store, cid: str, *args, authorize=None, authorize_enter=None, **kwargs):
+    if _require_active_private_chat:
+        return _send_verified_attachment(store, cid, lambda: location_card.send_card(*args, **kwargs),
+                                         route="health", authorize=authorize, authorize_enter=authorize_enter)
     ready, detail = desktop_send_ready("health")
     if not ready:
         return False, detail
@@ -3579,6 +3710,46 @@ def _send_location_to_recipient(store: Store, cid: str, *args, authorize=None, a
                                    before_paste=lambda: permitted(authorize)):
         ok, detail = location_card.send_card(*args, **kwargs)
     return (False, _RECIPIENT_BLOCKED) if vetoed else (ok, detail)
+
+
+def _send_verified_attachment(store: Store, cid: str, send, *, route: str, authorize=None, authorize_enter=None):
+    ready, detail = desktop_send_ready(route)
+    if not ready:
+        return False, detail
+    account = _recipient_account(store)
+    hwnd = _active_private_chat(store, account, cid)
+    if not hwnd:
+        return False, _RECIPIENT_BLOCKED
+    vetoed = False
+    paste_attempted = False
+
+    def permitted(check, *, composer=False) -> bool:
+        nonlocal vetoed
+        vetoed = vetoed or not ((check is None or check())
+                                and _active_private_chat(store, account, cid, hwnd, composer=composer))
+        return not vetoed
+
+    def before_paste() -> bool:
+        nonlocal paste_attempted
+        approved = permitted(authorize, composer=True)
+        paste_attempted = paste_attempted or approved
+        return approved
+
+    if not permitted(authorize):
+        return False, _RECIPIENT_BLOCKED
+    try:
+        # Intercept only actions already performed by the attachment senders.
+        with _check_recipient_at_enter(True, lambda: permitted(authorize_enter or authorize, composer=True),
+                                       before_click=lambda: permitted(authorize), before_paste=before_paste):
+            ok, detail = send()
+    except _RecipientUnverified:
+        vetoed = True
+        ok, detail = False, _RECIPIENT_BLOCKED
+    if not ok and paste_attempted:
+        return False, _ATTACHMENT_PASTE_UNVERIFIED
+    if vetoed:
+        return False, _RECIPIENT_BLOCKED
+    return ok, str(detail)
 
 
 def _send_dify_media(store: Store, cid: str, step: dict, log_fn) -> tuple[str, str]:
@@ -4142,7 +4313,10 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
                 outbound = _location_outbound(store, cid, row["text_id"])
             except (OSError, RuntimeError, sqlite3.Error):
                 outbound = None
-            matches = _opening_card_matches(cid, card, outbound or {})
+            if not _opening_account_matches(store, account):
+                return
+            # Restart reconciliation uses the same historical format as ready cards.
+            matches = _opening_card_matches(cid, card, outbound or {}, historical=True)
             if len(matches) == 1:
                 detail = "从企微出站补核到该位置卡"
                 rlog.reconcile_opening_card(cid, seq, version, "sent", detail, matches[0])
@@ -6997,17 +7171,21 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
         term = term or _conversation_peer_name(store, cid)
         if not term or (binding and binding.get("status") != "verified"):
             return "failed", "复聊素材发送前无法核对当前窗口的收件人", ""
-        heading = _recipient_heading()
+        active_guard = _require_active_private_chat
+        heading = None if active_guard else _recipient_heading()
         # 特殊昵称必须沿用同一会话的已核验证据，否则走 open_only 重新取证。
         # 2026-12-08：截不到标题（heading 为 None）不再触发重新取证——重新取证
         # 同样依赖标题，必然再失败一次，结果是复聊素材一条也发不出去。
-        special_name = _needs_exact_recipient_heading(store, peer, name)
-        if heading and _recipient_proof != (cid, heading) and (
-            special_name or (
-                _recipient_ocr_enabled
-                and _recipient_key(_recognize_recipient_heading(heading, term)) != _recipient_key(term)
+        special_name = not active_guard and _needs_exact_recipient_heading(store, peer, name)
+        must_open = not _active_private_chat(store, account, cid) if active_guard else (
+            heading and _recipient_proof != (cid, heading) and (
+                special_name or (
+                    _recipient_ocr_enabled
+                    and _recipient_key(_recognize_recipient_heading(heading, term)) != _recipient_key(term)
+                )
             )
-        ):
+        )
+        if must_open:
             if not authorize():
                 return "failed", denial, ""
             _last_reply_at = time.time()
@@ -7019,11 +7197,11 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
             if opened != "ready" or not proof or proof[0] != cid:
                 return "failed", denial or "复聊素材发送前无法核对收件人会话", ""
             heading = proof[1]
-        else:
+        elif not active_guard:
             _recipient_proof = (cid, heading) if heading else None
 
         def authorize_media() -> bool:
-            return bool(authorize() and (heading is None or _recipient_heading() == heading) and (
+            return bool(authorize() and (active_guard or heading is None or _recipient_heading() == heading) and (
                 not _recipient_binding_enabled or (
                     remote_cfg.recipient_binding_account_active(account)
                     and remote_cfg.recipient_bindings(account).get(cid) == binding
