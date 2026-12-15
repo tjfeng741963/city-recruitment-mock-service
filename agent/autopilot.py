@@ -2239,6 +2239,28 @@ def _flow_search_held(store: Store, cid: str) -> bool:
     return _misrouted_search_held(account, cid, search)
 
 
+def _wecom_contact_ids(store: Store) -> set[str] | None:
+    """企微通讯录（user_table）里的联系人 id；读不到返回 None（退回旧判定）。
+
+    2026-12-15：`store.contacts()` 把个人微信联系人（wechat_contactV1，wxid 形态）
+    也合并进来了。企微搜索只命中企微通讯录，于是「不离」「ik」这种昵称被根本
+    搜不到的个人微信联系人（离、KiKi、tiktok…）当成子串竞争误杀，永久 held。
+    子串/唯一性竞争只看企微通讯录里真实会被搜出来的人。
+    """
+    try:
+        con = store._conn("user.db")
+        # 测试里的 store 常是 MagicMock，不能拿假连接去 execute（会吃掉调用方
+        # 预先排好的 fetchall side_effect），只认真实 sqlite 连接。
+        if not isinstance(con, sqlite3.Connection):
+            return None
+        with closing(con):
+            rows = con.execute("SELECT id FROM user_table").fetchall()
+        ids = {str(row[0]) for row in rows if row[0] is not None}
+        return ids or None
+    except (OSError, sqlite3.Error, AttributeError, TypeError):
+        return None
+
+
 def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool = False,
                            names=None, allow_short: bool = True) -> str:
     """Choose a distinctive alias from the recipient's contacts or exact session."""
@@ -2262,7 +2284,14 @@ def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool
         owner == peer and _recipient_key(alias) == key for alias, owner in session_aliases
     ):
         return ""
-    rivals = {_recipient_search_key(alias) for alias, peers in owners.items() if peers - {peer}}
+    wecom_ids = _wecom_contact_ids(store)
+
+    def wecom_rival(peers: set[str]) -> bool:
+        # 只统计企微通讯录里真实能被搜到的竞争联系人；读不到表时退回旧口径。
+        return wecom_ids is None or bool(peers & wecom_ids)
+
+    rivals = {_recipient_search_key(alias) for alias, peers in owners.items()
+              if (peers - {peer}) and wecom_rival(peers - {peer})}
     rivals.update(_recipient_search_key(alias) for alias, owner in session_aliases if owner != peer)
     words = re.findall(r"[^\W_\u115f\u1160\u3164\uffa0]+", name)
     pieces = [word for word in sorted(words, key=len, reverse=True)
@@ -2292,7 +2321,8 @@ def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool
     # 仍然返回空，交由 held 让人工处理。发送后仍有 target_match 回读兜底。
     signature = _recipient_search_signature(name)
     rival_signatures = {
-        _recipient_search_signature(alias) for alias, peers in owners.items() if peers - {peer}
+        _recipient_search_signature(alias) for alias, peers in owners.items()
+        if (peers - {peer}) and wecom_rival(peers - {peer})
     }
     rival_signatures.update(
         _recipient_search_signature(alias) for alias, owner in session_aliases if owner != peer
@@ -2625,6 +2655,68 @@ def _chat_header_left(pixels: bytes, width: int, left: int, right: int, top: int
     rows = (top + (bottom - top) // 6, top + (bottom - top) // 3, bottom - 3)
     edges = [x for x in range(left, right) if all(edge_at(x, y) for y in rows)]
     return edges[0] + 1 if len(edges) == 1 else None
+
+
+def _chat_pane_left(pixels: bytes, width: int, height: int) -> int | None:
+    """会话区左边界：左侧会话列表是浅灰底 (240,243,247)，右侧会话区是 (245,247,250)。
+
+    2026-12-15：窄窗口（右侧客户面板收起，596x620）时按窗口比例切标题会把
+    会话列表也算进去，所以这里按像素找真实分界。颜色以 BGR 三元组比较。
+    """
+    chat_bg = (250, 247, 245)
+    rows = (int(height * .02), int(height * .035), int(height * .06))
+    for x in range(int(width * .15), int(width * .80)):
+        ok = True
+        for y in rows:
+            for dx in (2, 4, 8, 12):
+                offset = (y * width + x + dx) * 4
+                if (pixels[offset], pixels[offset + 1], pixels[offset + 2]) != chat_bg:
+                    ok = False
+                    break
+            if not ok:
+                break
+            offset = (y * width + x - 4) * 4
+            blue, green, red = pixels[offset], pixels[offset + 1], pixels[offset + 2]
+            if min(red, green, blue) < 220 or (blue, green, red) == chat_bg:
+                ok = False
+                break
+        if ok:
+            return x
+    return None
+
+
+def _chat_header_frame() -> tuple[int, str] | None:
+    """当前会话标题区（会话区左上角昵称一带）的像素指纹，不认字。
+
+    2026-12-15：开场消息连续三次落到别的会话（点击补丁点进会话列表把会话
+    切走了）。发送链路必须在「进会话后」与「粘贴正文前」比对同一块像素：
+    变了就中止本次发送（blocked、未发出），绝不把正文发给别人。
+    截不到（窗口不在前台/布局异常）返回 None，调用方按旧行为放行。
+    """
+    from screenshot import grab
+
+    try:
+        target = win.find_window()
+        hwnd = target["hwnd"] if target and target.get("visible") else 0
+        if not hwnd or win.win32gui.GetForegroundWindow() != hwnd:
+            return None
+        width, height, pixels = grab(hwnd, method="screen")
+        if win.win32gui.GetForegroundWindow() != hwnd:
+            return None
+        left = _chat_pane_left(pixels, width, height)
+        if left is None:
+            return None
+        x2 = min(width, left + 220)
+        y1, y2 = int(height * .012), int(height * .08)
+        if x2 - left < 80 or y2 - y1 < 10:
+            return None
+        crop = bytearray()
+        for y in range(y1, y2):
+            start = (y * width + left) * 4
+            crop.extend(pixels[start:start + (x2 - left) * 4])
+        return hwnd, sha256(crop).hexdigest()
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
 
 
 def _recipient_heading() -> _RecipientHeading | None:
@@ -3136,6 +3228,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                           or not (_opening_recovery_term_safe(search_name) or search_name)):
         return "blocked", _RECIPIENT_BLOCKED, ""
     heading = None
+    header_frame = None
     search_before = None
     search_enter_frame = None
     search_pid = None
@@ -3291,7 +3384,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         )
 
     def on_step(message: str) -> None:
-        nonlocal heading, search_before, search_enter_frame, search_pid, search_from_main, search_paste_authorized, phase
+        nonlocal heading, header_frame, search_before, search_enter_frame, search_pid, search_from_main, search_paste_authorized, phase
         nonlocal send_enter_dispatched, core_step, sent_after, message_watermark
         # The core's start message contains the entire body. Keep only the
         # structured start event and avoid the clipboard hint in step 3.
@@ -3302,6 +3395,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             core_step = max(core_step, int(step[-1]))
         if step == "步骤0":
             heading = None
+            header_frame = None
             phase = "search"
             search_enter_frame = None
             search_paste_authorized = False
@@ -3372,6 +3466,18 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
 
             if search_guard and not recipient_still_current():
                 raise _RecipientUnverified("changed_after_heading")
+            # 2026-12-15：进会话后立刻给标题区拍一帧指纹。工厂机 guard 全关
+            # （_guard_recipient/_recipient_binding_enabled 都是 False），原来
+            # 这里根本不截标题，于是第 2 步点击把会话切走也无人发现。指纹只在
+            # 后面比对「有没有变」，不认字，不受 emoji/生僻昵称影响。
+            if header_frame is None and use_native_search:
+                header_frame = _chat_header_frame()
+        if step == "步骤2" and header_frame is not None:
+            # 清空草稿前（点击补丁刚点过输入框）会话就被切走时，在粘贴正文前
+            # 中止：blocked 且未发出，稍后还能重试，绝不会发给别的会话。
+            current_frame = _chat_header_frame()
+            if current_frame is not None and current_frame != header_frame:
+                raise _RecipientUnverified("heading_changed_before_send")
         if prepare_draft and step == "步骤2":
             if (authorize is not None and not authorize()) or not recipient_still_current():
                 raise _RecipientUnverified("changed_after_preparation")
@@ -3385,6 +3491,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 raise _RecipientUnverified("heading_changed_before_send")
         elif capture_recipient and step == "步骤3":
             heading = _recipient_heading()
+        if step == "步骤3" and header_frame is not None:
+            current_frame = _chat_header_frame()
+            if current_frame is not None and current_frame != header_frame:
+                raise _RecipientUnverified("heading_changed_before_send")
         if step == "步骤3":
             phase = "send"
             if peer and not open_only:

@@ -99,3 +99,111 @@ def test_short_or_emoji_name_is_not_used_for_openings(search):
     assert term(agent, store, "one", {"one": "🐴"}, allow_short=False) == ""
 
 
+
+
+# ── 2026-12-15：企微搜索只命中企微通讯录，个人微信联系人不能当子串竞争 ──
+
+@pytest.fixture
+def wecom_search(tmp_path):
+    agent = load_autopilot()
+    path = tmp_path / "user.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE external_user_relation_v3(user_id, real_remarks, remarks)")
+        db.execute("CREATE TABLE user_table(id, name)")
+    store = MagicMock()
+    store.self_id.return_value = "self"
+    store._conn.side_effect = lambda _: sqlite3.connect(path)
+    store.sessions.return_value = []
+    return agent, store, path
+
+
+def set_wecom_contacts(path, rows):
+    with sqlite3.connect(path) as db:
+        db.execute("DELETE FROM user_table")
+        db.executemany("INSERT INTO user_table VALUES (?,?)", rows)
+
+
+def test_personal_wechat_contacts_do_not_shadow_wecom_search(wecom_search):
+    """「不离」被个人微信联系人「离」「久而不离」拦住是误杀：企微搜索搜不到它们。"""
+    agent, store, path = wecom_search
+    set_wecom_contacts(path, [("one", "不离")])
+    store.contacts.return_value = {"one": "不离", "ozyn1": "离",
+                                   "ozyn2": "💞久而不离ꦿ࿐", "ozyn3": "不离不弃"}
+    assert agent._recipient_search_term(store, "one", "不离") == "不离"
+
+
+def test_two_letter_ascii_nickname_not_blocked_by_personal_wechat_contacts(wecom_search):
+    agent, store, path = wecom_search
+    set_wecom_contacts(path, [("one", "ik")])
+    store.contacts.return_value = {"one": "ik", "wx1": "tiktok", "wx2": "Niki🥐",
+                                   "wx3": "KiKi", "wx4": "miki"}
+    assert agent._recipient_search_term(store, "one", "ik") == "ik"
+
+
+def test_wecom_contact_substring_still_blocks(wecom_search):
+    """企微通讯录里真有人名互为子串时仍然不放行。"""
+    agent, store, path = wecom_search
+    set_wecom_contacts(path, [("one", "不离"), ("two", "不离我")])
+    store.contacts.return_value = {"one": "不离", "two": "不离我"}
+    assert agent._recipient_search_term(store, "one", "不离") == ""
+
+
+def test_wecom_substring_blocks_two_letter_ascii_name(wecom_search):
+    agent, store, path = wecom_search
+    set_wecom_contacts(path, [("one", "ik"), ("two", "Niko")])
+    store.contacts.return_value = {"one": "ik", "two": "Niko"}
+    assert agent._recipient_search_term(store, "one", "ik") == ""
+
+
+# ── 2026-12-15：企微搜索只命中企微通讯录，个人微信联系人不能当子串竞争 ──
+
+@pytest.fixture
+def wecom_search(tmp_path):
+    agent = load_autopilot()
+    path = tmp_path / "user.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE external_user_relation_v3(user_id, real_remarks, remarks)")
+        db.execute("CREATE TABLE user_table(id, name)")
+    store = MagicMock()
+    store.self_id.return_value = "self"
+    store._conn.side_effect = lambda _: sqlite3.connect(path)
+    store.sessions.return_value = []
+    return agent, store, path
+
+
+def set_wecom_contacts(path, rows):
+    with sqlite3.connect(path) as db:
+        db.execute("DELETE FROM user_table")
+        db.executemany("INSERT INTO user_table VALUES (?,?)", rows)
+
+
+def test_personal_wechat_contacts_do_not_shadow_wecom_search(wecom_search):
+    """「不离」被个人微信联系人「离」「久而不离」拦住是误杀：企微搜索搜不到它们。"""
+    agent, store, path = wecom_search
+    set_wecom_contacts(path, [("one", "不离")])
+    store.contacts.return_value = {"one": "不离", "ozyn1": "离",
+                                   "ozyn2": "💞久而不离ꦿ࿐", "ozyn3": "不离不弃"}
+    assert agent._recipient_search_term(store, "one", "不离") == "不离"
+
+
+def test_two_letter_ascii_nickname_not_blocked_by_personal_wechat_contacts(wecom_search):
+    agent, store, path = wecom_search
+    set_wecom_contacts(path, [("one", "ik")])
+    store.contacts.return_value = {"one": "ik", "wx1": "tiktok", "wx2": "Niki🥐",
+                                   "wx3": "KiKi", "wx4": "miki"}
+    assert agent._recipient_search_term(store, "one", "ik") == "ik"
+
+
+def test_wecom_contact_substring_still_blocks(wecom_search):
+    """企微通讯录里真有人名互为子串时仍然不放行。"""
+    agent, store, path = wecom_search
+    set_wecom_contacts(path, [("one", "不离"), ("two", "不离我")])
+    store.contacts.return_value = {"one": "不离", "two": "不离我"}
+    assert agent._recipient_search_term(store, "one", "不离") == ""
+
+
+def test_wecom_substring_blocks_two_letter_ascii_name(wecom_search):
+    agent, store, path = wecom_search
+    set_wecom_contacts(path, [("one", "ik"), ("two", "Niko")])
+    store.contacts.return_value = {"one": "ik", "two": "Niko"}
+    assert agent._recipient_search_term(store, "one", "ik") == ""

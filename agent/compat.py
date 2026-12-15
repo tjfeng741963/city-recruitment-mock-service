@@ -226,8 +226,19 @@ def apply_foreground() -> None:
 # 实测：从搜索结果回车进会话时，聊天区会重新渲染，焦点在约 0.2 秒后丢失，
 # 于是后面的 Ctrl+A / Delete / Ctrl+V 全落在别处，verify_input_box 一直读到哨兵。
 # 在 core 的 tap("delete") 之前插一次鼠标点击，把焦点拉回输入框。
-# 位置按窗口比例算（输入框中部），不依赖固定分辨率。
-CLICK_INPUT_RATIO = (0.45, 0.86)
+#
+# 2026-12-15 事故：原来按窗口比例 (0.45, 0.86) 点「输入框中部」。右侧客户面板
+# 打开时窗口宽 1024，0.45 落在聊天区；面板收起后窗口只有 596 宽，0.45 落到左侧
+# 会话列表的某一行上——点一下就把当前会话切走，随后 Ctrl+A/Delete/Ctrl+V/Enter
+# 全发给了那个会话（09:40 肖良→呼呼噜、09:48 lishaoxian→无敌小彬、
+# 09:56 伟锅锅🕶→心想事陈）。
+# 改为每次点击前截一帧，按像素定位输入框：会话列表底 (240,243,247) 与会话区底
+# (245,247,250) 的分界是会话区左边界；会话区底部最长的纯白矩形就是输入框，
+# 点它的中心。定位失败才退回比例点 (0.60, 0.86)——0.60 在两种已知布局里都在
+# 输入框内，0.45 在窄窗口里必落在会话列表上，不能再用。
+CLICK_INPUT_RATIO = (0.60, 0.86)
+_FALLBACK_RATIOS = ((0.60, 0.86), (0.60, 0.80), (0.64, 0.86), (0.56, 0.86), (0.60, 0.78))
+_CHAT_BG = (250, 247, 245)   # B,G,R：会话区底色 (245,247,250)
 
 user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -243,13 +254,113 @@ def click_client(hwnd: int, rx: float, ry: float) -> bool:
         return False
     x = left + int((right - left) * rx)
     y = top + int((bottom - top) * ry)
-    user32.SetCursorPos(x, y)
+    return click_screen(x, y)
+
+
+def click_screen(x: int, y: int) -> bool:
+    user32.SetCursorPos(int(x), int(y))
     time.sleep(0.12)
     user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
     time.sleep(0.05)
     user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
     time.sleep(0.2)
     return True
+
+
+def _white_at(pixels: bytes, width: int, x: int, y: int) -> bool:
+    offset = (y * width + x) * 4
+    return pixels[offset] >= 252 and pixels[offset + 1] >= 252 and pixels[offset + 2] >= 252
+
+
+def _chat_pane_left(pixels: bytes, width: int, height: int) -> int | None:
+    """会话区左边界：左侧会话列表浅灰底，右侧会话区底色，按像素找分界。"""
+    rows = (int(height * .02), int(height * .035), int(height * .06))
+    for x in range(int(width * .15), int(width * .80)):
+        ok = True
+        for y in rows:
+            for dx in (2, 4, 8, 12):
+                offset = (y * width + x + dx) * 4
+                if (pixels[offset], pixels[offset + 1], pixels[offset + 2]) != _CHAT_BG:
+                    ok = False
+                    break
+            if not ok:
+                break
+            offset = (y * width + x - 4) * 4
+            blue, green, red = pixels[offset], pixels[offset + 1], pixels[offset + 2]
+            if min(red, green, blue) < 220 or (blue, green, red) == _CHAT_BG:
+                ok = False
+                break
+        if ok:
+            return x
+    return None
+
+
+def detect_input_box(pixels: bytes, width: int, height: int) -> tuple[int, int, int, int] | None:
+    """在窗口截图里找聊天输入框（会话区底部的纯白矩形），返回 (x0, y0, x1, y1)。"""
+    if width < 320 or height < 200 or len(pixels) < width * height * 4:
+        return None
+    chat_left = _chat_pane_left(pixels, width, height)
+    if chat_left is None:
+        return None
+    for y in range(height - 6, max(height - 240, 0), -2):
+        best = None
+        start = None
+        for x in range(chat_left, width - 2):
+            if _white_at(pixels, width, x, y):
+                if start is None:
+                    start = x
+            elif start is not None:
+                if best is None or x - 1 - start > best[1] - best[0]:
+                    best = (start, x - 1)
+                start = None
+        if start is not None and (best is None or width - 3 - start > best[1] - best[0]):
+            best = (start, width - 3)
+        if best is None or best[1] - best[0] < 140 or best[0] - chat_left > 60:
+            continue
+        cx = (best[0] + best[1]) // 2
+        top = y
+        while top > 0 and _white_at(pixels, width, cx, top - 1):
+            top -= 1
+        bottom = y
+        while bottom < height - 1 and _white_at(pixels, width, cx, bottom + 1):
+            bottom += 1
+        if bottom - top < 30:
+            continue
+        return best[0], top, best[1], bottom
+    return None
+
+
+def _window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    buf = (ctypes.c_long * 4)()
+    if not user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(buf)):
+        return None
+    left, top, right, bottom = buf[0], buf[1], buf[2], buf[3]
+    if right <= left or bottom <= top:
+        return None
+    return left, top, right, bottom
+
+
+def input_box_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """输入框的屏幕矩形；截图或布局识别失败返回 None。"""
+    try:
+        from screenshot import grab
+        width, height, pixels = grab(hwnd, method="screen")
+    except Exception:
+        return None
+    box = detect_input_box(pixels, width, height)
+    rect = _window_rect(hwnd)
+    if not box or not rect:
+        return None
+    x0, y0, x1, y1 = box
+    return rect[0] + x0, rect[1] + y0, rect[0] + x1, rect[1] + y1
+
+
+def click_input(hwnd: int) -> bool:
+    """点聊天输入框：优先按截图定位输入框中心，定位失败才退回安全比例点。"""
+    box = input_box_rect(hwnd)
+    if box:
+        return click_screen((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
+    return click_client(hwnd, *CLICK_INPUT_RATIO)
 
 
 def apply_click_input() -> None:
@@ -262,7 +373,7 @@ def apply_click_input() -> None:
         if name == "delete":
             fg = _foreground()
             if fg:
-                click_client(fg, *CLICK_INPUT_RATIO)
+                click_input(fg)
         orig_tap(name)
 
     core_win.tap = tap
@@ -273,18 +384,34 @@ def apply_click_input() -> None:
 # 会打偏；打偏后 verify_input_box 只能报"焦点未落在输入框"，整次发送作废。
 # 这里包一层：首次校验失败时，逐个候选点"点击 → 重新粘贴 → 再校验"。
 # 不改 send.py 的动作序列，只替换它调用的校验函数。
-INPUT_ATTEMPTS = (
-    (0.45, 0.86),   # 主点：输入框中部
-    (0.45, 0.80),   # 偏上（多行输入框上部）
-    (0.55, 0.86),   # 偏右
-    (0.35, 0.86),   # 偏左（避开右侧按钮）
-    (0.45, 0.90),   # 偏下（贴近发送按钮上方）
-    (0.50, 0.78),
-)
+# 候选点同样只取输入框矩形内部（或安全比例点），绝不点到会话列表。
+INPUT_ATTEMPTS = _FALLBACK_RATIOS
+
+
+def _retry_points(hwnd: int) -> list[tuple[int, int]]:
+    box = input_box_rect(hwnd)
+    if box:
+        x0, y0, x1, y1 = box
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        half_w, half_h = (x1 - x0) // 3, (y1 - y0) // 4
+        points = [
+            (cx, cy),
+            (cx, cy - half_h),
+            (cx, cy + half_h),
+            (cx - half_w, cy),
+            (cx + half_w, cy),
+        ]
+        return [(max(x0 + 8, min(x1 - 8, x)), max(y0 + 8, min(y1 - 8, y))) for x, y in points]
+    rect = _window_rect(hwnd)
+    if not rect:
+        return []
+    left, top, right, bottom = rect
+    return [(left + int((right - left) * rx), top + int((bottom - top) * ry))
+            for rx, ry in INPUT_ATTEMPTS]
 
 
 def apply_input_focus_retry() -> None:
-    """校验失败时换候选点重试，最多走完 INPUT_ATTEMPTS。"""
+    """校验失败时换候选点重试，最多走完候选点。"""
     from wecom_io_core import send as core_send
     from wecom_io_core import win as core_win
 
@@ -300,11 +427,10 @@ def apply_input_focus_retry() -> None:
             return ok, hint
         hwnd = target["hwnd"]
 
-        for rx, ry in INPUT_ATTEMPTS:
+        for point in _retry_points(hwnd):
             core_win.ensure_foreground(hwnd, tries=3)
             time.sleep(0.15)
-            if not click_client(hwnd, rx, ry):
-                continue
+            click_screen(*point)
             # 点击后重新粘贴，再走一遍原始校验
             core_win.set_clipboard(text)
             time.sleep(0.12)
@@ -314,7 +440,7 @@ def apply_input_focus_retry() -> None:
             time.sleep(0.35)
             ok, hint = orig_verify(text, retries=2)
             if ok:
-                return True, f"{hint}（候选点 {rx:.2f},{ry:.2f}）"
+                return True, f"{hint}（输入框内候选点）"
 
         return False, hint
 
