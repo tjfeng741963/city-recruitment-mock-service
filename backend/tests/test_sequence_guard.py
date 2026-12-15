@@ -1,8 +1,11 @@
-"""会话定位守卫：同名才拦，emoji/改昵称不再误拦（2026-11-25）。
+"""会话定位守卫：emoji/改昵称/同名都不再拦（2026-11-25 起，2026-12-15 扩展）。
 
 背景：Garbo_C 的显示名是「🦄Garbo_C🦄」，列表名和联系人表只要差一个字符，
 旧守卫（要求同名集合恰好等于对方）就判「不能唯一搜索」并停止介绍，
-客户既收不到回复也不进人工队列。现在只在**真的同名撞车**时拦。
+客户既收不到回复也不进人工队列。
+
+2026-12-15 用户确认：同名联系人、互为子串也不再拦发送，按搜索后发送处理，
+发送后回读 message.db 核对落点；这里只保留接管/流失/来源等约束。
 """
 from __future__ import annotations
 
@@ -46,13 +49,11 @@ def test_renamed_contact_no_longer_blocks(monkeypatch):
     assert _guard(monkeypatch, {"2000": "老王"}, "新昵称") == ""
 
 
-def test_same_name_collision_still_blocks(monkeypatch):
-    # 真歧义：两个同名联系人，且当前会话的对方不在其中
-    blocked = _guard(monkeypatch, {"3000": "小王", "3001": "小王"}, "小王", other="2000")
-    assert blocked == "同名联系人不止一个，停止介绍并待人工核对"
+def test_same_name_no_longer_blocks(monkeypatch):
+    # 2026-12-15 用户确认：同名联系人不再拦发送，搜索后发送由发后回读兜底
+    assert _guard(monkeypatch, {"3000": "小王", "3001": "小王"}, "小王", other="2000") == ""
 
 
-def test_same_name_blocks_even_when_counterpart_is_one_of_them(monkeypatch):
-    # 同名两人：即使对方就是其中之一，搜索框也分不清点哪个 → 仍然停下等人工
-    blocked = _guard(monkeypatch, {"3000": "小王", "3001": "小王"}, "小王", other="3000")
-    assert blocked == "同名联系人不止一个，停止介绍并待人工核对"
+def test_same_name_no_longer_blocks_even_when_counterpart_is_one_of_them(monkeypatch):
+    # 同名两人：即使对方就是其中之一，也不再拦发送
+    assert _guard(monkeypatch, {"3000": "小王", "3001": "小王"}, "小王", other="3000") == ""

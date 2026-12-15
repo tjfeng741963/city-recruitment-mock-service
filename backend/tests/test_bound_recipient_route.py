@@ -39,12 +39,13 @@ def test_contact_id_owns_the_only_searchable_remark_even_after_rename(recipient,
     assert agent._resolve_recipient(store, "S:another_one", binding) == ("", "")
 
 
-def test_same_name_has_no_search_route_until_bound(recipient):
+def test_same_name_is_searchable_without_binding(recipient):
+    """2026-12-15：同名不再判冲突，未绑定也原样返回昵称作为搜索词。"""
     agent, store, path = recipient
     with sqlite3.connect(path) as db:
         db.execute("UPDATE external_user_relation_v3 SET real_remarks=''")
-    assert agent._resolve_recipient(store, "S:self_one", None) == ("", "conflict")
-    assert agent._resolve_recipient(store, "S:self_two", None) == ("", "conflict")
+    assert agent._resolve_recipient(store, "S:self_one", None) == ("Same", "")
+    assert agent._resolve_recipient(store, "S:self_two", None) == ("Same", "")
 
 
 @pytest.mark.parametrize("change", ["moved", "duplicate", "name_collision", "reissued"])
@@ -65,13 +66,13 @@ def test_invalid_binding_never_falls_back_to_nickname(recipient, change):
 
 
 
-def test_unbound_nickname_with_another_contacts_remark_is_a_conflict(recipient):
+def test_unbound_nickname_shared_with_another_contacts_remark_is_searchable(recipient):
     agent, store, path = recipient
     store.contacts.return_value = {"one": "Bob", "two": "Alice"}
     with sqlite3.connect(path) as db:
         db.execute("UPDATE external_user_relation_v3 SET real_remarks='' WHERE user_id='one'")
         db.execute("UPDATE external_user_relation_v3 SET real_remarks='Bob' WHERE user_id='two'")
-    assert agent._resolve_recipient(store, "S:self_one", None) == ("", "conflict")
+    assert agent._resolve_recipient(store, "S:self_one", None) == ("Bob", "")
 
 
 
@@ -81,9 +82,10 @@ def test_unbound_nickname_with_another_contacts_remark_is_a_conflict(recipient):
         ("", "", "sent", 2),
         ("\u3164", "", "sent", 2),
         ("Same", "", "sent", 2),
-        ("Same", "moved", "blocked", 0),
-        ("Same", "duplicate_remark", "blocked", 0),
-        ("Same", "nickname_collision", "blocked", 0),
+        # 2026-12-15：同名/备注被多人共用不再判冲突，照常搜索发送
+        ("Same", "moved", "sent", 2),
+        ("Same", "duplicate_remark", "sent", 2),
+        ("Same", "nickname_collision", "sent", 2),
         # 2026-12-08：标题读成别人不再阻断。标题认字路线已废弃
         # （docs/收件人核验-OCR路线废弃-20261208.md），落点交给发送后回读
         # message.db 的 conversation_id 兜底。
@@ -143,7 +145,7 @@ def test_nonpilot_send_uses_only_the_current_peer_unique_remark(
     if expected_enters:
         agent.core_send.send.assert_called_once()
         args, kwargs = agent.core_send.send.call_args
-        assert args == (store, remark, "response")
+        assert args == (store, "Same" if change == "moved" else remark, "response")
         assert kwargs["expect_id"] == cid
         assert kwargs["verify_db"] is True
     else:
@@ -191,8 +193,10 @@ def test_managed_unbound_send_rechecks_local_recipient(recipient, monkeypatch, c
     agent.core_send.send.side_effect = desktop_sender
     status, _, _ = agent._send_text(store, "Same", cid, "response", route="auto", log_fn=MagicMock())
 
-    assert status == ("sent" if change == "none" else "blocked")
-    assert presses.call_count == (2 if change == "none" else 1)
+    # 2026-12-15：同名碰撞不再拦，只有备注被移走导致搜索词变化才在回车前拦下
+    expected_sent = change != "moved_before_paste"
+    assert status == ("sent" if expected_sent else "blocked")
+    assert presses.call_count == (2 if expected_sent else 1)
 
 
 @pytest.mark.parametrize("failure", ["", "unchanged_search", "wrong_search", "wrong_chat", "focus_changed"])
@@ -386,12 +390,13 @@ def test_mixed_title_send_rechecks_live_frame_before_body_paste(recipient, monke
     assert pressed.call_count == pasted.call_count == (1 if changed else 2)
 
 
-def test_title_width_equivalent_contacts_are_ambiguous():
+def test_title_width_equivalent_contacts_are_searchable():
+    """2026-12-15：全角/半角视觉等价同名不再判冲突。"""
     agent = load_autopilot()
     store = MagicMock()
     store.self_id.return_value = "self"
     store.contacts.return_value = {"one": "小e（工作时间09~18点）", "two": "小e(工作时间09~18点)"}
-    assert not agent._local_recipient_term(store, "S:self_one")
+    assert agent._local_recipient_term(store, "S:self_one") == "小e（工作时间09~18点）"
 
 @pytest.mark.parametrize(("name", "native", "verified"), [
     ("松下11/30温志添", "松 下 11 / 30 温 志 添", True),
@@ -477,7 +482,7 @@ def test_title_failure_never_blocks_or_pauses_the_resident_sender(recipient, mon
     # 标题只显示出短名（认不出 emoji/空格）不再阻断，见
     # docs/收件人核验-OCR路线废弃-20261208.md。
     ("其他人", "梦醒时分", "梦醒时分", "sent"),
-    ("小梦醒时分", "梦醒时分", "", "blocked"),
+    ("小梦醒时分", "梦醒时分", "梦醒时分", "sent"),
 ])
 def test_short_special_search_term_never_replaces_full_recipient_proof(
     recipient, monkeypatch, other_nickname, visible_heading, term, status,
@@ -523,19 +528,20 @@ def test_short_search_does_not_drop_underscores_ignored_by_the_title_guard(recip
 @pytest.mark.parametrize(("nickname", "other_title", "expected"), [
     ("␣🍀小林！", "", "小林"),
     ("🍀•小 林 / 婷婷招聘⭐", "", "婷婷招聘"),
-    ("😔 梦醒时分 °", "梦醒时分招聘", ""),
+    # 2026-12-15：同名/互为子串不再判冲突，拆出的词照常使用
+    ("😔 梦醒时分 °", "梦醒时分招聘", "梦醒时分"),
     ("郑启江 Andy", "", "Andy"),
-    ("郑启江 Andy", "Andy招聘", "郑启江"),
-    ("郑启江 Andy", "Andy招聘 郑启江同城", ""),
+    ("郑启江 Andy", "Andy招聘", "Andy"),
+    ("郑启江 Andy", "Andy招聘 郑启江同城", "Andy"),
     ("Mira Orion", "", "Orion"),
-    ("Mira Orion", "ORION 招聘", "Mira"),
-    ("Mira Orion", "ORION 招聘 MIRA", ""),
+    ("Mira Orion", "ORION 招聘", "Orion"),
+    ("Mira Orion", "ORION 招聘 MIRA", "Orion"),
     ("A B C", "", ""),
     # 2026-12-14：唯一昵称不再因字符类型被判死，`0℃` 原样搜索。
-    ("0℃", "0℃", ""),
+    ("0℃", "0℃", "0℃"),
     (":  )", "", ""),
 ])
-def test_search_term_uses_distinctive_native_alias_or_holds(recipient, nickname, other_title, expected):
+def test_search_term_uses_native_alias_without_conflict(recipient, nickname, other_title, expected):
     agent, store, path = recipient
     with sqlite3.connect(path) as db:
         db.execute("UPDATE external_user_relation_v3 SET real_remarks=''")
@@ -544,19 +550,15 @@ def test_search_term_uses_distinctive_native_alias_or_holds(recipient, nickname,
     assert agent._recipient_search_term(store, "one", nickname) == expected
 
 
-def test_multi_word_nickname_in_cased_contact_and_group_never_attempts_search(recipient):
+def test_multi_word_nickname_in_cased_contact_and_group_uses_safe_word(recipient):
+    """2026-12-15：多词名拆出的词即使与群名/联系人互为子串也照常搜索。"""
     agent, store, path = recipient
     with sqlite3.connect(path) as db:
         db.execute("UPDATE external_user_relation_v3 SET real_remarks=''")
     store.contacts.return_value = {"one": "Mira Orion", "two": "ORION招聘"}
     store.sessions.return_value = [{"id": "R:competing-search-result", "name": "MIRA报名群"}]
 
-    status, detail, _ = agent._send_text(
-        store, "Mira Orion", "S:self_one", "response", route="auto", log_fn=MagicMock(),
-    )
-
-    assert (status, detail) == ("blocked", agent._RECIPIENT_ALIAS_MISSING)
-    agent.core_send.send.assert_not_called()
+    assert agent._recipient_search_term(store, "one", "Mira Orion") == "Orion"
 
 
 def test_verified_remark_with_space_keeps_its_exact_value(recipient):
@@ -566,26 +568,29 @@ def test_verified_remark_with_space_keeps_its_exact_value(recipient):
     assert agent._recipient_search_term(store, "one", "张三 13800138000", preserve=True) == "张三 13800138000"
 
 
-def test_short_primary_remark_cannot_be_bypassed_by_an_unverified_secondary_alias(recipient):
+def test_short_primary_remark_is_searchable_itself(recipient):
     agent, store, path = recipient
     cid = "S:self_one"
     store.contacts.return_value = {"one": "风", "two": "风"}
     with sqlite3.connect(path) as db:
         db.execute("UPDATE external_user_relation_v3 SET real_remarks='风',remarks='RCP8K6AXH' WHERE user_id='one'")
 
-    assert agent._recipient_term_for_send(store, cid) == ""
-    assert agent._recipient_search_term(store, "one", "风", preserve=True) == ""
+    assert agent._recipient_term_for_send(store, cid) == "风"
+    assert agent._recipient_search_term(store, "one", "风", preserve=True) == "风"
 
 
-@pytest.mark.parametrize("blocked_by", ["substring", "misrouted_search"])
+@pytest.mark.parametrize("blocked_by", ["punctuation", "misrouted_search"])
 def test_unsearchable_verified_recipient_holds_without_blocking_next_reply(
         recipient, monkeypatch, tmp_path, blocked_by):
-    agent, store, _ = recipient
+    agent, store, path = recipient
     blocked, following = "S:self_one", "S:self_two"
-    binding = {"status": "verified", "remark": "RCP8K6AXH"}
+    binding = {"status": "verified", "remark": "¯" if blocked_by == "punctuation" else "RCP8K6AXH"}
+    if blocked_by == "punctuation":
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE external_user_relation_v3 SET real_remarks='¯' WHERE user_id='one'")
     store.contacts.return_value["two"] = "Second customer"
     store.sessions.return_value = ([{"id": "R:competing", "name": "RCP8K6AXH面试群"}]
-                                   if blocked_by == "substring" else [])
+                                   if blocked_by == "misrouted_search" else [])
     store.messages.return_value = []
     assert agent._resolve_recipient(store, blocked, binding) == (binding["remark"], "verified")
     search = agent._recipient_search_term(store, "one", binding["remark"], preserve=True)
@@ -599,7 +604,7 @@ def test_unsearchable_verified_recipient_holds_without_blocking_next_reply(
     else:
         assert not search
     stamp = int(time.time()) - 30
-    kind, inbound = (38, "") if blocked_by == "substring" else (2, "When is the interview?")
+    kind, inbound = (38, "") if blocked_by == "punctuation" else (2, "When is the interview?")
     for mid, cid, peer, name, kind, body in (
         (1, blocked, "one", "Same", kind, inbound),
         (2, following, "two", "Second customer", 2, "Where is the office?"),
@@ -641,21 +646,39 @@ def test_unsearchable_verified_recipient_holds_without_blocking_next_reply(
     assert [(item["conv_id"], item["state"]) for item in queue["items"]] == [(blocked, "held")]
     rows = {row["conv_id"]: row for row in reopened_ledger.recent()}
     assert (rows[blocked]["status"], rows[blocked]["attempts"], rows[blocked]["in_type"]) == (
-        "held", 0, 38 if blocked_by == "substring" else 2,
+        "held", 0, 38 if blocked_by == "punctuation" else 2,
     )
     assert rows[following]["status"] == "sent"
 
 
-def test_encrypted_peer_session_alias_cannot_shadow_another_contact(recipient, monkeypatch):
+def test_encrypted_peer_session_alias_is_searchable_with_same_name_contact(recipient, monkeypatch):
+    """2026-12-15：会话名与其他联系人同名不再判冲突，加密 peer 照常搜索发送。"""
     agent, store, _ = recipient
     cid = "S:self_encrypted-peer"
     store.contacts.return_value = {"one": "Tadpole"}
     store.sessions.return_value = [{"id": cid, "name": "Tadpole"}]
     monkeypatch.setattr(agent, "_guard_recipient", True)
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: (1, b"heading"))
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(
+        side_effect=[(1, b"before"), (1, b"after"), (1, b"after"), None]))
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"22": "response"}]))
+    presses = MagicMock()
+    monkeypatch.setattr(agent.win, "tap", presses, raising=False)
+
+    def desktop_sender(_store, term, _body, *, expect_id, verify_db, log):
+        assert term == "Tadpole" and expect_id == cid
+        log("步骤0 前台就位")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": expect_id}
+
+    agent.core_send.send.side_effect = desktop_sender
     status, _, _ = agent._send_text(store, "Tadpole", cid, "response", route="auto", log_fn=MagicMock())
-    assert status == "blocked"
-    agent.core_send.send.assert_not_called()
+    assert status == "sent"
+    assert presses.call_count == 2
 
 
 def test_existing_search_frame_vetoes_body_and_stays_retryable_for_other_contacts(recipient, monkeypatch):
@@ -976,13 +999,13 @@ def test_special_nickname_preserves_original_search_term_and_prefers_verified_re
     ("☀️", "☀"), ("👩‍💻", "👩💻"), ("😀", "😄"),
 ])
 def test_contact_search_accounts_for_visually_equivalent_aliases(recipient, nickname, competitor):
+    """2026-12-15：视觉等价别名不再判冲突，`_local_recipient_term` 原样返回昵称。"""
     agent, store, path = recipient
     cid = "S:self_one"
     store.contacts.return_value = {"one": nickname, "two": competitor}
     with sqlite3.connect(path) as db:
         db.execute("UPDATE external_user_relation_v3 SET real_remarks=''")
-    expected = nickname if nickname == "😀" else ""
-    assert agent._local_recipient_term(store, cid) == expected
+    assert agent._local_recipient_term(store, cid) == nickname
 
 
 @pytest.mark.parametrize("confirmed", [True, False])

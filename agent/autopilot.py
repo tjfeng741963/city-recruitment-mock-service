@@ -1670,7 +1670,10 @@ def _conversation_peer_name(store: Store, cid: str) -> str:
 
 def _recipient_search_choice(store: Store, cid: str, names=None, *, allow_session: bool = True,
                              allow_short: bool = True) -> tuple[str, str, bool]:
-    """Return the existing name, its native search term, and known name conflict."""
+    """Return the existing name, its native search term, and known name conflict.
+
+    2026-12-15 起不再因同名/互为子串判冲突（返回值第三项恒为 False，保留兼容）。
+    """
     peer = _recipient_other(_recipient_account(store), cid)
     if not peer:
         return "", "", False
@@ -2166,7 +2169,9 @@ def _resolve_recipient(store: Store, cid: str, binding: dict | None,
         if (real_remark or fallback) != term or owners != {other}:
             return "", "needs_confirmation" if binding["status"] == "verified" else ""
         return term, "verified"
-    return (term, "") if owners == {other} else ("", "conflict")
+    # 2026-12-15 用户确认：同名、备注被多人共用不再判冲突，原样返回搜索词。
+    # 只确认这个名称确实属于当前联系人，避免拿别人的备注去搜。
+    return (term, "") if other in owners else ("", "")
 
 
 def _local_recipient_term(store: Store, cid: str, names=None) -> str:
@@ -2239,31 +2244,17 @@ def _flow_search_held(store: Store, cid: str) -> bool:
     return _misrouted_search_held(account, cid, search)
 
 
-def _wecom_contact_ids(store: Store) -> set[str] | None:
-    """企微通讯录（user_table）里的联系人 id；读不到返回 None（退回旧判定）。
-
-    2026-12-15：`store.contacts()` 把个人微信联系人（wechat_contactV1，wxid 形态）
-    也合并进来了。企微搜索只命中企微通讯录，于是「不离」「ik」这种昵称被根本
-    搜不到的个人微信联系人（离、KiKi、tiktok…）当成子串竞争误杀，永久 held。
-    子串/唯一性竞争只看企微通讯录里真实会被搜出来的人。
-    """
-    try:
-        con = store._conn("user.db")
-        # 测试里的 store 常是 MagicMock，不能拿假连接去 execute（会吃掉调用方
-        # 预先排好的 fetchall side_effect），只认真实 sqlite 连接。
-        if not isinstance(con, sqlite3.Connection):
-            return None
-        with closing(con):
-            rows = con.execute("SELECT id FROM user_table").fetchall()
-        ids = {str(row[0]) for row in rows if row[0] is not None}
-        return ids or None
-    except (OSError, sqlite3.Error, AttributeError, TypeError):
-        return None
-
-
 def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool = False,
                            names=None, allow_short: bool = True) -> str:
-    """Choose a distinctive alias from the recipient's contacts or exact session."""
+    """Choose a searchable alias from the recipient's contacts or exact session.
+
+    2026-12-15 用户确认：不再按同名/互为子串拦发送。企微搜索是子串包含匹配，
+    搜「想」会带出「心想事陈」，搜「晴天」会带出「晴天🌞」；但队列只处理每个
+    会话最新一条消息（旧消息合并不回），同一时间十分钟内不会并发处理两个同名
+    会话，搜索框默认落到最近会话，发送后仍有 target_match 回读兜底。因此单字、
+    表情、同名、互为子串都搜索发送；只有纯标点/符号和全不可见字符无法可靠搜索，
+    仍返回空交人工。`allow_short` 仅为兼容旧调用保留，不再限制放行范围。
+    """
     if not peer or not name:
         return ""
     if names is None:
@@ -2284,15 +2275,6 @@ def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool
         owner == peer and _recipient_key(alias) == key for alias, owner in session_aliases
     ):
         return ""
-    wecom_ids = _wecom_contact_ids(store)
-
-    def wecom_rival(peers: set[str]) -> bool:
-        # 只统计企微通讯录里真实能被搜到的竞争联系人；读不到表时退回旧口径。
-        return wecom_ids is None or bool(peers & wecom_ids)
-
-    rivals = {_recipient_search_key(alias) for alias, peers in owners.items()
-              if (peers - {peer}) and wecom_rival(peers - {peer})}
-    rivals.update(_recipient_search_key(alias) for alias, owner in session_aliases if owner != peer)
     words = re.findall(r"[^\W_\u115f\u1160\u3164\uffa0]+", name)
     pieces = [word for word in sorted(words, key=len, reverse=True)
               if _recipient_key(word) != key and _opening_recovery_term_safe(_recipient_search_key(word))]
@@ -2312,35 +2294,16 @@ def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool
         search = _recipient_search_key(term)
         if not _opening_recovery_term_safe(search) or not any(char.isalpha() for char in search):
             continue
-        if not any(search in rival for rival in rivals):
-            return term
-    # 2026-12-14：走到这里说明旧路径一个词都没挑出来——典型是单字「青」、
-    # 表情「🐴」、纯符号「？」：长度门槛和 isalnum 把它们挡死，哪怕这个昵称
-    # 在本机全部会话/联系人里只对应一个人，也会被判「没有可搜索名称」永久 held。
-    # 唯一性成立就允许原样搜索；同名（两个 🐴）或互为子串（「青」与「青冥」）
-    # 仍然返回空，交由 held 让人工处理。发送后仍有 target_match 回读兜底。
+        return term
+    # 旧路径挑不出词（单字「想」、单字英文「D」、纯表情「🐴」、两位「GG」等）：
+    # 只要昵称里至少有一个字母/数字或表情（Unicode So），且不含空格，就原样搜。
+    # 纯标点/符号（「¯」「？」）与全不可见字符（「ㅤ \xa0ㅤ」）在企微搜索里
+    # 不保证唯一命中，仍然返回空交人工；含空格的多词名拆不出安全词也保持 held。
     signature = _recipient_search_signature(name)
-    rival_signatures = {
-        _recipient_search_signature(alias) for alias, peers in owners.items()
-        if (peers - {peer}) and wecom_rival(peers - {peer})
-    }
-    rival_signatures.update(
-        _recipient_search_signature(alias) for alias, owner in session_aliases if owner != peer
-    )
-    # 放行范围由调用方给（allow_short）：回复、开场、补发都允许，因为客户昵称
-    # 就是表情时没有任何其它可搜的词；同名/互为子串/含空格仍然 held。
-    # 带空格/多段的名字也不放行：企微会把多词搜索变成「选择联系人」弹窗，
-    # 那不是唯一性问题，是搜索框行为问题，仍然交给 held 人工。
     visible = name.strip()
-    # 2026-12-15 现场：纯标点名「¯」补发开场时把消息回车到了别的会话
-    # （reason_code=wrong_conversation）。可搜的名字至少要有一个字母/数字或表情
-    # （Unicode So），纯标点/符号继续 held 交人工——它们在企微搜索里不保证唯一命中。
     searchable = any(char.isalnum() or unicodedata.category(char) == 'So'
                      for char in signature)
-    if (allow_short and signature and searchable
-            and not any(char.isspace() for char in visible)
-            and not any(rival and (signature in rival or rival in signature)
-                        for rival in rival_signatures)):
+    if signature and searchable and not any(char.isspace() for char in visible):
         return visible
     return ""
 
@@ -3841,35 +3804,6 @@ def _reply_plan_identity(cfg: dict, hint: str, account: str) -> str:
                              sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
-def _same_name_ids(store: Store, table: str, id_col: str, normalized: str) -> set[str] | None:
-    """某张联系人表里显示名等于 normalized 的 id 集合；表读不到返回 None。
-
-    为什么要分表：同一个人会在 user_table（企微侧）和 wechat_contactV1（微信侧）
-    各存一份，名字完全一样。store.contacts() 把两张表合起来，于是「一个人」看起来
-    像「两个同名客户」，守卫就误拦（Garbo_C 就是：企微 id 7881301055908323 +
-    微信 wxid ozynqsk… 同名）。真撞车要分表看，不能看合并结果。
-    """
-    try:
-        con = store._conn("user.db")
-    except Exception:  # noqa: BLE001
-        return None
-    if con is None:
-        return None
-    try:
-        return {
-            str(row[0])
-            for row in con.execute("select %s,name from %s" % (id_col, table))
-            if str(row[1] or "").strip().casefold() == normalized
-        }
-    except Exception:  # noqa: BLE001
-        return None
-    finally:
-        try:
-            con.close()
-        except Exception:  # noqa: BLE001
-            pass
-
-
 def _hide_ghost_windows() -> int:
     """隐藏「可见但整块纯黑」的 WeWorkWindow——企微切换账号留下的残留实例。
 
@@ -3927,40 +3861,8 @@ def _sequence_block_reason(cid: str, cfg: dict, source: tuple, store: Store, nam
             return "" if term and binding["status"] == "verified" else _RECIPIENT_BLOCKED
         if _recipient_guard_enabled(cid):
             return "" if _recipient_term_for_send(store, cid, allow_session=not _recipient_binding_enabled) else _RECIPIENT_BLOCKED
-        # Only actual two-member IDs can identify the counterpart. Do not
-        # guess by splitting underscores, which can occur in external IDs.
-        if isinstance(me, str) and me not in ("", "unknown") and cid.startswith("S:"):
-            members = cid[2:]
-            other = (members[len(me) + 1:] if members.startswith(me + "_") else
-                     members[:-len(me) - 1] if members.endswith("_" + me) else "")
-            if other:
-                contacts = store.contacts()
-                normalized = name.strip().casefold()
-                same_name = {str(key) for key, value in contacts.items()
-                             if str(value or "").strip().casefold() == normalized}
-                # 2026-11-25 放宽：原来要求「同名联系人集合恰好等于对方」，名字带 emoji、
-                # 客户改昵称、同一个人在两表各存一份都会误判成「不能唯一搜索」，
-                # 把客户挡在门外（Garbo_C 那条就是这样丢的）。
-                # 现在只看**企微联系人表里的真撞车**：同名的企微联系人超过一个才拦，
-                # 改名/emoji/微信侧影子记录都不再拦；落点安全由发送侧的 expect_id +
-                # 发后回读数据库兜底（真发错了会记 unknown 并停下）。
-                corp_same = _same_name_ids(store, "user_table", "id", normalized)
-                wx_same = _same_name_ids(store, "wechat_contactV1", "wxid", normalized)
-                if corp_same is None:
-                    # 读不到表就退回合并口径（宁可保守）
-                    if len(same_name) > 1:
-                        return "同名联系人不止一个，停止介绍并待人工核对"
-                elif other in corp_same:
-                    # 会话的对方就在企微联系人里：只有企微侧真有两个同名才拦，
-                    # 微信侧的影子记录（同一个人）不算
-                    if len(corp_same) > 1:
-                        return "同名联系人不止一个，停止介绍并待人工核对"
-                elif wx_same is None:
-                    if len(same_name) > 1:
-                        return "同名联系人不止一个，停止介绍并待人工核对"
-                elif len(wx_same) > 1:
-                    # 对方不在企微表里（纯微信联系人）：微信侧同名超过一个才拦
-                    return "同名联系人不止一个，停止介绍并待人工核对"
+        # 2026-12-15 用户确认：不再按同名联系人数量拦发送（搜索落到最近会话，
+        # 发送后回读 message.db 核对落点），这里只保留接管/流失/来源等约束。
     except Exception:
         return "联系人搜索信息不可读，停止介绍"
     return ""

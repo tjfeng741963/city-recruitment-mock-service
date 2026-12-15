@@ -370,12 +370,10 @@ def test_opening_losing_its_search_name_after_reservation_does_not_stop_next_con
 
     def dispatch(store, name, target, body, **kwargs):
         if target == CID:
-            # 2026-12-14：改成与他人重名，即「失去了唯一可搜索的名字」。
-            # 单字/符号昵称在本机唯一时现在允许原样搜索（e97172a），只有同名
-            # 或互为子串才 held。重名的是另一个没有来信的联系人，
-            # 这样只拦住 PEER，不会连累下一位候选人。
-            store.names[PEER] = "Z."
-            store.names["rival_peer"] = "Z."
+            # 2026-12-15：昵称变成纯标点「¯」，企微搜索不可靠，仍然 held。
+            # 这样只拦住 PEER，不会连累下一位候选人（同名/互为子串已不再拦）。
+            store.names[PEER] = "¯"
+            store.names["rival_peer"] = "¯"
             return original(store, name, target, body, **kwargs)
         sent.append(target)
         return "sent", "confirmed", "3"
@@ -468,9 +466,10 @@ def test_recovered_contact_uses_current_primary_remark_for_the_unanswered_turn(c
     agent._recover_missing_direct_names(store, CFG, ACCOUNT)
     agent._recover_missing_direct_names(store, CFG, ACCOUNT)
 
-    if change:
+    if change in ("already-replied", "newer-inbound", "newer-media"):
         assert ledger.pending() == []
     else:
+        # None 和 collision（备注与群名互为子串）都不再判冲突，正常排队恢复
         assert [(r["message_id"], r["last_step"]) for r in ledger.pending()] == [("1", "name-recovery-queued")]
 
 
@@ -536,11 +535,11 @@ def test_empty_new_contact_event_resumes_with_existing_remark_without_repeating_
         client, monkeypatch, tmp_path, existing_outbound):
     agent, store, ledger = client
     stamp = int(time.time()) - 10
-    trigger = {**message(1, stamp, kind=1011, text=""), "id": f"contact-added:{CID}", "conv_name": "Z."}
-    # 2026-12-14：加一个同名联系人，让「Z.」失去唯一性——e97172a 之后唯一的
-    # 短昵称可以直接搜索并发送。本用例要验证的是「没有可用名称时 held，
-    # 补上备注后恢复且不重复开场」，所以需要它仍然无名称可用。
-    store.names = {PEER: "Z.", "twin_peer": "Z."}
+    trigger = {**message(1, stamp, kind=1011, text=""), "id": f"contact-added:{CID}", "conv_name": "¯"}
+    # 2026-12-15：同名/互为子串已不再拦发送，这里用纯标点昵称「¯」让会话
+    # 仍处于「没有可搜索名称」状态。本用例验证「无名称时 held，补上备注后
+    # 恢复且不重复开场」。
+    store.names = {PEER: "¯", "twin_peer": "¯"}
     assert ledger.record_incoming(trigger)
     brain = MagicMock(reply_provider="agent")
     brain.flow.return_value = {"nodes": []}
@@ -681,7 +680,7 @@ def test_drain_sends_configured_first_opening_once_after_safe_name_recovery(clie
 
 @pytest.mark.parametrize(
     "guard",
-    ["outbound", "newer-inbound", "ambiguous-name", "group-collision", "symbol-only",
+    ["outbound", "newer-inbound", "symbol-only",
      "stale", "wrong-account", "attempted", "outside-scope"],
 )
 def test_recovery_leaves_unsafe_or_out_of_scope_skips_untouched(client, guard):
@@ -695,10 +694,6 @@ def test_recovery_leaves_unsafe_or_out_of_scope_skips_untouched(client, guard):
         store.add(message(2, stamp, sender=ACCOUNT))
     elif guard == "newer-inbound":
         store.add(message(2, stamp))
-    elif guard == "ambiguous-name":
-        store.names["unrelated_contact"] = "Asky"
-    elif guard == "group-collision":
-        store.session_rows.append({"id": "R:team", "name": "Asky招聘"})
     elif guard == "symbol-only":
         store.names[PEER] = ":  )"
     elif guard == "wrong-account":
@@ -712,6 +707,23 @@ def test_recovery_leaves_unsafe_or_out_of_scope_skips_untouched(client, guard):
     agent._recover_missing_direct_names(store, cfg, store.account)
     assert ledger.pending() == []
     assert ledger.recent()[0]["error"] == LEGACY_SKIP
+
+
+@pytest.mark.parametrize("rival", ["duplicate-name", "group-substring"])
+def test_recovery_requeues_names_shared_or_substring_of_others(client, rival):
+    # 2026-12-15：同名、互为子串不再判冲突，缺失名称的会话正常排队恢复
+    agent, store, ledger = client
+    stamp = int(time.time()) - 5
+    row = message(1, stamp)
+    store.add(row)
+    skip_for_missing_name(ledger, row)
+    if rival == "duplicate-name":
+        store.names["unrelated_contact"] = "Asky"
+    else:
+        store.session_rows.append({"id": "R:team", "name": "Asky招聘"})
+
+    agent._recover_missing_direct_names(store, CFG, store.account)
+    assert [(r["message_id"], r["last_step"]) for r in ledger.pending()] == [("1", "name-recovery-queued")]
 
 
 
@@ -820,10 +832,11 @@ def test_resident_uses_verified_remark_for_existing_conversation(client, monkeyp
 
     result = agent.drain(store, cfg)
     brain.opening.assert_not_called()
-    if change:
+    if change == "late-outbound":
         assert result["sent"] == 0
         send.assert_not_called()
         return
+    # 2026-12-15：备注被另一联系人共用（collision）不再判冲突，同样正常发送
     assert result["sent"] == 1
     assert agent.drain(store, cfg)["sent"] == 0
     assert brain.chat.call_args.args == ("现在23了吗", CID)
