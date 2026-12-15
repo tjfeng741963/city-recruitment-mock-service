@@ -2280,7 +2280,13 @@ def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool
     # 带空格/多段的名字也不放行：企微会把多词搜索变成「选择联系人」弹窗，
     # 那不是唯一性问题，是搜索框行为问题，仍然交给 held 人工。
     visible = name.strip()
-    if (allow_short and signature and not any(char.isspace() for char in visible)
+    # 2026-12-15 现场：纯标点名「¯」补发开场时把消息回车到了别的会话
+    # （reason_code=wrong_conversation）。可搜的名字至少要有一个字母/数字或表情
+    # （Unicode So），纯标点/符号继续 held 交人工——它们在企微搜索里不保证唯一命中。
+    searchable = any(char.isalnum() or unicodedata.category(char) == 'So'
+                     for char in signature)
+    if (allow_short and signature and searchable
+            and not any(char.isspace() for char in visible)
             and not any(rival and (signature in rival or rival in signature)
                         for rival in rival_signatures)):
         return visible

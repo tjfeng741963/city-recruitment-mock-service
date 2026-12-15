@@ -203,8 +203,31 @@ export function buildServer(options: { logger?: FastifyServerOptions["logger"] }
     return reply.code(statusCode).send({ detail: error.message });
   });
 
+  // 2026-12-15：单连接 SQLite 的事务泄漏会把服务端写死——01:10 起
+  // 「cannot start a transaction within a transaction」一直持续到 09:05，队列同步
+  // 全部超时。这里加两道自愈：请求进来时若还开着事务先回滚；请求结束时若
+  // handler 没关事务，记下是哪个 URL 漏的再回滚。
+  const txState = db as unknown as { isTransaction?: boolean };
+  app.addHook("onRequest", (request, _reply, done) => {
+    if (txState.isTransaction) {
+      request.log.error(
+        { url: redactUrl(request.url), method: request.method },
+        "stale transaction leaked by an earlier request; rolled back",
+      );
+      try { db.exec("ROLLBACK"); } catch { /* 已经结束 */ }
+    }
+    done();
+  });
+
   // 只记录 5xx 与慢请求；4xx 与正常 200 不落日志，避免把 30MB 的轮转挤爆。
   app.addHook("onResponse", (request, reply, done) => {
+    if (txState.isTransaction) {
+      request.log.error(
+        { url: redactUrl(request.url), method: request.method },
+        "handler left a transaction open; rolled back",
+      );
+      try { db.exec("ROLLBACK"); } catch { /* 已经结束 */ }
+    }
     const elapsed = reply.elapsedTime;
     if (shouldLogRequest(reply.statusCode, elapsed)) {
       request.log.warn(

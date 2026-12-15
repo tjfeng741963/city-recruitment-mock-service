@@ -21,6 +21,15 @@ describe("服务端请求日志", () => {
     expect(shouldLogRequest(200, 2500)).toBe(true);
   });
 
+  it("上一个请求泄漏的事务会在下一个请求进来时被回滚", async () => {
+    const app = buildServer({ logger: { level: "silent" } });
+    app.db.exec("BEGIN");
+    expect((app.db as unknown as { isTransaction?: boolean }).isTransaction).toBe(true);
+    await app.inject({ method: "GET", url: "/api/v1/definitely-not-a-route" });
+    expect((app.db as unknown as { isTransaction?: boolean }).isTransaction).toBe(false);
+    await app.close();
+  });
+
   it("开启日志后仍能正常建服务（未鉴权接口按原逻辑拦下）", async () => {
     const app = buildServer({ logger: { level: "silent" } });
     const response = await app.inject({ method: "GET", url: "/api/v1/definitely-not-a-route" });

@@ -317,7 +317,7 @@ def _short_nickname_drain(client, monkeypatch, tmp_path, nickname):
     return store, ledger, brain, send, cid, result
 
 
-@pytest.mark.parametrize("nickname", ["风", "A", "Z.", "-", "😔"])
+@pytest.mark.parametrize("nickname", ["风", "A", "Z.", "😔"])
 def test_unique_short_nickname_replies_to_its_own_conversation(client, monkeypatch, tmp_path, nickname):
     """2026-12-14 e97172a：本机唯一的单字/符号/表情昵称允许原样作为搜索词。
 

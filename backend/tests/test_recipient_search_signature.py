@@ -44,10 +44,21 @@ def test_emoji_only_nickname_is_searchable_when_unique(search):
     assert term(agent, store, "two", {"two": "🐟"}) == "🐟"
 
 
-def test_punctuation_only_nickname_is_searchable_when_unique(search):
+def test_punctuation_only_nickname_is_not_searched_even_when_unique(search):
+    """2026-12-15 现场：纯标点「¯」补发时把消息回车到了别的会话（wrong_conversation）。
+
+    可搜名字至少要有一个字母/数字或表情（Unicode So）；纯标点继续 held 交人工。
+    """
     agent, store = search
-    assert term(agent, store, "one", {"one": "？"}) == "？"
-    assert term(agent, store, "two", {"two": "。。"}) == "。。"
+    assert term(agent, store, "one", {"one": "？"}) == ""
+    assert term(agent, store, "two", {"two": "。。"}) == ""
+    assert term(agent, store, "three", {"three": "¯"}) == ""
+
+
+def test_symbol_with_digit_still_searchable(search):
+    """「0℃」这类带字母数字的仍可搜（℃ 是 So）。"""
+    agent, store = search
+    assert term(agent, store, "one", {"one": "0℃"}) == "0℃"
 
 
 def test_two_character_ascii_name_is_searchable_when_unique(search):
