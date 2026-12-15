@@ -10,6 +10,7 @@ import { appointmentCommandValid, completeAppointmentRemark } from "../agent/app
 import { isAssignedCloudAgent } from "../agent/cloud-agent-assignment.js";
 import { accountPaused } from "../agent/reply-owner.js";
 import { recoveredGroupNoticeIsCurrent } from "../agent/appointment-group-recovery.js";
+import { APPLICANT_GROUP_PREFIX, applicantNoticeIsCurrent } from "../agent/multi-applicant-registration.js";
 import { MANUAL_ATTACHMENT_ABANDONED, manualAttachmentCurrent } from "../agent/conversation-attachments.js";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -33,6 +34,8 @@ const commandSource = (command: BridgeCommand) => command.idempotency_key.endsWi
   ? command.idempotency_key.slice(0, -6) + ":outbound" : command.idempotency_key + ":outbound";
 const normalizedText = (text: string) => text.replace(/\r\n?/g, "\n").trim();
 const isDifyReminder = (command: BridgeCommand) => command.idempotency_key.startsWith("followup:") && command.idempotency_key.endsWith(":dify");
+const isApplicantGroupNotice = (command: BridgeCommand) => command.idempotency_key.startsWith(APPLICANT_GROUP_PREFIX);
+const isAgentGroupNotice = (command: BridgeCommand) => command.idempotency_key.startsWith("group-notify:") || isApplicantGroupNotice(command);
 const isAttachment = (command: BridgeCommand) => command.kind === "manual_attachment" || command.kind === "appointment_location";
 const isManualMedia = (command: BridgeCommand) => isAttachment(command) && JSON.parse(command.attachment_json ?? "{}").kind !== "text";
 
@@ -671,7 +674,13 @@ export class DeviceBridgeStore {
             AND json_extract(d.data_json,'$.reply_provider')='dify'`)
           .get(next.id,code,device?.account_id ?? "",next.contact_id,next.customer_id);
         if (valid) break;
-      } else if (next.idempotency_key.startsWith("group-notify:")) {
+      } else if (isAgentGroupNotice(next)) {
+        if (isApplicantGroupNotice(next) && !applicantNoticeIsCurrent(this.db, code, device?.account_id ?? "", next.id, now)) {
+          this.db.prepare("UPDATE bridge_commands SET status='failed',error=? WHERE id=? AND status='queued'")
+            .run("报名人、面试场次或接待账号已变化，未发送群通知。",next.id);
+          next = nextQueued();
+          continue;
+        }
         const proof = next.attachment_json && JSON.parse(next.attachment_json);
         if (proof?.kind === "recovered_group_notice" && !recoveredGroupNoticeIsCurrent(this.db,code,
             next.idempotency_key.slice("group-notify:".length),device?.account_id ?? "",next.contact_id,proof,next.content)) {
@@ -700,7 +709,7 @@ export class DeviceBridgeStore {
           break;
         }
       }
-      if (next.idempotency_key.startsWith("group-notify:")) {
+      if (isAgentGroupNotice(next)) {
         // 群绑定暂时核对不上：留在队列等恢复，不把这条登记判成已失败。
         this.deferGroupNotice(next, now, "通知群无法核对，消息未发送。请核对群绑定后处理这条登记。");
       } else {
@@ -782,10 +791,11 @@ export class DeviceBridgeStore {
     // 60 秒租约过期后被标成 failed——看起来备注全失败，其实界面操作成功了。
     const noMessageKind = command.kind === "refresh_login_qr" || command.kind === "set_remark";
     if (command.kind === "appointment_notice" && status === "succeeded" && simulated) throw new BridgeError("预约通知需要真实私聊消息回执", 422);
+    if (isApplicantGroupNotice(command) && status === "succeeded" && simulated) throw new BridgeError("报名群通知需要真实群消息回执", 422);
     if (status === "succeeded" && !noMessageKind && !messageId.trim()) throw new BridgeError("Successful receipt requires message_id", 422);
     const groupNotice = command.idempotency_key.startsWith(DIFY_GROUP_NOTIFICATION_PREFIX)
       || command.kind === "appointment_notice"
-      || (command.idempotency_key.startsWith("group-notify:") && command.contact_id.startsWith("R:"));
+      || (isAgentGroupNotice(command) && command.contact_id.startsWith("R:"));
     if (isAttachment(command) && simulated) throw new BridgeError("素材发送需要真实会话回执", 422);
     const privateMessage = command.contact_id.startsWith("S:");
     const terminal = ["succeeded", "failed"].includes(command.status);
