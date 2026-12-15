@@ -10,7 +10,8 @@ const question = /[?？]|吗|么|能不能|可不可以|能否|是否|是不是|
 export function isEmojiOnly(input: string): boolean {
   const compact = input.replace(/\s/gu, "");
   return /^(?:\p{Extended_Pictographic}(?:[\uFE0E\uFE0F\p{Emoji_Modifier}])?(?:\u200D\p{Extended_Pictographic}(?:[\uFE0E\uFE0F\p{Emoji_Modifier}])?)*|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)+$/u.test(compact)
-    || /^(?:\[(?:OK|强|握手|微笑|呲牙|胜利|抱拳)\])+$/iu.test(compact);
+    // The Windows message reader can omit the opening bracket on this WeCom emoji.
+    || /^(?:\[(?:OK|强|握手|微笑|呲牙|胜利|抱拳|害羞)\]|害羞\])+$/iu.test(compact);
 }
 
 /** Negative/conditional clauses outrank a positive word in the same message. */

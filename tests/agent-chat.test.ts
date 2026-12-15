@@ -458,6 +458,8 @@ describe("agent chat routes", () => {
 
   it.each([
     ["🙂", "你有意向报名这个岗位吗？我可以帮你登记面试。", "你是想报名面试吗？有意向的话，我可以帮你登记。"],
+    ["害羞]", "可以的，这个是岗位面试说明视频，你先看一下～", "你有意向报名这个岗位吗？我可以帮你登记面试。"],
+    ["[害羞]", "可以的，这个是岗位面试说明视频，你先看一下～", "你有意向报名这个岗位吗？我可以帮你登记面试。"],
     ["好的", "麻烦发一下你的姓名和手机号，我帮你登记面试。", "方便时把你的姓名和手机号发给我，我帮你登记面试。"],
   ])("clarifies the next step once when the customer replies %j", async (question, outbound, expected) => {
     const fixture = recontactFixture(question);
