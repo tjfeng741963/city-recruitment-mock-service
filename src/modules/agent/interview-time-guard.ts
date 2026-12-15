@@ -117,6 +117,33 @@ export function enforceInterviewTime(
 
   let changed = false;
 
+  const weekday = /^(?:每)?(?:周|星期)([一二三四五六日天])\s*(?=上午|下午|中午|晚上|早上|\d)/u.exec(configured)?.[1];
+  if (weekday) {
+    const day = "日一二三四五六".indexOf(weekday.replace("天", "日"));
+    const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const currentDay = new Date(`${today}T00:00:00Z`).getUTCDay();
+    if (reply.interview?.date && /^\d{4}-\d{2}-\d{2}$/u.test(reply.interview.date)
+        && new Date(`${reply.interview.date}T00:00:00Z`).getUTCDay() !== day) {
+      reply.interview.date = "";
+      reply.interview.time = "";
+      reply.interview.confirmed = false;
+      changed = true;
+    }
+    for (const message of reply.messages) {
+      if (message.type !== "text" || !message.content) continue;
+      message.content = message.content.split(/(?<=[。？！!?\n])/u).map(sentence => {
+        const relative = /(今天|明天|后天)/u.exec(sentence)?.[1];
+        if (!relative || !/面试|看车间|到厂/u.test(sentence) || !textPoints(sentence).length
+            || !/(?:能|可以|方便|请|记得|安排|准时|过来|到厂|来面试)/u.test(sentence)
+            || /没有安排|不安排|不面试|不能|不方便|未安排|不开放|没(?:有)?面试|不用|别来|不来|改到|改为|只有|每周|下周/u.test(sentence)) return sentence;
+        const offset = ["今天", "明天", "后天"].indexOf(relative);
+        if ((currentDay + offset) % 7 === day) return sentence;
+        changed = true;
+        return sentence.slice(0, sentence.indexOf(relative)) + `面试安排在每周${weekday}${label(allowed)}，你这个时间方便吗？`;
+      }).join("");
+    }
+  }
+
   // 1) 档案：模型填的时间不在配置范围内就改回配置
   const declared = reply.interview?.time ? pointToMinutes(String(reply.interview.time)) : null;
   if (declared !== null && !allowed.some((point) => Math.abs(point - declared) <= TOLERANCE_MINUTES)) {

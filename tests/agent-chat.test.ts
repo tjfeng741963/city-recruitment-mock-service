@@ -658,6 +658,60 @@ describe("agent chat routes", () => {
     expect(row?.delivery_status).toBe("");
   });
 
+  it.each(["增城哪个工厂？小时工工价多少？是否包吃住？是否真实", "哪个厂\n工价多少", "哪家工厂，还招吗"])(
+    "attaches the workplace card to a factory question alongside other questions: %s", async question => {
+      const fixture = recontactFixture(question);
+      const point = { name: "厂区正大门", address: "番禺测试路28号", lat: 23.1, lng: 113.4 };
+      app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
+        work_address: point.address, work_coordinates: "23.1,113.4", work_location_name: point.name, interview_points: [point],
+      }), positionId);
+      const answer = "在番禺，岗位包吃住，工价按合同结算。";
+      mockAgentReply({ messages: [{ type: "text", content: answer }] });
+      const result = (await fixture.chat()).json();
+      expect(result.location_card).toEqual(point);
+      expect(result.reply.messages[0].content).toBe(answer);
+    });
+
+  it.each(["厂门口怎么找你", "不用发定位了", "宿舍在哪儿"])(
+    "pairs a full configured gate label with its map only when appropriate for %s", async question => {
+      const fixture = recontactFixture(question);
+      const point = { name: "工厂正大门", address: "测试路28号", lat: 23.1, lng: 113.4 };
+      app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?")
+        .run(JSON.stringify({ interview_points: [point] }), positionId);
+      mockAgentReply({ messages: [{ type: "text", content: "工厂正大门：测试路28号" }] });
+      const result = (await fixture.chat()).json();
+      expect(result.location_card).toEqual(question === "厂门口怎么找你" ? point : undefined);
+    });
+
+  it("keeps the recruitment answer but corrects an invitation on a non-interview weekday", async () => {
+    const fixture = recontactFixture("明天还招吗");
+    const tomorrow = new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const day = new Date(tomorrow + "T00:00:00Z").getUTCDay() === 1 ? "周二" : "周一";
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_time',?) WHERE id=?")
+      .run(`${day} 下午12点-12点半准时到`, positionId);
+    mockAgentReply({ messages: [{ type: "text", content: "还在招。明天（12月16日）下午12点-12点半能到厂里看车间面试吗？" }],
+      interview: { date: tomorrow, time: "12:00", confirmed: true } });
+    const result = (await fixture.chat()).json();
+    const sent = result.reply.messages.map((item: { content: string }) => item.content).join("");
+    expect(sent).toContain("还在招");
+    expect(sent).toContain(day);
+    expect(sent).not.toContain("明天");
+    expect(result.archive.interview_confirmed).toBe(false);
+    expect(result.archive.interview_date).not.toBe(tomorrow);
+  });
+
+  it("continues a delayed emoji response to an observed recruitment video without confirming a slot", async () => {
+    const fixture = recontactFixture("害羞]");
+    const bridge = new DeviceBridgeStore(app.db);
+    const at = Date.now() - 2 * 86400000;
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:453`, fixture.contact, "这是岗位面试说明视频，你先看一下", "测试候选人", new Date(at).toISOString());
+    bridge.observeOutbound(fixture.code, `${fixture.contact}:454`, fixture.contact, "[媒体]", "测试候选人", new Date(at + 3000).toISOString());
+    mockAgentReply({ skip: true });
+    const result = (await fixture.chat()).json();
+    expect(result.reply.messages).toEqual([{ type: "text", content: expect.stringContaining("有意向报名") }]);
+    expect(result.archive.interview_confirmed).toBe(false);
+  });
+
   it("does not attach the factory card to a question about the dormitory", async () => {
     const fixture = recontactFixture("宿舍在哪里？\n工资是怎么发的？");
     app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.work_coordinates','23.1,113.4') WHERE id=?")
