@@ -922,6 +922,47 @@ def test_external_contact_sharing_employee_name_is_not_searched_ambiguously(agen
     assert agent.rlog.pending() == []
 
 
+@pytest.mark.parametrize("nickname", [" ", "\u3164", ".", "1", "a", "b", "1a b", "重名", "🐟"])
+def test_external_welcome_uses_exact_unique_existing_remark(agent, store, nickname):
+    baseline(agent, store)
+    add(store, "other", nickname, table="user_table")
+    add(store, "new", nickname)
+    with sqlite3.connect(store.data_dir / "user.db") as con:
+        con.execute("CREATE TABLE external_user_relation_v3(user_id,real_remarks,remarks)")
+        con.execute("INSERT INTO external_user_relation_v3 VALUES ('new','CRK7X42','')")
+        con.execute("INSERT INTO external_user_relation_v3 VALUES ('other','CRK7X43','')")
+    assert agent.scan_added_contacts(store, CFG) == 1
+    assert agent.scan_added_contacts(store, CFG) == 0
+    assert [(row["conv_id"], row["conv_name"]) for row in agent.rlog.pending()] == [("S:own_new", "CRK7X42")]
+    assert agent._recipient_search_choice(store, "S:own_new")[:2] == ("CRK7X42", "CRK7X42")
+
+
+def test_system_name_does_not_remain_pending_for_a_future_rename(agent, store):
+    baseline(agent, store)
+    add(store, "system", "服务通知")
+    assert agent.scan_added_contacts(store, CFG) == 0
+    with sqlite3.connect(store.data_dir / "user.db") as con:
+        con.execute("UPDATE wechat_contactV1 SET name='新名字' WHERE wxid='system'")
+    assert agent.scan_added_contacts(store, CFG) == 0
+    assert agent.rlog.pending() == []
+
+
+def test_blank_welcome_waits_for_unique_remark_without_blocking_next_contact(agent, store):
+    baseline(agent, store)
+    add(store, "blank", " ")
+    add(store, "ordinary", "正常新客户")
+    with sqlite3.connect(store.data_dir / "user.db") as con:
+        con.execute("CREATE TABLE external_user_relation_v3(user_id,real_remarks,remarks)")
+        con.execute("INSERT INTO external_user_relation_v3 VALUES ('blank','','CRK7X42')")
+        con.execute("INSERT INTO external_user_relation_v3 VALUES ('old','CRK7X42','')")
+    assert agent.scan_added_contacts(store, CFG) == 1
+    assert [r["conv_id"] for r in agent.rlog.pending()] == ["S:own_ordinary"]
+    with sqlite3.connect(store.data_dir / "user.db") as con:
+        con.execute("UPDATE external_user_relation_v3 SET remarks='CRK7X44' WHERE user_id='blank'")
+    assert agent.scan_added_contacts(store, CFG) == 1
+    assert agent.scan_added_contacts(store, CFG) == 0
+
+
 def test_two_contact_scanners_commit_only_one_welcome_trigger(agent, store):
     from concurrent.futures import ThreadPoolExecutor
     baseline(agent, store)

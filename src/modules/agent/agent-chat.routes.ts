@@ -157,6 +157,19 @@ type AgentLocation = {
   direct?: boolean;
 };
 
+// WeCom and model replies alternate between full-width and ASCII punctuation.
+function containsNavigationLabel(content: string, name: string, address: string): boolean {
+  const normalize = (value: string) => value.normalize("NFKC").replace(/\s+/gu, "");
+  const title = normalize(name);
+  const street = normalize(address);
+  if (!title || !street) return false;
+  const body = normalize(content);
+  const label = `${title}:${street}`;
+  const offset = body.indexOf(label);
+  if (offset < 0) return body.includes(`${title}(${street})`);
+  return !/^[\d号栋楼座单元室之弄巷]/u.test(body.slice(offset + label.length));
+}
+
 // A fallback may answer a standalone location question without losing other intents.
 const unavailableModelGateway = /^模型(?:供应商)?返回 HTTP 50[234](?:[：:]|$)/u;
 
@@ -1662,9 +1675,11 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           && !replyPayload.handoff && !replyPayload.done && !locationSendRefused.test(input)
           && !otherLocationRequest.test(input) && !/不用导航|不要定位|别发位置/u.test(input)) {
         const matches = flowLocationOptions(positionData).filter(point => replyPayload.messages.some(message =>
-          message.type === "text" && message.content?.includes(`${point.name}：${point.address}`)));
+          message.type === "text" && containsNavigationLabel(message.content ?? "", point.name, point.address)));
         if (matches.length && matches.every(point => point.lng === matches[0].lng && point.lat === matches[0].lat)) {
-          locationChoice.location = matches[0];
+          // Keep the existing answer to the other questions, including what to bring.
+          const { name, address, lat, lng, key } = matches[0];
+          locationChoice.location = { name, address, lat, lng, key };
         }
       }
       const { location, clarify, address, direct } = locationChoice;
@@ -1803,6 +1818,17 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
                 ? `面试安排是${archive.interview_date} ${archive.interview_time}，你确定能来吗？${contactRequest}` : "你想约哪天几点来面试？";
             replyPayload.skip = false;
             replyPayload.messages = [{ type: "text", content }];
+          }
+        }
+        if (directAppointment && !archive.interview_confirmed && signal === "tentative"
+            && !replyPayload.skip && !replyPayload.handoff) {
+          for (const message of replyPayload.messages) {
+            if (message.type !== "text" || !message.content) continue;
+            const remaining = message.content.split(/(?<=[，,。！？!?\n])/u)
+              .filter(part => !/名额.{0,10}(?:留着|保留|留好|预留)|(?:留着|保留|留好|预留).{0,6}名额/u.test(part)).join("");
+            if (remaining !== message.content) {
+              message.content = remaining.trim().replace(/[，,]$/u, "。") || "好的，确定后随时联系我。";
+            }
           }
         }
         replyPayload.interview = { date: archive.interview_date, time: archive.interview_time, confirmed: archive.interview_confirmed };

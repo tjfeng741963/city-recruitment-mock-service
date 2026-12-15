@@ -178,12 +178,13 @@ def test_short_search_can_match_unlisted_remarks_or_pinyin(search, name):
     assert agent._search_needs_cursor(store, "self", "one", name)
 
 
+@pytest.mark.parametrize("nickname", ["🐟", ".", "¯", "1a b"])
 @pytest.mark.parametrize("change", ["target", "wrong", "both", "unread", "window", "renamed", "account", "no-frame"])
 @pytest.mark.parametrize("open_only", [False, True])
-def test_ambiguous_search_requires_original_unread_and_stable_frame(search, monkeypatch, change, open_only):
+def test_ambiguous_search_requires_original_unread_and_stable_frame(search, monkeypatch, change, open_only, nickname):
     agent, store, _ = search
     cid, other = "S:self_one", "S:self_two"
-    store.contacts.return_value = {"one": "🐟", "two": "🐟"}
+    store.contacts.return_value = {"one": nickname, "two": "🐟"}
     before = {cid: (1, 2, 1), other: (1, 3, 1)}
     after = {cid: (1, 2, int(change in ("wrong", "unread"))), other: (1, 3, int(change not in ("wrong", "both")))}
     monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", MagicMock(side_effect=[before, after]))
@@ -217,7 +218,7 @@ def test_ambiguous_search_requires_original_unread_and_stable_frame(search, monk
         return {"ok": True, "conversation_id": cid}
 
     agent.core_send.send.side_effect = sender
-    result = agent._send_text(store, "🐟", cid, "答复", route="reply_card_recovery" if open_only else "auto",
+    result = agent._send_text(store, nickname, cid, "答复", route="reply_card_recovery" if open_only else "auto",
                               open_only=open_only, authorize=lambda: True, log_fn=MagicMock())
     if change == "target":
         assert result[0] == ("ready" if open_only else "sent")
@@ -228,3 +229,29 @@ def test_ambiguous_search_requires_original_unread_and_stable_frame(search, monk
         assert result[0] in ("blocked", "failed")
         assert agent.win.tap.call_count == 1
         assert agent.win.hotkey.call_count == 1
+
+
+@pytest.mark.parametrize("name", [" ", "\u3164", "\u200b", ""])
+@pytest.mark.parametrize("verified", [True, False])
+def test_manual_attachment_resolves_blank_nickname_only_from_same_peer(search, monkeypatch, name, verified):
+    agent, store, path = search
+    cid = "S:self_one"
+    store.contacts.return_value = {"one": name, "two": name}
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO external_user_relation_v3 VALUES ('two','CR749X','')")
+        if verified:
+            db.execute("INSERT INTO external_user_relation_v3 VALUES ('one','CR751K','')")
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "desktop_send_ready", lambda *_: (True, ""))
+    monkeypatch.setattr(agent.compat, "wait_clipboard_writable", lambda **kw: True)
+    command = {"contact_id": cid, "nickname": name, "content": "招聘信息", "id": "cmd",
+               "lease_until": agent.time.time() * 1000 + 60000, "attachment": {"account_id": "self", "kind": "text"}}
+    agent.core_send.send.return_value = {"ok": True, "conversation_id": cid}
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"33": "招聘信息"}]))
+    status, _, mid = agent._execute_manual_attachment(store, {"cooldown": 0}, MagicMock(), command, MagicMock())
+    if verified:
+        assert (status, mid) == ("succeeded", cid + ":33")
+        assert agent.core_send.send.call_args.args[1] == "CR751K"
+        assert agent.core_send.send.call_args.kwargs["expect_id"] == cid
+    else:
+        agent.core_send.send.assert_not_called()

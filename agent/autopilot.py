@@ -1577,14 +1577,29 @@ def scan_added_contacts(store: Store, cfg: dict) -> int:
         if normalized:
             name_ids.setdefault(normalized, set()).add(str(contact_id))
     added = 0
+    recipient_names = None
     for contact_id, name in contacts.items():
         contact_id, name = str(contact_id or ""), str(name or "").strip()
-        if not contact_id or contact_id == self_id or not name:
+        if not contact_id or contact_id == self_id:
             continue
-        if len(name_ids.get(name.casefold(), ())) > 1:
-            # The frozen sender searches by display name. A post-send ID check
-            # is too late to make an ambiguous name safe; keep this observation.
+        if is_system_conv("", name):
+            if contact_id in observations:
+                rlog.resolve_contact_welcome(account_key, contact_id)
             continue
+        if not _recipient_search_signature(name) or len(name_ids.get(name.casefold(), ())) > 1:
+            # New contacts without messages have no unread cursor. Only a unique
+            # remark belonging to this exact external contact can disambiguate them.
+            if target != "all":
+                continue
+            if recipient_names is None:
+                recipient_names = _recipient_names(store, allow_missing_remarks=True)
+            if not recipient_names or _recipient_account(store) != self_id:
+                continue
+            _, remarks, owners = recipient_names
+            real, fallback = remarks.get(contact_id, ("", ""))
+            name = real or fallback
+            if not name or owners.get(_recipient_key(name)) != {contact_id}:
+                continue
         # 已有会话直接沿用数据库中的真实 id；尚未产生消息的新单聊按当前
         # 企微版本的实际写法先用 S:<self>_<contact>，发送后仍会回读校验。
         candidates = [f"S:{self_id}_{contact_id}", f"S:{contact_id}_{self_id}"]
@@ -1682,11 +1697,8 @@ def _conversation_peer_name(store: Store, cid: str) -> str:
 
 
 def _recipient_search_choice(store: Store, cid: str, names=None, *, allow_session: bool = True,
-                             allow_short: bool = True) -> tuple[str, str, bool]:
-    """Return the existing name, its native search term, and known name conflict.
-
-    2026-12-15 起不再因同名/互为子串判冲突（返回值第三项恒为 False，保留兼容）。
-    """
+                             allow_short: bool = True, allow_cursor_hint: bool = False) -> tuple[str, str, bool]:
+    """Choose a contact-owned term. Ambiguous searches require a live unread cursor."""
     peer = _recipient_other(_recipient_account(store), cid)
     if not peer:
         return "", "", False
@@ -1700,6 +1712,14 @@ def _recipient_search_choice(store: Store, cid: str, names=None, *, allow_sessio
     if not primary and allow_session:
         primary = _conversation_peer_name(store, cid)
     search = _recipient_search_term(store, peer, primary, names=names, allow_short=allow_short)
+    if not search and allow_cursor_hint and allow_short and peer in names[2].get(_recipient_key(primary), ()):
+        # A punctuation-only search is merely a navigation hint. Its first
+        # result is never sufficient evidence, even if the name is unique.
+        signature = _recipient_search_signature(primary)
+        if signature and all(unicodedata.category(ch)[0] in "PS" for ch in signature):
+            search = signature
+        elif re.fullmatch(r"[A-Za-z0-9]{1,2}(?: +[A-Za-z0-9]{1,2})+", primary):
+            search = max(primary.split(), key=len)
     return (primary, search, False) if search else ("", "", False)
 
 
@@ -2311,8 +2331,7 @@ def _recipient_search_term(store: Store, peer: str, name: str, *, preserve: bool
         return candidates[0]
     # 旧路径挑不出词（单字「想」、单字英文「D」、纯表情「🐴」、两位「GG」等）：
     # 只要昵称里至少有一个字母/数字或表情（Unicode So），且不含空格，就原样搜。
-    # 纯标点/符号（「¯」「？」）与全不可见字符（「ㅤ \xa0ㅤ」）在企微搜索里
-    # 不保证唯一命中，仍然返回空交人工；含空格的多词名拆不出安全词也保持 held。
+    # 纯标点及拆不出长词的短名只能交给带原会话未读核验的搜索路径。
     signature = _recipient_search_signature(name)
     visible = name.strip()
     searchable = any(char.isalnum() or unicodedata.category(char) == 'So'
@@ -3147,7 +3166,8 @@ def _search_has_competitor(peer: str, term: str, owners: dict, session_aliases) 
 def _search_needs_cursor(store: Store, account: str, peer: str, term: str) -> bool:
     """Search can also select a different contact's remark or a group title."""
     # Short ASCII queries also match pinyin initials and phone digits absent from the alias list.
-    if re.fullmatch(r"[a-zA-Z0-9]{1,2}", term):
+    if (re.fullmatch(r"[a-zA-Z0-9]{1,2}", term)
+            or not any(ch.isalnum() or unicodedata.category(ch) == "So" for ch in term)):
         return True
     names = _recipient_names(store, allow_missing_remarks=True)
     if names is None:
@@ -3223,7 +3243,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             return "blocked", _RECIPIENT_BLOCKED, ""
     elif use_native_search or guard:
         name, search_name, conflict = _recipient_search_choice(
-            store, cid, allow_session=not managed)
+            store, cid, allow_session=not managed, allow_cursor_hint=True)
         if not name:
             if conflict and managed:
                 _queue_recipient_report(account, cid, "conflict")
@@ -3265,8 +3285,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     message_watermark = None
     dispatch_after = None
     attempt_id = uuid4().hex
+    # A queued text attachment may contain the same multi-fragment recruitment
+    # message as an opening. Reconcile the full body before releasing its card.
+    full_readback = route in ("opening", "manual_attachment")
     if route != "manual" and not open_only:
-        if private_notice or route == "opening":
+        if private_notice or full_readback:
             readback_before = _outbound_snapshot(store, cid, include_type_zero=True)
         else:
             readback_before = _outbound_snapshot(store, cid)
@@ -3323,11 +3346,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                                   or remote_cfg.recipient_bindings(account).get(cid) != binding):
             return False
         if use_binding_cache and not binding and use_native_search:
-            current_name, current_search, _ = _recipient_search_choice(store, cid, allow_session=False)
+            current_name, current_search, _ = _recipient_search_choice(
+                store, cid, allow_session=False, allow_cursor_hint=cursor_guard)
             if current_name != name or current_search != search_name:
                 return False
         if use_native_search and not use_binding_cache:
-            current_name, current_search, _ = _recipient_search_choice(store, cid)
+            current_name, current_search, _ = _recipient_search_choice(store, cid, allow_cursor_hint=cursor_guard)
             if current_name != name or current_search != search_name:
                 return False
         if cursor_guard and (not header_frame or not _opening_account_matches(store, account)
@@ -3642,16 +3666,16 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             reason = "foreground_unavailable"
         elif "窗口持续隐藏" in detail:
             reason = "window_hidden"
-    elif (route == "opening" and core_step >= 4) or (not target_match and route != "manual"):
+    elif (full_readback and core_step >= 4) or (not target_match and route != "manual"):
         status, reason = "unknown", "target_conversation_missing"
         detail = "已执行发送，企微库未确认目标会话，请核对实际落点"
         # Step 4 is emitted after the existing sender presses Enter, including
         # on accounts where the optional recipient hook is disabled.
-        dispatched = send_enter_dispatched or (route == "opening" and core_step >= 4)
-        if ((private_notice or route in ("opening", "auto", "recontact")) and dispatched
+        dispatched = send_enter_dispatched or (full_readback and core_step >= 4)
+        if ((private_notice or full_readback or route in ("auto", "recontact")) and dispatched
                 and readback_before is not None and _recipient_other(account, cid)):
             normalized = _normalize_outbound_text(body)
-            for attempt in range(3 if route == "opening" else 1):
+            for attempt in range(3 if full_readback else 1):
                 if attempt:
                     time.sleep(0.35)
                     try:
@@ -3660,7 +3684,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                         continue
                 if _recipient_account(store) != account:
                     break
-                if route == "opening":
+                if full_readback:
                     if not observed_cid and hold_confirmed_misroute():
                         reason = "wrong_conversation"
                         detail = "回读发现消息落到其他会话，请核对实际落点"
@@ -3672,7 +3696,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                              if private_notice else _outbound_snapshot(store, cid, fragmented_only=True))
                 new_outbound = {mid: text for mid, text in (after or {}).items() if mid not in readback_before}
                 candidates = [mid for mid, text in new_outbound.items() if text == normalized]
-                if route == "opening" and any(":" in mid for mid in candidates):
+                if full_readback and any(":" in mid for mid in candidates):
                     reason = "wrong_conversation" if len(candidates) == 1 else "target_message_ambiguous"
                     detail = ("回读发现消息落到其他会话，请核对实际落点" if len(candidates) == 1
                               else "同一发送时段有多个会话出现相同正文，需核对实际落点")
@@ -3685,12 +3709,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                     break
                 if len(new_outbound) > 1:
                     reason = "target_message_ambiguous"
-                    if route == "opening":
+                    if full_readback:
                         detail = "同一发送时段有多条新增出站，需核对实际落点"
                     break
     else:
         after = (_outbound_snapshot(store, cid, include_type_zero=True)
-                 if private_notice or route == "opening" else _outbound_snapshot(store, cid))
+                 if private_notice or full_readback else _outbound_snapshot(store, cid))
         normalized = _normalize_outbound_text(body)
         candidates = [mid for mid, text in (after or {}).items()
                       if readback_before is not None and mid not in readback_before and text == normalized]
@@ -5753,7 +5777,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         ))
         search = ""
         if local_recipient:
-            name, search, conflict = _recipient_search_choice(store, cid, allow_session=not managed)
+            name, search, conflict = _recipient_search_choice(
+                store, cid, allow_session=not managed,
+                allow_cursor_hint=not _is_contact_welcome(cid, it) and not recovered_name,
+            )
             if not name:
                 reason = _RECIPIENT_BLOCKED if conflict else _RECIPIENT_ALIAS_MISSING
                 if conflict and managed:
@@ -7318,6 +7345,8 @@ def _execute_manual_attachment(store: Store, cfg: dict, bridge, command: dict, l
         return (command["lease_until"] > time.time() * 1000 and _opening_account_matches(store, account)
                 and desktop_send_ready("health")[0] and (authorize is None or authorize()))
 
+    if not _recipient_search_signature(name) and _recipient_account(store) == account:
+        name = _recipient_term_for_send(store, cid, allow_session=False)
     if not name or is_system_conv(cid, name) or not _recipient_other(account, cid) or not permitted():
         return "failed", "企微账号、收件人或发送时效无法确认", ""
     if digest:
