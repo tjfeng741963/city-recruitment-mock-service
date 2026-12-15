@@ -4142,7 +4142,10 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
                 outbound = _location_outbound(store, cid, row["text_id"])
             except (OSError, RuntimeError, sqlite3.Error):
                 outbound = None
-            matches = _opening_card_matches(cid, card, outbound or {})
+            if not _opening_account_matches(store, account):
+                return
+            # Restart reconciliation uses the same historical format as ready cards.
+            matches = _opening_card_matches(cid, card, outbound or {}, historical=True)
             if len(matches) == 1:
                 detail = "从企微出站补核到该位置卡"
                 rlog.reconcile_opening_card(cid, seq, version, "sent", detail, matches[0])
