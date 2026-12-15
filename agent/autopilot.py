@@ -258,6 +258,7 @@ GREET_STATE = ROOT / ".greeted.json"
 GREET_STATE_LIMIT = 2000                     # 只留最近 N 个会话，文件不会无限长
 REPORT_INTERVAL = 30.0                       # 心跳/上报间隔（按时间戳判断，不 sleep）
 RECOVERY_REPLY_MAX_AGE = 3600
+OPENING_RESTART_CARD_EVIDENCE_SECONDS = 90
 REVIEWED_TITLE_RETRY_WINDOW = 15 * 60
 # 合并等待上限（2026-11-29）：客户一直在打字时不能无限等，超过这个秒数就
 # 按当前最新一条先回。只在 merge_delay>0 或「被更新消息覆盖」时生效。
@@ -3919,10 +3920,12 @@ def _location_navigation_text(point: dict) -> str:
     return f"{point['name']}：{point['address']}\n导航：https://uri.amap.com/marker?position={point['lng']},{point['lat']}"
 
 
-def _location_outbound(store: Store, cid: str, text_id: str) -> dict[str, bytes] | None:
+def _location_outbound(store: Store, cid: str, text_id: str, *,
+                       seconds_after_text: int | None = None) -> dict[str, bytes] | None:
     account = _recipient_account(store)
     prefix = cid + ":"
-    if not account or (text_id and (not text_id.startswith(prefix) or not text_id[len(prefix):])):
+    if (not account or (seconds_after_text is not None and not text_id)
+            or (text_id and (not text_id.startswith(prefix) or not text_id[len(prefix):]))):
         return None
     try:
         con = store._conn("message.db")
@@ -3935,11 +3938,15 @@ def _location_outbound(store: Store, cid: str, text_id: str) -> dict[str, bytes]
                 return {str(mid): body for mid, body in rows}
             text = con.execute("""SELECT send_time,message_id FROM message_table WHERE conversation_id=? AND sender_id=?
                  AND message_id=? AND content_type IN (0,2,573)""", (cid, account, text_id[len(prefix):])).fetchone()
-            if text is None:
+            if text is None or (seconds_after_text is not None and not isinstance(text[0], (int, float))):
                 return None
-            rows = con.execute("""SELECT message_id,content FROM message_table WHERE conversation_id=? AND sender_id=?
-                AND content_type IN (6,48) AND (send_time,message_id)>(?,?)
-                ORDER BY send_time DESC,message_id DESC LIMIT 101""", (cid, account, *text)).fetchall()
+            limit_by_time = " AND send_time<=?" if seconds_after_text is not None else ""
+            args = (cid, account, *text)
+            if seconds_after_text is not None:
+                args += (text[0] + seconds_after_text,)
+            rows = con.execute(f"""SELECT message_id,content FROM message_table WHERE conversation_id=? AND sender_id=?
+                AND content_type IN (6,48) AND (send_time,message_id)>(?,?){limit_by_time}
+                ORDER BY send_time DESC,message_id DESC LIMIT 101""", args).fetchall()
             if len(rows) > 100:
                 return None
             return {str(mid): body for mid, body in rows}
@@ -4133,13 +4140,16 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
             hold_reason = "岗位位置卡配置已变化"
         if row["state"] == "unknown":
             if hold_reason:
-                rlog.reconcile_opening_card(cid, seq, version, "held", hold_reason)
+                rlog.reconcile_opening_card(cid, seq, version, "held", hold_reason, text_id=row["text_id"])
                 continue
             if not _opening_account_matches(store, account):
                 return
             try:
                 refresh_store(store)
-                outbound = _location_outbound(store, cid, row["text_id"])
+                # The old ledger did not record when the card attempt started.
+                # A later card may belong to an interview, not the welcome.
+                outbound = _location_outbound(
+                    store, cid, row["text_id"], seconds_after_text=OPENING_RESTART_CARD_EVIDENCE_SECONDS)
             except (OSError, RuntimeError, sqlite3.Error):
                 outbound = None
             if not _opening_account_matches(store, account):
@@ -4148,10 +4158,11 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
             matches = _opening_card_matches(cid, card, outbound or {}, historical=True)
             if len(matches) == 1:
                 detail = "从企微出站补核到该位置卡"
-                rlog.reconcile_opening_card(cid, seq, version, "sent", detail, matches[0])
-                _report_opening_card(cid, seq, "sent", detail, matches[0])
-            else:
-                rlog.reconcile_opening_card(cid, seq, version, "unknown", row["error"])
+                if rlog.confirm_reconciled_opening_card(cid, seq, version, row["text_id"], matches[0], detail,
+                                                        expected_state="unknown"):
+                    _report_opening_card(cid, seq, "sent", detail, matches[0])
+                    continue
+            rlog.reconcile_opening_card(cid, seq, version, "unknown", row["error"], text_id=row["text_id"])
             continue
         if hold_reason:
             rlog.defer_opening_card(cid, seq, version, hold=True, detail=hold_reason)
@@ -4175,7 +4186,8 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
             matches = _opening_card_matches(cid, card, outbound or {}, historical=True)
             if len(matches) == 1:
                 detail = "从企微出站补核到该位置卡"
-                if rlog.confirm_ready_opening_card(cid, seq, version, row["text_id"], matches[0], detail):
+                if rlog.confirm_reconciled_opening_card(cid, seq, version, row["text_id"], matches[0], detail,
+                                                        expected_state="ready"):
                     _report_opening_card(cid, seq, "sent", detail, matches[0])
                 continue
             if matches:
