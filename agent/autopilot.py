@@ -3146,6 +3146,9 @@ def _search_has_competitor(peer: str, term: str, owners: dict, session_aliases) 
 
 def _search_needs_cursor(store: Store, account: str, peer: str, term: str) -> bool:
     """Search can also select a different contact's remark or a group title."""
+    # Short ASCII queries also match pinyin initials and phone digits absent from the alias list.
+    if re.fullmatch(r"[a-zA-Z0-9]{1,2}", term):
+        return True
     names = _recipient_names(store, allow_missing_remarks=True)
     if names is None:
         return True
@@ -5226,6 +5229,10 @@ def _location_card_after_inbound(rows, account, cid, plan, now):
         if re.fullmatch(r"(?:哦+|嗯+)[?!.。]*|[?!]+", text.strip()):
             continue
         if not card_part.get("appointment_confirmation"):
+            # Asking about availability leaves the requested address intact. A booked slot
+            # needs its own authorization if the candidate questions the date.
+            if re.fullmatch(r"(?:今天|明天|后天)(?:可以|能)?(?:去|来|过去|过来)?面试吗[?。]?", text.strip()):
+                continue
             return False
         # The candidate may ask about being turned away while the notice is being sent.
         # Match the whole question so a cancellation or date change still stops delivery.

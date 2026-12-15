@@ -196,6 +196,11 @@ def test_held_picker_search_does_not_take_the_delivery_turn(agent, monkeypatch):
     (True, "好的，谢谢！", False, "retry"),
     (False, "好的，谢谢！", True, None),
     (False, "？", True, None),
+    (False, "明天面试吗", True, None),
+    (False, "明天可以去面试吗？", True, None),
+    (False, "明天面试吗？我想换个厂", False, None),
+    (False, ("明天面试吗", "不用发了"), False, None),
+    (True, "明天面试吗", False, None),
     (False, "我想换个厂", False, None),
     (False, "不要发定位了", False, None),
 ])

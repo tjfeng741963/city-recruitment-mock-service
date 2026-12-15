@@ -171,6 +171,13 @@ def test_wecom_substring_two_letter_ascii_name_is_searchable(search):
     assert agent._recipient_search_term(store, "one", "ik") == "ik"
 
 
+@pytest.mark.parametrize("name", ["GG", "c", "9"])
+def test_short_search_can_match_unlisted_remarks_or_pinyin(search, name):
+    agent, store, _ = search
+    store.contacts.return_value = {"one": name, "two": "嘎嘎"}
+    assert agent._search_needs_cursor(store, "self", "one", name)
+
+
 @pytest.mark.parametrize("change", ["target", "wrong", "both", "unread", "window", "renamed", "account", "no-frame"])
 @pytest.mark.parametrize("open_only", [False, True])
 def test_ambiguous_search_requires_original_unread_and_stable_frame(search, monkeypatch, change, open_only):
