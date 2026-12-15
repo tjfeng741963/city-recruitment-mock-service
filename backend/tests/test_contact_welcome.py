@@ -154,8 +154,11 @@ def test_opening_card_renewal_denial_stops_enter_even_if_sender_catches(agent, s
     tap.assert_not_called()
 
 
-@pytest.mark.parametrize("landed", [False, True])
-def test_opening_card_restart_reconciles_without_replay(agent, store, monkeypatch, landed):
+@pytest.mark.parametrize(("outcome", "landed"), [
+    ("missing", False), ("exact", True), ("legacy_punctuation", True),
+    ("duplicate", False), ("wrong_conversation", False), ("wrong_location", False),
+])
+def test_opening_card_restart_reconciles_without_replay(agent, store, monkeypatch, outcome, landed):
     path = location_messages(agent, store)
     now = agent.time.time()
     version = "a" * 64
@@ -167,9 +170,19 @@ def test_opening_card_restart_reconciles_without_replay(agent, store, monkeypatc
     assert agent.rlog.has_unconfirmed_opening(CID)
     agent.rlog.stage_opening_card(CID, 2, version, f"{CID}:10", now, trigger_id=trigger_id)
     assert agent.rlog.begin_opening_card(CID, 2, version)
-    if landed:
+    card = {**CARD, "address": "万宝北28号,36号", "name": "松下万宝(广州)-正门"}
+    legacy = {**card, "address": "万宝北28号、36号", "name": "松下万宝广州-正门"}
+    if outcome != "missing":
+        stored = card if outcome == "exact" else legacy
+        if outcome == "wrong_location":
+            stored = {**stored, "lng": stored["lng"] + .01}
+        target = "S:own_other" if outcome == "wrong_conversation" else CID
         with sqlite3.connect(path) as con:
-            con.execute("INSERT INTO message_table VALUES (11,?,'own',101,6,?)", (CID, location_body(agent, CARD)))
+            con.execute("INSERT INTO message_table VALUES (11,?,'own',101,6,?)",
+                        (target, location_body(agent, stored)))
+            if outcome == "duplicate":
+                con.execute("INSERT INTO message_table VALUES (12,?,'own',102,6,?)",
+                            (target, location_body(agent, card)))
     agent.rlog = load_reply_store(agent.rlog.DB_PATH)
     agent.rlog.recover_interrupted_replies()
     assert not agent.rlog.has_unconfirmed_opening(CID)
@@ -177,11 +190,14 @@ def test_opening_card_restart_reconciles_without_replay(agent, store, monkeypatc
     monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
     monkeypatch.setattr(agent.time, "time", lambda: now + 120)
     agent._brain.opening.return_value = {"ok": True, "version": version,
-                                        "items": [{"seq": 2, "kind": "location", "location": CARD}]}
+                                        "items": [{"seq": 2, "kind": "location", "location": card}]}
     send = MagicMock()
     monkeypatch.setattr(agent.location_card, "send_card", send)
+    open_chat = MagicMock()
+    monkeypatch.setattr(agent, "_send_text", open_chat)
     agent._resume_opening_cards(store, CFG, "own")
     send.assert_not_called()
+    open_chat.assert_not_called()
     assert read(agent.rlog.DB_PATH, "SELECT state,message_id FROM opening_cards") == (
         [("sent", f"{CID}:11")] if landed else [("unknown", "")])
 
