@@ -882,6 +882,20 @@ def test_new_contact_recovers_first_opening_once_after_unique_remark(client, mon
     brain.chat.assert_not_called()
     assert CID in agent._load_greeted()
 
+
+@pytest.mark.parametrize("kind", [0, 2, 573])
+def test_reviewed_recovery_compares_original_single_symbol(client, monkeypatch, kind):
+    agent, store, _ = client
+    stamp = int(time.time()) - 60
+    store.add(message(1, stamp, kind=kind, text=b"\x0a\x01?"))
+    monkeypatch.setattr(agent, "_pb_text", lambda _: " ")
+    row = {"message_id": "1", "msg_time": stamp, "in_text": "?",
+           "last_step": "reviewed-title-recovery-queued"}
+    assert agent._missing_name_recovery_history(store, ACCOUNT, CID, row) == 0
+    row["in_text"] = "!"
+    assert agent._missing_name_recovery_history(store, ACCOUNT, CID, row) is None
+
+
 @pytest.mark.parametrize("changed", [None, "late-outbound", "before-enter", "newer-inbound", "newer-attachment", "name-changed", "db-moved", "parser-error", "location-card", "invalid-card", "marker-name", "marker-address", "overflow-card"])
 def test_reviewed_title_recovery_reaches_resident_send_only_for_same_unanswered_turn(client, monkeypatch, tmp_path, changed):
     agent, store, ledger = client
