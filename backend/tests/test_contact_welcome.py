@@ -146,6 +146,7 @@ def test_opening_card_requires_matching_new_outbound(agent, store, monkeypatch, 
     with sqlite3.connect(path) as con:
         con.execute("INSERT INTO message_table VALUES (9,?,'own',100,6,?)", (CID, older))
     monkeypatch.setattr(agent, "_recipient_unchanged", lambda *_: True)
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: (101, "original"))
 
     def send_card(*args, **kwargs):
         with sqlite3.connect(path) as con:
@@ -164,6 +165,7 @@ def test_opening_card_requires_matching_new_outbound(agent, store, monkeypatch, 
 @pytest.mark.parametrize("deny_before_paste", [True, False])
 def test_opening_card_renewal_denial_stops_enter_even_if_sender_catches(agent, store, monkeypatch, deny_before_paste):
     monkeypatch.setattr(agent, "_recipient_unchanged", lambda *_: True)
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: (101, "original"))
     tap = agent.win.tap
 
     def send_card(*args, **kwargs):

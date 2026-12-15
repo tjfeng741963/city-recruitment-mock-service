@@ -192,8 +192,9 @@ def test_appointment_location_uses_private_card_path_and_requires_readback(setup
     monkeypatch.setattr(agent, "_matching_location", lambda body, expected: body == b"card" and expected == card)
     monkeypatch.setattr(agent.time, "sleep", lambda _: None)
 
-    def send_card(_store, cid, lng, lat, address, name, *, authorize, authorize_enter, log):
+    def send_card(_store, cid, lng, lat, address, name, *, authorize, authorize_enter, confirmed_frame, log):
         assert (cid, lng, lat, address, name) == (CID, 113.3, 23.1, "东门集合点", "东门")
+        assert confirmed_frame is None
         assert authorize()
         if scenario == "revoked_before_enter":
             bridge._request.return_value = {"ok": False}
