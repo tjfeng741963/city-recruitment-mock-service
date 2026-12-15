@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { complete, parseJsonObject } from "./agent-llm.js";
-import { pointToMinutes, textPoints } from "./interview-time-guard.js";
+import { allowedPoints, pointToMinutes, textPoints } from "./interview-time-guard.js";
 
 export type ConsentSignal = "accept" | "ack" | "decline" | "tentative" | "question" | "other";
 const normalize = (text: string) => text.normalize("NFKC").trim().replace(/\s+/g, " ");
@@ -305,6 +305,32 @@ export function latestRecruitmentOutbound(db: DatabaseSync, code: string, sessio
     if (result) return result;
   }
   return row?.observed && row.content !== "[媒体]" ? { text: row.content } : undefined;
+}
+
+/** A draft and an actual matching arrival message justify asking for consent again. */
+export function hasDeliveredArrivalForDraft(db: DatabaseSync, code: string, session: string, turnId: string,
+  draft: AppointmentSlot, configured: string, deliveredText: string | undefined): boolean {
+  if (!deliveredText) return false;
+  const row = appointmentOutbounds(db, code, session, turnId)
+    .find(item => item.content && !/^\[(?:位置|图片|视频|链接|文件|视频号|引用|系统)\]$/u.test(item.content));
+  const inboundId = eventNumber(session, session + ":" + turnId);
+  const outboundId = row && eventNumber(session, row.eventId);
+  const minutes = pointToMinutes(draft.time);
+  if (!row?.observed || inboundId === undefined || outboundId === undefined || outboundId >= inboundId
+    || minutes === null || !allowedPoints(configured).includes(minutes)
+    || deliveredText !== row.content) return false;
+  const configuredWeekday = /^(?:每)?(?:星期|周)([日一二三四五六天])(?![、，,和至到-])/u.exec(normalize(configured))?.[1];
+  const weekday = "日一二三四五六"[new Date(draft.date + "T00:00:00Z").getUTCDay()];
+  if (configuredWeekday && configuredWeekday.replace("天", "日") !== weekday) return false;
+  const day = localDate(row.millis);
+  const clauses = offerSegments(row.content).map(part => part.text);
+  const dates = dateCandidates(row.content, day);
+  return dates.size === 1 && dates.has(draft.date)
+    && !clauses.some(clause => rulesOutSlot(clause, day, draft.date, minutes)
+      || /如果|要是|可能|暂定|待定|或者|改到|改约/u.test(clause))
+    && clauses.some(clause => /到厂门口|到厂面试|到面试点|到集合点/u.test(clause)
+      && dateCandidates(clause, day).has(draft.date)
+      && textPoints(clause).some(point => point.minutes === minutes));
 }
 
 /** Dify also accepts legacy sent records without a bridge observation. */

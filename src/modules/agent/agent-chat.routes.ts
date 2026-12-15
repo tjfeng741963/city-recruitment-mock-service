@@ -2,7 +2,7 @@ import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js
 import { archiveCandidates, type InterviewState } from './archive-candidates.js';
 import { buildArchiveNoticeLine, groupNoticeAlreadyQueued, markGroupNoticeQueued } from './archive-notify.js';
 import { appointmentSettings, appointmentDispatchState, noteAppointmentConfirmation, privateAppointmentNotice, queueAppointmentDispatch } from './appointment-dispatch.js';
-import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, isAppointmentConfirmationPrompt, isEmojiOnly, isUnrelatedAppointmentQuestion, latestRecruitmentOutbound, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
+import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, hasDeliveredArrivalForDraft, isAppointmentConfirmationPrompt, isEmojiOnly, isUnrelatedAppointmentQuestion, latestRecruitmentOutbound, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
 import { followupChatLines, generateFollowupSummary } from "./archive-followup-summary.js";
 import { recruitmentCandidates, candidateConversation } from './recruitment-candidates.js';
 import { randomUUID } from "node:crypto";
@@ -158,12 +158,15 @@ function chooseAgentLocation(question: string, facts: Record<string, unknown>, p
   const work = locations.find(location => location.key === WORK_LOCATION_KEY);
   const workAddress = text(facts.work_address).trim();
   const points = normalizeInterviewPoints(facts.interview_points);
-  const alias = /(?:是|在|到)([\p{Script=Han}\p{L}\d]{2,16}?)(?:那边|这边|那里|这里)(?:吗|么)?[？?。！!\s]*$/u.exec(q)?.[1];
-  const mentioned = points.filter(point => q.includes(point.name)
+  // A candidate's current location is the starting point, not the requested destination.
+  const currentLocation = /(?:我(?:现在|目前|人|刚刚?|已经)?(?:在|到)|(?:现在|目前)(?:我|人)?在)[\p{L}\d]{2,16}?(?:那边|这边|那里|这里)(?=[\s,，。！？!?；;]|$)/gu;
+  const destination = q.replace(currentLocation, "").trim();
+  const alias = /(?:是在|是|在|到)([\p{L}\d]{2,16}?)(?:那边|这边|那里|这里)(?:吗|么)?[？?。！!\s]*$/u.exec(destination)?.[1];
+  const mentioned = points.filter(point => destination.includes(point.name)
     || (alias && (point.name.includes(alias) || point.address.includes(alias))));
   if (!asksForLocation(q) && !alias && !(mentioned.length && /[吗么？?]/.test(q))) return {};
-  const asksWork = workLocationRequest.test(q);
-  const asksInterview = interviewLocationRequest.test(q);
+  const asksWork = workLocationRequest.test(destination);
+  const asksInterview = interviewLocationRequest.test(destination);
   const clarifyKind = "你要的是上班地点还是面试集合点？";
   const clarifyPoint = `你要哪个面试集合点？${points.map(point => point.name).join("、")}`;
   if (asksWork && asksInterview) return { clarify: clarifyKind };
@@ -173,19 +176,24 @@ function chooseAgentLocation(question: string, facts: Record<string, unknown>, p
     const location = locations.find(item => item.key === candidates[0].name.normalize("NFC"));
     return location ? { location } : candidates[0].address ? { address: candidates[0].address } : {};
   };
+  const workAlias = Boolean(alias && workAddress.includes(alias));
+  if (alias && !mentioned.length && (!workAlias || asksInterview)) {
+    return { clarify: asksInterview && points.length === 1
+      ? `你问的是${points[0].name}吗？`
+      : asksInterview && points.length > 1 ? clarifyPoint : "你想确认哪个地点？发一下地点名称，我帮你核对。" };
+  }
   if (asksWork) return atWork();
   if (asksInterview) {
-    const candidates = alias || mentioned.length ? mentioned : points;
+    const candidates = mentioned.length ? mentioned : points;
     return candidates.length > 1 ? { clarify: clarifyPoint } : atInterview(candidates);
   }
   if (alias || mentioned.length) {
-    const isWorkAlias = Boolean(alias && workAddress.includes(alias));
-    if (isWorkAlias && mentioned.length) {
+    if (workAlias && mentioned.length) {
       const interview = atInterview(mentioned).location;
       return interview && work && interview.lat === work.lat && interview.lng === work.lng
         ? { location: interview } : { clarify: clarifyKind };
     }
-    return isWorkAlias ? atWork() : mentioned.length > 1 ? { clarify: clarifyPoint } : atInterview(mentioned);
+    return workAlias ? atWork() : mentioned.length > 1 ? { clarify: clarifyPoint } : atInterview(mentioned);
   }
   const previousWasWork = workLocationRequest.test(previousQuestion);
   const previousWasInterview = interviewLocationRequest.test(previousQuestion);
@@ -407,12 +415,14 @@ const BACKFILL_NAME_REJECT = [
   "不", "能", "有", "在", "去", "的", "了", "吗", "呢", "吧", "啊",
 ];
 
-function backfillNameCandidates(text: string, allowBareName: boolean): string[] {
+function backfillNameCandidates(text: string, allowBareName: boolean, allowPaired = false): string[] {
   const named = /我叫|叫我|姓名\s*[:：]/u.test(text) || (allowBareName && /我是/u.test(text)) ? guessCustomerName(text) : "";
   if (named || !allowBareName) return named ? [named] : [];
   const names: string[] = [];
   for (const raw of String(text ?? "").split(/\r?\n/)) {
-    const value = raw.trim().replace(/\s+/g, "");
+    const line = raw.normalize("NFKC").trim();
+    const paired = allowPaired ? /^(?<name>[\u4e00-\u9fa5]{2,4})[\s,、:]*1[3-9]\d{9}$/u.exec(line) : null;
+    const value = paired?.groups?.name ?? line.replace(/\s+/g, "");
     if (!/^[\u4e00-\u9fa5]{2,4}$/.test(value)) continue;
     if (BACKFILL_NAME_STOPWORDS.has(value)) continue;
     if (appointmentConsentSignal(value) !== "other" || /^(?:本|这|下|上)?(?:周|星期)[一二三四五六日天]$/u.test(value)) continue;
@@ -423,24 +433,28 @@ function backfillNameCandidates(text: string, allowBareName: boolean): string[] 
 }
 
 function backfillPhoneCandidates(text: string): string[] {
-  return String(text ?? "").match(/(?<!\d)1[3-9]\d{9}(?!\d)/g) ?? [];
+  return text.normalize("NFKC").match(/(?<!\d)1[3-9]\d{9}(?!\d)/g) ?? [];
 }
 
 /** 从近几条客户消息和本轮输入找唯一候选，供模型答复及档案缺字段时使用。 */
-function contactFromHistory(history: DialogueItem[], input: string, requireNameRequest: boolean): { name: string; phone: string } {
+function contactFromHistory(history: DialogueItem[], input: string, requireNameRequest: boolean, deliveredText: string): { name: string; phone: string } {
   const texts = [
     ...history.filter((item) => item.role === "customer").slice(-6).map((item) => String(item.text ?? "")),
     input,
   ].filter(Boolean);
   const lastAgent = [...history].reverse().find(item => item.role === "agent");
   const lastReply = (lastAgent?.reply?.messages ?? []).flatMap(item => item.type === "text" && item.content ? [item.content] : []).join("\n") || lastAgent?.text || "";
-  const collectingName = /姓名|名字|怎么称呼/u.test(lastReply) && /发|给|填|留|报|告诉|提供|怎么称呼/u.test(lastReply);
+  const requestedName = (value: string) => /姓名|名字|怎么称呼/u.test(value) && /发|给|填|留|报|告诉|提供|怎么称呼/u.test(value);
+  const collectingName = requestedName(lastReply);
+  const deliveredNameRequest = requestedName(deliveredText);
   const bareNameTexts = requireNameRequest
     ? collectingName && lastAgent ? [...history.slice(history.indexOf(lastAgent) + 1).map(item => item.text || ""), input].slice(-7) : []
     : texts;
   const names = new Set([
     ...texts.flatMap(value => backfillNameCandidates(value, false)),
-    ...bareNameTexts.flatMap(value => backfillNameCandidates(value, true)),
+    ...bareNameTexts.flatMap(value => backfillNameCandidates(value, true, deliveredNameRequest)),
+    ...(requireNameRequest && deliveredNameRequest && !collectingName
+      ? backfillNameCandidates(input, true, true) : []),
   ]);
   const phones = new Set(texts.flatMap(backfillPhoneCandidates));
   return {
@@ -1336,14 +1350,16 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
     const consentDraft = consentEnabled && sessionKey && !sessionReset
       ? db.prepare("SELECT interview_date,interview_time,interview_confirmed,name,phone FROM agent_archive WHERE session_key=? AND position_id=?").get(sessionKey, positionId) : undefined;
-    const contact = contactFromHistory(history, input, directAppointment);
+    const turnId = text(body.turn_id);
+    const deliveredRecruitment = directAppointment && hasDeviceConversation && !sessionReset
+      ? latestRecruitmentOutbound(db, deviceCode, sessionKey, turnId) : undefined;
+    const contact = contactFromHistory(history, input, directAppointment, deliveredRecruitment?.text ?? "");
     const savedContact = directAppointment && hasDeviceConversation ? consentDraft : undefined;
     const statedName = backfillNameCandidates(input, false)[0];
     const registrationContact = directAppointment && hasDeviceConversation ? {
       name: statedName || text(savedContact?.name) || contact.name,
       phone_received: Boolean(contact.phone || savedContact?.phone),
     } : undefined;
-    const turnId = text(body.turn_id);
     const confirmationIdentity = directAppointment && device && hasDeviceConversation && !isAdmin(request)
       && body.dry !== true && body.ordered_reply === true && body.durable_appointment_delivery === true
       && /^\d{1,40}$/.test(turnId)
@@ -1462,7 +1478,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const latestOutbound = acknowledgement || (hasRegistrationContext && (!consentDraft?.interview_confirmed || registrationAlreadyBooked)
         && (/来|去|参加/u.test(input) || (activeInvitation?.immediate && appointmentConsentSignal(input) === "ack")
           || !!contact.name || !!contact.phone))
-        ? latestRecruitmentOutbound(db, deviceCode, sessionKey, turnId) : undefined;
+        ? deliveredRecruitment : undefined;
       const acceptsRegistration = hasRegistrationContext && (!consentDraft?.interview_confirmed || registrationAlreadyBooked)
         && acceptsInterviewRegistration(input, latestOutbound?.text, statedName || contact.name, contact.phone,
           Boolean(activeInvitation?.immediate && /^\d{1,40}$/.test(turnId)));
@@ -1481,7 +1497,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         name: registrationContact?.name ?? "",
         phoneReceived: registrationContact?.phone_received ?? false,
       });
-      const preparedText = confirmedShiftAnswer || (directRegistration
+      const clarifyDraft = draftSlot && acknowledgement === "affirmative"
+        && !["decline", "tentative"].includes(appointmentConsentSignal(previousRecruitmentMessage))
+        && hasDeliveredArrivalForDraft(db, deviceCode, sessionKey, turnId, draftSlot, interviewHours, deliveredRecruitment?.text);
+      const clarifySymbol = hasRegistrationContext && /^[\p{P}\p{S}\s]+$/u.test(input) && !isEmojiOnly(input);
+      const preparedText = confirmedShiftAnswer || (clarifySymbol ? "你想了解哪一点？我给你说明一下。" : clarifyDraft && draftSlot
+        ? `面试安排是${draftSlot.date} ${draftSlot.time}，你确定能来吗？` : directRegistration
         ? ((registrationAlreadyBooked || (acceptsRegistration && activeInvitation)) && registrationContact?.name && registrationContact.phone_received
           ? "收到，面试信息已登记。" : interviewRegistrationReply(registrationContact?.name ?? "", registrationContact?.phone_received ?? false))
         : unresolvedInvitation ? "我再确认一下面试场次，方便的话请告诉我你能到厂的日期和时间。" : recruitingReply);
@@ -1608,9 +1629,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         ? chooseAgentLocation(input, safeJson(positionRow(db, positionId)?.data_json ?? ""), previousQuestion) : {};
       const { location, clarify, address, direct } = locationChoice;
       const locationCard = location && { name: location.name, address: location.address, lng: location.lng, lat: location.lat };
-      if (clarify || direct || location?.location_message || ((locationCard || address) && (replyPayload.skip || !replyPayload.messages.some(message => message.type === "text")))) {
+      const claimsLocationSent = asksForLocation(input) && replyPayload.messages.some(message => message.type === "text"
+        && /(?:定位|位置卡|导航卡).{0,8}(?:发(?:给)?你了|已经发|已发|请查收)|(?:已|已经|刚刚)发.{0,8}(?:定位|位置卡|导航卡)/u.test(message.content || ""));
+      if (clarify || direct || claimsLocationSent || location?.location_message
+        || ((locationCard || address) && (replyPayload.skip || !replyPayload.messages.some(message => message.type === "text")))) {
         replyPayload.skip = false;
-        const content = clarify || (location ? locationReplyText(location) : address!);
+        const content = clarify || (location ? locationReplyText(location) : address || "你想确认哪个地点？发一下地点名称，我帮你核对。");
         replyPayload.messages = [{ type: "text", content }];
       }
 
@@ -1640,8 +1664,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         ...(favoriteLocation && { favorite_location_preview: favoriteLocation }),
       };
 
-      // 档案：模型 JSON（capture + interview）判断结果合并写入，
-      // 系统不做任何硬提取；改时间/改资料时新值覆盖旧值。
+      // 合并模型输出和已核实的报名资料。明确更正资料或场次时，用新值覆盖。
       const archiveRow = sessionKey
         ? (db
             .prepare("SELECT * FROM agent_archive WHERE session_key=?")
