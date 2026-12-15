@@ -87,6 +87,63 @@ def test_reply_delivery_resumes_card_after_text_without_replaying_text(agent, mo
     agent._brain.log_delivery.assert_called_once()
 
 
+@pytest.mark.parametrize("appointment", [False, True])
+@pytest.mark.parametrize("frame_changes", [False, True])
+def test_live_reply_card_keeps_the_confirmed_text_conversation(agent, monkeypatch, appointment, frame_changes):
+    account, cid, mid = "self", "S:self_peer", "20"
+    cfg = {**CFG, "target": "all"}
+    now = [1700.0]
+    frame = (101, "original")
+    card = {"name": "正门", "address": "地址", "lng": 113.2, "lat": 23.8}
+    rows = [(20, 1690, "peer", 2, "好" if appointment else "发个位置")]
+    agent.rlog.queue_context(account, "worker")
+    agent.rlog.record_incoming({"id": mid, "conv_id": cid, "conv_name": "Customer",
+                                "text": rows[0][4], "time": 1690, "type": 2})
+    assert agent.rlog.stage_reply_delivery(account, cid, mid, "intent", "trace", "Agent", [
+        {"kind": "text", "body": "到正门集合"},
+        {"kind": "location", "card": card, "appointment_confirmation": appointment},
+    ])
+    monkeypatch.setattr(agent, "_delivery_history", lambda *_: list(rows))
+    monkeypatch.setattr(agent, "_reply_plan_identity", lambda *_: "intent")
+    monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("agent", "version"))
+    monkeypatch.setattr(agent, "_recipient_term_for_send", lambda *_, **__: "Customer")
+    monkeypatch.setattr(agent, "_recipient_search_term", lambda *_, **__: "Customer")
+    monkeypatch.setattr(agent, "_check_reply_mode", lambda *_: True)
+
+    def advance_clock(delay):
+        now[0] += delay
+
+    monkeypatch.setattr(agent, "time", MagicMock(time=lambda: now[0], sleep=advance_clock))
+    monkeypatch.setattr(agent, "_chat_header_frame",
+                        lambda: (101, "different") if frame_changes and now[0] > 1700 else frame)
+    monkeypatch.setattr(agent, "_location_outbound", lambda *_: {})
+    agent._brain.appointment_delivery_permission.return_value = "allow"
+
+    def send_text(*args, **kwargs):
+        assert args[3] == "到正门集合"
+        assert kwargs["capture_recipient"]
+        kwargs["evidence"]["confirmed_card_frame"] = frame
+        rows.append((21, 1700, account, 2, args[3]))
+        return "sent", "", cid + ":21"
+
+    text_sender = MagicMock(side_effect=send_text)
+    card_sender = MagicMock(return_value=("sent", "", cid + ":22"))
+    monkeypatch.setattr(agent, "_send_text", text_sender)
+    monkeypatch.setattr(agent, "_send_opening_card", card_sender)
+
+    assert agent._resume_reply_deliveries(MagicMock(), cfg, account)
+    text_sender.assert_called_once()
+    if frame_changes:
+        card_sender.assert_not_called()
+        pending, = agent.rlog.active_reply_deliveries(account)
+        assert pending["receipts"] == [cid + ":21"]
+    else:
+        card_sender.assert_called_once()
+        assert card_sender.call_args.args[4] == cid + ":21"
+        assert card_sender.call_args.kwargs["confirmed_frame"] == frame
+        assert agent.rlog.active_reply_deliveries(account) == []
+
+
 def test_held_picker_search_does_not_take_the_delivery_turn(agent, monkeypatch):
     account, first, second = "self", "S:self_first", "S:self_second"
     now = agent.time.time()

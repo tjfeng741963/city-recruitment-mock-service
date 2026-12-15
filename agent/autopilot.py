@@ -2582,7 +2582,6 @@ _recipient_ocr_enabled = False
 _TitleRaster = tuple[int, int, bytes]
 _RecipientHeading = tuple[int, bytes, bytes, _TitleRaster, bool]
 _recipient_proof: tuple[str, _RecipientHeading] | None = None
-_confirmed_text_card_frame: tuple[str, tuple[int, str]] | None = None
 _RECIPIENT_BLOCKED = "发送前无法核对企微当前会话，已保留待回复记录"
 _LOCATION_INPUT_UNVERIFIED = "无法核对企微位置卡输入框，位置卡未粘贴"
 _UNSTARTED_OPENING_RECIPIENT_BLOCKED = "开场尚未认领，收件人待核对"
@@ -3160,12 +3159,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                retry_missing_heading: bool = False, recovery_term: str = "", recovery_dispatch: bool = False,
                **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
-    global _recipient_proof, _confirmed_text_card_frame
+    global _recipient_proof
     if evidence is not None:
         evidence.clear()
     core_step = -1
     _recipient_proof = None
-    _confirmed_text_card_frame = None
     require_recipient = require_recipient or open_only or recovery_dispatch
     account = _recipient_account(store)
     peer = _recipient_other(account, cid)
@@ -3673,10 +3671,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         _recipient_proof = (cid, heading)
     elif capture_recipient and status == "sent" and heading and _recipient_heading() == heading:
         _recipient_proof = (cid, heading)
-    if capture_recipient and status == "sent" and message_id and header_frame and _chat_header_frame() == header_frame:
+    if (capture_recipient and evidence is not None and status == "sent" and message_id
+            and header_frame and _chat_header_frame() == header_frame):
         # The exact outbox ID establishes who received the text. The unchanged
         # chat frame only carries that evidence to the card in this open chat.
-        _confirmed_text_card_frame = (cid, header_frame)
+        evidence["confirmed_card_frame"] = header_frame
     event("result", level="info" if status == "sent" else "warning", outcome=status, reason_code=reason,
           has_conversation=bool(observed_cid), target_match=target_match, outbound_id=message_id.rpartition(":")[2],
           duration_ms=int((monotonic() - started) * 1000))
@@ -3706,15 +3705,15 @@ def _send_media(store: Store, cid: str, name: str, log_fn, *, route: str, author
     return ("sent" if ok else "unknown"), str(detail)
 
 
-def _send_location_to_recipient(store: Store, cid: str, *args, authorize=None, authorize_enter=None, **kwargs):
+def _send_location_to_recipient(store: Store, cid: str, *args, authorize=None, authorize_enter=None,
+                                confirmed_frame=None, **kwargs):
     ready, detail = desktop_send_ready("health")
     if not ready:
         return False, detail
     frame = _chat_header_frame()
     if frame is None:
         return False, _RECIPIENT_BLOCKED
-    confirmed_frame = _confirmed_text_card_frame
-    if confirmed_frame is not None and confirmed_frame != (cid, frame):
+    if confirmed_frame is not None and confirmed_frame != frame:
         return False, _RECIPIENT_BLOCKED
     vetoed = False
     input_unverified = False
@@ -4186,17 +4185,16 @@ def _opening_account_matches(store: Store, account: str) -> bool:
         return False
 
 
-def _opening_card_guard(store: Store, cid: str, account: str, source: tuple, version: str, seq: int):
+def _opening_card_guard(store: Store, cid: str, account: str, source: tuple, version: str, seq: int,
+                        confirmed_frame=None):
     proof = _recipient_proof
-    confirmed_frame = _confirmed_text_card_frame
     bound = _recipient_binding_enabled
     binding = deepcopy(remote_cfg.recipient_bindings(account).get(cid)) if bound else None
     checked = float("-inf")
 
     def locally_allowed() -> bool:
         if confirmed_frame is not None:
-            same_session = (_confirmed_text_card_frame == confirmed_frame
-                            and confirmed_frame == (cid, _chat_header_frame()))
+            same_session = confirmed_frame == _chat_header_frame()
         else:
             same_session = bool(proof and proof[0] == cid and proof == _recipient_proof)
         return bool(same_session
@@ -4220,7 +4218,7 @@ def _opening_card_guard(store: Store, cid: str, account: str, source: tuple, ver
 
 
 def _send_opening_card(store: Store, cid: str, card: dict, before: dict[str, bytes], text_id: str,
-                       authorize, authorize_enter) -> tuple[str, str, str]:
+                       authorize, authorize_enter, *, confirmed_frame=None) -> tuple[str, str, str]:
     ready, detail = desktop_send_ready("health")
     if not ready:
         return "deferred", detail, ""
@@ -4234,6 +4232,7 @@ def _send_opening_card(store: Store, cid: str, card: dict, before: dict[str, byt
     try:
         ok, detail = _send_location_to_recipient(store, cid, card["lng"], card["lat"], card["address"], card["name"],
                                                  authorize=authorize, authorize_enter=before_enter,
+                                                 confirmed_frame=confirmed_frame,
                                                  log=lambda value: log(f"    {value}"))
     except Exception as exc:
         return "unknown", f"位置卡发送异常（{type(exc).__name__}），需核对落点", ""
@@ -4276,7 +4275,7 @@ def _opening_card_matches(cid: str, card: dict, outbound: dict[str, bytes], *, h
 
 
 def _attempt_opening_card(store: Store, cid: str, seq: int, version: str, text_id: str, card: dict,
-                          authorize, authorize_enter) -> str:
+                          authorize, authorize_enter, *, confirmed_frame=None) -> str:
     global _last_reply_at
     if not rlog.begin_opening_card(cid, seq, version):
         return "blocked"
@@ -4294,7 +4293,8 @@ def _attempt_opening_card(store: Store, cid: str, seq: int, version: str, text_i
         status, detail, message_id = "deferred", "招聘文字的原发送记录暂不可核对，位置卡未执行", ""
     else:
         _last_reply_at = time.time()
-        status, detail, message_id = _send_opening_card(store, cid, card, before, text_id, authorize, authorize_enter)
+        status, detail, message_id = _send_opening_card(
+            store, cid, card, before, text_id, authorize, authorize_enter, confirmed_frame=confirmed_frame)
     rlog.finish_opening_card(cid, seq, version, "ready" if status == "blocked" else status, detail, message_id)
     _report_opening_card(cid, seq, status, detail, message_id)
     return status
@@ -5259,13 +5259,16 @@ def _appointment_card_after_inbound(rows, account, cid, plan, now):
     return bool(rows[2:])
 
 
-def _resume_reply_deliveries(store, cfg, account):
+def _resume_reply_deliveries(store, cfg, account, *,
+                             after_text: tuple[str, str, str, tuple[int, str]] | None = None):
     global _last_reply_at
     if _reply_source_identity()[0] != "agent":
         return False
     for plan in rlog.active_reply_deliveries(account):
         now = time.time()
         cid, mid = plan["conv_id"], plan["message_id"]
+        if after_text and after_text[:2] != (cid, mid):
+            continue
         hint = str(plan["dify_turn"] or _inbound_hint(plan))
         authorized = plan["identity"] == _reply_plan_identity(cfg, hint, account)
         if not plan["started_at"] and now < plan["retry_at"]:
@@ -5277,6 +5280,9 @@ def _resume_reply_deliveries(store, cfg, account):
         rows = current_history()
         index = plan["step"]
         part = plan["parts"][index]
+        if after_text and (part["kind"] != "location" or not plan["receipts"]
+                           or plan["receipts"][-1] != after_text[2] or _chat_header_frame() != after_text[3]):
+            return False
         if rows is not None and plan["started_at"]:
             receipt = _delivery_readback(store, rows, account, cid, plan, part)
             if receipt:
@@ -5330,7 +5336,8 @@ def _resume_reply_deliveries(store, cfg, account):
                 or not match_target({"conv_id": cid, "conv_name": term}, cfg["target"])
                 or not search or _picker_search_held(account, cid, search) or _misrouted_search_held(account, cid, search)):
             continue
-        if now - _last_reply_at < max(_LOCATION_MIN_GAP, float(cfg.get("cooldown") or 0)):
+        gap = max(_LOCATION_MIN_GAP, float(cfg.get("cooldown") or 0))
+        if now - _last_reply_at < gap:
             continue
         if not _check_reply_mode("online") or not desktop_send_ready("health")[0] or not compat.wait_clipboard_writable(timeout=15):
             return False
@@ -5353,28 +5360,42 @@ def _resume_reply_deliveries(store, cfg, account):
         _last_reply_at = time.time()
         try:
             if part["kind"] == "text":
+                card_next = index + 1 < len(plan["parts"]) and plan["parts"][index + 1]["kind"] == "location"
                 status, detail, receipt = _send_text(
                     store, term, cid, part["body"], route="auto", log_fn=log, require_recipient=True,
                     authorize=lambda: still_current() and _check_reply_mode("online"),
                     authorize_before_paste=still_current, dispatch_guard=still_current,
-                    evidence=evidence, message_id=mid, part=index + 1, parts=len(plan["parts"]))
+                    capture_recipient=card_next, evidence=evidence, message_id=mid, part=index + 1,
+                    parts=len(plan["parts"]))
             else:
-                opened, detail, _ = _send_text(store, term, cid, "", route="reply_card_recovery", log_fn=log,
-                                               open_only=True, authorize=still_current)
+                if after_text:
+                    _, _, anchor, confirmed_frame = after_text
+                    opened, detail = "ready", ""
+                else:
+                    anchor, confirmed_frame = "", None
+                    opened, detail, _ = _send_text(store, term, cid, "", route="reply_card_recovery", log_fn=log,
+                                                   open_only=True, authorize=still_current)
                 if opened != "ready":
                     status, receipt = "deferred", ""
                 else:
-                    before = _location_outbound(store, cid, "")
+                    before = _location_outbound(store, cid, anchor)
                     if before is None:
                         status, detail, receipt = "deferred", "位置卡发送前无法读取企微历史", ""
                     else:
+                        frame_option = {"confirmed_frame": confirmed_frame} if after_text else {}
                         status, detail, receipt = _send_opening_card(
-                            store, cid, part["card"], before, "", still_current,
+                            store, cid, part["card"], before, anchor, still_current,
                             lambda: (not appointment_card or _brain.appointment_delivery_permission(plan["trace_id"], cid) == "allow")
-                            and still_current() and _check_reply_mode("online"))
+                            and still_current() and _check_reply_mode("online"), **frame_option)
             if status == "sent":
-                if rlog.confirm_delivery_part(account, cid, mid, index, receipt) and index + 1 == len(plan["parts"]):
-                    _brain.log_delivery(plan["trace_id"], "sent", session_key=cid, detail=detail, message_id=receipt)
+                if rlog.confirm_delivery_part(account, cid, mid, index, receipt):
+                    if index + 1 == len(plan["parts"]):
+                        _brain.log_delivery(plan["trace_id"], "sent", session_key=cid, detail=detail, message_id=receipt)
+                    elif frame := evidence.get("confirmed_card_frame"):
+                        # Keep this evidence within the current operation. Leave the card in
+                        # the ledger if the window changes while the normal send gap elapses.
+                        time.sleep(max(0.0, _last_reply_at + gap - time.time()))
+                        _resume_reply_deliveries(store, cfg, account, after_text=(cid, mid, receipt, frame))
             elif evidence.get("unsent") or status == "deferred" or (
                     part["kind"] == "location" and status == "blocked"):
                 rlog.defer_delivery_part(account, cid, mid, index, time.time() + 30, detail,
@@ -6058,6 +6079,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         opening_source = _reply_source_identity()
                         opening_target_verified = False
                         opening_text_id = ""
+                        opening_frame = None
                         opening_version = str(ores.get("version") or "")
 
                         def stage_following_cards(index: int, delay: float) -> None:
@@ -6145,6 +6167,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                     _send_stall.pop(stall_key, None)
                                     opening_target_verified = True
                                     opening_text_id = outgoing_id
+                                    opening_frame = opening_evidence.get("confirmed_card_frame")
                                     cards = _opening_card_entries(ores, index, float(cfg["cooldown"]))
                                     if outgoing_id:
                                         rlog.record_opening_evidence(cid, outgoing_id, mid, seq, str(item["content"]), cards)
@@ -6287,7 +6310,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                                         time.time() + 60, trigger_id=mid)
                                 card_status = _attempt_opening_card(
                                     store, cid, seq, opening_version, opening_text_id, card,
-                                    *_opening_card_guard(store, cid, account, opening_source, opening_version, seq),
+                                    *_opening_card_guard(store, cid, account, opening_source, opening_version, seq, opening_frame),
+                                    confirmed_frame=opening_frame,
                                 )
                                 if card_status == "sent":
                                     stage_following_cards(index, float(item.get("delay_ms", 2000)) / 1000.0)
