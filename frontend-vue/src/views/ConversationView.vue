@@ -1012,7 +1012,7 @@ async function restartConversation(): Promise<void> {
   if (!device || !conversation) return
   try {
     await ElMessageBox.confirm(
-      `确认重启「${conversation.nickname || conversation.customer_id}」的会话？\n该客户的状态将重置为进行中，并尝试重跑尚未回复的消息。`,
+      `确认重启「${conversation.nickname || conversation.customer_id}」的会话？\n客户状态将改为进行中。客户端会核对卡住的回复；本次操作不会补发。`,
       '重启会话',
       { type: 'warning', confirmButtonText: '确认重启', cancelButtonText: '取消' },
     )
@@ -1021,15 +1021,12 @@ async function restartConversation(): Promise<void> {
   }
   try {
     const { data } = await conversationsApi.restart(conversation.customer_id, device.device_code)
-    // 按后端真实结果提示：清未读、下发重跑指令、解除暂停是三个独立结果，
-    // 笼统说「已重启」会让运营以为卡住的回复已经处理，实际可能只是改了状态。
-    const notes: string[] = []
+    const notes: string[] = ['客户状态已改为进行中']
     if (data.unread_cleared === true) notes.push('未读已清除')
     const controls = Array.isArray(data.controls) ? data.controls.length : 0
-    if (controls > 0) notes.push(`已下发 ${controls} 个重跑指令`)
+    if (controls > 0) notes.push('已请求客户端核对回复，本次不补发；结果可在客户端队列查看')
     else if (typeof data.controls_note === 'string' && data.controls_note) notes.push(data.controls_note)
-    if (data.phase_reset === true) notes.push('已解除会话暂停')
-    ElMessage.success(notes.length ? `会话已重启：${notes.join('；')}` : '会话已重启')
+    ElMessage.info(notes.join('；'))
     activeConversation.value = null
     messages.value = []
     await loadConversations()

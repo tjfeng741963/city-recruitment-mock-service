@@ -6,7 +6,7 @@ export const REPLY_QUEUE_FRESH_MS = 60_000;
 const ACTIONS = ["top", "pause", "skip", "resume", "review_opening"] as const;
 type Action = typeof ACTIONS[number];
 type Snapshot = { account_id:string;epoch:string;sequence:number;observed_at:number;received_at:number;total:number;executable:number;items_json:string;retired_epochs_json:string };
-type Item = {conv_id:string;message_id:string;version:string;state:string;order:number;nickname:string;preview:string;queued_at:number;count:number;error:string;reply_preview:string;priority:number;can_review_opening?:boolean};
+type Item = {conv_id:string;message_id:string;version:string;state:string;order:number;nickname:string;preview:string;queued_at:number;count:number;error:string;reply_preview:string;priority:number;can_review_opening?:boolean;can_reconcile_reply?:boolean};
 const STATES = ["pending","generating","sending","paused","held","unknown","failed","waiting"];
 const text = (v:unknown,n=200) => typeof v === "string" ? v.slice(0,n) : "";
 const number = (v:unknown) => typeof v === "number" && Number.isSafeInteger(v) && v>=0 ? v : 0;
@@ -54,38 +54,30 @@ export function requestReplyControl(db:DatabaseSync,device:string,operator:numbe
   return {ok:true,id,status:"pending" as const};
 }
 
-/**
- * 「重启会话」用：对指定会话里卡在 held/unknown 的轮次下发 resume 指令。
- *
- * 为什么不直接改 items_json：那是客户端上报的快照，服务端改写等于伪造客户端状态，
- * 客户端下次同步会把它覆盖回去，中间窗口还可能让队列统计骗过运营。控制指令是唯一
- * 有回执（applied/rejected/expired）的通道，失败也能在队列里查到原因。
- *
- * 队列未同步/已过期时不报错：老客户端没有队列能力，重启仍应完成清未读等动作，
- * 只是没有可下发的指令。返回 skipped 供接口如实告知前端。
- */
-export function requestRestartResume(db:DatabaseSync,device:string,convIds:string[],operator:number,now=Date.now()) {
+/** Restart requests reconciliation; a device snapshot is never rewritten as a successful retry. */
+export function requestRestartReconciliation(db:DatabaseSync,device:string,convId:string,operator:number,now=Date.now()) {
   let snapshot:ReturnType<typeof readReplyQueue>;
   try { snapshot=readReplyQueue(db,device,now); }
-  // 快照 JSON 损坏不该让「重启会话」整体失败：清未读等动作仍要完成。
-  catch { return {controls:[],skipped:"客户端队列快照损坏，未下发重跑指令"}; }
-  if (!snapshot.supported || snapshot.stale) return {controls:[],skipped:"客户端队列尚未同步或已过期，未下发重跑指令"};
-  const targets=convIds.filter(Boolean);
-  if (!targets.length) return {controls:[],skipped:"会话没有可对应的客户端会话，未下发重跑指令"};
-  const pending=new Set((snapshot.controls as Array<{status:string;conv_id:string}>)
-    .filter(row=>row.status==="pending").map(row=>String(row.conv_id)));
-  const controls:{id:string;conv_id:string;action:string;status:string}[]=[];
-  for (const item of snapshot.items) {
-    if (!targets.includes(item.conv_id) || (item.state!=="held" && item.state!=="unknown")) continue;
-    // 已有待确认指令时不重复下发：唯一索引会抛错，且重复点击只会让客户端收到噪音。
-    if (pending.has(item.conv_id)) continue;
-    const id=randomUUID();
-    db.prepare(`INSERT INTO client_reply_controls(id,device_code,account_id,epoch,conv_id,version,action,operator_id,created_at)
-      VALUES (?,?,?,?,?,?,?,?,?)`).run(id,device,snapshot.account_id,snapshot.epoch,item.conv_id,item.version,"resume",operator,now);
-    pending.add(item.conv_id);
-    controls.push({id,conv_id:item.conv_id,action:"resume",status:"pending"});
+  catch { return {controls:[],skipped:"客户端队列快照无法读取，未提交核对"}; }
+  if (!snapshot.supported || snapshot.stale) return {controls:[],skipped:"客户端队列尚未同步或已过期，未提交核对"};
+  if (!isDirectRecipient(snapshot.account_id,convId)) return {controls:[],skipped:"未找到当前企微账号下对应的私聊，未提交核对"};
+  const item=snapshot.items.find(row=>row.conv_id===convId);
+  if (!item && snapshot.truncated) return {controls:[],skipped:"该会话不在本次同步的队列范围内，未提交核对"};
+  if (item?.state==="paused") return {controls:[],skipped:"本轮已暂停，可在客户端队列中恢复"};
+  if (!item || !["held","unknown"].includes(item.state)) return {controls:[],skipped:"当前队列没有需要核对的未回复轮次"};
+  if (item.can_reconcile_reply!==true) return {controls:[],skipped:"此 Windows 客户端暂未上报重启核对能力，未提交核对"};
+  const existing=db.prepare(`SELECT id,account_id,epoch,version,action FROM client_reply_controls
+    WHERE device_code=? AND conv_id=? AND status='pending'`).get(device,convId);
+  const action="reconcile_reply",status="pending";
+  if (existing) {
+    if (existing.action===action && existing.account_id===snapshot.account_id && existing.epoch===snapshot.epoch && existing.version===item.version)
+      return {controls:[{id:String(existing.id),conv_id:convId,action,status}],skipped:""};
+    return {controls:[],skipped:"该会话已有操作等待客户端确认，未重复提交"};
   }
-  return {controls,skipped:controls.length?"":"该会话没有卡住的未回复轮次"};
+  const id=randomUUID();
+  db.prepare(`INSERT INTO client_reply_controls(id,device_code,account_id,epoch,conv_id,version,action,operator_id,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run(id,device,snapshot.account_id,snapshot.epoch,convId,item.version,action,operator,now);
+  return {controls:[{id,conv_id:convId,action,status}],skipped:""};
 }
 
 /** Non-input control exchange: a stale epoch can neither apply receipts nor replace the current queue. */
@@ -114,7 +106,8 @@ export function syncReplyQueue(db:DatabaseSync,device:string,input:Record<string
     items.push({conv_id:conv,message_id:text(row.message_id),version:text(row.version,80),state,
       order:number(row.order),nickname:text(row.nickname,100),preview:text(row.preview,500),queued_at:number(row.queued_at),
       count:Math.max(1,number(row.count)),error:text(row.error,300),reply_preview:text(row.reply_preview,500),priority:number(row.priority),
-      can_review_opening:state==="held" && row.can_review_opening===true});
+      can_review_opening:state==="held" && row.can_review_opening===true,
+      can_reconcile_reply:["held","unknown"].includes(state) && row.can_reconcile_reply===true});
   }
   // 被跳过的项不再计入总数，否则看板会把它们算成「截断丢失」。
   const dropped=Math.max(0,input.items.length-items.length);
