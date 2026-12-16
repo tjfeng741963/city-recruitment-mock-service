@@ -752,7 +752,8 @@ def test_shared_display_name_uses_the_original_peers_own_alternative(client):
 
 @pytest.mark.parametrize("name", ["张先生", "🐾", ".", " ", "1a b"])
 @pytest.mark.parametrize("change", ["none", "wrong-chat", "switched", "account", "stuck", "no-match",
-                                    "expanded-composer", "switched-after-paste", "cleared-draft", "caret"])
+                                    "expanded-composer", "switched-after-paste", "cleared-draft", "caret",
+                                    "late-title", "title-keeps-changing", "new-window", "title-after-proof"])
 def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch, name, change):
     agent, store, _ = client
     store.names = {PEER: name, "rival": name}
@@ -761,7 +762,8 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
     store.add(message(3, 102, sender="rival", cid=f"S:{ACCOUNT}_rival", text="什么岗位"))
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
-    monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "same title"))
+    title = (1, "same title")
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: title)
     monkeypatch.setattr(agent, "_history_row", lambda hwnd, term: None if change == "no-match" else (152, 130))
     monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
     agent.win.win32gui.GetForegroundWindow.return_value = 1
@@ -774,20 +776,33 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=frames))
     visible = b"chat"
     monkeypatch.setattr(agent, "_chat_transcript", lambda hwnd: visible)
-    monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *args, **kw:
-                        "另一位\n什么岗位" if change == "wrong-chat" or visible.startswith(b"wrong")
-                        else "做 寒 假 工\n什么岗位")
+
+    def recognize(*args, **kwargs):
+        nonlocal title
+        if change == "late-title":
+            title = (1, "rendered title")
+        if change == "title-keeps-changing":
+            title = (1, title[1] + "!")
+        if change == "new-window":
+            title = (2, "same title")
+        if change == "wrong-chat" or visible.startswith(b"wrong"):
+            return "另一位\n什么岗位"
+        return "做 寒 假 工\n什么岗位"
+
+    monkeypatch.setattr(agent, "_read_recipient_ocr", recognize)
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"4": "岗位介绍"}]))
     monkeypatch.setattr(agent.win, "tap", MagicMock(), raising=False)
     monkeypatch.setattr(agent.win, "hotkey", MagicMock(), raising=False)
 
     def sender(_store, term, body, *, expect_id, verify_db, log):
-        nonlocal visible
+        nonlocal visible, title
         assert term == "做寒假工" and expect_id == CID
         log("步骤0 前台就位")
         agent.win.hotkey("ctrl", "v")
         agent.win.tap("enter")
         log("步骤1 已回车进入会话")
+        if change == "title-after-proof":
+            title = (1, "different chat")
         if change == "switched":
             visible = b"wrong chat with same title"
         if change == "cleared-draft":
@@ -810,7 +825,7 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
         agent.win.click.assert_not_called()
     else:
         agent.win.click.assert_called_once_with(162, 150)
-    if change in ("none", "expanded-composer", "cleared-draft", "caret"):
+    if change in ("none", "expanded-composer", "cleared-draft", "caret", "late-title"):
         assert result[0] == "sent"
         agent.win.tap.assert_called_once_with("enter")
     else:

@@ -3743,9 +3743,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             current_name, current_search, _ = _recipient_search_choice(store, cid, allow_cursor_hint=cursor_guard)
             if current_name != name or current_search != original_search:
                 return False
-        if cursor_guard and (not header_frame or not _opening_account_matches(store, account)
-                             or _chat_header_frame() != header_frame):
-            return False
+        if cursor_guard:
+            if not header_frame or not _opening_account_matches(store, account):
+                return False
+            if _chat_header_frame() != header_frame:
+                event("recipient_header_changed", stage=phase)
+                return False
         if transcript is not None:
             current = _chat_transcript(header_frame[0])
             if current != transcript:
@@ -3941,23 +3944,33 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                     if (not _opening_account_matches(store, account) or after != cursors_before
                             or _inbound_search_anchor(store, account, cid) != inbound_anchor):
                         raise _RecipientUnverified("ambiguous_search_target")
-                    # WeCom animates the matching bubble. Acquire an unchanged frame across
-                    # recognition before accepting proof, then keep the strict pre-paste guard.
+                    # The title can finish rendering after the matching bubble. Bind them
+                    # only when both stay stable across the same read. Once bound, never
+                    # replace the header during draft cleanup, paste or send.
                     for _ in range(2):
                         transcript = _chat_transcript(header_frame[0])
                         if not transcript:
                             break
                         visible = _read_recipient_ocr((transcript,), "zh-Hans-CN")
-                        if _chat_transcript(header_frame[0]) == transcript:
-                            if _visible_inbound_matches(store, cid, inbound_anchor, visible):
-                                break
-                            event("inbound_unmatched", line_sizes=[len("".join(line.split()))
-                                  for line in visible.splitlines()[:12]])
-                            raise _RecipientUnverified("inbound_not_visible")
+                        stable_chat = _chat_transcript(header_frame[0]) == transcript
+                        current_header = _chat_header_frame()
+                        if not current_header or current_header[0] != header_frame[0]:
+                            raise _RecipientUnverified("foreground_changed_after_search")
+                        if current_header != header_frame or not stable_chat:
+                            event("history_view_changed", title_changed=current_header != header_frame)
+                            header_frame = current_header
+                            continue
+                        if _visible_inbound_matches(store, cid, inbound_anchor, visible):
+                            break
+                        event("inbound_unmatched", line_sizes=[len("".join(line.split()))
+                              for line in visible.splitlines()[:12]])
+                        raise _RecipientUnverified("inbound_not_visible")
                     else:
                         raise _RecipientUnverified("inbound_not_stable")
                     if not transcript:
                         raise _RecipientUnverified("inbound_not_visible")
+                    if _inbound_search_anchor(store, account, cid) != inbound_anchor:
+                        raise _RecipientUnverified("ambiguous_search_target")
                     event("original_inbound_verified", inbound_id=inbound_anchor[0])
             if guard and retry_missing_heading:
                 # Search already proved which main window was used. Allow its
@@ -6030,7 +6043,10 @@ def _restore_history_search(store, cfg, account, cutoff):
     """One history-based attempt after navigation stopped before the first paste."""
     if _recipient_binding_enabled or rlog._queue_account != account:
         return False
-    reason = "零出站已复核，独立核对记录行及清理旧草稿前后的原私聊"
+    # Unread-only navigation is unchanged. Only an already-read thread with
+    # a unique incoming message can benefit from the synchronized view proof.
+    unread_reason = "零出站已复核，独立核对记录行及清理旧草稿前后的原私聊"
+    history_reason = "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?,?)
         AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE}
@@ -6043,21 +6059,27 @@ def _restore_history_search(store, cfg, account, cutoff):
         AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=selected.conv_id
                         AND r.message_id=selected.message_id AND (r.finished_at IS NULL OR r.reason=?
                             OR r.operator<>'自动补回' OR r.outcome<>'held'))"""
-    params = (cutoff, _AMBIGUOUS_RECIPIENT, _STUCK_SEARCH, _RECIPIENT_BLOCKED, account, reason)
+    params = (cutoff, _AMBIGUOUS_RECIPIENT, _STUCK_SEARCH, _RECIPIENT_BLOCKED, account, history_reason)
     with rlog._welcome_conn() as db:
         rows = db.execute(f"SELECT * FROM reply_log selected WHERE {eligible} ORDER BY msg_time DESC", params).fetchall()
+    unread_targets = recipient_locator.unread_targets(store) if rows else set()
     for raw in rows:
         row = dict(raw)
         cid = row["conv_id"]
+        unread = cid in unread_targets
         if (not _recipient_other(account, cid) or cid in remote_cfg.takeover_sessions()
                 or cid in remote_cfg.abandoned_sessions() or is_system_conv(cid, row["conv_name"])
                 or not match_target(row, cfg["target"]) or not _opening_account_matches(store, account)
-                or (not _inbound_search_anchor(store, account, cid) and cid not in recipient_locator.unread_targets(store))
+                or (not unread and not _inbound_search_anchor(store, account, cid))
                 or _missing_name_recovery_history(store, account, cid, row) != 0
                 or not _catchup_still_unanswered(store, account, row)):
             continue
+        recovery_reason = unread_reason if unread else history_reason
         with rlog._welcome_conn() as db:
             db.execute("BEGIN IMMEDIATE")
+            if unread and db.execute("""SELECT 1 FROM reply_recoveries WHERE conv_id=? AND message_id=?
+                                     AND reason=?""", (cid, row["message_id"], unread_reason)).fetchone():
+                continue
             changed = db.execute(f"""UPDATE reply_log AS selected SET status='pending',
                 last_step='catchup-queued',error=NULL WHERE {eligible} AND id=? AND replied_at=?""",
                 (*params, row["id"], row["replied_at"])).rowcount
@@ -6066,7 +6088,7 @@ def _restore_history_search(store, cfg, account, cutoff):
             db.execute("""INSERT INTO reply_recoveries
                 (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)
                 VALUES (?,?,'自动补回',?,'held',?,?)""",
-                (cid, row["message_id"], reason, row["error"], time.time()))
+                (cid, row["message_id"], recovery_reason, row["error"], time.time()))
         log("history_search_queued", scope="queue", conv_id=cid, message_id=row["message_id"])
         return True
     return False
