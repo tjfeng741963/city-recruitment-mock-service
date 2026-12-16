@@ -1703,6 +1703,11 @@ def _conversation_peer_name(store: Store, cid: str) -> str:
     return ""
 
 
+_JOB_SOURCE = re.compile(
+    r"(?:我是从?|我在|从|在)?(?:boss(?:直聘)?|智联招聘|前程无忧|招聘平台)(?:上面?|里)?"
+    r"(?:联系|沟通|聊|咨询|应聘|投递|看到)(?:过|了)?(?:的|你|你的|岗位|招聘信息)?", re.I | re.ASCII)
+
+
 def _inbound_search_anchor(store: Store, account: str, cid: str) -> tuple[str, str] | None:
     """A recent, distinctive incoming line. Never use a phone, a greeting or another chat's text."""
     peer = _recipient_other(account, cid)
@@ -1720,15 +1725,20 @@ def _inbound_search_anchor(store: Store, account: str, cid: str) -> tuple[str, s
             ).fetchall()
             for mid, kind, raw in rows:
                 line = _read_message_text(raw, kind).strip()
-                if (not 4 <= len(line) <= 18
-                        or not re.fullmatch(r"[\u4e00-\u9fff]+(?:[/／、][\u4e00-\u9fff]+)*", line)
+                if not 4 <= len(line) <= 18:
+                    continue
+                source = _JOB_SOURCE.fullmatch(line)
+                if not source and (not re.fullmatch(r"[\u4e00-\u9fff]+(?:[/／、][\u4e00-\u9fff]+)*", line)
                         or len(re.findall(r"[\u4e00-\u9fff]", line)) < 4
                         or re.search(r"添加|开始聊天|我是|姓名|电话|手机|身份证|住址|微信号", line)):
                     continue
                 # Exclude even partial matches in other conversations, including groups and self sends.
+                # Search is case insensitive for Latin brand names. Keep the
+                # comparison binary so embedded NULs in the message do not truncate it.
+                field = "lower(content)" if source else "content"
                 matches = database.execute(
-                    """SELECT conversation_id,message_id FROM message_table
-                       WHERE instr(CAST(content AS BLOB),?)>0 LIMIT 2""", (line.encode("utf-8"),),
+                    f"""SELECT conversation_id,message_id FROM message_table
+                        WHERE instr(CAST({field} AS BLOB),?)>0 LIMIT 2""", (line.lower().encode("utf-8"),),
                 ).fetchall()
                 if len(matches) == 1 and tuple(matches[0]) == (cid, mid):
                     return str(mid), line
@@ -1741,7 +1751,7 @@ def _visible_inbound_matches(store: Store, cid: str, anchor: tuple[str, str], vi
     """Match a whole bubble, or two exact list boundaries unique to the same original message."""
     mid, term = anchor
     lines = ["".join(line.split()) for line in visible.splitlines()]
-    if term in lines:
+    if term in lines or (_JOB_SOURCE.fullmatch(term) and any(line.lower() == term.lower() for line in lines)):
         return True
     # Windows OCR sometimes misreads one glyph inside a slash-separated list.
     # Require both complete outer fields on one line, and rule out every other
@@ -3439,7 +3449,7 @@ def _unread_preview_row(store, cid, badges, hwnd, divider):
     if not recent or str(recent[0].get("sender_id")) != _recipient_other(_recipient_account(store), cid):
         return None
     preview = "".join(str(recent[0].get("text") or "").split())
-    if not 1 <= len(preview) <= 9 or not 0 <= time.time() - _to_ts(recent[0].get("time")) < 86400:
+    if not 1 <= len(preview) <= 12 or not 0 <= time.time() - _to_ts(recent[0].get("time")) < 86400:
         return None
     from screenshot import encode_png, grab
 
@@ -3453,7 +3463,7 @@ def _unread_preview_row(store, cid, badges, hwnd, divider):
     if not result:
         return None
     hits = [int(line["y"]) // 2 for line in json.loads(result)["lines"]
-            if "".join(line["text"].split()) == preview]
+            if "".join(line["text"].split()).lower() == preview.lower()]
     if len(hits) != 1:
         return None
     matches = [(x, y) for x, y in badges if 15 <= hits[0] - y <= 38]
@@ -3483,8 +3493,10 @@ def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | 
             if not badge:
                 badge = _unread_preview_row(store, cid, badges, hwnd, divider)
             if not badge:
+                stamp = next((value for _, value, key in rows if key == cid), 0)
                 log("unread_row_ambiguous", scope="send", badges=len(badges), rows=len(rows), unread=len(unread),
-                    listed=any(key == cid for _, _, key in rows))
+                    listed=bool(stamp), age_seconds=int(time.time() - stamp) if stamp else None,
+                    same_minute=sum(value // 60 == stamp // 60 for _, value, _ in rows))
                 return None
             x, y = badge
         return x + (divider - x) // 3, y + 14
@@ -6134,15 +6146,23 @@ def _restore_history_search(store, cfg, account, cutoff):
                 or _missing_name_recovery_history(store, account, cid, row) != 0
                 or not _catchup_still_unanswered(store, account, row)):
             continue
+        source_anchor = None
+        if unread and _JOB_SOURCE.fullmatch(str(row.get("in_text") or "").strip()):
+            source_anchor = _inbound_search_anchor(store, account, cid)
         recovery_reason = unread_reason if unread else history_reason
         with rlog._welcome_conn() as db:
             db.execute("BEGIN IMMEDIATE")
             if unread:
                 tried = {item[0] for item in db.execute("""SELECT reason FROM reply_recoveries
                     WHERE conv_id=? AND message_id=?""", (cid, row["message_id"]))}
-                if clock_reason in tried or history_reason in tried:
+                if history_reason in tried:
                     continue
-                if unread_reason in tried:
+                if (unread_reason in tried and source_anchor and source_anchor[0] == str(row["message_id"])
+                        and time.time() - row["replied_at"] >= 120):
+                    recovery_reason = history_reason
+                elif clock_reason in tried:
+                    continue
+                elif unread_reason in tried:
                     # Allow one more lookup once the relative timestamp can
                     # switch to a clock. Never repeat it across restarts.
                     if (row["error"] != _AMBIGUOUS_RECIPIENT or time.time() - row["msg_time"] < 1800

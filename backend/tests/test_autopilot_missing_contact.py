@@ -740,6 +740,24 @@ def test_find_original_turn_from_account_and_unique_inbound(client, name):
     assert agent._inbound_search_anchor(store, ACCOUNT, CID) is None
 
 
+@pytest.mark.parametrize("text", ["我是boss上联系的", "BOSS直聘上沟通过的", "我在boss上咨询过"])
+def test_job_source_anchor_must_be_unique_even_across_capitalization(client, text):
+    agent, store, _ = client
+    store.names = {PEER: "   "}
+    store.add(message(1, int(time.time()), text=text))
+    assert agent._inbound_search_anchor(store, ACCOUNT, CID) == ("1", text)
+    assert agent._visible_inbound_matches(store, CID, ("1", text), text.swapcase())
+    store.add(message(2, int(time.time()), sender="other", cid=f"S:{ACCOUNT}_other", text=text.swapcase()))
+    assert agent._inbound_search_anchor(store, ACCOUNT, CID) is None
+
+
+@pytest.mark.parametrize("text", ["我是张先生", "我是boss王先生", "我是boss上联系的13900000000", "boss姓名张先生"])
+def test_job_source_anchor_excludes_personal_details(client, text):
+    agent, store, _ = client
+    store.add(message(1, int(time.time()), text=text))
+    assert agent._inbound_search_anchor(store, ACCOUNT, CID) is None
+
+
 def test_chat_transcript_includes_lower_bubbles_but_excludes_toolbar_and_draft(client, monkeypatch):
     agent, _, _ = client
     screenshot = MagicMock()
@@ -1085,10 +1103,11 @@ def test_retry_verified_chat_once_after_an_unopened_history_result(client, tmp_p
         assert not ledger.pending()
 
 
-def test_unread_time_recovery_only_once_after_clock_becomes_visible(client, monkeypatch, tmp_path):
+@pytest.mark.parametrize("text", ["我已经添加了你，现在我们可以开始聊天了。", "我是boss上联系的"])
+def test_unread_time_recovery_only_once_after_clock_becomes_visible(client, monkeypatch, tmp_path, text):
     agent, store, ledger = client
     now = int(time.time())
-    row = message(1, now - 20, text="我已经添加了你，现在我们可以开始聊天了。")
+    row = message(1, now - 20, text=text)
     row["conv_name"] = "   "
     store.names = {PEER: row["conv_name"]}
     store.add(row)
@@ -1103,7 +1122,7 @@ def test_unread_time_recovery_only_once_after_clock_becomes_visible(client, monk
     assert agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
     assert ledger.mark_recipient_blocked("1", CID, agent._AMBIGUOUS_RECIPIENT)
     assert not agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
-    monkeypatch.setattr(agent.time, "time", lambda: now + 1900)
+    monkeypatch.setattr(agent.time, "time", lambda: now + (180 if "boss" in text else 1900))
     assert agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
     assert ledger.mark_recipient_blocked("1", CID, agent._AMBIGUOUS_RECIPIENT)
     ledger = load_reply_store(tmp_path / "reply.db")
