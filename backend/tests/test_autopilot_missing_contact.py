@@ -810,6 +810,22 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
             assert evidence["search_stuck"]
 
 
+def test_separated_inbound_requires_two_exact_fragments_unique_to_one_message(client):
+    agent, store, _ = client
+    text = "叉车/普工/焊工"
+    store.add(message(1, 100, text=text))
+    anchor = agent._inbound_search_anchor(store, ACCOUNT, CID)
+    check = agent._visible_inbound_matches
+    assert check(store, CID, anchor, "叉 车 / 普 工 / 焊 工")
+    assert check(store, CID, anchor, "叉 车 / 昔 工 / 焊 工")
+    assert not check(store, CID, anchor, "叉车/昔工\n/焊工")
+    assert not check(store, CID, anchor, "叉车/昔工/电工")
+    assert not check(store, CID, anchor, "叉车/昔工/焊工吗")
+    assert not check(store, CID, ("1", "做寒假工"), "做寒暇工")
+    store.add(message(2, 101, sender="rival", cid=f"S:{ACCOUNT}_rival", text="叉车/电工/焊工"))
+    assert not check(store, CID, anchor, "叉车/昔工/焊工")
+
+
 def test_history_result_is_the_exact_chat_preview_not_the_search_box(client):
     agent, _, _ = client
     def row(text, y):
@@ -841,6 +857,29 @@ def test_faint_preview_only_navigates_within_a_single_history_result(client):
     assert agent._history_highlight(lines[:-1], pixels, width, "做寒假工") is None
     highlight(308)
     assert agent._history_highlight(lines, pixels, width, "做寒假工") is None
+
+
+@pytest.mark.parametrize("term,readable", [("做寒假工", False), ("叉车/普工/焊工", True)])
+def test_single_preview_above_global_search_when_ocr_omits_heading(client, term, readable):
+    agent, _, _ = client
+    width, height = 940, 1300
+    pixels = bytearray(b"\xff\xff\xff\0" * width * height)
+    # Factory desktop, at 2x. OCR lost both the term and the history section label.
+    lines = [{"text": "进入全局搜索 更多结果", "x": 284, "y": 379, "height": 25},
+             {"text": "查找相关内容", "x": 284, "y": 426, "height": 22}]
+    if readable:
+        lines.insert(0, {"text": "叉 车 / 昔 工 / 焊 工", "x": 284, "y": 255, "height": 22})
+    assert agent._history_highlight(lines, pixels, width, term) is None
+    for y in range(254, 274):
+        start = (y * width + 284) * 4
+        pixels[start:start + len(term) * 80] = b"\xfc\xb0\x6c\0" * (len(term) * 20)
+    point = agent._history_highlight(lines, pixels, width, term)
+    assert point and 284 <= point[0] < 284 + len(term) * 20 and 254 <= point[1] < 274
+    assert agent._history_highlight(lines[:-1], pixels, width, term) is None
+    assert agent._history_highlight(lines + [lines[-2]], pixels, width, term) is None
+    for line in lines[-2:]:
+        line["y"] += 124  # a second conversation row
+    assert agent._history_highlight(lines, pixels, width, term) is None
 
 
 def test_history_single_row_requires_one_avatar_and_the_history_section(client):

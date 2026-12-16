@@ -1737,6 +1737,35 @@ def _inbound_search_anchor(store: Store, account: str, cid: str) -> tuple[str, s
     return None
 
 
+def _visible_inbound_matches(store: Store, cid: str, anchor: tuple[str, str], visible: str) -> bool:
+    """Match a whole bubble, or two exact list boundaries unique to the same original message."""
+    mid, term = anchor
+    lines = ["".join(line.split()) for line in visible.splitlines()]
+    if term in lines:
+        return True
+    # Windows OCR sometimes misreads one glyph inside a slash-separated list.
+    # Require both complete outer fields on one line, and rule out every other
+    # stored message containing both fields, including group chats and self sends.
+    parts = re.split(r"[/／、]", term)
+    if len(parts) < 3 or min(len(parts[0]), len(parts[-1])) < 2:
+        return False
+    first, last = parts[0], parts[-1]
+    if not any(len(line) == len(term) and line.startswith(term[:len(first) + 1])
+               and line.endswith(term[-len(last) - 1:])
+               and sum(a != b for a, b in zip(line, term)) == 1 for line in lines):
+        return False
+    try:
+        with closing(store._conn("message.db")) as database:
+            hits = database.execute(
+                """SELECT conversation_id,message_id FROM message_table
+                   WHERE instr(CAST(content AS BLOB),?)>0 AND instr(CAST(content AS BLOB),?)>0 LIMIT 2""",
+                (first.encode(), last.encode()),
+            ).fetchall()
+        return len(hits) == 1 and hits[0][0] == cid and str(hits[0][1]) == mid
+    except (AttributeError, OSError, sqlite3.Error):
+        return False
+
+
 def _recipient_search_choice(store: Store, cid: str, names=None, *, allow_session: bool = True,
                              allow_short: bool = True, allow_cursor_hint: bool = False) -> tuple[str, str, bool]:
     """Resolve a navigation hint from the intended peer, never from another contact."""
@@ -3386,21 +3415,35 @@ def _history_highlight(lines: list, pixels: bytes, width: int, term: str) -> tup
     """Locate a single faint blue preview. Only the opened conversation can prove identity."""
     labels = [("".join(line["text"].split()), int(line["x"]), int(line["y"])) for line in lines]
     headings = [(x, y) for label, x, y in labels if label == "聊天记录"]
-    if len(headings) != 1:
+    footers = [(x, y) for label, x, y in labels if "全局搜索" in label]
+    if len(footers) != 1:
         return None
-    left, top = headings[0]
-    if not any(label == term and y < top and x > left for label, x, y in labels):
+    column, end = footers[0]
+    if end * width * 4 > len(pixels):
         return None
-    end = min((y for label, _, y in labels if "全局搜索" in label and y > top), default=0)
-    # At double scale the single-row popup spans ~240 pixels between section titles.
-    if not 145 <= end - top <= 325 or not 0 < left < width - 140 or end * width * 4 > len(pixels):
-        return None
+    if headings:
+        left, top = headings[0]
+        if len(headings) != 1 or not any(label == term and y < top and x > left for label, x, y in labels):
+            return None
+        if not 145 <= end - top <= 325 or not 0 < left < width - 140:
+            return None
+        x1, x2 = left + 85, left + 550
+        y1, y2 = top + 60, end - 25
+    else:
+        # On light themes OCR can lose both the heading and the search field. The
+        # two-line global search row shares its left margin with the preview above.
+        if not (330 <= end <= 420 and 228 <= column <= min(width - 110, 440)):
+            return None
+        if not any(abs(x - column) <= 12 and 32 <= y - end <= 62 for _, x, y in labels):
+            return None
+        x1, x2 = column - 12, column + min(440, len(term) * 34 + 12)
+        y1, y2 = end - 146, end - 80
     points = []
-    for y in range(top + 60, end - 25):
-        for x in range(left + 85, min(width - 15, left + 550)):
+    for y in range(y1, y2):
+        for x in range(x1, min(width - 15, x2)):
             offset = (y * width + x) * 4
             blue, green, red = pixels[offset:offset + 3]
-            if blue > 180 and blue - green > 26 and green - red > 12:
+            if blue > 170 and blue - green > 18 and green - red > 8:
                 points.append((x, y))
     if len(points) < 25 or not 8 <= points[-1][1] - points[0][1] <= 40:
         return None
@@ -3831,8 +3874,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                             break
                         visible = _read_recipient_ocr((transcript,), "zh-Hans-CN")
                         if _chat_transcript(header_frame[0]) == transcript:
-                            if search_name in ["".join(line.split()) for line in visible.splitlines()]:
+                            if _visible_inbound_matches(store, cid, inbound_anchor, visible):
                                 break
+                            event("inbound_unmatched", line_sizes=[len("".join(line.split()))
+                                  for line in visible.splitlines()[:12]])
                             raise _RecipientUnverified("inbound_not_visible")
                     else:
                         raise _RecipientUnverified("inbound_not_stable")
@@ -5910,7 +5955,7 @@ def _restore_history_search(store, cfg, account, cutoff):
     """One history-based attempt after navigation stopped before the first paste."""
     if _recipient_binding_enabled or rlog._queue_account != account:
         return False
-    reason = "原私聊独有来信及零出站已复核，核对单条聊天记录和稳定正文"
+    reason = "原私聊独有来信及零出站已复核，按全局搜索上方单行预览定位并核对正文"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?)
         AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE}
