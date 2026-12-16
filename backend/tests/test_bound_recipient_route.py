@@ -154,7 +154,9 @@ def test_nonpilot_send_uses_only_the_current_peer_unique_remark(
     if expected_enters:
         agent.core_send.send.assert_called_once()
         args, kwargs = agent.core_send.send.call_args
-        assert args == (store, "Same" if change == "moved" else remark, "response")
+        # When another contact uses our remark as their nickname, only our own
+        # nickname is distinct. The sender still has to prove the target cursor.
+        assert args == (store, "Same" if change in {"moved", "nickname_collision"} else remark, "response")
         assert kwargs["expect_id"] == cid
         assert kwargs["verify_db"] is True
     else:

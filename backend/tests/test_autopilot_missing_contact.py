@@ -288,14 +288,14 @@ def client(monkeypatch, tmp_path):
     return agent, WeComSnapshot(tmp_path), ledger
 
 
-def _short_nickname_drain(client, monkeypatch, tmp_path, nickname):
+def _short_nickname_drain(client, monkeypatch, tmp_path, nickname, question="岗位还有吗"):
     """短昵称 + 另一位候选人各一条来信，跑一轮 drain。"""
     agent, store, ledger = client
     other, cid = "other_peer", f"S:{ACCOUNT}_other_peer"
     store.names = {PEER: nickname, other: "另一位候选人"}
     stamp = int(time.time()) - 30
     for row in (
-        {**message(1, stamp, text="岗位还有吗"), "conv_name": nickname},
+        {**message(1, stamp, text=question), "conv_name": nickname},
         {**message(2, stamp + 1, cid=cid, sender=other, text="在哪里上班？"), "conv_name": store.names[other]},
     ):
         store.add(row)
@@ -317,7 +317,7 @@ def _short_nickname_drain(client, monkeypatch, tmp_path, nickname):
     return store, ledger, brain, send, cid, result
 
 
-@pytest.mark.parametrize("nickname", ["风", "A", "Z.", "😔"])
+@pytest.mark.parametrize("nickname", ["风", "A", "Z.", "😔", "   "])
 def test_unique_short_nickname_replies_to_its_own_conversation(client, monkeypatch, tmp_path, nickname):
     """2026-12-14 e97172a：本机唯一的单字/符号/表情昵称允许原样作为搜索词。
 
@@ -337,9 +337,9 @@ def test_unique_short_nickname_replies_to_its_own_conversation(client, monkeypat
 
 
 def test_blank_short_nickname_only_holds_its_own_reply_before_calling_agent(client, monkeypatch, tmp_path):
-    """全空白昵称没有可搜索签名，仍然 held，且不影响其他会话的回复。"""
+    """全空白昵称且只有通用问候，缺少独有证据时不影响其他会话。"""
     store, ledger, brain, send, cid, result = _short_nickname_drain(
-        client, monkeypatch, tmp_path, "   ")
+        client, monkeypatch, tmp_path, "   ", question="你好")
 
     assert (result["blocked"], result["sent"]) == (1, 1)
     brain.chat.assert_called_once()
@@ -347,7 +347,7 @@ def test_blank_short_nickname_only_holds_its_own_reply_before_calling_agent(clie
     send.assert_called_once()
     assert send.call_args.args[2] == cid
     held = ledger.recipient_blocked(CID)
-    assert (held["last_step"], held["attempts"], held["in_text"]) == ("recipient-blocked", 0, "岗位还有吗")
+    assert (held["last_step"], held["attempts"], held["in_text"]) == ("recipient-blocked", 0, "你好")
 
 
 def test_opening_losing_its_search_name_after_reservation_does_not_stop_next_contact(client, monkeypatch, tmp_path):
@@ -726,14 +726,97 @@ def test_recovery_requeues_names_shared_or_substring_of_others(client, rival):
     assert [(r["message_id"], r["last_step"]) for r in ledger.pending()] == [("1", "name-recovery-queued")]
 
 
+@pytest.mark.parametrize("name", ["张先生", "🐾", ".", " ", "\u3164", "1a b", "1", "a"])
+def test_find_original_turn_from_account_and_unique_inbound(client, name):
+    agent, store, _ = client
+    store.names = {PEER: name, "second": name}
+    store.add(message(1, 100, text="做寒假工"))
+    store.add(message(2, 101, text="什么岗位"))
+    store.add(message(3, 102, sender="second", cid=f"S:{ACCOUNT}_second", text="什么岗位"))
+    assert agent._inbound_search_anchor(store, ACCOUNT, CID) == ("1", "做寒假工")
+    assert agent._inbound_search_anchor(store, "different", CID) is None
+    store.add(message(4, 103, sender="second", cid=f"S:{ACCOUNT}_second", text="请问这里可以做寒假工吗"))
+    assert agent._inbound_search_anchor(store, ACCOUNT, CID) is None
+
+
+def test_shared_display_name_uses_the_original_peers_own_alternative(client):
+    agent, store, _ = client
+    store.names = {PEER: "小张应聘", "second": "张先生"}
+    with closing(store._conn("user.db")) as conn, conn:
+        conn.execute("INSERT INTO external_user_relation_v3 VALUES (?, '张先生', '')", (PEER,))
+    assert agent._recipient_search_choice(store, CID) == ("张先生", "小张应聘", False)
+    store.names["third"] = "小张应聘"
+    assert agent._recipient_search_choice(store, CID) == ("张先生", "张先生", False)
+
+
+@pytest.mark.parametrize("name", ["张先生", "🐾", ".", " ", "1a b"])
+@pytest.mark.parametrize("change", ["none", "wrong-chat", "switched", "account", "stuck"])
+def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch, name, change):
+    agent, store, _ = client
+    store.names = {PEER: name, "rival": name}
+    store.add(message(1, 100, text="做寒假工"))
+    store.add(message(2, 101, text="什么岗位"))
+    store.add(message(3, 102, sender="rival", cid=f"S:{ACCOUNT}_rival", text="什么岗位"))
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "same title"))
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: store.account == ACCOUNT)
+    frames = [(1, b"pre"), (1, b"term"), (1, b"term"), (1, b"term") if change == "stuck" else None]
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=frames))
+    visible = b"chat"
+    monkeypatch.setattr(agent, "_chat_transcript", lambda hwnd: visible)
+    monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *args, **kw:
+                        "另一位\n什么岗位" if change == "wrong-chat" else "做 寒 假 工\n什么岗位")
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"4": "岗位介绍"}]))
+    monkeypatch.setattr(agent.win, "tap", MagicMock(), raising=False)
+    monkeypatch.setattr(agent.win, "hotkey", MagicMock(), raising=False)
+
+    def sender(_store, term, body, *, expect_id, verify_db, log):
+        nonlocal visible
+        assert term == "做寒假工" and expect_id == CID
+        log("步骤0 前台就位")
+        agent.win.hotkey("ctrl", "v")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        if change == "switched":
+            visible = b"different chat with same title"
+        if change == "account":
+            store.account = "different"
+        agent.win.hotkey("ctrl", "v")
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": CID}
+
+    agent.core_send.send.side_effect = sender
+    evidence = {}
+    result = agent._send_text(store, name, CID, "岗位介绍", route="opening", log_fn=MagicMock(), evidence=evidence)
+    if change == "none":
+        assert result[0] == "sent"
+        assert agent.win.tap.call_count == 2
+    else:
+        assert result[0] == "blocked" and evidence["unsent"]
+        assert agent.win.hotkey.call_count == agent.win.tap.call_count == 1
+        if change in ("stuck", "wrong-chat"):
+            assert evidence["search_stuck"]
+
+
+@pytest.mark.parametrize("text", ["你好", "？", "我已经添加了你，现在我们可以开始聊天了。", "李同学13900000000", "[图片]"])
+def test_never_use_generic_or_sensitive_text_as_contact_search(client, text):
+    agent, store, _ = client
+    store.add(message(1, 100, text=text))
+    assert agent._inbound_search_anchor(store, ACCOUNT, CID) is None
+
+
 @pytest.mark.parametrize("first_contact", [True, False])
-@pytest.mark.parametrize("change", ["remark", "rival-renamed", "new-inbound"])
+@pytest.mark.parametrize("change", ["remark", "rival-renamed", "new-inbound", "search-stuck"])
 def test_ambiguous_search_waits_for_new_evidence_without_blocking_other_chats(
     client, monkeypatch, tmp_path, first_contact, change,
 ):
     agent, store, ledger = client
     other = f"S:{ACCOUNT}_second"
     store.names = {PEER: "张先生", "rival": "Ai 张先生", "second": "下一位"}
+    if change == "search-stuck":
+        store.names[PEER] = "🐾"
     stamp = int(time.time()) - 30
     for mid, sender, cid in [(1, PEER, CID), (2, "second", other)]:
         row = message(mid, stamp + mid, cid=cid, sender=sender, text="你好")
@@ -752,7 +835,7 @@ def test_ambiguous_search_waits_for_new_evidence_without_blocking_other_chats(
     def send(store, name, cid, text, *, evidence, **options):
         calls.append((cid, name, text))
         if len(calls) == 1:
-            evidence.update(unsent=True, ambiguous_search=True)
+            evidence.update(unsent=True, ambiguous_search=True, search_stuck=change == "search-stuck")
             return "blocked", agent._RECIPIENT_BLOCKED, ""
         return "sent", "confirmed", f"{cid}:{10 + len(calls)}"
 
@@ -767,13 +850,13 @@ def test_ambiguous_search_waits_for_new_evidence_without_blocking_other_chats(
     cfg = {**CFG, "cooldown": 0}
     agent.drain(store, cfg)
     first_body = "岗位介绍" if first_contact else "接着聊"
-    assert calls == [(CID, "张先生", first_body), (other, "下一位", "接着聊")]
+    assert calls == [(CID, store.names[PEER], first_body), (other, "下一位", "接着聊")]
     monkeypatch.setattr(agent, "rlog", load_reply_store(tmp_path / "reply.db"))
     for _ in range(3):
         agent.drain(store, cfg)
     assert len(calls) == 2
     expected = "张先生"
-    if change == "remark":
+    if change in ("remark", "search-stuck"):
         expected = "张先生Z1234"
         with closing(store._conn("user.db")) as conn, conn:
             conn.execute("INSERT INTO external_user_relation_v3 VALUES (?, ?, '')", (PEER, expected))

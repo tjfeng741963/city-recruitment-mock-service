@@ -1703,9 +1703,41 @@ def _conversation_peer_name(store: Store, cid: str) -> str:
     return ""
 
 
+def _inbound_search_anchor(store: Store, account: str, cid: str) -> tuple[str, str] | None:
+    """A recent, distinctive incoming line. Never use a phone, a greeting or another chat's text."""
+    peer = _recipient_other(account, cid)
+    if not peer or _recipient_account(store) != account:
+        return None
+    try:
+        database = store._conn("message.db")
+        if database is None:
+            return None
+        with closing(database):
+            rows = database.execute(
+                """SELECT message_id,content_type,content FROM message_table
+                   WHERE conversation_id=? AND CAST(sender_id AS TEXT)=? AND content_type IN (0,2,573)
+                   ORDER BY send_time DESC,message_id DESC LIMIT 6""", (cid, peer),
+            ).fetchall()
+            for mid, kind, raw in rows:
+                line = _read_message_text(raw, kind).strip()
+                if (not re.fullmatch(r"[\u4e00-\u9fff]{4,18}", line)
+                        or re.search(r"添加|开始聊天|我是|姓名|电话|手机|身份证|住址|微信号", line)):
+                    continue
+                # Exclude even partial matches in other conversations, including groups and self sends.
+                matches = database.execute(
+                    """SELECT conversation_id,message_id FROM message_table
+                       WHERE instr(CAST(content AS BLOB),?)>0 LIMIT 2""", (line.encode("utf-8"),),
+                ).fetchall()
+                if len(matches) == 1 and tuple(matches[0]) == (cid, mid):
+                    return str(mid), line
+    except (AttributeError, TypeError, ValueError, OSError, sqlite3.Error):
+        pass
+    return None
+
+
 def _recipient_search_choice(store: Store, cid: str, names=None, *, allow_session: bool = True,
                              allow_short: bool = True, allow_cursor_hint: bool = False) -> tuple[str, str, bool]:
-    """Choose a contact-owned term. Ambiguous searches require a live unread cursor."""
+    """Resolve a navigation hint from the intended peer, never from another contact."""
     peer = _recipient_other(_recipient_account(store), cid)
     if not peer:
         return "", "", False
@@ -1719,6 +1751,15 @@ def _recipient_search_choice(store: Store, cid: str, names=None, *, allow_sessio
     if not primary and allow_session:
         primary = _conversation_peer_name(store, cid)
     search = _recipient_search_term(store, peer, primary, names=names, allow_short=allow_short)
+    if (search and allow_session and peer in names[1]
+            and _search_needs_cursor(store, _recipient_account(store), peer, search)):
+        # A shared display name may coexist with an independent, searchable name on this same peer.
+        for alias in (names[0].get(peer), *names[1].get(peer, ())):
+            if not alias or alias == primary or names[2].get(_recipient_key(alias)) != {peer}:
+                continue
+            term = _recipient_search_term(store, peer, alias, names=names, allow_short=allow_short)
+            if term and not _search_needs_cursor(store, _recipient_account(store), peer, term):
+                return primary, term, False
     if not search and allow_cursor_hint and allow_short and peer in names[2].get(_recipient_key(primary), ()):
         # A punctuation-only search is merely a navigation hint. Its first
         # result is never sufficient evidence, even if the name is unique.
@@ -1727,6 +1768,10 @@ def _recipient_search_choice(store: Store, cid: str, names=None, *, allow_sessio
             search = signature
         elif re.fullmatch(r"[A-Za-z0-9]{1,2}(?: +[A-Za-z0-9]{1,2})+", primary):
             search = max(primary.split(), key=len)
+    if not search and allow_session and allow_short:
+        anchor = _inbound_search_anchor(store, _recipient_account(store), cid)
+        if anchor:
+            return _UNNAMED_CHAT, anchor[1], False
     return (primary, search, False) if search else ("", "", False)
 
 
@@ -2444,9 +2489,22 @@ def _contact_welcome_unsent(store: Store, account: str, cid: str) -> bool:
 def _same_ambiguous_search(store: Store, account: str, peer: str, row: dict,
                            name: str, search: str) -> bool:
     """A failed search is evidence about one inbound and alias, never the whole contact."""
-    return (row.get("error") == _AMBIGUOUS_RECIPIENT
-            and _recipient_key(row.get("conv_name") or "") == _recipient_key(name)
-            and _search_needs_cursor(store, account, peer, search))
+    previous = _recipient_search_signature(row.get("conv_name") or "")
+    if name != _UNNAMED_CHAT and previous != _recipient_search_signature(name):
+        return False
+    if row.get("error") == _STUCK_SEARCH:
+        return True
+    return (row.get("error") in (_AMBIGUOUS_RECIPIENT, _LEGACY_AMBIGUOUS_RECIPIENT)
+            and (_search_needs_cursor(store, account, peer, search) or name == _UNNAMED_CHAT))
+
+
+def _recipient_hold_reason(evidence: dict, detail: str) -> str:
+    if evidence.get("unsent"):
+        if evidence.get("search_stuck"):
+            return _STUCK_SEARCH
+        if evidence.get("ambiguous_search"):
+            return _AMBIGUOUS_RECIPIENT
+    return detail
 
 
 def _recover_missing_direct_names(store: Store, cfg: dict, account: str, *, bound=()) -> None:
@@ -2598,7 +2656,10 @@ _RecipientHeading = tuple[int, bytes, bytes, _TitleRaster, bool]
 _recipient_proof: tuple[str, _RecipientHeading] | None = None
 _recipient_cursor_frame: tuple[int, str] | None = None
 _RECIPIENT_BLOCKED = "发送前无法核对企微当前会话，已保留待回复记录"
-_AMBIGUOUS_RECIPIENT = "搜索后无法确认原私聊，已暂停本条重试，设置唯一备注后可恢复"
+_LEGACY_AMBIGUOUS_RECIPIENT = "搜索后无法确认原私聊，已暂停本条重试，设置唯一备注后可恢复"
+_AMBIGUOUS_RECIPIENT = "尚未核实原私聊，等待新的来信或会话信息"
+_STUCK_SEARCH = "企微搜索未进入原私聊，等待新的来信或会话信息"
+_UNNAMED_CHAT = "原私聊（无可见昵称）"
 _LOCATION_INPUT_UNVERIFIED = "无法核对企微位置卡输入框，位置卡未粘贴"
 _UNSTARTED_OPENING_RECIPIENT_BLOCKED = "开场尚未认领，收件人待核对"
 _RECIPIENT_ALIAS_MISSING = rlog.RECIPIENT_ALIAS_MISSING
@@ -2733,6 +2794,28 @@ def _chat_header_frame() -> tuple[int, str] | None:
             crop.extend(pixels[start:start + (x2 - left) * 4])
         return hwnd, sha256(crop).hexdigest()
     except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def _chat_transcript(hwnd: int) -> bytes | None:
+    """Read only the chat area between its header and composer, excluding list and profile."""
+    from screenshot import encode_png, grab
+
+    try:
+        if win.win32gui.GetForegroundWindow() != hwnd:
+            return None
+        width, height, pixels = grab(hwnd, method="screen")
+        box = compat.detect_input_box(pixels, width, height)
+        if not box or win.win32gui.GetForegroundWindow() != hwnd:
+            return None
+        left, bottom, right, _ = box
+        top = max(64, int(height * .10))
+        if bottom <= top or right <= left:
+            return None
+        crop = b"".join(pixels[(y * width + left) * 4:(y * width + right) * 4]
+                        for y in range(top, bottom))
+        return encode_png(right - left, bottom - top, crop)
+    except (AttributeError, TypeError, ValueError, OSError):
         return None
 
 
@@ -3281,7 +3364,21 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return "blocked", _RECIPIENT_BLOCKED, ""
     if recovery_term and name != recovery_term:
         return "blocked", _RECIPIENT_BLOCKED, ""
-    cursor_guard = use_native_search and _search_needs_cursor(store, account, peer, search_name)
+    original_search = search_name
+    cursor_guard = use_native_search and (
+        _search_needs_cursor(store, account, peer, search_name)
+        or (search_name not in name and _search_needs_cursor(store, account, peer, name))
+    )
+    inbound_anchor = None
+    transcript = None
+    if use_native_search and not binding and not private_notice and not managed and (
+            cursor_guard or name == _UNNAMED_CHAT or len(_recipient_search_key(search_name)) <= 1):
+        inbound_anchor = _inbound_search_anchor(store, account, cid)
+        if inbound_anchor:
+            cursor_guard = True
+            search_name = inbound_anchor[1]
+        elif name == _UNNAMED_CHAT:
+            return "blocked", _RECIPIENT_ALIAS_MISSING, ""
     search_guard = search_guard or cursor_guard
     strict_search = strict_search or cursor_guard
     cursors_before = {}
@@ -3365,14 +3462,16 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if use_binding_cache and not binding and use_native_search:
             current_name, current_search, _ = _recipient_search_choice(
                 store, cid, allow_session=False, allow_cursor_hint=cursor_guard)
-            if current_name != name or current_search != search_name:
+            if current_name != name or current_search != original_search:
                 return False
         if use_native_search and not use_binding_cache:
             current_name, current_search, _ = _recipient_search_choice(store, cid, allow_cursor_hint=cursor_guard)
-            if current_name != name or current_search != search_name:
+            if current_name != name or current_search != original_search:
                 return False
         if cursor_guard and (not header_frame or not _opening_account_matches(store, account)
                              or _chat_header_frame() != header_frame):
+            return False
+        if transcript is not None and _chat_transcript(header_frame[0]) != transcript:
             return False
         return not heading or _recipient_heading() == heading
 
@@ -3414,7 +3513,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         # 搜索词是 send 用 Ctrl+V 粘贴进去的、我们自己的 name，库里也有权威值，
         # 没必要再用 OCR 把像素猜回文字（客户名可能是 `，`、`1`、`🐒`、`ㅤ`，
         # 猜不对反而把正确流程拦死）。真正发错会在发送后回读 conversation_id 暴露。
-        if _recipient_ocr_enabled and not special_name and _recipient_key(
+        if _recipient_ocr_enabled and not inbound_anchor and not special_name and _recipient_key(
                 _recognize_recipient_heading(search, name)) != _recipient_key(name):
             return False
         if open_only and authorize is not None and not authorize():
@@ -3449,6 +3548,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         )
 
     def on_step(message: str) -> None:
+        nonlocal transcript
         nonlocal heading, header_frame, search_before, search_enter_frame, search_pid, search_from_main, search_paste_authorized, phase
         nonlocal send_enter_dispatched, core_step, sent_after, message_watermark
         # The core's start message contains the entire body. Keep only the
@@ -3501,9 +3601,21 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 raise _RecipientUnverified("search_did_not_close")
             if cursor_guard:
                 header_frame = _chat_header_frame()
-                if (not header_frame or not search_enter_frame or header_frame[0] != search_enter_frame[0]
-                        or not _only_target_opened(cursors_before, _fresh_cursors(store, account), cid)):
+                if not header_frame or not search_enter_frame or header_frame[0] != search_enter_frame[0]:
                     raise _RecipientUnverified("ambiguous_search_target")
+                after = _fresh_cursors(store, account)
+                if cursors_before.get(cid, (0, 0, 0))[2] > 0:
+                    if not _only_target_opened(cursors_before, after, cid):
+                        raise _RecipientUnverified("ambiguous_search_target")
+                elif inbound_anchor:
+                    if (not _opening_account_matches(store, account) or after != cursors_before
+                            or _inbound_search_anchor(store, account, cid) != inbound_anchor):
+                        raise _RecipientUnverified("ambiguous_search_target")
+                    transcript = _chat_transcript(header_frame[0])
+                    visible = _read_recipient_ocr((transcript,), "zh-Hans-CN") if transcript else ""
+                    if search_name not in ["".join(line.split()) for line in visible.splitlines()]:
+                        raise _RecipientUnverified("inbound_not_visible")
+                    event("original_inbound_verified", inbound_id=inbound_anchor[0])
             if guard and retry_missing_heading:
                 # Search already proved which main window was used. Allow its
                 # header to finish rendering without repeating any input.
@@ -3602,7 +3714,16 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return "blocked", _RECIPIENT_BLOCKED, ""
     if cursor_guard:
         cursors_before = _fresh_cursors(store, account)
-        if cid not in cursors_before or cursors_before[cid][2] <= 0:
+        if (inbound_anchor and cursors_before.get(cid, (0, 0, 0))[2] > 0
+                and name != _UNNAMED_CHAT and _recipient_search_key(original_search)
+                and not _picker_search_held(account, cid, original_search)
+                and not _misrouted_search_held(account, cid, original_search)):
+            # Preserve native contact navigation for a live unread chat. Only its own
+            # cursor can release the send, even if the first match is a namesake.
+            search_name = original_search
+            inbound_anchor = None
+        if (inbound_anchor and not _opening_account_matches(store, account)) or (
+                not inbound_anchor and (cid not in cursors_before or cursors_before[cid][2] <= 0)):
             if evidence is not None:
                 evidence.update(unsent=True, ambiguous_search=True)
             event("result", outcome="blocked", reason_code="ambiguous_search_no_unread")
@@ -3629,7 +3750,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         stage = str(exc) or phase
         if evidence is not None and not send_enter_verified and core_step < 4:
             evidence["unsent"] = True
-            if stage == "ambiguous_search_target":
+            if stage in ("search", "search_did_not_close", "inbound_not_visible") or (
+                    inbound_anchor and stage == "ambiguous_search_target"):
+                evidence["search_stuck"] = True
+            elif stage == "ambiguous_search_target":
                 evidence["ambiguous_search"] = True
         event("result", level="warning", outcome="blocked", reason_code="recipient_unverified",
               verification_stage=stage, duration_ms=int((monotonic() - started) * 1000))
@@ -3747,7 +3871,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             detail = "未回读到目标会话中唯一的新消息，请核对实际落点"
     if evidence is not None and status == "failed" and core_step < 3 and not send_enter_dispatched:
         evidence["unsent"] = reason in ("foreground_unavailable", "input_validation_failed", "window_hidden")
-    if guard and status == "sent" and heading:
+    if cursor_guard and status == "sent":
+        _recipient_cursor_frame = header_frame
+        _recipient_proof = (cid, heading)
+    elif guard and status == "sent" and heading:
         _recipient_proof = (cid, heading)
     elif capture_recipient and status == "sent" and heading and _recipient_heading() == heading:
         _recipient_proof = (cid, heading)
@@ -4401,6 +4528,8 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
         binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
         name = _resolve_recipient(store, cid, binding)[0] if binding else _recipient_term_for_send(store, cid)
         search = _recipient_search_term(store, peer, name, preserve=bool(binding))
+        if not search and not binding and name:
+            _, search, _ = _recipient_search_choice(store, cid, allow_cursor_hint=True)
         if (not match_target({"conv_id": cid, "conv_name": name}, cfg["target"])
                 or not search or _picker_search_held(account, cid, search) or _misrouted_search_held(account, cid, search)):
             rlog.defer_opening_card(cid, seq, version, hold=False, detail="等待可核对的联系人")
@@ -5378,6 +5507,8 @@ def _resume_reply_deliveries(store, cfg, account, *,
         term = (_resolve_recipient(store, cid, binding)[0] if binding else
                 _recipient_term_for_send(store, cid, allow_session=not _recipient_binding_enabled))
         search = _recipient_search_term(store, _recipient_other(account, cid), term, preserve=bool(binding)) if term else ""
+        if not search and not binding and term:
+            _, search, _ = _recipient_search_choice(store, cid, allow_cursor_hint=True)
         if (not term or is_system_conv(cid, term)
                 or not match_target({"conv_id": cid, "conv_name": term}, cfg["target"])
                 or not search or _picker_search_held(account, cid, search) or _misrouted_search_held(account, cid, search)):
@@ -5498,7 +5629,8 @@ def _restore_catchup(store, cfg, account):
         else:
             name, search, _ = _recipient_search_choice(store, cid, allow_session=not _recipient_binding_enabled)
         original = row["conv_name"]
-        if (not name or is_system_conv(cid, name) or is_system_conv(cid, original)
+        if (not name or _same_ambiguous_search(store, account, _recipient_other(account, cid), row, name, search)
+                or is_system_conv(cid, name) or is_system_conv(cid, original)
                 or not match_target({"conv_id": cid, "conv_name": name}, cfg["target"])
                 or not search or _misrouted_search_held(account, cid, search)
                 or not _catchup_still_unanswered(store, account, row)):
@@ -6257,7 +6389,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                         return stats
                                     elif status == "blocked" and not reviewed_opening:
                                         if detail in (_RECIPIENT_ALIAS_MISSING, _RECIPIENT_BLOCKED):
-                                            hold_reason = _AMBIGUOUS_RECIPIENT if opening_evidence.get("ambiguous_search") else detail
+                                            hold_reason = _recipient_hold_reason(opening_evidence, detail)
                                             if not opening_evidence.get("unsent") or not rlog.mark_recipient_blocked(
                                                     mid, cid, hold_reason, reserved_unsent=True):
                                                 rlog.mark_held(mid, cid, detail, "开场")
@@ -6755,23 +6887,43 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 elif not confirmed_parts:
                     status, detail = "unknown", "纯媒体段缺少本轮已核验的目标会话，请人工核对"
                     break
+                # Both inline and structured attachments belong to the current turn.
+                # A text receipt alone cannot confirm an attachment.
+                if idx == len(parts) - 1:
+                    medias = [*medias, *agent_medias]
                 for kind, mname in medias:
+                    asset_kind = {"图片": "image", "视频": "video"}.get(kind, kind)
+                    if asset_kind not in ("image", "video") or not mname.strip():
+                        status, detail = "blocked", "媒体名称或类型无效"
+                        break
                     try:
-                        media_status, detail_m = _send_media(
-                            store, cid, mname, lambda s: log(f"    {s}", scope="media", message_id=mid, trace_id=trace),
-                            route="auto",
+                        ready, detail = media_fetch.ensure_media(
+                            mname, "视频" if asset_kind == "video" else "图片",
+                            base_url=(cfg.get("bridge_server") or cfg.get("server") or "").strip(),
+                            token=(cfg.get("bridge_token") or cfg.get("device_token") or "").strip(),
+                            log=lambda msg: log(msg, scope="media", message_id=mid, trace_id=trace),
                         )
-                        log(f"    [媒体] {kind}:{mname} "
-                            f"{'成功' if media_status == 'sent' else '失败'}：{detail_m}",
-                            level="info" if media_status == "sent" else "warning",
-                            scope="media", message_id=mid, trace_id=trace)
-                        if media_status == "blocked":
-                            status, detail = media_status, detail_m
+                        if not ready:
+                            status = "blocked"
                             break
-                    except Exception as exc:  # noqa: BLE001
-                        log(f"    [媒体] {kind}:{mname} 异常（忽略）：{type(exc).__name__}: {exc}",
-                            level="warning", scope="media", message_id=mid, trace_id=trace)
-                if status == "blocked":
+                        _last_reply_at = time.time()
+                        status, detail, receipt = _send_agent_media_readback(
+                            store, cid, mname, asset_kind,
+                            lambda msg: log(msg, scope="media", message_id=mid, trace_id=trace),
+                            route="auto", authorize=dispatch_current,
+                        )
+                        if status == "sent" and not receipt:
+                            status, detail = "unknown", "媒体缺少原会话出站回执"
+                        if status != "sent":
+                            break
+                        confirmed_parts += 1
+                        confirmed_outbounds.add(receipt.rpartition(":")[2])
+                        log("media_confirmed", scope="media", kind=asset_kind, message_id=mid,
+                            trace_id=trace, outbound_id=receipt.rpartition(":")[2])
+                    except Exception as exc:
+                        status, detail = "unknown", f"媒体发送未确认（{type(exc).__name__}）"
+                        break
+                if status != "sent":
                     break
                 if idx < len(parts) - 1:
                     time.sleep(2.0)
@@ -6808,32 +6960,6 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 log(f"    已发送：{detail}", scope="send",
                     message_id=mid, trace_id=trace, duration_ms=duration_ms)
 
-                # Agent 指名要发的媒体：先检索本地 media 目录（本地有就不再
-                # 下载），缺了再从 4222 媒体库拉（bridge 通道，设备令牌鉴权），
-                # 然后走上游原生 paste_media 真实发送。失败只记日志不影响
-                # 文本已发状态，也不自动重发（防重复）。
-                for kind, mname in agent_medias:
-                    if not mname.strip():
-                        continue
-                    _last_reply_at = time.time()
-                    ok_pre, pre_detail = media_fetch.ensure_media(
-                        mname,
-                        "视频" if kind == "video" else "图片",
-                        base_url=(cfg.get("bridge_server") or "").strip(),
-                        token=(cfg.get("bridge_token") or "").strip(),
-                        log=lambda s: log(f"    {s}"),
-                    )
-                    log(f"    [媒体] {mname} 预取：{pre_detail}", scope="media",
-                        message_id=mid, trace_id=trace)
-                    media_status, detail_m = _send_media(
-                        store, cid, mname, lambda s: log(f"    {s}"), route="auto",
-                    )
-                    ok_m = media_status == "sent"
-                    level = "info" if ok_m else "warning"
-                    log(f"    [媒体] {kind}:{mname} {'已发送' if ok_m else '发送失败：' + detail_m}",
-                        level=level, scope="media", message_id=mid, trace_id=trace)
-                    if media_status == "blocked":
-                        break
 
                 # 位置卡：客户问定位时服务端给出面试点坐标，文本送达后再补发原生卡。
                 # 文本已确认才发；失败只记日志，不重试（防重复、防风控）。
@@ -6861,9 +6987,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     if not rlog.mark_recipient_blocked(mid, cid, detail, reserved_unsent=True):
                         rlog.mark_held(mid, cid, detail, scene)
                 elif status == "blocked" and detail == _RECIPIENT_BLOCKED:
-                    ambiguous = send_evidence.get("ambiguous_search") and send_evidence.get("unsent")
-                    hold_reason = _AMBIGUOUS_RECIPIENT if ambiguous else detail
-                    recoverable = ambiguous or send_evidence.get("picker_hold") or send_evidence.get("misroute_hold")
+                    hold_reason = _recipient_hold_reason(send_evidence, detail)
+                    recoverable = hold_reason != detail or send_evidence.get("picker_hold") or send_evidence.get("misroute_hold")
                     if not (recoverable and not confirmed_parts
                             and rlog.mark_recipient_blocked(mid, cid, hold_reason, reserved_unsent=True)):
                         rlog.mark_held(mid, cid, detail, scene)
