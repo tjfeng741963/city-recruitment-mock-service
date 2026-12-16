@@ -1747,6 +1747,32 @@ def _inbound_search_anchor(store: Store, account: str, cid: str) -> tuple[str, s
     return None
 
 
+def _registration_visible(store, account, cid, mid, visible):
+    """After history navigation, compare the latest private registration locally only."""
+    peer = _recipient_other(account, cid)
+    if not peer or not str(mid).isdigit() or _recipient_account(store) != account:
+        return False
+    try:
+        with closing(store._conn("message.db")) as db:
+            row = db.execute("""SELECT message_id,CAST(sender_id AS TEXT),content_type,content
+                FROM message_table WHERE conversation_id=? AND content_type<>1011
+                ORDER BY send_time DESC,message_id DESC LIMIT 1""", (cid,)).fetchone()
+            if not row or str(row[0]) != str(mid) or row[1] != peer:
+                return False
+            registration = "".join(_read_message_text(row[3], row[2]).split())
+            match = re.fullmatch(r"[\u4e00-\u9fff]{2,5}[，,]?(1[3-9]\d{9})", registration)
+            if not match or ["".join(line.split()) for line in visible.splitlines()].count(registration) != 1:
+                return False
+            # A group copy cannot prove identity. A second private chat with the same
+            # number makes this evidence ambiguous even when the names differ.
+            hits = db.execute("""SELECT conversation_id,message_id FROM message_table
+                WHERE conversation_id LIKE 'S:%' AND instr(CAST(content AS BLOB),?)>0 LIMIT 2""",
+                (match[1].encode(),)).fetchall()
+            return len(hits) == 1 and hits[0][0] == cid and str(hits[0][1]) == str(mid)
+    except (AttributeError, OSError, ValueError, TypeError, sqlite3.Error):
+        return False
+
+
 def _visible_inbound_matches(store: Store, cid: str, anchor: tuple[str, str], visible: str) -> bool:
     """Match a whole bubble, or two exact list boundaries unique to the same original message."""
     mid, term = anchor
@@ -3832,7 +3858,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 # Clearing an old draft and selecting a new one can both resize the chat.
                 # Prove the same unique inbound again in the new, stable view.
                 visible = _read_recipient_ocr((current,), "zh-Hans-CN")
-                if (not _visible_inbound_matches(store, cid, inbound_anchor, visible)
+                if (not verified_bubble(visible)
                         or _inbound_search_anchor(store, account, cid) != inbound_anchor
                         or _chat_transcript(header_frame[0]) != current
                         or _chat_header_frame() != header_frame or not _opening_account_matches(store, account)):
@@ -3841,6 +3867,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 transcript = current
                 event("original_inbound_reverified", stage=phase)
         return not heading or _recipient_heading() == heading
+
+    def verified_bubble(visible):
+        return (_visible_inbound_matches(store, cid, inbound_anchor, visible)
+                or (route == "auto" and capture_recipient and
+                    _registration_visible(store, account, cid, context.get("message_id"), visible)))
 
     def list_navigation() -> bool:
         return phase == "search" and unread_row is not None
@@ -4038,7 +4069,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                             event("history_view_changed", title_changed=current_header != header_frame)
                             header_frame = current_header
                             continue
-                        if _visible_inbound_matches(store, cid, inbound_anchor, visible):
+                        if verified_bubble(visible):
                             break
                         event("inbound_unmatched", line_sizes=[len("".join(line.split()))
                               for line in visible.splitlines()[:12]])
@@ -5859,11 +5890,46 @@ def _location_card_after_inbound(rows, account, cid, plan, now):
     return bool(rows[2:])
 
 
+def _restore_unsent_appointment(store, cfg, account):
+    """Recheck a pre-submit veto once when the registration itself can now prove the chat."""
+    with rlog._welcome_conn() as db:
+        pending = db.execute("""SELECT d.*,l.msg_time,l.in_text,l.dify_turn,l.in_type
+            FROM reply_deliveries d JOIN reply_log l USING(conv_id,message_id)
+            WHERE d.account_id=? AND d.active=0 AND d.step=0 AND d.started_at=0 AND d.retries=3
+              AND d.receipts_json='[]' AND d.created_at>=? AND l.status='unknown' AND l.last_step='partial'
+              AND l.error='回复步骤超过恢复时限或发送条件已变化'""",
+            (account, time.time() - RECOVERY_REPLY_MAX_AGE)).fetchall()
+    for row in pending:
+        plan = dict(row)
+        cid, mid = plan["conv_id"], plan["message_id"]
+        parts = json.loads(plan["parts_json"])
+        if (len(parts) != 2 or parts[0].get("kind") != "text" or parts[1].get("kind") != "location"
+                or parts[1].get("appointment_confirmation") is not True
+                or cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions()
+                or rlog.delivery_paused(account, cid, mid)
+                or _reply_plan_identity(cfg, plan["dify_turn"] or _inbound_hint(plan), account) != plan["identity"]):
+            continue
+        history = _delivery_history(store, account, cid, mid, plan["msg_time"])
+        if (not history or len(history) != 1 or not _inbound_search_anchor(store, account, cid)
+                or not _registration_visible(store, account, cid, mid, plan["in_text"])
+                or _brain.appointment_delivery_permission(plan["trace_id"], cid) != "allow"):
+            continue
+        with rlog._welcome_conn() as db:
+            changed = db.execute("""UPDATE reply_deliveries SET active=1 WHERE account_id=? AND conv_id=?
+                AND message_id=? AND active=0 AND step=0 AND started_at=0 AND retries=3 AND receipts_json='[]'""",
+                (account, cid, mid)).rowcount
+            if changed:
+                return True
+    return False
+
+
 def _resume_reply_deliveries(store, cfg, account, *,
                              after_text: tuple[str, str, str, tuple[int, str]] | None = None):
     global _last_reply_at
     if _reply_source_identity()[0] != "agent":
         return False
+    if not after_text:
+        _restore_unsent_appointment(store, cfg, account)
     for plan in rlog.active_reply_deliveries(account):
         now = time.time()
         cid, mid = plan["conv_id"], plan["message_id"]
@@ -5903,7 +5969,10 @@ def _resume_reply_deliveries(store, cfg, account, *,
             if now - plan["started_at"] > 120:
                 rlog.close_reply_delivery(account, cid, mid, "本次发送未取得唯一企微回执，已保留步骤")
             continue
-        if not authorized or now - plan["created_at"] > RECOVERY_REPLY_MAX_AGE or plan["retries"] >= 3:
+        registration_check = (index == 0 and plan["retries"] == 3 and len(plan["parts"]) == 2
+                              and plan["parts"][1].get("appointment_confirmation") is True
+                              and _registration_visible(store, account, cid, mid, plan["in_text"]))
+        if not authorized or now - plan["created_at"] > RECOVERY_REPLY_MAX_AGE or (plan["retries"] >= 3 and not registration_check):
             rlog.close_reply_delivery(account, cid, mid, "回复步骤超过恢复时限或发送条件已变化")
             continue
         if (rows is None or cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions()
@@ -5961,7 +6030,7 @@ def _resume_reply_deliveries(store, cfg, account, *,
         if not rlog.begin_delivery_part(account, cid, mid, index, time.time()):
             continue
         appointment_card = part.get("appointment_confirmation") is True
-        if appointment_card:
+        if appointment_card or registration_check:
             permission = _brain.appointment_delivery_permission(plan["trace_id"], cid)
             if permission != "allow":
                 if permission == "hold":

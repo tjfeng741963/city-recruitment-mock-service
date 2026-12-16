@@ -805,13 +805,17 @@ def test_shared_display_name_uses_the_original_peers_own_alternative(client):
 @pytest.mark.parametrize("name", ["张先生", "🐾", ".", " ", "1a b"])
 @pytest.mark.parametrize("change", ["none", "wrong-chat", "switched", "account", "stuck", "no-match",
                                     "expanded-composer", "switched-after-paste", "cleared-draft", "caret",
-                                    "late-title", "title-keeps-changing", "new-window", "title-after-proof"])
+                                    "late-title", "title-keeps-changing", "new-window", "title-after-proof",
+                                    "registration", "registration-switched"])
 def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch, name, change):
     agent, store, _ = client
     store.names = {PEER: name, "rival": name}
     store.add(message(1, 100, text="做寒假工"))
     store.add(message(2, 101, text="什么岗位"))
     store.add(message(3, 102, sender="rival", cid=f"S:{ACCOUNT}_rival", text="什么岗位"))
+    registration = change.startswith("registration")
+    if registration:
+        store.add(message(4, 103, text="张小明13800138000"))
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
     title = (1, "same title")
@@ -839,6 +843,8 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
             title = (2, "same title")
         if change == "wrong-chat" or visible.startswith(b"wrong"):
             return "另一位\n什么岗位"
+        if registration:
+            return "手机号码\n张 小 明 13800138000"
         return "做 寒 假 工\n什么岗位"
 
     monkeypatch.setattr(agent, "_read_recipient_ocr", recognize)
@@ -864,7 +870,7 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
         agent.win.hotkey("ctrl", "v")
         if change == "expanded-composer":
             visible = b"same inbound with smaller chat area"
-        if change == "switched-after-paste":
+        if change in ("switched-after-paste", "registration-switched"):
             visible = b"wrong"
         log("步骤3 输入框校验通过")
         agent.win.tap("enter")
@@ -872,20 +878,70 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
 
     agent.core_send.send.side_effect = sender
     evidence = {}
-    result = agent._send_text(store, name, CID, "岗位介绍", route="opening", log_fn=MagicMock(), evidence=evidence)
+    result = agent._send_text(store, name, CID, "岗位介绍", route="auto" if registration else "opening",
+                              capture_recipient=registration, message_id="4", log_fn=MagicMock(), evidence=evidence)
     if change == "no-match":
         agent.win.click.assert_not_called()
     else:
         agent.win.click.assert_called_once_with(162, 150)
-    if change in ("none", "expanded-composer", "cleared-draft", "caret", "late-title"):
+    if change in ("none", "expanded-composer", "cleared-draft", "caret", "late-title", "registration"):
         assert result[0] == "sent"
         agent.win.tap.assert_called_once_with("enter")
     else:
         assert result[0] == "blocked" and evidence["unsent"]
         agent.win.tap.assert_not_called()
-        assert agent.win.hotkey.call_count == (2 if change == "switched-after-paste" else 1)
+        assert agent.win.hotkey.call_count == (2 if change in ("switched-after-paste", "registration-switched") else 1)
         if change in ("stuck", "wrong-chat", "no-match"):
             assert evidence["search_stuck"]
+
+
+@pytest.mark.parametrize("case", ["exact", "changed", "other", "later", "wrong-id", "switched"])
+def test_registration_proof_is_local_and_bound_to_latest_private_turn(client, case):
+    agent, store, _ = client
+    text = "张小明13800138000"
+    store.add(message(1, 100, text="做寒假工"))
+    store.add(message(2, 101, text=text))
+    store.add(message(3, 102, cid="R:group", sender=ACCOUNT, text="预约 张小明 13800138000"))
+    if case == "other":
+        store.add(message(4, 103, cid=f"S:{ACCOUNT}_rival", sender="rival", text=text))
+    if case == "later":
+        store.add(message(4, 103, text="暂时不去了"))
+    assert agent._inbound_search_anchor(store, ACCOUNT, CID) == (("4", "暂时不去了") if case == "later" else ("1", "做寒假工"))
+    if case == "switched":
+        store.account = "different"
+    visible = "张小明13800138001" if case == "changed" else "张 小 明 13800138000"
+    mid = "1" if case == "wrong-id" else "2"
+    assert agent._registration_visible(store, ACCOUNT, CID, mid, visible) is (case == "exact")
+
+
+@pytest.mark.parametrize("case", ["eligible", "newer", "sent", "changed", "paused", "denied", "attempted"])
+def test_unsent_appointment_rechecks_once_on_latest_registration(client, monkeypatch, case):
+    agent, store, ledger = client
+    stamp = int(time.time()) - 120
+    store.add(message(1, stamp - 1, text="做寒假工"))
+    row = message(2, stamp, text="张小明13800138000")
+    store.add(row)
+    ledger.queue_context(ACCOUNT, "worker")
+    assert ledger.record_incoming(row)
+    parts = [{"kind": "text", "body": "面试通知"}, {"kind": "location", "appointment_confirmation": True,
+              "card": {"name": "正门", "address": "面试点", "lng": 113.2, "lat": 23.8}}]
+    assert ledger.stage_reply_delivery(ACCOUNT, CID, "2", "intent", "trace", "Agent", parts)
+    for _ in range(4 if case == "attempted" else 3):
+        assert ledger.begin_delivery_part(ACCOUNT, CID, "2", 0, time.time())
+        assert ledger.defer_delivery_part(ACCOUNT, CID, "2", 0, time.time()-1, "未提交")
+    ledger.close_reply_delivery(ACCOUNT, CID, "2", "回复步骤超过恢复时限或发送条件已变化")
+    if case in ("newer", "sent"):
+        store.add(message(3, stamp+1, text="变动", sender=ACCOUNT if case == "sent" else PEER))
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "_reply_plan_identity", lambda *_: "new" if case == "changed" else "intent")
+    monkeypatch.setattr(agent, "_delivery_history", lambda *_: store.conversation_rows[1:])
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID} if case == "paused" else set())
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent, "_brain", MagicMock())
+    agent._brain.appointment_delivery_permission.return_value = "hold" if case == "denied" else "allow"
+    assert agent._restore_unsent_appointment(store, CFG, ACCOUNT) is (case == "eligible")
+    assert not agent._restore_unsent_appointment(store, CFG, ACCOUNT)
+    assert len(ledger.active_reply_deliveries(ACCOUNT)) == int(case == "eligible")
 
 
 def test_separated_inbound_requires_two_exact_fragments_unique_to_one_message(client):
