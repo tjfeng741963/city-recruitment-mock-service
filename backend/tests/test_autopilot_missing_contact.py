@@ -750,7 +750,7 @@ def test_shared_display_name_uses_the_original_peers_own_alternative(client):
 
 
 @pytest.mark.parametrize("name", ["张先生", "🐾", ".", " ", "1a b"])
-@pytest.mark.parametrize("change", ["none", "wrong-chat", "switched", "account", "stuck"])
+@pytest.mark.parametrize("change", ["none", "wrong-chat", "switched", "account", "stuck", "no-match"])
 def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch, name, change):
     agent, store, _ = client
     store.names = {PEER: name, "rival": name}
@@ -760,6 +760,11 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
     monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "same title"))
+    monkeypatch.setattr(agent, "_history_row", lambda hwnd, term: None if change == "no-match" else (152, 130))
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    agent.win.win32gui.GetWindowRect.return_value = (10, 20, 810, 620)
+    monkeypatch.setattr(agent.win, "click", MagicMock(), raising=False)
     monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: store.account == ACCOUNT)
     frames = [(1, b"pre"), (1, b"term"), (1, b"term"), (1, b"term") if change == "stuck" else None]
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=frames))
@@ -790,14 +795,115 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
     agent.core_send.send.side_effect = sender
     evidence = {}
     result = agent._send_text(store, name, CID, "岗位介绍", route="opening", log_fn=MagicMock(), evidence=evidence)
+    if change == "no-match":
+        agent.win.click.assert_not_called()
+    else:
+        agent.win.click.assert_called_once_with(162, 150)
     if change == "none":
         assert result[0] == "sent"
-        assert agent.win.tap.call_count == 2
+        agent.win.tap.assert_called_once_with("enter")
     else:
         assert result[0] == "blocked" and evidence["unsent"]
-        assert agent.win.hotkey.call_count == agent.win.tap.call_count == 1
-        if change in ("stuck", "wrong-chat"):
+        agent.win.tap.assert_not_called()
+        assert agent.win.hotkey.call_count == 1
+        if change in ("stuck", "wrong-chat", "no-match"):
             assert evidence["search_stuck"]
+
+
+def test_history_result_is_the_exact_chat_preview_not_the_search_box(client):
+    agent, _, _ = client
+    def row(text, y):
+        return {"x": 282, "y": y, "height": 22, "text": text}
+    rows = [row("做寒假工", 55), row("聊 天 记 录", 140), row("做 寒 假 工", 250),
+            row("进入全局搜索", 370), row("做寒假工", 420)]
+    assert agent._history_result(rows, "做寒假工", 940, 1100) == (293, 261)
+    assert agent._history_result(rows, "寒假工", 940, 1100) is None
+    assert agent._history_result(rows + [row("做寒假工", 310)], "做寒假工", 940, 1100) is None
+
+
+@pytest.mark.parametrize("case", ["wrong", "unknown", "both", "newer", "paused", "different", "two-copies"])
+def test_only_proven_wrong_chat_opening_can_rejoin_the_queue_once(client, tmp_path, monkeypatch, case):
+    agent, store, ledger = client
+    now = int(time.time())
+    store.names = {PEER: "🐾", "rival": "GG"}
+    other = f"S:{ACCOUNT}_rival"
+    store.add(message(1, now - 4500, text="做寒假工"))
+    latest = message(2, now - 4490, text="什么岗位")
+    latest["conv_name"] = "🐾"
+    store.add(latest)
+    store.add(message(3, now - 4480, sender="rival", cid=other, text="什么岗位"))
+    if case != "unknown":
+        store.add(message(4, now - 60, sender=ACCOUNT, cid=other, text="其他内容" if case == "different" else "招聘正文"))
+    if case == "both":
+        store.add(message(5, now - 50, sender=ACCOUNT, text="招聘正文"))
+    if case == "two-copies":
+        store.add(message(6, now - 61, sender=ACCOUNT, cid=other, text="招聘正文"))
+    if case == "newer":
+        store.add(message(7, now - 20, text="不去了"))
+    ledger.queue_context(ACCOUNT, "before")
+    assert ledger.record_incoming(latest)
+    ledger.mark_unknown("2", CID, agent._WRONG_OPENING, "开场", "招聘正文")
+    with ledger._welcome_conn() as db:
+        db.execute("UPDATE reply_log SET replied_at=?", (now - 59,))
+        if case == "paused":
+            db.execute("INSERT INTO reply_queue_overrides VALUES (?,?,1,1,0)", (ACCOUNT, CID))
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "current")
+    assert agent._restore_misrouted_opening(store, CFG, ACCOUNT, now - 86400) == (case == "wrong")
+    ledger = load_reply_store(tmp_path / "reply.db")
+    ledger.queue_context(ACCOUNT, "after")
+    monkeypatch.setattr(agent, "rlog", ledger)
+    assert not agent._restore_misrouted_opening(store, CFG, ACCOUNT, now - 86400)
+    if case == "wrong":
+        assert [(r["message_id"], r["last_step"]) for r in ledger.pending()] == [("2", "catchup-queued")]
+        assert len(ledger.recent_reply_recoveries()) == 1
+    else:
+        assert ledger.recent()[0]["status"] == "unknown"
+
+
+@pytest.mark.parametrize("name", ["张先生", " ", "🐾", ".", "1a b"])
+@pytest.mark.parametrize("change", ["target", "wrong", "moved"])
+def test_select_second_unread_row_and_verify_same_name_greeting(client, monkeypatch, name, change):
+    agent, store, _ = client
+    other = f"S:{ACCOUNT}_rival"
+    store.names = {PEER: name, "rival": name}
+    store.add(message(1, 100, text="你好"))
+    store.add(message(2, 101, sender="rival", cid=other, text="你好"))
+    initial = {CID: (1, 2, 1), other: (1, 3, 1)}
+    after = {CID: (1, 2, int(change == "wrong")), other: (1, 3, int(change != "wrong"))}
+    monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", lambda store: initial)
+    monkeypatch.setattr(agent, "_fresh_cursors", MagicMock(side_effect=[initial, after]))
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "same title"))
+    monkeypatch.setattr(agent, "_recipient_search_field", lambda: (1, b"search"))
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    monkeypatch.setattr(agent, "_unread_row", MagicMock(side_effect=[(176, 152), None if change == "moved" else (176, 152)]))
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    agent.win.win32gui.GetWindowRect.return_value = (0, 0, 810, 620)
+    for method in ("tap", "hotkey", "click"):
+        monkeypatch.setattr(agent.win, method, MagicMock(), raising=False)
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"4": "岗位介绍"}]))
+
+    def sender(*args, log, **kwargs):
+        log("步骤0 前台就位")
+        for key in ("f", "a", "v"):
+            agent.win.hotkey("ctrl", key)
+        agent.win.tap("enter")
+        log("步骤1 已打开会话")
+        agent.win.hotkey("ctrl", "v")
+        log("步骤3 验证")
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": CID}
+
+    agent.core_send.send.side_effect = sender
+    result = agent._send_text(store, name, CID, "岗位介绍", route="opening", log_fn=MagicMock())
+    assert agent.win.click.call_count == int(change != "moved")
+    assert agent.win.tap.call_count == agent.win.hotkey.call_count == int(change == "target")
+    assert result[0] == ("sent" if change == "target" else "blocked")
 
 
 @pytest.mark.parametrize("text", ["你好", "？", "我已经添加了你，现在我们可以开始聊天了。", "李同学13900000000", "[图片]"])

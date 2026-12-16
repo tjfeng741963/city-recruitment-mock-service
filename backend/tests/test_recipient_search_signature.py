@@ -40,7 +40,8 @@ def test_single_chinese_character_is_searchable(search):
 
 @pytest.mark.parametrize("route", ["reply_card_recovery", "opening_card_recovery", "manual_attachment"])
 @pytest.mark.parametrize("name,other,allowed", [
-    ("離", "其他", True), ("🐴", "其他", True), ("青", "青冥", False),
+    ("離", "其他", False), ("🐴", "其他", False), ("青", "青冥", False),
+    ("小离", "其他", True), ("张先生", "另一位", True),
     ("¯", "其他", False), ("9", "9", False), ("小刘", "小刘", False),
 ])
 def test_verified_recovery_uses_the_same_unique_search_as_the_original_reply(search, route, name, other, allowed):
@@ -171,20 +172,20 @@ def test_wecom_substring_two_letter_ascii_name_is_searchable(search):
     assert agent._recipient_search_term(store, "one", "ik") == "ik"
 
 
-@pytest.mark.parametrize("name", ["GG", "c", "9"])
+@pytest.mark.parametrize("name", ["GG", "c", "9", "风", "🐾", "🐾🐾", "0℃", "12345", "１", "a."])
 def test_short_search_can_match_unlisted_remarks_or_pinyin(search, name):
     agent, store, _ = search
     store.contacts.return_value = {"one": name, "two": "嘎嘎"}
     assert agent._search_needs_cursor(store, "self", "one", name)
 
 
-@pytest.mark.parametrize("nickname", ["🐟", ".", "¯", "1a b"])
+@pytest.mark.parametrize("nickname", ["🐟", ".", "¯", "1a b", "🐾", "风", "张先生", "12345"])
 @pytest.mark.parametrize("change", ["target", "wrong", "both", "unread", "already-read", "window", "renamed", "account", "no-frame"])
 @pytest.mark.parametrize("open_only", [False, True])
 def test_ambiguous_search_requires_original_unread_and_stable_frame(search, monkeypatch, change, open_only, nickname):
     agent, store, _ = search
     cid, other = "S:self_one", "S:self_two"
-    store.contacts.return_value = {"one": nickname, "two": "🐟"}
+    store.contacts.return_value = {"one": nickname, "two": nickname if nickname in ("张先生", "🐟") else "GG"}
     before = {cid: (1, 2, int(change != "already-read")), other: (1, 3, 1)}
     after = {cid: (1, 2, int(change in ("wrong", "unread"))), other: (1, 3, int(change not in ("wrong", "both")))}
     monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", MagicMock(side_effect=[before, after]))

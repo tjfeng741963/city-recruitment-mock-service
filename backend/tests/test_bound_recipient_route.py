@@ -1277,8 +1277,8 @@ def test_recipient_ocr_config_is_an_optional_boolean(recipient, tmp_path):
 
 @pytest.mark.parametrize(("nickname", "search", "search_remains", "outcome"), [
     ("\u3164", "", False, "blocked"),
-    # 2026-12-14：表情昵称唯一时允许原样搜索（旧实现被 isalnum 丢成空串）。
-    ("\U0001F347", "\U0001F347", False, "sent"),
+    # A unique emoji alone cannot prove that search opened the chat.
+    ("\U0001F347", "\U0001F347", False, "blocked"),
     ("阿明（临时）", "阿明", False, "sent"),
     ("Evans_峰", "Evans", False, "sent"),
     ("阿明（临时）", "阿明", True, "blocked"),
