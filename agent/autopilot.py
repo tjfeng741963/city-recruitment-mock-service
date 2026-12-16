@@ -3441,15 +3441,13 @@ def _unread_time_row(rows, cid, badges, hwnd, divider):
     return None
 
 
-def _unread_preview_row(store, cid, badges, hwnd, divider):
+def _unread_preview_row(preview, badges, hwnd, divider):
     """Use short text only within the visible list. Never search the account for a greeting."""
     if not badges:
         return None
-    recent = store.messages(cid, limit=1)
-    if not recent or str(recent[0].get("sender_id")) != _recipient_other(_recipient_account(store), cid):
-        return None
-    preview = "".join(str(recent[0].get("text") or "").split())
-    if not 1 <= len(preview) <= 12 or not 0 <= time.time() - _to_ts(recent[0].get("time")) < 86400:
+    preview = "".join(preview.split()).lower()
+    greeting = preview.startswith(("我已经添加了你", "我已添加你为好友"))
+    if not greeting and not 1 <= len(preview) <= 12:
         return None
     from screenshot import encode_png, grab
 
@@ -3462,8 +3460,11 @@ def _unread_preview_row(store, cid, badges, hwnd, divider):
     result = _read_recipient_ocr((image,), "zh-Hans-CN", words=True)
     if not result:
         return None
-    hits = [int(line["y"]) // 2 for line in json.loads(result)["lines"]
-            if "".join(line["text"].split()).lower() == preview.lower()]
+    hits = []
+    for line in json.loads(result)["lines"]:
+        text = "".join(line["text"].split()).lower()
+        if text == preview or (greeting and text.startswith(preview[:7])):
+            hits.append(int(line["y"]) // 2)
     if len(hits) != 1:
         return None
     matches = [(x, y) for x, y in badges if 15 <= hits[0] - y <= 38]
@@ -3484,14 +3485,24 @@ def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | 
         if not divider or win.win32gui.GetForegroundWindow() != hwnd:
             return None
         badges = _unread_badges(width, height, pixels, divider)
-        if (len(badges) == len(rows) and {row[2] for row in rows} == unread
+        if (len(badges) == len(rows) and {row[2] for row in rows} == unread and all(row[1] for row in rows)
                 and len({row[:2] for row in rows}) == len(rows)):
             rows.sort(reverse=True)
             x, y = badges[[row[2] for row in rows].index(cid)]
         else:
+            # A live client can report zero for every session's last_message_time.
+            # The latest message in this exact private chat still has a send time.
+            recent = store.messages(cid, limit=1)
+            preview = ""
+            if recent and str(recent[0].get("sender_id")) == _recipient_other(_recipient_account(store), cid):
+                stamp = _to_ts(recent[0].get("time"))
+                if 0 <= time.time() - stamp < 86400:
+                    rows = [row for row in rows if row[2] != cid]
+                    rows.append((False, stamp, cid))
+                    preview = str(recent[0].get("text") or "")
             badge = _unread_time_row(rows, cid, badges, hwnd, divider)
             if not badge:
-                badge = _unread_preview_row(store, cid, badges, hwnd, divider)
+                badge = _unread_preview_row(preview, badges, hwnd, divider)
             if not badge:
                 stamp = next((value for _, value, key in rows if key == cid), 0)
                 log("unread_row_ambiguous", scope="send", badges=len(badges), rows=len(rows), unread=len(unread),
