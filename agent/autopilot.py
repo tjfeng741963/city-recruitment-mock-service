@@ -1720,7 +1720,9 @@ def _inbound_search_anchor(store: Store, account: str, cid: str) -> tuple[str, s
             ).fetchall()
             for mid, kind, raw in rows:
                 line = _read_message_text(raw, kind).strip()
-                if (not re.fullmatch(r"[\u4e00-\u9fff]{4,18}", line)
+                if (not 4 <= len(line) <= 18
+                        or not re.fullmatch(r"[\u4e00-\u9fff]+(?:[/／、][\u4e00-\u9fff]+)*", line)
+                        or len(re.findall(r"[\u4e00-\u9fff]", line)) < 4
                         or re.search(r"添加|开始聊天|我是|姓名|电话|手机|身份证|住址|微信号", line)):
                     continue
                 # Exclude even partial matches in other conversations, including groups and self sends.
@@ -3380,6 +3382,34 @@ def _history_result(lines: list, term: str, width: int, height: int) -> tuple[in
     return matches[0] if len(matches) == 1 else None
 
 
+def _history_highlight(lines: list, pixels: bytes, width: int, term: str) -> tuple[int, int] | None:
+    """Locate a single faint blue preview. Only the opened conversation can prove identity."""
+    labels = [("".join(line["text"].split()), int(line["x"]), int(line["y"])) for line in lines]
+    headings = [(x, y) for label, x, y in labels if label == "聊天记录"]
+    if len(headings) != 1:
+        return None
+    left, top = headings[0]
+    if not any(label == term and y < top and x > left for label, x, y in labels):
+        return None
+    end = min((y for label, _, y in labels if "全局搜索" in label and y > top), default=0)
+    # At double scale the single-row popup spans ~240 pixels between section titles.
+    if not 145 <= end - top <= 325 or not 0 < left < width - 140 or end * width * 4 > len(pixels):
+        return None
+    points = []
+    for y in range(top + 60, end - 25):
+        for x in range(left + 85, min(width - 15, left + 550)):
+            offset = (y * width + x) * 4
+            blue, green, red = pixels[offset:offset + 3]
+            if blue > 180 and blue - green > 26 and green - red > 12:
+                points.append((x, y))
+    if len(points) < 25 or not 8 <= points[-1][1] - points[0][1] <= 40:
+        return None
+    xs = [point[0] for point in points]
+    if not 32 <= max(xs) - min(xs) <= len(term) * 34:
+        return None
+    return (min(xs) + max(xs)) // 2, (points[0][1] + points[-1][1]) // 2
+
+
 def _history_row(hwnd: int, term: str) -> tuple[int, int] | None:
     from screenshot import encode_png, grab
 
@@ -3390,6 +3420,8 @@ def _history_row(hwnd: int, term: str) -> tuple[int, int] | None:
         crop = b"".join(pixels[y * width * 4:(y * width + right) * 4] for y in range(height))
         result = json.loads(_read_recipient_ocr((encode_png(right, height, crop),), "zh-Hans-CN", words=True))
         point = _history_result(result["lines"], term, right, height)
+        if not point:
+            point = _history_highlight(result["lines"], crop, right, term)
         if not point:
             return None
         x, y = point
@@ -3649,7 +3681,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             search_enter_frame = search_before
             return not open_only or authorize is None or authorize()
         search = _recipient_search_field()
-        if not search or search == search_before or search[0] != search_before[0]:
+        if not search or (search == search_before and not inbound_anchor) or search[0] != search_before[0]:
             return False
         # 这里只确认「搜索框里确实出现了新内容」，不再读它的文字。
         # 搜索词是 send 用 Ctrl+V 粘贴进去的、我们自己的 name，库里也有权威值，
@@ -3751,6 +3783,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                     raise _RecipientUnverified("ambiguous_search_target")
                 after = _fresh_cursors(store, account)
                 if cursors_before.get(cid, (0, 0, 0))[2] > 0:
+                    # The UI can open before the local unread count has been committed.
+                    if after == cursors_before:
+                        after = _fresh_cursors(store, account)
                     if not _only_target_opened(cursors_before, after, cid):
                         raise _RecipientUnverified("ambiguous_search_target")
                 elif inbound_anchor:
@@ -5828,9 +5863,56 @@ def _restore_misrouted_opening(store, cfg, account, cutoff):
     return False
 
 
+def _restore_history_search(store, cfg, account, cutoff):
+    """One history-based attempt after navigation stopped before the first paste."""
+    if _recipient_binding_enabled or rlog._queue_account != account:
+        return False
+    reason = "已复核原私聊独有来信和零出站，按聊天记录定位"
+    eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
+        AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?)
+        AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE}
+        AND NOT EXISTS (SELECT 1 FROM reply_log other WHERE other.conv_id=selected.conv_id
+                        AND (other.status IN ('sent','unknown') OR other.last_step IN ('sending','partial')))
+        AND NOT EXISTS (SELECT 1 FROM opening_cards WHERE conv_id=selected.conv_id)
+        AND NOT EXISTS (SELECT 1 FROM welcome_deliveries WHERE conv_id=selected.conv_id AND state<>'cancelled')
+        AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides WHERE account_id=? AND conv_id=selected.conv_id AND paused=1)
+        AND NOT EXISTS (SELECT 1 FROM reply_plans WHERE conv_id=selected.conv_id AND attempted<>0)
+        AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=selected.conv_id
+                        AND r.message_id=selected.message_id AND (r.finished_at IS NULL OR r.reason=?
+                            OR r.operator<>'自动补回' OR r.outcome<>'held'))"""
+    params = (cutoff, _AMBIGUOUS_RECIPIENT, _STUCK_SEARCH, account, reason)
+    with rlog._welcome_conn() as db:
+        rows = db.execute(f"SELECT * FROM reply_log selected WHERE {eligible} ORDER BY msg_time DESC", params).fetchall()
+    for raw in rows:
+        row = dict(raw)
+        cid = row["conv_id"]
+        if (not _recipient_other(account, cid) or cid in remote_cfg.takeover_sessions()
+                or cid in remote_cfg.abandoned_sessions() or is_system_conv(cid, row["conv_name"])
+                or not match_target(row, cfg["target"]) or not _opening_account_matches(store, account)
+                or not _inbound_search_anchor(store, account, cid)
+                or _missing_name_recovery_history(store, account, cid, row) != 0
+                or not _catchup_still_unanswered(store, account, row)):
+            continue
+        with rlog._welcome_conn() as db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute(f"""UPDATE reply_log AS selected SET status='pending',
+                last_step='catchup-queued',error=NULL WHERE {eligible} AND id=? AND replied_at=?""",
+                (*params, row["id"], row["replied_at"])).rowcount
+            if not changed:
+                continue
+            db.execute("""INSERT INTO reply_recoveries
+                (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)
+                VALUES (?,?,'自动补回',?,'held',?,?)""",
+                (cid, row["message_id"], reason, row["error"], time.time()))
+        log("history_search_queued", scope="queue", conv_id=cid, message_id=row["message_id"])
+        return True
+    return False
+
+
 def _restore_catchup(store, cfg, account):
     cutoff = time.time() - 24 * 3600
-    if _restore_misrouted_opening(store, cfg, account, cutoff):
+    if (_restore_misrouted_opening(store, cfg, account, cutoff)
+            or _restore_history_search(store, cfg, account, cutoff)):
         return
     if _recipient_binding_enabled and not remote_cfg.recipient_binding_account_active(account):
         return

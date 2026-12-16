@@ -821,6 +821,66 @@ def test_history_result_is_the_exact_chat_preview_not_the_search_box(client):
     assert agent._history_result(rows + [row("做寒假工", 310)], "做寒假工", 940, 1100) is None
 
 
+def test_faint_preview_only_navigates_within_a_single_history_result(client):
+    agent, _, _ = client
+    width, height = 940, 600
+    pixels = bytearray(b"\xff\xff\xff\0" * width * height)
+    def highlight(y):
+        for row in range(y, y + 18):
+            start = (row * width + 286) * 4
+            pixels[start:start + 84 * 4] = b"\xfa\xa0\x5b\0" * 84
+    lines = [{"text": "做寒假工", "x": 220, "y": 55, "height": 26},
+             {"text": "聊 天 记 录", "x": 180, "y": 135, "height": 24},
+             {"text": "进入全局搜索", "x": 280, "y": 375, "height": 26}]
+    assert agent._history_highlight(lines, pixels, width, "做寒假工") is None
+    highlight(250)
+    x, y = agent._history_highlight(lines, pixels, width, "做寒假工")
+    assert 286 <= x < 370 and 250 <= y < 268
+    assert agent._history_highlight(lines[1:], pixels, width, "做寒假工") is None
+    assert agent._history_highlight(lines, pixels, width, "不同的词") is None
+    assert agent._history_highlight(lines[:-1], pixels, width, "做寒假工") is None
+    highlight(308)
+    assert agent._history_highlight(lines, pixels, width, "做寒假工") is None
+
+
+@pytest.mark.parametrize("case", ["held", "sent", "paused", "newer", "duplicate", "unknown"])
+def test_retry_verified_chat_once_after_an_unopened_history_result(client, tmp_path, monkeypatch, case):
+    agent, store, ledger = client
+    now = int(time.time())
+    store.names = {PEER: "甚"}
+    row = message(1, now - 6000, text="叉车/普工/焊工")
+    row["conv_name"] = "甚"
+    store.add(row)
+    assert agent._inbound_search_anchor(store, ACCOUNT, CID) == ("1", row["text"])
+    ledger.queue_context(ACCOUNT, "before")
+    assert ledger.record_incoming(row)
+    assert ledger.mark_recipient_blocked("1", CID, agent._AMBIGUOUS_RECIPIENT)
+    if case == "sent":
+        store.add(message(2, now - 600, sender=ACCOUNT, text="开场"))
+    elif case == "newer":
+        store.add(message(2, now - 60, text="不了"))
+    elif case == "paused":
+        with ledger._welcome_conn() as db:
+            db.execute("INSERT INTO reply_queue_overrides VALUES (?,?,1,1,0)", (ACCOUNT, CID))
+    elif case == "duplicate":
+        store.add(message(2, now - 60, cid=f"S:{ACCOUNT}_other", sender="other", text=row["text"]))
+    elif case == "unknown":
+        ledger.mark_unknown("1", CID, "需要复核", "开场", "正文")
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "current")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    assert agent._restore_history_search(store, CFG, ACCOUNT, now - 86400) == (case == "held")
+    if case == "held":
+        assert ledger.pending()[0]["last_step"] == "catchup-queued"
+        assert ledger.mark_recipient_blocked("1", CID, agent._STUCK_SEARCH)
+        ledger = load_reply_store(tmp_path / "reply.db")
+        ledger.queue_context(ACCOUNT, "after")
+        monkeypatch.setattr(agent, "rlog", ledger)
+        assert not agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
+        assert not ledger.pending()
+
+
 @pytest.mark.parametrize("case", ["wrong", "unknown", "both", "newer", "paused", "different", "two-copies"])
 def test_only_proven_wrong_chat_opening_can_rejoin_the_queue_once(client, tmp_path, monkeypatch, case):
     agent, store, ledger = client
@@ -864,7 +924,7 @@ def test_only_proven_wrong_chat_opening_can_rejoin_the_queue_once(client, tmp_pa
 
 
 @pytest.mark.parametrize("name", ["张先生", " ", "🐾", ".", "1a b"])
-@pytest.mark.parametrize("change", ["target", "wrong", "moved"])
+@pytest.mark.parametrize("change", ["target", "delayed", "wrong", "moved"])
 def test_select_second_unread_row_and_verify_same_name_greeting(client, monkeypatch, name, change):
     agent, store, _ = client
     other = f"S:{ACCOUNT}_rival"
@@ -874,7 +934,8 @@ def test_select_second_unread_row_and_verify_same_name_greeting(client, monkeypa
     initial = {CID: (1, 2, 1), other: (1, 3, 1)}
     after = {CID: (1, 2, int(change == "wrong")), other: (1, 3, int(change != "wrong"))}
     monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", lambda store: initial)
-    monkeypatch.setattr(agent, "_fresh_cursors", MagicMock(side_effect=[initial, after]))
+    snapshots = [initial, initial, after] if change == "delayed" else [initial, after]
+    monkeypatch.setattr(agent, "_fresh_cursors", MagicMock(side_effect=snapshots))
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
     monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "same title"))
@@ -902,8 +963,9 @@ def test_select_second_unread_row_and_verify_same_name_greeting(client, monkeypa
     agent.core_send.send.side_effect = sender
     result = agent._send_text(store, name, CID, "岗位介绍", route="opening", log_fn=MagicMock())
     assert agent.win.click.call_count == int(change != "moved")
-    assert agent.win.tap.call_count == agent.win.hotkey.call_count == int(change == "target")
-    assert result[0] == ("sent" if change == "target" else "blocked")
+    verified = change in ("target", "delayed")
+    assert agent.win.tap.call_count == agent.win.hotkey.call_count == int(verified)
+    assert result[0] == ("sent" if verified else "blocked")
 
 
 @pytest.mark.parametrize("text", ["你好", "？", "我已经添加了你，现在我们可以开始聊天了。", "李同学13900000000", "[图片]"])

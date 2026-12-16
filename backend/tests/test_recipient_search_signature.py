@@ -188,7 +188,8 @@ def test_ambiguous_search_requires_original_unread_and_stable_frame(search, monk
     store.contacts.return_value = {"one": nickname, "two": nickname if nickname in ("张先生", "🐟") else "GG"}
     before = {cid: (1, 2, int(change != "already-read")), other: (1, 3, 1)}
     after = {cid: (1, 2, int(change in ("wrong", "unread"))), other: (1, 3, int(change not in ("wrong", "both")))}
-    monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", MagicMock(side_effect=[before, after]))
+    snapshots = [before, after, after] if change == "unread" else [before, after]
+    monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", MagicMock(side_effect=snapshots))
     monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: store.self_id() == "self")
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_guard_recipient", False)
