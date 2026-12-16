@@ -914,8 +914,8 @@ def test_registration_proof_is_local_and_bound_to_latest_private_turn(client, ca
     assert agent._registration_visible(store, ACCOUNT, CID, mid, visible) is (case == "exact")
 
 
-@pytest.mark.parametrize("case", ["eligible", "newer", "sent", "changed", "paused", "denied", "attempted"])
-def test_unsent_appointment_rechecks_once_on_latest_registration(client, monkeypatch, case):
+@pytest.mark.parametrize("case", ["eligible", "timeout", "newer", "sent", "changed", "paused", "denied", "attempted"])
+def test_unsent_appointment_rechecks_only_latest_registration(client, monkeypatch, case):
     agent, store, ledger = client
     stamp = int(time.time()) - 120
     store.add(message(1, stamp - 1, text="做寒假工"))
@@ -926,7 +926,8 @@ def test_unsent_appointment_rechecks_once_on_latest_registration(client, monkeyp
     parts = [{"kind": "text", "body": "面试通知"}, {"kind": "location", "appointment_confirmation": True,
               "card": {"name": "正门", "address": "面试点", "lng": 113.2, "lat": 23.8}}]
     assert ledger.stage_reply_delivery(ACCOUNT, CID, "2", "intent", "trace", "Agent", parts)
-    for _ in range(4 if case == "attempted" else 3):
+    attempts = {"timeout": 4, "attempted": 5}.get(case, 3)
+    for _ in range(attempts):
         assert ledger.begin_delivery_part(ACCOUNT, CID, "2", 0, time.time())
         assert ledger.defer_delivery_part(ACCOUNT, CID, "2", 0, time.time()-1, "未提交")
     ledger.close_reply_delivery(ACCOUNT, CID, "2", "回复步骤超过恢复时限或发送条件已变化")
@@ -939,9 +940,27 @@ def test_unsent_appointment_rechecks_once_on_latest_registration(client, monkeyp
     monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
     monkeypatch.setattr(agent, "_brain", MagicMock())
     agent._brain.appointment_delivery_permission.return_value = "hold" if case == "denied" else "allow"
-    assert agent._restore_unsent_appointment(store, CFG, ACCOUNT) is (case == "eligible")
+    eligible = case in ("eligible", "timeout")
+    assert agent._restore_unsent_appointment(store, CFG, ACCOUNT) is eligible
     assert not agent._restore_unsent_appointment(store, CFG, ACCOUNT)
-    assert len(ledger.active_reply_deliveries(ACCOUNT)) == int(case == "eligible")
+    assert len(ledger.active_reply_deliveries(ACCOUNT)) == int(eligible)
+
+
+@pytest.mark.parametrize("first", ["", '{"lines":[]}', "invalid"])
+def test_history_preview_rechecks_same_image_only_after_empty_read(client, monkeypatch, first):
+    agent, _, _ = client
+    screenshot = MagicMock()
+    screenshot.grab.return_value = (640, 550, bytes(640 * 550 * 4))
+    screenshot.encode_png.return_value = b"frame"
+    monkeypatch.setitem(sys.modules, "screenshot", screenshot)
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    match = '{"lines":[{"x":240,"y":140,"height":20,"text":"聊天记录"},{"x":300,"y":200,"height":20,"text":"做寒假工"}]}'
+    read = MagicMock(side_effect=[first, match])
+    monkeypatch.setattr(agent, "_read_recipient_ocr", read)
+    assert agent._history_row(1, "做寒假工") == (None if first else (155, 105))
+    assert read.call_count == (1 if first else 2)
+    assert all(call.args[0] == (b"frame",) for call in read.call_args_list)
 
 
 def test_separated_inbound_requires_two_exact_fragments_unique_to_one_message(client):

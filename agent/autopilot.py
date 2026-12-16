@@ -3639,7 +3639,14 @@ def _history_row(hwnd: int, term: str) -> tuple[int, int] | None:
         # merged the chat title with the search box, losing the history section.
         right, bottom = min(width, 610), min(height, 530)
         crop = b"".join(pixels[y * width * 4:(y * width + right) * 4] for y in range(bottom))
-        result = json.loads(_read_recipient_ocr((encode_png(right, bottom, crop),), "zh-Hans-CN", words=True))
+        image = encode_png(right, bottom, crop)
+        preview = _read_recipient_ocr((image,), "zh-Hans-CN", words=True)
+        if not preview and win.win32gui.GetForegroundWindow() == hwnd:
+            preview = _read_recipient_ocr((image,), "zh-Hans-CN", words=True)
+        if not preview:
+            log("history_preview_empty", scope="send")
+            return None
+        result = json.loads(preview)
         point = _history_result(result["lines"], term, right, bottom)
         if not point:
             point = _history_highlight(result["lines"], crop, right, term)
@@ -5891,11 +5898,11 @@ def _location_card_after_inbound(rows, account, cid, plan, now):
 
 
 def _restore_unsent_appointment(store, cfg, account):
-    """Recheck a pre-submit veto once when the registration itself can now prove the chat."""
+    """Allow two bounded checks of a registration after the regular three pre-submit vetoes."""
     with rlog._welcome_conn() as db:
         pending = db.execute("""SELECT d.*,l.msg_time,l.in_text,l.dify_turn,l.in_type
             FROM reply_deliveries d JOIN reply_log l USING(conv_id,message_id)
-            WHERE d.account_id=? AND d.active=0 AND d.step=0 AND d.started_at=0 AND d.retries=3
+            WHERE d.account_id=? AND d.active=0 AND d.step=0 AND d.started_at=0 AND d.retries IN (3,4)
               AND d.receipts_json='[]' AND d.created_at>=? AND l.status='unknown' AND l.last_step='partial'
               AND l.error='回复步骤超过恢复时限或发送条件已变化'""",
             (account, time.time() - RECOVERY_REPLY_MAX_AGE)).fetchall()
@@ -5916,8 +5923,8 @@ def _restore_unsent_appointment(store, cfg, account):
             continue
         with rlog._welcome_conn() as db:
             changed = db.execute("""UPDATE reply_deliveries SET active=1 WHERE account_id=? AND conv_id=?
-                AND message_id=? AND active=0 AND step=0 AND started_at=0 AND retries=3 AND receipts_json='[]'""",
-                (account, cid, mid)).rowcount
+                AND message_id=? AND active=0 AND step=0 AND started_at=0 AND retries=? AND receipts_json='[]'""",
+                (account, cid, mid, plan["retries"])).rowcount
             if changed:
                 return True
     return False
@@ -5969,7 +5976,7 @@ def _resume_reply_deliveries(store, cfg, account, *,
             if now - plan["started_at"] > 120:
                 rlog.close_reply_delivery(account, cid, mid, "本次发送未取得唯一企微回执，已保留步骤")
             continue
-        registration_check = (index == 0 and plan["retries"] == 3 and len(plan["parts"]) == 2
+        registration_check = (index == 0 and plan["retries"] in (3, 4) and len(plan["parts"]) == 2
                               and plan["parts"][1].get("appointment_confirmation") is True
                               and _registration_visible(store, account, cid, mid, plan["in_text"]))
         if not authorized or now - plan["created_at"] > RECOVERY_REPLY_MAX_AGE or (plan["retries"] >= 3 and not registration_check):
