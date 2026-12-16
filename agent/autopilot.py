@@ -3717,6 +3717,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         raise _RecipientUnverified(stage)
 
     def recipient_still_current() -> bool:
+        nonlocal transcript
         # 2026-12-08：标题「认字」整条路线已废弃（见
         # docs/收件人核验-OCR路线废弃-20261208.md），但「标题帧有没有变」保留：
         # 它不是 OCR，是同一窗口的像素比对，误判率极低，且能挡住粘贴前会话被切走。
@@ -3748,9 +3749,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if transcript is not None:
             current = _chat_transcript(header_frame[0])
             if current != transcript:
-                if phase != "send" or not current or not inbound_anchor:
+                if phase not in ("chat", "send") or not current or not inbound_anchor:
                     return False
-                # A long selected draft can change the height of the chat.
+                # Clearing an old draft and selecting a new one can both resize the chat.
                 # Prove the same unique inbound again in the new, stable view.
                 visible = _read_recipient_ocr((current,), "zh-Hans-CN")
                 if (not _visible_inbound_matches(store, cid, inbound_anchor, visible)
@@ -3759,7 +3760,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                         or _chat_header_frame() != header_frame or not _opening_account_matches(store, account)):
                     event("inbound_recheck_failed")
                     return False
-                event("original_inbound_reverified")
+                transcript = current
+                event("original_inbound_reverified", stage=phase)
         return not heading or _recipient_heading() == heading
 
     def list_navigation() -> bool:
@@ -3834,9 +3836,14 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             return False
         if open_only and authorize is not None and not authorize():
             return False
-        if _recipient_search_field() != search:
+        fresh_search = _recipient_search_field()
+        if not fresh_search or fresh_search[0] != search[0]:
             return False
-        search_enter_frame = search
+        # The caret blinks independently of a stable history result. For this
+        # path select_row verifies the result, account and unique message again.
+        if fresh_search != search and not inbound_anchor:
+            return False
+        search_enter_frame = fresh_search
         return True
 
     def authorize_body_paste() -> bool:
@@ -6023,7 +6030,7 @@ def _restore_history_search(store, cfg, account, cutoff):
     """One history-based attempt after navigation stopped before the first paste."""
     if _recipient_binding_enabled or rlog._queue_account != account:
         return False
-    reason = "零出站已复核，按未读时间或独有来信定位并在草稿展开后复核原文"
+    reason = "零出站已复核，独立核对记录行及清理旧草稿前后的原私聊"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?,?)
         AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE}

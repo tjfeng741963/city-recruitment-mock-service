@@ -752,7 +752,7 @@ def test_shared_display_name_uses_the_original_peers_own_alternative(client):
 
 @pytest.mark.parametrize("name", ["张先生", "🐾", ".", " ", "1a b"])
 @pytest.mark.parametrize("change", ["none", "wrong-chat", "switched", "account", "stuck", "no-match",
-                                    "expanded-composer", "switched-after-paste"])
+                                    "expanded-composer", "switched-after-paste", "cleared-draft", "caret"])
 def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch, name, change):
     agent, store, _ = client
     store.names = {PEER: name, "rival": name}
@@ -769,11 +769,13 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
     monkeypatch.setattr(agent.win, "click", MagicMock(), raising=False)
     monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: store.account == ACCOUNT)
     frames = [(1, b"pre"), (1, b"term"), (1, b"term"), (1, b"term") if change == "stuck" else None]
+    if change == "caret":
+        frames[2] = (1, b"term with blinking caret")
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=frames))
     visible = b"chat"
     monkeypatch.setattr(agent, "_chat_transcript", lambda hwnd: visible)
     monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *args, **kw:
-                        "另一位\n什么岗位" if change == "wrong-chat" or visible == b"wrong"
+                        "另一位\n什么岗位" if change == "wrong-chat" or visible.startswith(b"wrong")
                         else "做 寒 假 工\n什么岗位")
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"4": "岗位介绍"}]))
     monkeypatch.setattr(agent.win, "tap", MagicMock(), raising=False)
@@ -787,7 +789,9 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
         agent.win.tap("enter")
         log("步骤1 已回车进入会话")
         if change == "switched":
-            visible = b"different chat with same title"
+            visible = b"wrong chat with same title"
+        if change == "cleared-draft":
+            visible = b"same incoming line after deleting an old draft"
         if change == "account":
             store.account = "different"
         agent.win.hotkey("ctrl", "v")
@@ -806,7 +810,7 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
         agent.win.click.assert_not_called()
     else:
         agent.win.click.assert_called_once_with(162, 150)
-    if change in ("none", "expanded-composer"):
+    if change in ("none", "expanded-composer", "cleared-draft", "caret"):
         assert result[0] == "sent"
         agent.win.tap.assert_called_once_with("enter")
     else:
