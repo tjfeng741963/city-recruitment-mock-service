@@ -1155,6 +1155,20 @@ describe("agent chat routes", () => {
     expect(String(session?.context_json)).not.toMatch(/刚给你发|外厂宿舍|副本.mp4/);
   });
 
+  it.each([true, false])("工作视频缺失时移除面试视频承诺，保留其余回答，带附件 %s", async (attached) => {
+    const fixture = recontactFixture("有工作视频吗？工资多少？");
+    app.db.prepare("INSERT INTO media_assets(name,kind,storage_path,sha256,position_id) VALUES (?,?,?,?,?)")
+      .run("面试说明.mp4", "video", "intro.mp4", "c".repeat(64), positionId);
+    mockAgentReply({ messages: [
+      { type: "text", content: "22元/小时。有的，这是咱们这个岗位的面试说明视频，你先看下车间环境和岗位情况~" },
+      ...(attached ? [{ type: "video", name: "面试说明.mp4" }] : []),
+    ] });
+    const result = (await fixture.chat({ ordered_reply: true })).json();
+    expect(result.reply.messages).toEqual([{ type: "text", content: "22元/小时。这个岗位的现场图片或视频还需要核实。" }]);
+    const session = app.db.prepare("SELECT context_json FROM agent_session WHERE session_key=?").get(fixture.contact);
+    expect(String(session?.context_json)).not.toMatch(/面试说明视频|面试说明.mp4|有的，这是/);
+  });
+
   it("当前岗位的素材仍可发送，回执前不声称客户已收到", async () => {
     const fixture = recontactFixture("宿舍照片没收到");
     app.db.prepare("INSERT INTO media_assets(name,kind,storage_path,sha256,position_id) VALUES (?,?,?,?,?)")

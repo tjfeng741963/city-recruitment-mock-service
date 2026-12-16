@@ -3782,8 +3782,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             point = _history_row(hwnd, search_name)
             if not point or _inbound_search_anchor(store, account, cid) != inbound_anchor:
                 raise _RecipientUnverified("history_row_unverified")
-        if (not _opening_account_matches(store, account) or win.win32gui.GetForegroundWindow() != hwnd
-                or (dispatch_guard is not None and not dispatch_guard())):
+        if dispatch_guard is not None and not dispatch_guard():
+            raise _RecipientUnverified("round_unverified_before_row")
+        if not _opening_account_matches(store, account):
+            raise _RecipientUnverified("account_changed_before_row")
+        if win.win32gui.GetForegroundWindow() != hwnd:
             raise _RecipientUnverified("foreground_changed_after_search")
         left, top, right, bottom = win.win32gui.GetWindowRect(hwnd)
         x, y = point
@@ -6040,7 +6043,7 @@ def _restore_misrouted_opening(store, cfg, account, cutoff):
 
 
 def _restore_history_search(store, cfg, account, cutoff):
-    """One history-based attempt after navigation stopped before the first paste."""
+    """Recover a proven unsent opening. Bound transient vetoes across restarts."""
     if _recipient_binding_enabled or rlog._queue_account != account:
         return False
     # Unread-only navigation is unchanged. Only an already-read thread with
@@ -6057,9 +6060,15 @@ def _restore_history_search(store, cfg, account, cutoff):
         AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides WHERE account_id=? AND conv_id=selected.conv_id AND paused=1)
         AND NOT EXISTS (SELECT 1 FROM reply_plans WHERE conv_id=selected.conv_id AND attempted<>0)
         AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=selected.conv_id
-                        AND r.message_id=selected.message_id AND (r.finished_at IS NULL OR r.reason=?
-                            OR r.operator<>'自动补回' OR r.outcome<>'held'))"""
-    params = (cutoff, _AMBIGUOUS_RECIPIENT, _STUCK_SEARCH, _RECIPIENT_BLOCKED, account, history_reason)
+                        AND r.message_id=selected.message_id AND (r.finished_at IS NULL
+                            OR r.operator<>'自动补回' OR r.outcome<>'held'))
+        AND (SELECT COUNT(*) FROM reply_recoveries r WHERE r.conv_id=selected.conv_id
+             AND r.message_id=selected.message_id AND r.reason=?) <
+            CASE WHEN selected.error=? AND selected.replied_at<=? THEN 2 ELSE 1 END"""
+    # Only allow a delayed, second identity check for a transient pre-send veto.
+    # A stuck search or ambiguous result still requires new evidence.
+    params = (cutoff, _AMBIGUOUS_RECIPIENT, _STUCK_SEARCH, _RECIPIENT_BLOCKED, account,
+              history_reason, _RECIPIENT_BLOCKED, time.time() - 120)
     with rlog._welcome_conn() as db:
         rows = db.execute(f"SELECT * FROM reply_log selected WHERE {eligible} ORDER BY msg_time DESC", params).fetchall()
     unread_targets = recipient_locator.unread_targets(store) if rows else set()
@@ -6078,7 +6087,7 @@ def _restore_history_search(store, cfg, account, cutoff):
         with rlog._welcome_conn() as db:
             db.execute("BEGIN IMMEDIATE")
             if unread and db.execute("""SELECT 1 FROM reply_recoveries WHERE conv_id=? AND message_id=?
-                                     AND reason=?""", (cid, row["message_id"], unread_reason)).fetchone():
+                                     AND reason IN (?,?)""", (cid, row["message_id"], unread_reason, history_reason)).fetchone():
                 continue
             changed = db.execute(f"""UPDATE reply_log AS selected SET status='pending',
                 last_step='catchup-queued',error=NULL WHERE {eligible} AND id=? AND replied_at=?""",

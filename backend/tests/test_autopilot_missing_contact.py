@@ -1009,6 +1009,47 @@ def test_retry_verified_chat_once_after_an_unopened_history_result(client, tmp_p
         assert not ledger.pending()
 
 
+@pytest.mark.parametrize("change", ["stable", "reply", "new-inbound", "other-peer", "still-unverified"])
+def test_unique_history_transient_veto_has_one_delayed_recheck(client, monkeypatch, tmp_path, change):
+    agent, store, ledger = client
+    now = int(time.time())
+    row = message(1, now - 600, text="叉车/普工/焊工")
+    row["conv_name"] = "甚"
+    store.names = {PEER: "甚"}
+    store.add(row)
+    ledger.queue_context(ACCOUNT, "before")
+    assert ledger.record_incoming(row)
+    assert ledger.mark_recipient_blocked("1", CID, agent._STUCK_SEARCH)
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "current")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+
+    def restore():
+        return agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
+
+    assert restore()
+    reason = agent._STUCK_SEARCH if change == "still-unverified" else agent._RECIPIENT_BLOCKED
+    assert ledger.mark_recipient_blocked("1", CID, reason)
+    assert not restore()
+    if change == "reply":
+        store.add(message(2, now, sender=ACCOUNT, text="岗位介绍"))
+    if change == "new-inbound":
+        store.add(message(2, now, text="不用了"))
+    if change == "other-peer":
+        store.add(message(2, now, sender="rival", cid=f"S:{ACCOUNT}_rival", text=row["text"]))
+    monkeypatch.setattr(agent.time, "time", lambda: now + 180)
+    assert restore() == (change == "stable")
+    if change == "stable":
+        assert ledger.mark_recipient_blocked("1", CID, reason)
+        ledger = load_reply_store(tmp_path / "reply.db")
+        ledger.queue_context(ACCOUNT, "after")
+        monkeypatch.setattr(agent, "rlog", ledger)
+        monkeypatch.setattr(agent.time, "time", lambda: now + 600)
+        assert not restore()
+        assert not ledger.pending()
+
+
 @pytest.mark.parametrize("case", ["wrong", "unknown", "both", "newer", "paused", "different", "two-copies"])
 def test_only_proven_wrong_chat_opening_can_rejoin_the_queue_once(client, tmp_path, monkeypatch, case):
     agent, store, ledger = client

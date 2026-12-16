@@ -442,21 +442,33 @@ function checkReplyMedia(db: DatabaseSync, positionId: number, facts: Record<str
       AND NOT EXISTS (SELECT 1 FROM media_assets prior WHERE prior.sha256=a.sha256
         AND length(a.sha256)=64 AND prior.id<>a.id AND prior.status='disabled'
         AND prior.position_id<>a.position_id)`).all(positionId) as Array<{name:string; kind:string; position_id:number}>;
-  const onsite = /车间|宿舍|住宿|饭堂|食堂|伙食|厂区|工作环境|工作内容|实拍|现场/.test(input + wording);
+  const onsiteRequest = /车间|宿舍|住宿|饭堂|食堂|伙食|厂区|工作(?:的)?(?:环境|内容|视频|照片|图片)|实拍|现场/u.test(input);
+  const onsite = onsiteRequest || /车间|宿舍|住宿|饭堂|食堂|伙食|厂区|工作环境|工作内容|实拍|现场/u.test(wording);
   const attachments: typeof messages = [];
   const texts: typeof messages = [];
   let removedClaim = false;
   for (const item of messages) {
-    if (item.type !== "text") {
-      const key = item.name?.trim() || "";
-      const name = facts[key] || key;
-      const asset = available.find(row => row.kind === item.type && row.name === name);
-      if (asset && (asset.position_id === positionId || !onsite && !/车间|宿舍|食堂|饭堂|伙食|厂区|现场/.test(name))) {
-        attachments.push({ type: item.type, name });
-      }
-      continue;
+    if (item.type === "text") continue;
+    const key = item.name?.trim() || "";
+    const name = facts[key] || key;
+    if (onsiteRequest && /面试|interview/i.test(key + name)) continue;
+    const asset = available.find(row => row.kind === item.type && row.name === name);
+    if (asset && (asset.position_id === positionId || !onsite && !/车间|宿舍|食堂|饭堂|伙食|厂区|现场/.test(name))) {
+      attachments.push({ type: item.type, name });
     }
+  }
+  // Check introductions against the attachments that survived validation, even
+  // when the model returned the introduction alone.
+  const hasVideo = attachments.some(item => item.type === "video");
+  const hasImage = attachments.some(item => item.type === "image");
+  for (const item of messages) {
+    if (item.type !== "text") continue;
     const content = (item.content || "").split(/(?<=[。！？!?\n])/u).filter(sentence => {
+      const introduction = /这(?:个|里)?是|给你看|你先看|看一下|看下|请看|点开/u.test(sentence);
+      if (introduction && ((!hasVideo && /视频/u.test(sentence)) || (!hasImage && /图片|照片|实拍图/u.test(sentence)))) {
+        removedClaim = true;
+        return false;
+      }
       const claim = /(?:刚刚?|已经?|重新|再|补|转|试着|先).{0,8}发(?:送|给|你|了|个|一|张|过)|发(?:送)?(?:给)?你了|发过去了|请查收|往上翻|看看.{0,4}收到|(?:图片|视频|照片|图).{0,8}(?:已发|发了|发给你)/u.test(sentence);
       if (claim) removedClaim = true;
       return !claim;
