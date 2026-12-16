@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { migrateDatabase } from "../src/db/migrate.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
+import { openingRecontactConfig } from "../src/modules/recontact/opening-recontact.js";
 import { recordInboundMessage } from "../src/modules/messaging/inbound-store.js";
-import { parseRecontactParts, queueRecontactBatch, recontactTarget, authorizeRecontactCommand,
-  finishRecontactAnchor, markDifyRecontactAnchor, markRecontactAnchor, queueDueRecontact, recontactFlowStage, setRecontactDevice, stopPendingSecondRounds } from "../src/modules/recontact/recontact.js";
+import { parseRecontactParts, queueRecontactBatch, recontactTarget, authorizeRecontactCommand, cancelInvalidRecontacts,
+  finishRecontactAnchor, markDifyRecontactAnchor, markRecontactAnchor, noteOpeningRecontact, queueDueRecontact, recontactFlowStage, setRecontactDevice, stopPendingSecondRounds } from "../src/modules/recontact/recontact.js";
 
 describe("recontact device delivery", () => {
   let db: DatabaseSync;
@@ -42,6 +43,104 @@ describe("recontact device delivery", () => {
     ]);
     return queueRecontactBatch(db,target,parts,"test-batch",target.baseline_inbound_id,now);
   }
+
+  function openingRound(openingText = "松下岗位招聘介绍") {
+    db.prepare(`INSERT INTO position_opening(position_id,seq,kind,content,status) VALUES
+      (9,1,'text',?,'enabled'),(9,2,'location',?,'enabled')`).run(openingText,
+        JSON.stringify({lng:113.3,lat:23.1,name:"正门",address:"园区正门"}));
+    const {version} = openingRecontactConfig(db,9);
+    db.prepare(`INSERT INTO recontact_opening_rules
+      (position_id,device_code,account_id,opening_version,enabled_at,wait_minutes,message)
+      VALUES (9,?,'account',?,?,30,'还有想了解的吗？')`).run(code,version,now-5000);
+    const event = bridge.inboundEvent(code,cid+":41",cid,"想了解岗位");
+    recordInboundMessage(db,{deviceCode:code,customerId,content:"想了解岗位",sentAt:new Date(now-3000).toISOString(),eventId:event,wecomInboundId:"41"});
+    const started_at = now-2000;
+    const delivered_at = now-1000;
+    return { delivered_at, report: (delivered: number | null, generation="", contact=cid) =>
+      noteOpeningRecontact(db,code,9,"account",generation,version,[{
+        session_key:contact,inbound_id:"41",card_seq:2,started_at,delivered_at:delivered,card_id:delivered===null ? "" : "43",
+      }],now) };
+  }
+
+  it("holds unconfirmed cards, then schedules one text follow-up from the confirmed card time", () => {
+    const {report,delivered_at} = openingRound();
+    report(null);
+    queueDueRecontact(db,code,now);
+    expect(db.prepare("SELECT stage,delivered_at FROM recontact_anchors").all())
+      .toEqual([{stage:"recruitment_opening",delivered_at:null}]);
+    expect(db.prepare("SELECT id FROM recontact_jobs").all()).toEqual([]);
+    report(delivered_at,"old-generation");
+    report(delivered_at,"","S:another_account");
+    expect(db.prepare("SELECT delivered_at FROM recontact_anchors").get()?.delivered_at).toBeNull();
+    report(delivered_at);
+    report(null);
+    report(delivered_at);
+    queueDueRecontact(db,code,now);
+    queueDueRecontact(db,code,now);
+    const due = delivered_at+30*60_000;
+    expect(db.prepare("SELECT stage,due_at FROM recontact_jobs").all()).toEqual([{stage:"recruitment_opening",due_at:due}]);
+    expect(db.prepare("SELECT kind,content FROM recontact_steps").all()).toEqual([{kind:"text",content:"还有想了解的吗？"}]);
+    now = due-1;
+    bridge.heartbeat(code,"online","account");
+    expect(bridge.claim(code,"",true)).toBeNull();
+    now++;
+    expect(bridge.claim(code,"",true)?.content).toBe("还有想了解的吗？");
+  });
+
+  it.each(["before scheduling","after scheduling","after queueing a command","after claim"])("drops the old opening when the candidate replies %s", timing => {
+    const {report,delivered_at} = openingRound();
+    report(delivered_at);
+    if (timing!=="before scheduling") queueDueRecontact(db,code,now);
+    let command;
+    if (timing==="after queueing a command" || timing==="after claim") {
+      now = delivered_at+30*60_000;
+      bridge.heartbeat(code,"online","account");
+      queueDueRecontact(db,code,now);
+      expect(db.prepare("SELECT status FROM bridge_commands").get()?.status).toBe("queued");
+      if (timing==="after claim") {
+        command = bridge.claim(code,"",true);
+        expect(command?.status).toBe("claimed");
+      }
+    }
+    now += 1000;
+    const event = bridge.inboundEvent(code,cid+":44",cid,"具体几点上班？");
+    recordInboundMessage(db,{deviceCode:code,customerId,content:"具体几点上班？",sentAt:new Date(now).toISOString(),eventId:event});
+    cancelInvalidRecontacts(db,{device:code,customerId},now);
+    bridge.heartbeat(code,"online","account");
+    expect(bridge.claim(code,"",true)).toBeNull();
+    if (command) {
+      expect(authorizeRecontactCommand(db,code,command.id,command.lease_token,now))
+        .toEqual({ok:false,reason:"候选人已回复"});
+    } else {
+      expect(db.prepare("SELECT id FROM recontact_jobs WHERE status IN ('scheduled','sending')").all()).toEqual([]);
+    }
+  });
+
+  it("lets the interview rule own an opening with an explicit interview invitation", () => {
+    db.prepare(`INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json)
+      VALUES (9,'interview_invite',1,30,540,1260,?)`)
+      .run(JSON.stringify([{kind:"text",value:"明天方便来面试吗？",delay_ms:0}]));
+    const {report,delivered_at} = openingRound("你好，明天方便来面试吗？");
+    report(null);
+    vi.spyOn(Date,"now").mockImplementation(()=>now);
+    try {
+      report(delivered_at);
+      queueDueRecontact(db,code,now);
+      queueDueRecontact(db,code,now);
+      expect(db.prepare("SELECT stage FROM recontact_jobs").all()).toEqual([{stage:"interview_invite"}]);
+    } finally { vi.restoreAllMocks(); }
+  });
+
+  it("cancels the opening follow-up when the configured native card changes", () => {
+    const {report,delivered_at} = openingRound();
+    report(delivered_at);
+    queueDueRecontact(db,code,now);
+    db.prepare("UPDATE position_opening SET delay_ms=999 WHERE position_id=9 AND seq=2").run();
+    now = delivered_at+30*60_000;
+    bridge.heartbeat(code,"online","account");
+    expect(bridge.claim(code,"",true)).toBeNull();
+    expect(db.prepare("SELECT status FROM recontact_jobs").get()?.status).toBe("cancelled");
+  });
 
   it("uses an account-bound inbound for whitespace-only nicknames and rejects an unverified source", () => {
     db.prepare("UPDATE agent_conversations SET nickname=? WHERE id=?").run("   ", conversationId);

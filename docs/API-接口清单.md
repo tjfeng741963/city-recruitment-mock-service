@@ -234,7 +234,7 @@ curl -X POST http://127.0.0.1:8080/api/v1/agent-opening \
 |---|---|---|---|
 | GET | `/api/v1/agent/context?position_id=:id` | admin | 调试台用：事实 / 人设 / 开场 / 话术库 / 适用问答 knowledge / 资料来源 / 模型是否配置 |
 | GET | `/api/v1/agent/opening?device_code=:code` | 设备令牌或服务令牌 | 按岗位读取开场，包括原生 `location` 卡的坐标和地址；显式加 `mode=flow` 只展开首个等待节点为止的消息；岗位停用时返回空清单和“岗位已停用” |
-| POST | `/api/v1/agent/opening/log` | 设备令牌或服务令牌 | 客户端逐条回执：`{session_key,device_code,position_id,seq,kind,status,error}`，返回 `trace_id` 供运营回查发送证据 |
+| POST | `/api/v1/agent/opening/log` | 设备令牌或服务令牌 | 客户端逐条回执：`{session_key,device_code,position_id,seq,kind,status,error}`，返回 `trace_id` 供运营回查发送证据。该设备也可凭设备令牌提交最多 20 条 `opening_rounds`，同传 `account_id`、`generation` 和 `opening_version`。每条包含原私聊 `session_key`、触发来信 `inbound_id`、`card_seq`、招聘文字出站时间 `started_at`、定位卡出站时间 `delivered_at` 和企微 `card_id`。时间使用毫秒；卡片待核对时 `delivered_at` 为 `null` |
 | GET | `/api/v1/agent/opening/state?device_code=:code&session_key=:key` | 设备令牌或服务令牌 | 该会话是否已经发过开场，返回 `{ok,sent,sent_at,source,position_id}`。判定按**企业微信账号**（`agent_conversations.account_id`，从会话键 `S:<account>_<contact>` 解析），同一账号换设备仍算发过；`account_id` 为空的历史行按会话键兜底。`source=conversation` 表示列值，`opening_log` 表示只有历史回执。客户端发开场前必须问一次 |
 
 位置卡发送前可在 `/api/v1/agent/opening/state` 额外传 `card_version`（当前开场配置版本）和 `card_seq`（位置卡序号）。该查询要求请求设备自己的令牌，并返回 `card_permission`。`allow` 允许继续本地收件人核验，`retry` 表示账号暂停或接待来源正在切换，`hold` 表示客户、岗位或位置卡配置已不符合发送条件。开场文字和位置卡各有回执，文字已发仍保留其防重发标记。
@@ -255,6 +255,8 @@ curl -X POST http://127.0.0.1:8080/api/v1/agent-opening \
 | GET | `/api/v1/agent/execution-traces/:trace_id/appointment-delivery?device_code=&session_key=` | 对应设备令牌 | 复核该会话的面试通知定位卡是否仍有效。只返回 `{ok:true,active:boolean}`，不泄露预约资料，不产生发送任务。 |
 | GET | `/api/v1/agent-flow?position_id=:id` | admin | 读取岗位节点流程、节点、边和画布视口。`shared_opening` 为共享开场的节点键，节点条目含 `opening_id` |
 | PUT | `/api/v1/agent-flow` | admin | 事务保存整张流程图和共享开场并递增版本。可带 `opening_version` 检查并发，以及 `use_position_opening` 或 `create_shared_opening` 关联开场 |
+| GET | `/api/v1/agent-flow/opening-recontact?position_id=:id` | admin | 读取旧开场最后一张原生定位卡上的复聊设置和开场版本 |
+| PUT | `/api/v1/agent-flow/opening-recontact` | admin | 保存岗位下指定企微账号的开场复聊，参数为 `position_id`、`device_code`、`enabled`、`opening_version`、`wait_minutes`、`message`。开启或修改从保存时起生效，仅覆盖招聘文字加原生定位卡的开场 |
 | POST | `/api/v1/agent-flow/migrate` | admin | 从岗位开场生成停用画布，按原顺序连发后等待一次回复；已有画布时返回现有版本 |
 | GET | `/api/v1/agent/flow?device_code=:code` | 设备令牌 | 客户端读取设备岗位的启用流程。共享开场从 `position_opening` 读取，同一位置按现有文本协议下发地址和导航链接。后续节点选用的独立地点仍通过 `location_links=1` 下发 |
 | GET | `/api/v1/agent/state?device_code=:code` | 设备令牌；`summary=1` 仅管理员 | 客户端读取会话状态用于重连对账；管理员读取单设备去标识汇总 |
