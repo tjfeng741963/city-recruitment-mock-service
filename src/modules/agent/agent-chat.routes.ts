@@ -1608,9 +1608,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const clarifyDraft = draftSlot && acknowledgement === "affirmative"
         && !["decline", "tentative"].includes(appointmentConsentSignal(previousRecruitmentMessage))
         && hasDeliveredArrivalForDraft(db, deviceCode, sessionKey, turnId, draftSlot, interviewHours, deliveredRecruitment?.text);
+      const confirmRegistrationSlot = submittingDetails && draftSlot && registrationContact?.name
+        && registrationContact.phone_received
+        && hasDeliveredArrivalForDraft(db, deviceCode, sessionKey, turnId, draftSlot, interviewHours, deliveredRecruitment?.text);
       const clarifySymbol = hasRegistrationContext && /^[\p{P}\p{S}\s]+$/u.test(input) && !isEmojiOnly(input);
-      const preparedText = multi?.message || confirmedShiftAnswer || (clarifySymbol ? "你想了解哪一点？我给你说明一下。" : clarifyDraft && draftSlot
-        ? `面试安排是${draftSlot.date} ${draftSlot.time}，你确定能来吗？` : directRegistration
+      const preparedText = multi?.message || confirmedShiftAnswer || (clarifySymbol ? "你想了解哪一点？我给你说明一下。" : (clarifyDraft || confirmRegistrationSlot) && draftSlot
+        ? (confirmRegistrationSlot ? "报名信息已收到。" : "") + `面试安排是${draftSlot.date} ${draftSlot.time}，你确定能来吗？` : directRegistration
         ? ((registrationAlreadyBooked || (acceptsRegistration && activeInvitation)) && registrationContact?.name && registrationContact.phone_received
           ? "收到，面试信息已登记。" : interviewRegistrationReply(registrationContact?.name ?? "", registrationContact?.phone_received ?? false))
         : unresolvedInvitation ? "我再确认一下面试场次，方便的话请告诉我你能到厂的日期和时间。" : recruitingReply);

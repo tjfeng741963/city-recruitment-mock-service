@@ -10,7 +10,8 @@ import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js
 import { directRecipientPeer, isDirectRecipient, readRecipientBinding } from "../messaging/recipient-binding.js";
 import { oldCustomerPolicy } from "../agent/old-customers.js";
 import { accountPaused } from "../agent/reply-owner.js";
-import { appointmentConsentSignal, isAppointmentConfirmationPrompt } from "../agent/appointment-consent.js";
+import { appointmentConsentSignal, appointmentTime, hasDeliveredArrivalForDraft, isAppointmentConfirmationPrompt, latestRecruitmentOutbound } from "../agent/appointment-consent.js";
+import { interviewRegistrationDetails, pendingRegistrationText } from "../agent/recruitment-acknowledgement.js";
 import { parseInterviewSchedule, type InterviewSchedule, interviewRoundTimes } from "./interview-schedule.js";
 import { interviewReminderBooking } from "./interview-reminder.js";
 
@@ -32,6 +33,7 @@ type Job = {
   id: number; tenant_id: number; position_id: number; conversation_id: number; customer_id: number;
   device_code: string; account_id: string; contact_id: string; provider: Provider; mode_generation: string;
   source: "auto" | "batch"; stage: RecontactStage | "" | "interview_reminder"; baseline_inbound_id: number;
+  origin_key: string;
   reminder_json: string | null;
   status: string; reason: string; stop_reason: string; due_at: number; created_at: number; revision:number;
   schedule_json: string | null; cycle_id: string | null;
@@ -785,6 +787,10 @@ function currentReason(db:DatabaseSync,job:Job,now:number): string {
   if (target.reason && target.reason !== WAITING_ON_REPLY) return target.reason;
   if (!reminder && target.baseline_inbound_id !== job.baseline_inbound_id) return "候选人已回复";
   if (target.reason) return target.reason;
+  if (job.origin_key.startsWith("registration-slot:")) {
+    const prompt = pendingRegistrationPrompt(db, target, now);
+    if (!prompt || prompt !== jobSteps(db, job.id)[0]?.content) return "报名场次或原会话已变化";
+  }
   if (!reminder && legacyWait(db,target,job.source==="auto")) return "原画布仍在跟进该会话";
   return "";
 }
@@ -985,11 +991,57 @@ export function foregroundMessageWaiting(db: DatabaseSync, device: string, now: 
     .get(device,now));
 }
 
+function pendingRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, now: number) {
+  if (target.provider !== "agent" || now - target.inbound_at >= DAY || accountPaused(db, target.device_code)) return;
+  const row = db.prepare(`SELECT a.name,a.phone,a.interview_date AS date,a.interview_time AS time,
+      p.data_json,i.wecom_inbound_id AS turn,i.content AS details
+    FROM agent_archive a JOIN service_positions p ON a.position_id=p.id
+    JOIN agent_messages i ON i.device_code=? AND i.customer_id=? AND i.id=?
+    JOIN agent_messages m ON m.device_code=i.device_code AND m.customer_id=i.customer_id
+    JOIN bridge_outbound o ON o.device_code=m.device_code AND o.source_event_id=m.source_event_id AND o.contact_id=a.session_key
+    WHERE a.session_key=? AND a.position_id=? AND a.interview_confirmed=0 AND a.group_notified=0 AND json_valid(p.data_json)
+      AND i.direction='inbound' AND i.status='received' AND m.direction='outbound' AND m.status='sent'
+      AND m.content=? AND julianday(m.created_at)>=julianday(i.created_at)
+      AND NOT EXISTS (SELECT 1 FROM agent_messages next WHERE next.device_code=i.device_code
+        AND next.customer_id=i.customer_id AND next.id NOT IN (i.id,m.id)
+        AND (julianday(next.created_at),next.id)>(julianday(i.created_at),i.id))`)
+    .get(target.device_code, target.customer_id, target.baseline_inbound_id, target.contact_id, target.position_id, pendingRegistrationText) as
+      {name:string;phone:string;date:string;time:string;data_json:string;turn:string;details:string} | undefined;
+  if (!row?.name || !/^1\d{10}$/.test(row.phone) || !/^\d+$/.test(row.turn) || !(appointmentTime(row.date, row.time) > now)) return;
+  const offer = latestRecruitmentOutbound(db, target.device_code, target.contact_id, row.turn)?.text;
+  if (!offer || !interviewRegistrationDetails(row.details, offer, row.name, row.phone)) return;
+  const facts = normalizePositionFacts(JSON.parse(row.data_json));
+  const hours = String(facts.interview_time || facts.interview_time_text || "");
+  if (!hasDeliveredArrivalForDraft(db, target.device_code, target.contact_id, row.turn, row, hours, offer)) return;
+  return `面试安排是${row.date} ${row.time}，你确定能来吗？`;
+}
+
+function prepareRegistrationQuestions(db: DatabaseSync, device: string, now: number) {
+  const candidates = db.prepare(`SELECT c.id FROM agent_conversations c
+    JOIN bridge_devices b ON b.device_code=c.device_code AND b.account_id=c.account_id
+    JOIN agent_archive a ON a.session_key=c.external_conversation_id
+    JOIN agent_messages m ON m.device_code=c.device_code AND m.customer_id=c.customer_id
+    WHERE c.device_code=? AND a.interview_confirmed=0 AND a.group_notified=0
+      AND a.interview_date<>'' AND a.interview_time<>'' AND m.direction='outbound' AND m.status='sent'
+      AND m.content=? AND julianday(m.created_at)>=julianday(?)
+      AND NOT EXISTS (SELECT 1 FROM recontact_jobs j WHERE j.conversation_id=c.id
+        AND j.origin_key LIKE 'registration-slot:%' AND j.created_at>=?)
+    ORDER BY m.id DESC LIMIT 20`).all(device, pendingRegistrationText, new Date(now - DAY).toISOString(), now - DAY);
+  for (const candidate of candidates) {
+    const target = recontactTarget(db, Number(candidate.id), 0, now);
+    if (!target || target.reason || activeJob(db, target) || legacyWait(db, target, false)) continue;
+    const value = pendingRegistrationPrompt(db, target, now);
+    if (value) enqueueJob(db, target, [{kind:"text", value, delay_ms:0}], "registration-slot:" + target.baseline_inbound_id,
+      "batch", "", now, now);
+  }
+}
+
 export function queueDueRecontact(db:DatabaseSync,device:string,now:number,supportsInterviewFollowup=false,deferDispatch=false) {
   saveCanvasAnchors(db,device,now);
   reconcileRecontact(db,device,now);
   prepareRecontactAnchors(db,device,now);
   prepareInterviewReminders(db,device,now);
+  prepareRegistrationQuestions(db, device, now);
   // A stale, unclaimed automatic command must release its queue position before new work is selected.
   const queued = db.prepare(`SELECT j.* FROM recontact_jobs j
     JOIN recontact_steps s ON s.job_id=j.id AND s.status='queued'

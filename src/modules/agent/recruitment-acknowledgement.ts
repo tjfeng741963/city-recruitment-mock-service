@@ -42,9 +42,11 @@ export function interviewRegistrationDetails(input: string, deliveredText: strin
     && onlyRegistrationDetails(input, name, phone);
 }
 
+export const pendingRegistrationText = "报名信息已收到，面试时间待安排。";
+
 export function interviewRegistrationReply(name: string, phoneReceived: boolean): string {
   const missing = [!name && "姓名", !phoneReceived && "手机号"].filter(Boolean).join("和");
-  return missing ? `麻烦发一下你的${missing}，我帮你登记面试。` : "报名信息已收到，面试时间待安排。";
+  return missing ? `麻烦发一下你的${missing}，我帮你登记面试。` : pendingRegistrationText;
 }
 
 export function recruitmentAcknowledgement(input: string): Acknowledgement | undefined {

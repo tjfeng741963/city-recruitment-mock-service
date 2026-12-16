@@ -740,6 +740,25 @@ def test_find_original_turn_from_account_and_unique_inbound(client, name):
     assert agent._inbound_search_anchor(store, ACCOUNT, CID) is None
 
 
+def test_chat_transcript_includes_lower_bubbles_but_excludes_toolbar_and_draft(client, monkeypatch):
+    agent, _, _ = client
+    screenshot = MagicMock()
+    monkeypatch.setitem(sys.modules, "screenshot", screenshot)
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    monkeypatch.setattr(agent.compat, "detect_input_box", lambda *_: (310, 480, 770, 590), raising=False)
+    enlarged = bytearray(1600 * 1200 * 4)
+    for x, y, label in [(360, 410, b"bubble"), (360, 460, b"toolbar"), (360, 520, b"draft"),
+                        (230, 410, b"sidebar"), (790, 410, b"profile")]:
+        position = (y * 2 * 1600 + x * 2) * 4
+        enlarged[position:position + len(label)] = label
+    screenshot.grab.side_effect = [(800, 600, b""), (1600, 1200, bytes(enlarged))]
+    screenshot.encode_png.side_effect = lambda w, h, pixels: pixels
+    crop = agent._chat_transcript(1)
+    assert b"bubble" in crop
+    assert all(label not in crop for label in (b"toolbar", b"draft", b"sidebar", b"profile"))
+
+
 def test_shared_display_name_uses_the_original_peers_own_alternative(client):
     agent, store, _ = client
     store.names = {PEER: "小张应聘", "second": "张先生"}
@@ -927,6 +946,36 @@ def test_only_unique_minute_can_locate_an_unread_badge_in_partial_list(client, m
     assert agent._unread_time_row(rows, CID, [(110, 100)], 1, 292) is None
 
 
+@pytest.mark.parametrize("label,age", [("刚刚", 14), ("1 分钟前", 86), ("18分钟前", 1083),
+                                       ("13 分 # 萌", 790), ("18 分 ． 钟 有", 1090), ("clock", 3000)])
+def test_unread_preview_time_below_badge(client, monkeypatch, label, age):
+    import json
+
+    agent, _, _ = client
+    now = int(time.time())
+    monkeypatch.setattr(agent.time, "time", lambda: now)
+    stamp = now - age
+    if label == "clock":
+        label = time.strftime("%H:%M", time.localtime(stamp))
+    screenshot = MagicMock()
+    screenshot.grab.return_value = (800, 560, bytes(800 * 560 * 4))
+    monkeypatch.setitem(sys.modules, "screenshot", screenshot)
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    lines = [{"text": label, "y": 256}]
+    monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *a, **kw: json.dumps({"lines": lines}))
+    rows = [(False, stamp, CID), (False, stamp - 150, "other")]
+    badges = [(110, 100), (110, 164)]
+    assert agent._unread_time_row(rows, CID, badges, 1, 292) == (110, 100)
+    if "#" in label:
+        assert agent._unread_time_row(rows, CID, [], 1, 292) is None
+    lines.append({"text": label, "y": 384})
+    assert agent._unread_time_row(rows, CID, badges, 1, 292) is None
+    lines.pop()
+    rows.append((False, stamp, "duplicate"))
+    assert agent._unread_time_row(rows, CID, badges, 1, 292) is None
+
+
 @pytest.mark.parametrize("heading_visible", [True, False])
 def test_single_row_can_be_located_by_both_lines_of_the_footer_and_avatar(client, heading_visible):
     agent, _, _ = client
@@ -1007,6 +1056,33 @@ def test_retry_verified_chat_once_after_an_unopened_history_result(client, tmp_p
         monkeypatch.setattr(agent, "rlog", ledger)
         assert not agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
         assert not ledger.pending()
+
+
+def test_unread_time_recovery_only_once_after_clock_becomes_visible(client, monkeypatch, tmp_path):
+    agent, store, ledger = client
+    now = int(time.time())
+    row = message(1, now - 20, text="我已经添加了你，现在我们可以开始聊天了。")
+    row["conv_name"] = "   "
+    store.names = {PEER: row["conv_name"]}
+    store.add(row)
+    ledger.queue_context(ACCOUNT, "before")
+    assert ledger.record_incoming(row)
+    monkeypatch.setattr(agent.recipient_locator, "unread_targets", lambda *_: {CID})
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "current")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    assert ledger.mark_recipient_blocked("1", CID, agent._AMBIGUOUS_RECIPIENT)
+    assert agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
+    assert ledger.mark_recipient_blocked("1", CID, agent._AMBIGUOUS_RECIPIENT)
+    assert not agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
+    monkeypatch.setattr(agent.time, "time", lambda: now + 1900)
+    assert agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
+    assert ledger.mark_recipient_blocked("1", CID, agent._AMBIGUOUS_RECIPIENT)
+    ledger = load_reply_store(tmp_path / "reply.db")
+    ledger.queue_context(ACCOUNT, "after")
+    monkeypatch.setattr(agent, "rlog", ledger)
+    assert not agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
 
 
 @pytest.mark.parametrize("change", ["stable", "reply", "new-inbound", "other-peer", "still-unverified"])

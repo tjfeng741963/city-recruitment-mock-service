@@ -2846,7 +2846,7 @@ def _chat_transcript(hwnd: int) -> bytes | None:
         # above the toolbar and outside the composer even when it expands.
         if box:
             left, bottom, right, _ = box
-            bottom = min(bottom - 40, int(height * .52))
+            bottom -= 40
         else:
             left = _chat_pane_left(pixels, width, height)
             if left is None:
@@ -3384,7 +3384,8 @@ def _unread_time_row(rows, cid, badges, hwnd, divider):
 
     timestamps = {key: stamp for _, stamp, key in rows}
     stamp = timestamps.get(cid, 0)
-    if not stamp or not 0 <= time.time() - stamp < 86400:
+    now = time.time()
+    if not stamp or not 0 <= now - stamp < 86400:
         return None
     if sum(value // 60 == stamp // 60 for value in timestamps.values()) != 1:
         return None
@@ -3394,21 +3395,40 @@ def _unread_time_row(rows, cid, badges, hwnd, divider):
     if left <= 0 or right >= width or win.win32gui.GetForegroundWindow() != hwnd:
         return None
     column = b"".join(pixels[(y * width + left) * 4:(y * width + right) * 4] for y in range(height))
-    result = json.loads(_read_recipient_ocr((encode_png(right - left, height, column),), "en-US", words=True))
+    # The timestamp is light gray on a gray background, next to the preview.
+    # Darken its strokes without including the conversation title in the crop.
+    contrast = bytes(max(0, min(255, (value - 155) * 3)) for value in range(256))
+    image = encode_png(right - left, height, column.translate(contrast))
+    age = int((now - stamp) // 60)
     clock = time.strftime("%H:%M", time.localtime(stamp)).lstrip("0")
-    matches = []
-    for line in result["lines"]:
-        value = "".join(line["text"].split()).replace("：", ":").lstrip("0")
-        y = int(line["y"]) // 2
-        if value != clock or not 60 <= y < height // 2 - 32:
+    labels = {clock}
+    unique_age = age < 60 and sum(int((now - value) // 60) == age for value in timestamps.values()) == 1
+    if unique_age:
+        labels.add("刚刚" if age == 0 else f"{age}分钟前")
+    for language in (("zh-Hans-CN", "en-US") if age < 60 else ("en-US",)):
+        result = _read_recipient_ocr((image,), language, words=True)
+        if not result:
             continue
-        if badges:
-            matches.extend((x, center) for x, center in badges if -10 <= y - center <= 15)
-        else:
-            # Only navigation. The target must be unread and its own cursor
-            # must advance alone after selection, even if the badge was clipped.
-            matches.append((divider * 2 // 5, y))
-    return matches[0] if len(matches) == 1 else None
+        matches = []
+        for line in json.loads(result)["lines"]:
+            value = "".join(line["text"].split()).replace("：", ":").lstrip("0")
+            y = int(line["y"]) // 2
+            if not 60 <= y < height // 2 - 32:
+                continue
+            # OCR can lose the small 钟前 suffix. A partial reading also
+            # requires a visible counter in this row and a unique minute.
+            if value not in labels and not (badges and unique_age and age > 0
+                                             and re.fullmatch(rf"{age}分[.．'·]?\D{{0,2}}", value)):
+                continue
+            # Some clients place time on line two, below the avatar counter.
+            if badges:
+                matches.extend((x, center) for x, center in badges if -10 <= y - center <= 38)
+            else:
+                matches.append((divider * 2 // 5, y))
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+    log("unread_time_unmatched", scope="send", age_minutes=age, badges=len(badges))
+    return None
 
 
 def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | None:
@@ -6046,9 +6066,8 @@ def _restore_history_search(store, cfg, account, cutoff):
     """Recover a proven unsent opening. Bound transient vetoes across restarts."""
     if _recipient_binding_enabled or rlog._queue_account != account:
         return False
-    # Unread-only navigation is unchanged. Only an already-read thread with
-    # a unique incoming message can benefit from the synchronized view proof.
     unread_reason = "零出站已复核，独立核对记录行及清理旧草稿前后的原私聊"
+    clock_reason = "零出站已复核，按未读行的预览时间重新定位原私聊"
     history_reason = "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?,?)
@@ -6086,9 +6105,18 @@ def _restore_history_search(store, cfg, account, cutoff):
         recovery_reason = unread_reason if unread else history_reason
         with rlog._welcome_conn() as db:
             db.execute("BEGIN IMMEDIATE")
-            if unread and db.execute("""SELECT 1 FROM reply_recoveries WHERE conv_id=? AND message_id=?
-                                     AND reason IN (?,?)""", (cid, row["message_id"], unread_reason, history_reason)).fetchone():
-                continue
+            if unread:
+                tried = {item[0] for item in db.execute("""SELECT reason FROM reply_recoveries
+                    WHERE conv_id=? AND message_id=?""", (cid, row["message_id"]))}
+                if clock_reason in tried or history_reason in tried:
+                    continue
+                if unread_reason in tried:
+                    # Allow one more lookup once the relative timestamp can
+                    # switch to a clock. Never repeat it across restarts.
+                    if (row["error"] != _AMBIGUOUS_RECIPIENT or time.time() - row["msg_time"] < 1800
+                            or time.time() - row["replied_at"] < 120):
+                        continue
+                    recovery_reason = clock_reason
             changed = db.execute(f"""UPDATE reply_log AS selected SET status='pending',
                 last_step='catchup-queued',error=NULL WHERE {eligible} AND id=? AND replied_at=?""",
                 (*params, row["id"], row["replied_at"])).rowcount

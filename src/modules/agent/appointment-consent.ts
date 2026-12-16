@@ -339,15 +339,19 @@ export function deliveredReminderForDraft(db: DatabaseSync, code: string, sessio
       AND m.source_event_id=o.source_event_id AND m.direction='outbound' AND m.status='sent'
     JOIN agent_messages i ON i.device_code=c.device_code AND i.customer_id=c.customer_id
       AND i.source_event_id=? AND i.direction='inbound' AND i.status='received'
-    WHERE c.device_code=? AND c.contact_id=? AND c.message_id=? AND c.kind='manual_attachment'
+    WHERE c.device_code=? AND c.contact_id=? AND c.message_id=?
       AND c.status='succeeded' AND c.simulated=0 AND c.receipt_at IS NOT NULL
-      AND json_extract(c.attachment_json,'$.kind')='text' AND json_extract(c.attachment_json,'$.account_id')=?
+      AND ((c.kind='manual_attachment' AND json_extract(c.attachment_json,'$.kind')='text'
+           AND json_extract(c.attachment_json,'$.account_id')=?)
+        OR (c.kind='recontact' AND EXISTS (SELECT 1 FROM recontact_steps s JOIN recontact_jobs j ON j.id=s.job_id
+           WHERE s.command_id=c.id AND j.device_code=c.device_code AND j.contact_id=c.contact_id
+             AND j.account_id=? AND j.origin_key='registration-slot:'||j.baseline_inbound_id)))
       AND julianday(i.created_at)>=julianday(m.created_at)
       AND NOT EXISTS (SELECT 1 FROM agent_messages other
         WHERE other.device_code=c.device_code AND other.customer_id=c.customer_id
           AND (julianday(other.created_at),other.id)>(julianday(m.created_at),m.id)
           AND (julianday(other.created_at),other.id)<(julianday(i.created_at),i.id))`)
-    .get(inboundSource(code, session, turnId), code, session, latest.eventId, account);
+    .get(inboundSource(code, session, turnId), code, session, latest.eventId, account, account);
   return Boolean(row && normalize(String(row.content)) === prompt && normalize(String(row.observed)) === prompt
     && normalize(String(row.answer)) === normalize(input));
 }
@@ -370,12 +374,15 @@ export function hasDeliveredArrivalForDraft(db: DatabaseSync, code: string, sess
   const day = localDate(row.millis);
   const clauses = offerSegments(row.content).map(part => part.text);
   const dates = dateCandidates(row.content, day);
+  const registrationOffer = /面试/u.test(row.content) && /到厂里看车间|到厂面试|到厂看车间/u.test(row.content)
+    && /名字|姓名/u.test(row.content) && /手机|电话/u.test(row.content);
   return dates.size === 1 && dates.has(draft.date)
     && !clauses.some(clause => rulesOutSlot(clause, day, draft.date, minutes)
       || /如果|要是|可能|暂定|待定|或者|改到|改约/u.test(clause))
-    && clauses.some(clause => /到厂门口|到厂面试|到面试点|到集合点/u.test(clause)
+    && clauses.some(clause => (/到厂门口|到厂面试|到面试点|到集合点/u.test(clause) || registrationOffer)
       && dateCandidates(clause, day).has(draft.date)
-      && textPoints(clause).some(point => point.minutes === minutes));
+      && textPoints(clause).some(point => point.minutes === minutes)
+      && (!registrationOffer || textPoints(clause).length === 1 || rangeStart(clause, configured, draft.date) === minutes));
 }
 
 /** Dify also accepts legacy sent records without a bridge observation. */
