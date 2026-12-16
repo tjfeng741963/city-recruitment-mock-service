@@ -2912,6 +2912,8 @@ $decoder=[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,Conten
 $bitmap=[Windows.Graphics.Imaging.SoftwareBitmap,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
 $ocr=[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]
 $result=[Windows.Media.Ocr.OcrResult,Windows.Foundation,ContentType=WindowsRuntime]
+[Windows.Media.Ocr.OcrLine,Windows.Foundation,ContentType=WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrWord,Windows.Foundation,ContentType=WindowsRuntime] | Out-Null
 $lang=[Windows.Globalization.Language,Windows.Globalization,ContentType=WindowsRuntime]
 $asTask=[System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
     $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and
@@ -2936,12 +2938,12 @@ try {
         if ($engine) {
             $recognized=ReadResult ($engine.RecognizeAsync($im)) $result
             if ($env:CITY_RECRUIT_HEADING_WORDS -eq '1') {
-                $dots=@($recognized.Lines.Words | Where-Object { $_.Text -eq [string][char]0xB7 } |
-                    ForEach-Object { ,@($_.BoundingRect.X,$_.BoundingRect.Y,$_.BoundingRect.Width,$_.BoundingRect.Height) })
                 $lines=@(foreach ($line in $recognized.Lines) {
-                    $first=$line.Words[0].BoundingRect
+                    $first=@($line.Words)[0].BoundingRect
                     @{text=$line.Text; x=$first.X; y=$first.Y; height=$first.Height}
                 })
+                $dots=@($recognized.Lines.Words | Where-Object { $_.Text -eq [string][char]0xB7 } |
+                    ForEach-Object { ,@($_.BoundingRect.X,$_.BoundingRect.Y,$_.BoundingRect.Width,$_.BoundingRect.Height) })
                 @{text=$recognized.Text; dots=$dots; lines=$lines} | ConvertTo-Json -Compress -Depth 4
             } else { $recognized.Lines | ForEach-Object { $_.Text } }
         }
