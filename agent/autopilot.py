@@ -3369,6 +3369,32 @@ def _unread_badges(width: int, height: int, pixels: bytes, divider: int) -> list
     return badges
 
 
+def _unread_time_row(rows, cid, badges, hwnd, divider):
+    """Locate a visible row when other unread chats are muted or outside the viewport."""
+    from screenshot import encode_png, grab
+
+    timestamps = {key: stamp for _, stamp, key in rows}
+    stamp = timestamps.get(cid, 0)
+    if not stamp or not 0 <= time.time() - stamp < 86400:
+        return None
+    if sum(value // 60 == stamp // 60 for value in timestamps.values()) != 1:
+        return None
+    width, height, pixels = grab(hwnd, scale=2.0, method="screen")
+    right = divider * 2
+    left = right - 148
+    if left <= 0 or right >= width or win.win32gui.GetForegroundWindow() != hwnd:
+        return None
+    column = b"".join(pixels[(y * width + left) * 4:(y * width + right) * 4] for y in range(height))
+    result = json.loads(_read_recipient_ocr((encode_png(right - left, height, column),), "en-US", words=True))
+    clock = time.strftime("%H:%M", time.localtime(stamp)).lstrip("0")
+    matches = []
+    for line in result["lines"]:
+        value = "".join(line["text"].split()).replace("：", ":").lstrip("0")
+        if value == clock:
+            matches.extend((x, y) for x, y in badges if -10 <= int(line["y"]) // 2 - y <= 15)
+    return matches[0] if len(matches) == 1 else None
+
+
 def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | None:
     """A visible list row is a navigation hint. Only the target cursor may authorize sending."""
     unread = {key for key, cursor in cursors.items() if cursor[2] > 0}
@@ -3377,18 +3403,25 @@ def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | 
     try:
         rows = [(bool(row.get("sticked")), int(row["last_time"]), row["id"])
                 for row in store.sessions(limit=-1, with_names=False) if row["id"] in unread]
-        if {row[2] for row in rows} != unread or len({row[:2] for row in rows}) != len(rows):
-            return None
-        rows.sort(reverse=True)
         from screenshot import grab
         width, height, pixels = grab(hwnd, method="screen")
         divider = _chat_pane_left(pixels, width, height)
         if not divider or win.win32gui.GetForegroundWindow() != hwnd:
             return None
         badges = _unread_badges(width, height, pixels, divider)
-        if len(badges) != len(rows):
+        if not badges:
+            log("unread_row_missing", scope="send", unread=len(unread), divider=divider)
             return None
-        x, y = badges[[row[2] for row in rows].index(cid)]
+        if (len(badges) == len(rows) and {row[2] for row in rows} == unread
+                and len({row[:2] for row in rows}) == len(rows)):
+            rows.sort(reverse=True)
+            x, y = badges[[row[2] for row in rows].index(cid)]
+        else:
+            badge = _unread_time_row(rows, cid, badges, hwnd, divider)
+            if not badge:
+                log("unread_row_ambiguous", scope="send", badges=len(badges), rows=len(rows), unread=len(unread))
+                return None
+            x, y = badge
         return x + (divider - x) // 3, y + 14
     except (AttributeError, ImportError, OSError, KeyError, TypeError, ValueError, sqlite3.Error):
         return None
@@ -3457,10 +3490,18 @@ def _single_history_avatar(lines: list, pixels: bytes, width: int) -> tuple[int,
     """A single row between the history and global search labels, even with faint text."""
     labels = [("".join(line["text"].split()), int(line["x"]), int(line["y"])) for line in lines]
     headings = [(x, y) for label, x, y in labels if "聊天记录" in label]
-    if len(headings) != 1:
+    footers = [(x, y) for label, x, y in labels if "全局搜索" in label]
+    if len(footers) != 1 or len(headings) > 1:
         return None
-    left, top = headings[0]
-    end = min((y for label, _, y in labels if "全局搜索" in label and y > top), default=0)
+    column, end = footers[0]
+    if headings:
+        left, top = headings[0]
+    elif (330 <= end <= 420 and 228 <= column <= 440
+          and any(abs(x - column) <= 12 and 32 <= y - end <= 62 for _, x, y in labels)
+          and any(abs(x - column) <= 40 and 95 <= end - y <= 190 for _, x, y in labels)):
+        left, top = column - 100, end - 240
+    else:
+        return None
     if not 185 <= end - top <= 310 or not 110 < left < width - 210 or end * width * 4 > len(pixels):
         return None
     # Find a single avatar in this section. Navigate via the adjacent text, not the photo.
@@ -3480,11 +3521,12 @@ def _history_row(hwnd: int, term: str) -> tuple[int, int] | None:
 
     try:
         width, height, pixels = grab(hwnd, scale=2.0, method="screen")
-        # Keep both the search section label and the preview, excluding most of the chat.
-        right = min(width, 940)
-        crop = b"".join(pixels[y * width * 4:(y * width + right) * 4] for y in range(height))
-        result = json.loads(_read_recipient_ocr((encode_png(right, height, crop),), "zh-Hans-CN", words=True))
-        point = _history_result(result["lines"], term, right, height)
+        # Keep unrelated chat text out of the recognizer. On the factory desktop it
+        # merged the chat title with the search box, losing the history section.
+        right, bottom = min(width, 610), min(height, 530)
+        crop = b"".join(pixels[y * width * 4:(y * width + right) * 4] for y in range(bottom))
+        result = json.loads(_read_recipient_ocr((encode_png(right, bottom, crop),), "zh-Hans-CN", words=True))
+        point = _history_result(result["lines"], term, right, bottom)
         if not point:
             point = _history_highlight(result["lines"], crop, right, term)
         if not point:
@@ -3495,7 +3537,7 @@ def _history_row(hwnd: int, term: str) -> tuple[int, int] | None:
             log("history_preview_unresolved", scope="send", width=width, height=height,
                 fields=[(int(line["x"]), int(line["y"]), len(line["text"].strip()),
                          "".join(line["text"].split()) in ("聊天记录", term),
-                         "全局搜索" in "".join(line["text"].split())) for line in result["lines"][:8]])
+                         "全局搜索" in "".join(line["text"].split())) for line in result["lines"][:16]])
             return None
         x, y = point
         if not 220 < x < 800 or y < 155:
@@ -5955,7 +5997,7 @@ def _restore_history_search(store, cfg, account, cutoff):
     """One history-based attempt after navigation stopped before the first paste."""
     if _recipient_binding_enabled or rlog._queue_account != account:
         return False
-    reason = "原私聊独有来信及零出站已复核，按全局搜索上方单行预览定位并核对正文"
+    reason = "零出站已复核，按原会话未读行或独立搜索区域定位并核对"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?)
         AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE}
@@ -5977,7 +6019,7 @@ def _restore_history_search(store, cfg, account, cutoff):
         if (not _recipient_other(account, cid) or cid in remote_cfg.takeover_sessions()
                 or cid in remote_cfg.abandoned_sessions() or is_system_conv(cid, row["conv_name"])
                 or not match_target(row, cfg["target"]) or not _opening_account_matches(store, account)
-                or not _inbound_search_anchor(store, account, cid)
+                or (not _inbound_search_anchor(store, account, cid) and cid not in recipient_locator.unread_targets(store))
                 or _missing_name_recovery_history(store, account, cid, row) != 0
                 or not _catchup_still_unanswered(store, account, row)):
             continue

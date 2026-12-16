@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import sys
 import time
 from contextlib import closing
 from unittest.mock import MagicMock
@@ -882,6 +883,44 @@ def test_single_preview_above_global_search_when_ocr_omits_heading(client, term,
     assert agent._history_highlight(lines, pixels, width, term) is None
 
 
+def test_only_unique_minute_can_locate_an_unread_badge_in_partial_list(client, monkeypatch):
+    agent, _, _ = client
+    stamp = int(time.time()) // 60 * 60
+    stamp_text = time.strftime("%H:%M", time.localtime(stamp))
+    screenshot = MagicMock()
+    screenshot.grab.return_value = (800, 400, bytes(800 * 400 * 4))
+    monkeypatch.setitem(sys.modules, "screenshot", screenshot)
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *a, **kw:
+                        '{"lines":[{"text":"' + stamp_text + '","y":208}]}')
+    rows = [(False, stamp, CID), (False, stamp - 120, "rival")]
+    assert agent._unread_time_row(rows, CID, [(110, 100)], 1, 292) == (110, 100)
+    assert agent._unread_time_row(rows, CID, [(110, 170)], 1, 292) is None
+    rows.append((False, stamp + 1, "another"))
+    assert agent._unread_time_row(rows, CID, [(110, 100)], 1, 292) is None
+
+
+@pytest.mark.parametrize("heading_visible", [True, False])
+def test_single_row_can_be_located_by_both_lines_of_the_footer_and_avatar(client, heading_visible):
+    agent, _, _ = client
+    width = 610
+    pixels = bytearray(b"\xff\xff\xff\0" * width * 540)
+    lines = [{"text": "做 寒 假 工 ×", "x": 177, "y": 61, "height": 26},
+             {"text": "昵称", "x": 302, "y": 212, "height": 24},
+             {"text": "进入全局搜索", "x": 284, "y": 379, "height": 24},
+             {"text": "查找聊天消息", "x": 284, "y": 426, "height": 23}]
+    if heading_visible:
+        lines.append({"text": "聊天记录", "x": 177, "y": 142, "height": 25})
+    for y in range(202, 280):
+        offset = (y * width + 181) * 4
+        pixels[offset:offset + 76 * 4] = b"\x46\x72\x96\0" * 76
+    point = agent._single_history_avatar(lines, pixels, width)
+    assert point and 180 <= point[0] <= 255 and 205 <= point[1] <= 277
+    lines[2]["y"] += 125
+    assert agent._single_history_avatar(lines, pixels, width) is None
+
+
 def test_history_single_row_requires_one_avatar_and_the_history_section(client):
     agent, _, _ = client
     width, height = 940, 560
@@ -901,15 +940,19 @@ def test_history_single_row_requires_one_avatar_and_the_history_section(client):
     assert agent._single_history_avatar(lines, pixels, width) is None
 
 
-@pytest.mark.parametrize("case", ["held", "sent", "paused", "newer", "duplicate", "unknown"])
+@pytest.mark.parametrize("case", ["held", "unread", "sent", "paused", "newer", "duplicate", "unknown"])
 def test_retry_verified_chat_once_after_an_unopened_history_result(client, tmp_path, monkeypatch, case):
     agent, store, ledger = client
     now = int(time.time())
     store.names = {PEER: "甚"}
     row = message(1, now - 6000, text="叉车/普工/焊工")
     row["conv_name"] = "甚"
+    if case == "unread":
+        row["conv_name"] = store.names[PEER] = "。"
+        row["text"] = "你好"
+        monkeypatch.setattr(agent.recipient_locator, "unread_targets", lambda *_: {CID})
     store.add(row)
-    assert agent._inbound_search_anchor(store, ACCOUNT, CID) == ("1", row["text"])
+    assert agent._inbound_search_anchor(store, ACCOUNT, CID) == (None if case == "unread" else ("1", row["text"]))
     ledger.queue_context(ACCOUNT, "before")
     assert ledger.record_incoming(row)
     assert ledger.mark_recipient_blocked("1", CID, agent._AMBIGUOUS_RECIPIENT)
@@ -928,8 +971,8 @@ def test_retry_verified_chat_once_after_an_unopened_history_result(client, tmp_p
     monkeypatch.setattr(agent, "wal_signature", lambda *_: "current")
     monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
     monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
-    assert agent._restore_history_search(store, CFG, ACCOUNT, now - 86400) == (case == "held")
-    if case == "held":
+    assert agent._restore_history_search(store, CFG, ACCOUNT, now - 86400) == (case in ("held", "unread"))
+    if case in ("held", "unread"):
         assert ledger.pending()[0]["last_step"] == "catchup-queued"
         assert ledger.mark_recipient_blocked("1", CID, agent._STUCK_SEARCH)
         ledger = load_reply_store(tmp_path / "reply.db")
