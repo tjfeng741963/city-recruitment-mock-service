@@ -3410,6 +3410,28 @@ def _history_highlight(lines: list, pixels: bytes, width: int, term: str) -> tup
     return (min(xs) + max(xs)) // 2, (points[0][1] + points[-1][1]) // 2
 
 
+def _single_history_avatar(lines: list, pixels: bytes, width: int) -> tuple[int, int] | None:
+    """A single row between the history and global search labels, even with faint text."""
+    labels = [("".join(line["text"].split()), int(line["x"]), int(line["y"])) for line in lines]
+    headings = [(x, y) for label, x, y in labels if "聊天记录" in label]
+    if len(headings) != 1:
+        return None
+    left, top = headings[0]
+    end = min((y for label, _, y in labels if "全局搜索" in label and y > top), default=0)
+    if not 185 <= end - top <= 310 or not 110 < left < width - 210 or end * width * 4 > len(pixels):
+        return None
+    # Find a single avatar in this section. Navigate via the adjacent text, not the photo.
+    rows = []
+    for y in range(top + 46, end - 34):
+        start = (y * width + left) * 4
+        strip = pixels[start:start + 72 * 4]
+        if sum(min(strip[i:i + 3]) < 221 for i in range(0, len(strip), 4)) >= 24:
+            rows.append(y)
+    if not 36 <= len(rows) or rows[-1] - rows[0] > 100:
+        return None
+    return left + 36, (rows[0] + rows[-1]) // 2
+
+
 def _history_row(hwnd: int, term: str) -> tuple[int, int] | None:
     from screenshot import encode_png, grab
 
@@ -3423,6 +3445,14 @@ def _history_row(hwnd: int, term: str) -> tuple[int, int] | None:
         if not point:
             point = _history_highlight(result["lines"], crop, right, term)
         if not point:
+            avatar = _single_history_avatar(result["lines"], crop, right)
+            if avatar:
+                point = (avatar[0] + 94, avatar[1])
+        if not point:
+            log("history_preview_unresolved", scope="send", width=width, height=height,
+                fields=[(int(line["x"]), int(line["y"]), len(line["text"].strip()),
+                         "".join(line["text"].split()) in ("聊天记录", term),
+                         "全局搜索" in "".join(line["text"].split())) for line in result["lines"][:8]])
             return None
         x, y = point
         if not 220 < x < 800 or y < 155:
@@ -3436,7 +3466,8 @@ def _history_row(hwnd: int, term: str) -> tuple[int, int] | None:
             if pixels[start:start + 160] != fresh[start:start + 160]:
                 return None
         return x // 2, y // 2
-    except (AttributeError, OSError, KeyError, TypeError, ValueError, IndexError):
+    except (AttributeError, OSError, KeyError, TypeError, ValueError, IndexError) as exc:
+        log("history_preview_failed", scope="send", error_type=type(exc).__name__)
         return None
 
 
@@ -3792,9 +3823,20 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                     if (not _opening_account_matches(store, account) or after != cursors_before
                             or _inbound_search_anchor(store, account, cid) != inbound_anchor):
                         raise _RecipientUnverified("ambiguous_search_target")
-                    transcript = _chat_transcript(header_frame[0])
-                    visible = _read_recipient_ocr((transcript,), "zh-Hans-CN") if transcript else ""
-                    if search_name not in ["".join(line.split()) for line in visible.splitlines()]:
+                    # WeCom animates the matching bubble. Acquire an unchanged frame across
+                    # recognition before accepting proof, then keep the strict pre-paste guard.
+                    for _ in range(2):
+                        transcript = _chat_transcript(header_frame[0])
+                        if not transcript:
+                            break
+                        visible = _read_recipient_ocr((transcript,), "zh-Hans-CN")
+                        if _chat_transcript(header_frame[0]) == transcript:
+                            if search_name in ["".join(line.split()) for line in visible.splitlines()]:
+                                break
+                            raise _RecipientUnverified("inbound_not_visible")
+                    else:
+                        raise _RecipientUnverified("inbound_not_stable")
+                    if not transcript:
                         raise _RecipientUnverified("inbound_not_visible")
                     event("original_inbound_verified", inbound_id=inbound_anchor[0])
             if guard and retry_missing_heading:
@@ -3932,8 +3974,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         stage = str(exc) or phase
         if evidence is not None and not send_enter_verified and core_step < 4:
             evidence["unsent"] = True
-            if stage in ("search", "search_did_not_close", "inbound_not_visible", "history_row_unverified") or (
-                    inbound_anchor and stage == "ambiguous_search_target"):
+            if stage in ("search", "search_did_not_close", "inbound_not_visible", "history_row_unverified",
+                         "inbound_not_stable") or (inbound_anchor and stage in (
+                             "ambiguous_search_target", "changed_after_heading")):
                 evidence["search_stuck"] = True
             elif stage == "ambiguous_search_target":
                 evidence["ambiguous_search"] = True
@@ -5867,7 +5910,7 @@ def _restore_history_search(store, cfg, account, cutoff):
     """One history-based attempt after navigation stopped before the first paste."""
     if _recipient_binding_enabled or rlog._queue_account != account:
         return False
-    reason = "已复核原私聊独有来信和零出站，按聊天记录定位"
+    reason = "原私聊独有来信及零出站已复核，核对单条聊天记录和稳定正文"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?)
         AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE}

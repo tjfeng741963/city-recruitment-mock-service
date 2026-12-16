@@ -843,6 +843,25 @@ def test_faint_preview_only_navigates_within_a_single_history_result(client):
     assert agent._history_highlight(lines, pixels, width, "做寒假工") is None
 
 
+def test_history_single_row_requires_one_avatar_and_the_history_section(client):
+    agent, _, _ = client
+    width, height = 940, 560
+    pixels = bytearray(b"\xff\xff\xff\0" * width * height)
+    lines = [{"text": "做 寒 假 工", "x": 229, "y": 58, "height": 52},
+             {"text": "聊 天 记 录", "x": 185, "y": 134, "height": 43},
+             {"text": "思 工", "x": 301, "y": 247, "height": 22},
+             {"text": "进 入 全 局 搜 索", "x": 277, "y": 382, "height": 51}]
+    assert agent._single_history_avatar(lines, pixels, width) is None
+    for y in range(200, 278):
+        offset = (y * width + 180) * 4
+        pixels[offset:offset + 80 * 4] = b"\x53\x80\x66\0" * 80
+    x, y = agent._single_history_avatar(lines, pixels, width)
+    assert 180 <= x < 260 and 200 <= y < 278
+    assert agent._single_history_avatar(lines[2:], pixels, width) is None
+    lines[-1]["y"] += 150
+    assert agent._single_history_avatar(lines, pixels, width) is None
+
+
 @pytest.mark.parametrize("case", ["held", "sent", "paused", "newer", "duplicate", "unknown"])
 def test_retry_verified_chat_once_after_an_unopened_history_result(client, tmp_path, monkeypatch, case):
     agent, store, ledger = client
