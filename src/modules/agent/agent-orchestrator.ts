@@ -61,6 +61,7 @@ function factsText(facts: Record<string, string>): string {
     ["media_catalog", "通用工作与住宿素材清单"],
     ["interview_address_image", "本岗位面试地点图片"],
     ["interview_video", "本岗位面试说明视频"],
+    ["position_videos", "本岗位可用视频，按文件名区分工作现场、宿舍和食堂，唯一未标注用途的视频可用于工作视频请求"],
   ];
   const lines = labels
     .filter(([key]) => facts[key])

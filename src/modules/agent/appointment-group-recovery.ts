@@ -9,8 +9,8 @@ import { isDirectRecipient } from "../messaging/recipient-binding.js";
 import { deviceReplyProvider } from "../dify/dify-reply.js";
 import { replyModePending } from "../dify/reply-mode-transition.js";
 import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime } from "./appointment-consent.js";
-import { appointmentSettings, renderTemplate } from "./appointment-dispatch.js";
-import { buildArchiveNoticeLine, markGroupNoticeQueued } from "./archive-notify.js";
+import { appointmentSettings, privateAppointmentNotice, renderTemplate } from "./appointment-dispatch.js";
+import { buildArchiveNoticeLine, groupNoticeAlreadyQueued, markGroupNoticeQueued } from "./archive-notify.js";
 import { oldCustomerPolicy } from "./old-customers.js";
 import { accountPaused } from "./reply-owner.js";
 
@@ -21,6 +21,69 @@ function groupAlreadyContainsRegistration(db: DatabaseSync, group: string, phone
   return Boolean(db.prepare(`SELECT 1 FROM agent_messages m JOIN bridge_contacts c USING(device_code,customer_id)
     WHERE c.contact_id=? AND m.direction='outbound' AND m.status='sent' AND julianday(m.created_at)>=julianday(?)
       AND instr(replace(replace(m.content,' ',''),'-',''),?)>0 LIMIT 1`).get(group,since,phone));
+}
+
+/** A group can become available after the private booking has already finished. */
+export function recoverMissingGroupNotices(db: DatabaseSync, code: string, account: string) {
+  const bookings = db.prepare(`SELECT a.session_key,a.position_id,a.interview_date,a.interview_time,
+      a.name,a.phone,a.interview_address,c.customer_id
+    FROM agent_archive a JOIN agent_conversations c ON c.external_conversation_id=a.session_key
+    JOIN service_positions p ON p.id=a.position_id AND p.status='enabled'
+    WHERE c.device_code=? AND c.account_id=? AND c.state='active' AND c.takeover=0
+      AND c.recruit_status<>'disqualified' AND COALESCE(a.arrival_status,'')=''
+      AND a.interview_confirmed=1 AND a.group_notified=0 AND a.interview_date>=date('now','+8 hours')
+      AND a.name<>'' AND length(a.phone)=11 AND a.session_key LIKE 'S:%'
+      AND NOT EXISTS (SELECT 1 FROM bridge_commands b WHERE b.idempotency_key='group-notify:'||a.session_key)`).all(code,account);
+  if (!bookings.length || deviceReplyProvider(db,code) !== "agent" || appointmentSettings(db,code).enabled
+      || accountPaused(db,code)) return;
+  const group = resolveDeviceInviteGroup(db,code,deviceInviteGroupBinding(db,code));
+  if (!group) return;
+  const position = devicePositionId(db,code);
+  for (const row of bookings) {
+    const session = String(row.session_key);
+    const date = String(row.interview_date);
+    if (row.position_id !== position || !isDirectRecipient(account,session) || !/^1[3-9]\d{9}$/.test(String(row.phone))
+        || groupNoticeAlreadyQueued(db,code,session,date) || oldCustomerPolicy(db,code,session) === "paused") continue;
+    const notice = privateAppointmentNotice(db,code,session);
+    if (!notice?.location) continue;
+    const trace = db.prepare(`SELECT t.delivery_message_id, json_extract(t.reply_json,'$.appointment_delivery') plan,
+        i.id inbound_id,i.created_at offer_at,ot.event_id text_id
+      FROM agent_execution_trace t
+      JOIN agent_messages i ON i.device_code=t.device_code AND i.customer_id=? AND i.direction='inbound'
+        AND i.wecom_inbound_id=json_extract(t.reply_json,'$.appointment_delivery.turn_id')
+      JOIN bridge_outbound oc ON oc.device_code=t.device_code AND oc.contact_id=t.session_key AND oc.event_id=t.delivery_message_id
+      JOIN agent_messages card ON card.device_code=i.device_code AND card.customer_id=i.customer_id AND card.source_event_id=oc.source_event_id
+      JOIN agent_messages m ON m.device_code=i.device_code AND m.customer_id=i.customer_id AND m.content=?
+      JOIN bridge_outbound ot ON ot.device_code=t.device_code AND ot.contact_id=t.session_key AND ot.source_event_id=m.source_event_id
+      WHERE t.device_code=? AND t.session_key=? AND t.position_id=? AND t.engine='agent' AND t.status='succeeded'
+        AND t.delivery_status='sent' AND json_valid(t.reply_json) AND i.status='received' AND i.source_event_id LIKE 'bridge-inbound:%'
+        AND m.direction='outbound' AND m.status='sent' AND card.direction='outbound' AND card.status='sent' AND card.content='[位置]'
+        AND i.id<m.id AND m.id<card.id
+        AND NOT EXISTS (SELECT 1 FROM agent_messages later WHERE later.device_code=i.device_code
+          AND later.customer_id=i.customer_id AND later.id>i.id AND later.direction='inbound')
+      LIMIT 2`).all(row.customer_id,notice.text,code,session,position);
+    if (trace.length !== 1) continue;
+    const evidence = trace[0];
+    const plan = JSON.parse(String(evidence.plan || "{}"));
+    if (plan.account_id !== account || plan.date !== date || plan.time !== row.interview_time || plan.text !== notice.text
+        || JSON.stringify(plan.location) !== JSON.stringify(notice.location)
+        || groupAlreadyContainsRegistration(db,group.conv_id,String(row.phone),String(evidence.offer_at))) continue;
+    const content = buildArchiveNoticeLine(db,{name:String(row.name),phone:String(row.phone),positionId:position,
+      interviewDate:date,interviewTime:notice.time,interviewAddress:String(row.interview_address || "")});
+    const proof = JSON.stringify({kind:"recovered_group_notice", account_id:account, text_id:evidence.text_id,
+      card_id:evidence.delivery_message_id,inbound_id:evidence.inbound_id,customer_id:row.customer_id,
+      position_id:position,date,time:notice.time,offer_at:evidence.offer_at});
+    const customer = ensureGroupConversation(db,code,group.conv_id,group.name);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!groupNoticeAlreadyQueued(db,code,session,date)) {
+        db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,created_at,attachment_json)
+          VALUES (?,?,?,?,?,?,?,?)`).run(randomUUID(),code,customer,group.conv_id,content,appointmentKey(session),Date.now(),proof);
+        markGroupNoticeQueued(db,code,session,date,content);
+      }
+      db.exec("COMMIT");
+    } catch (error) { db.exec("ROLLBACK"); throw error; }
+  }
 }
 
 /** Recover a missed group notice only after matching the already delivered private confirmation pair. */

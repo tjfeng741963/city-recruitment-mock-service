@@ -470,6 +470,46 @@ describe("agent chat routes", () => {
       .get("group-notify:" + fixture.contact)).toMatchObject({ contact_id: "R:registration", status: "queued" });
   });
 
+  it.each(["missing", "no-card", "changed", "in-group", "newer", "paused"])("私聊确认后自动查漏补群 %s", async change => {
+    const fixture = recontactFixture("要下周一才招聘吗？");
+    const { code, contact } = fixture;
+    const date = new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", {timeZone:"Asia/Shanghai"});
+    const point = { name: "工厂正门", address: "测试集合点", lng: 113.3, lat: 23.1 };
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_time','每天12:00-12:30','$.interview_points',json(?)) WHERE id=?")
+      .run(JSON.stringify([point]), positionId);
+    app.db.prepare("INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time) VALUES (?,?,?,?,?,?)")
+      .run(contact, positionId, "张小明", "13800138000", date, "12:30");
+    const bridge = new DeviceBridgeStore(app.db);
+    mockAgentReply({messages:[{type:"text",content:"把名字和手机号发我一下。"}]});
+    const prompt = (await fixture.chat()).json().reply.messages[0].content;
+    observeRecruitmentText(fixture, prompt, "457");
+    fixture.recordInbound("458", "好");
+    app.db.prepare("UPDATE agent_messages SET wecom_inbound_id='458',created_at=? WHERE content='好'")
+      .run(new Date().toISOString());
+    mockAgentReply({ skip: true });
+    const result = (await fixture.chat({ text:"好", turn_id:"458", ordered_reply:true, durable_appointment_delivery:true })).json();
+    expect(result.appointment_confirmation).toBe(true);
+    const stamp = Date.now();
+    bridge.observeOutbound(code, contact+":459", contact, result.reply.messages[0].content, "测试候选人", new Date(stamp).toISOString());
+    if (change !== "no-card") bridge.observeOutbound(code, contact+":460", contact, "[位置]", "测试候选人", new Date(stamp+1).toISOString());
+    app.db.prepare("UPDATE agent_execution_trace SET delivery_status='sent',delivery_message_id=? WHERE trace_id=?")
+      .run(contact+":460", result.trace_id);
+    const group = "R:registration";
+    bridge.saveGroups(code, [{ conv_id:group, name:"预约报名群" }], "account");
+    app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.group_chat',?) WHERE json_extract(data_json,'$.device_code')=?")
+      .run(group, code);
+    if (change === "in-group") bridge.observeOutbound(code, group+":462", group, "张小明 13800138000", "预约报名群", new Date(stamp+2).toISOString());
+    if (change === "newer") fixture.recordInbound("463", "取消面试");
+    if (change === "changed") app.db.prepare("UPDATE agent_archive SET interview_time='13:00'").run();
+    if (change === "paused") app.db.prepare("UPDATE agent_conversations SET takeover=1").run();
+    const claimed = bridge.claim(code);
+    if (change === "missing") {
+      expect(claimed).toMatchObject({ contact_id:group, idempotency_key:"group-notify:"+contact });
+      expect(claimed?.content).toContain("张小明 13800138000");
+    } else expect(claimed).toBeNull();
+    expect(new DeviceBridgeStore(app.db).claim(code)).toBeNull();
+  });
+
   it.each(["unique", "duplicate", "different-group", "old", "changed", "no-time", "wrong-account"])(
     "群回执晚到时只用原账号在绑定群内唯一的真实出站核销 %s", change => {
       const { fixture, date } = registrationWithDeliveredSchedule();
@@ -1253,7 +1293,7 @@ describe("agent chat routes", () => {
     expect(anchors()).toEqual([]);
   });
 
-  it("现场素材按岗位核对，不能用通用宿舍图和已停用视频的同文件副本冒充", async () => {
+  it("同文件的停用记录不阻止本岗位已启用视频，通用宿舍图仍需核对", async () => {
     const fixture = recontactFixture("有车间视频和宿舍照片吗？工资多少？");
     const add = app.db.prepare("INSERT INTO media_assets(name,kind,storage_path,sha256,position_id,status) VALUES (?,?,?,?,?,?)");
     add.run("外厂宿舍.jpg", "image", "d.jpg", "d".repeat(64), 0, "enabled");
@@ -1264,9 +1304,24 @@ describe("agent chat routes", () => {
       { type: "image", name: "外厂宿舍.jpg" }, { type: "video", name: "副本.mp4" },
     ] });
     const result = (await fixture.chat({ ordered_reply: true })).json();
-    expect(result.reply.messages).toEqual([{ type: "text", content: "22元/小时。这个岗位的现场图片或视频还需要核实。" }]);
+    expect(result.reply.messages).toEqual([{ type: "text", content: "22元/小时。" }, {type:"video", name:"副本.mp4"}]);
     const session = app.db.prepare("SELECT context_json FROM agent_session WHERE session_key=?").get(fixture.contact);
-    expect(String(session?.context_json)).not.toMatch(/刚给你发|外厂宿舍|副本.mp4/);
+    expect(String(session?.context_json)).not.toMatch(/刚给你发|外厂宿舍|旧岗位车间/);
+  });
+
+  it.each([
+    ["有工作视频吗？", true], ["发个车间视频", true], ["不用发工作视频了", false],
+    ["有宿舍视频吗？", false], ["能视频面试吗", false], ["收到视频了", false],
+  ])("只有一个岗位工作视频时按本轮意图选取 %s", async (input, send) => {
+    const fixture = recontactFixture(input);
+    const insert = app.db.prepare("INSERT INTO media_assets(name,kind,storage_path,sha256,position_id,status) VALUES (?,'video',?,?,?,?)");
+    insert.run("停用车间.mp4", "old.mp4", "b".repeat(64), positionId, "disabled");
+    insert.run("raw.mp4", "raw.mp4", "b".repeat(64), positionId, "enabled");
+    mockAgentReply({messages:[{type:"text",content:"这个岗位的现场图片或视频还需要核实。"}]});
+    const result = (await fixture.chat({ordered_reply:true})).json();
+    expect(result.reply.messages.filter((item:{type:string})=>item.type==="video"))
+      .toEqual(send ? [{type:"video", name:"raw.mp4"}] : []);
+    if (send) expect(result.reply.messages[0].content).not.toMatch(/核实|面试说明/);
   });
 
   it.each([true, false])("工作视频缺失时移除面试视频承诺，保留其余回答，带附件 %s", async (attached) => {

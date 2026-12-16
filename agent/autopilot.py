@@ -1709,6 +1709,26 @@ _JOB_SOURCE = re.compile(
     r"(?:联系|沟通|聊|咨询|应聘|投递|看到)(?:过|了)?(?:的|你|你的|岗位|招聘信息)?", re.I | re.ASCII)
 
 
+_SHORT_JOB_LINE = re.compile(r"(?:包住|包吃|包食宿|夜班|白班|长白班|普工|短期|临时工|暑假工|寒假工|工价|工资|上班|面试|地址|位置|还招)[吗呢么]?")
+
+
+def _bubble_line(line: str) -> str:
+    return line.strip().rstrip("？！。!?").rstrip()
+
+
+def _short_job_pair(db, cid, peer, mid):
+    rows = db.execute("""SELECT CAST(sender_id AS TEXT),message_id,content_type,content,send_time
+        FROM message_table WHERE conversation_id=? AND content_type<>1011
+        ORDER BY send_time DESC,message_id DESC LIMIT 2""", (cid,)).fetchall()
+    if (len(rows) != 2 or str(rows[0][1]) != str(mid) or rows[0][4] - rows[1][4] > 180
+            or any(row[0] != peer or row[2] not in (0, 2, 573) for row in rows)):
+        return None
+    pair = [_bubble_line(_read_message_text(row[3], row[2])) for row in reversed(rows)]
+    if pair[0] != pair[1] and all(_SHORT_JOB_LINE.fullmatch(s) for s in pair):
+        return pair
+    return None
+
+
 def _inbound_search_anchor(store: Store, account: str, cid: str) -> tuple[str, str] | None:
     """A recent, distinctive incoming line. Never use a phone, a greeting or another chat's text."""
     peer = _recipient_other(account, cid)
@@ -1725,12 +1745,14 @@ def _inbound_search_anchor(store: Store, account: str, cid: str) -> tuple[str, s
                    ORDER BY send_time DESC,message_id DESC LIMIT 6""", (cid, peer),
             ).fetchall()
             for mid, kind, raw in rows:
-                line = _read_message_text(raw, kind).strip()
-                if not 4 <= len(line) <= 18:
+                line = _bubble_line(_read_message_text(raw, kind))
+                short = len(line) < 4
+                if len(line) > 18 or (short and (not _SHORT_JOB_LINE.fullmatch(line)
+                        or not _short_job_pair(database, cid, peer, mid))):
                     continue
                 source = _JOB_SOURCE.fullmatch(line)
                 if not source and (not re.fullmatch(r"[\u4e00-\u9fff]+(?:[/／、][\u4e00-\u9fff]+)*", line)
-                        or len(re.findall(r"[\u4e00-\u9fff]", line)) < 4
+                        or (not short and len(re.findall(r"[\u4e00-\u9fff]", line)) < 4)
                         or re.search(r"添加|开始聊天|我是|姓名|电话|手机|身份证|住址|微信号", line)):
                     continue
                 # Exclude even partial matches in other conversations, including groups and self sends.
@@ -1828,7 +1850,16 @@ def _registration_visible(store, account, cid, mid, visible):
 def _visible_inbound_matches(store: Store, cid: str, anchor: tuple[str, str], visible: str) -> bool:
     """Match a whole bubble, or two exact list boundaries unique to the same original message."""
     mid, term = anchor
-    lines = ["".join(line.split()) for line in visible.splitlines()]
+    lines = [_bubble_line("".join(line.split())) for line in visible.splitlines()]
+    if len(term) < 4:
+        peer = _recipient_other(_recipient_account(store), cid)
+        try:
+            with closing(store._conn("message.db")) as db:
+                pair = _short_job_pair(db, cid, peer, mid)
+            return bool(pair and pair[-1] == term and lines.count(term) == 1
+                        and any(lines[i:i + 2] == pair for i in range(len(lines) - 1)))
+        except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
+            return False
     if term in lines or (_JOB_SOURCE.fullmatch(term) and any(line.lower() == term.lower() for line in lines)):
         return True
     # Windows OCR sometimes misreads one glyph inside a slash-separated list.
@@ -5747,6 +5778,53 @@ def _reconcile_unconfirmed_openings(store: Store, cfg: dict, account: str, greet
                                    float(cfg["cooldown"]), attempt=True, reply_id=reply_id)
 
 
+def _reconcile_opening_gaps(store, cfg, account, greeted):
+    """Rebuild a missing card task from an exact, still-current opening in the private outbox."""
+    if (not _brain or getattr(_brain, "reply_provider", "") != "agent" or rlog._queue_account != account
+            or not _opening_account_matches(store, account)):
+        return
+    cutoff = time.time() - RECOVERY_REPLY_MAX_AGE
+    with rlog._welcome_conn() as db:
+        candidates = db.execute("""SELECT l.conv_id,l.message_id,l.conv_name,l.msg_time FROM reply_log l
+            WHERE l.msg_time>=? AND l.conv_id LIKE 'S:%'
+              AND NOT EXISTS (SELECT 1 FROM opening_cards o WHERE o.conv_id=l.conv_id)
+              AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides o WHERE o.account_id=?
+                              AND o.conv_id=l.conv_id AND o.paused=1)
+              AND NOT EXISTS (SELECT 1 FROM reply_log newer WHERE newer.conv_id=l.conv_id
+                              AND (newer.msg_time,newer.id)>(l.msg_time,l.id))
+            ORDER BY l.msg_time DESC""", (cutoff, account)).fetchall()
+    if not candidates:
+        return
+    opening = _brain.opening()
+    expected = _first_opening_text(opening)
+    if (not expected or not opening.get("version") or len(opening["items"]) != 2
+            or opening["items"][1].get("kind") != "location" or not _location_value(opening["items"][1].get("location"))):
+        return
+    excluded = set(remote_cfg.takeover_sessions()).union(remote_cfg.abandoned_sessions())
+    for row in candidates:
+        cid = row["conv_id"]
+        if (cid in excluded or not _recipient_other(account, cid) or is_system_conv(cid, row["conv_name"])
+                or not match_target(dict(row), cfg["target"])):
+            continue
+        history = _opening_history(store, account, cid)
+        if not history or len(history) >= 500:
+            continue
+        matches = _opening_text_match(history, expected)
+        if len(matches) != 1 or matches[0][0] != str(history[0][0]) or matches[0][1] < row["msg_time"]:
+            continue
+        try:
+            with closing(store._conn("message.db")) as db:
+                latest = db.execute("""SELECT message_id FROM message_table WHERE conversation_id=?
+                    AND content_type<>1011 ORDER BY send_time DESC,message_id DESC LIMIT 1""", (cid,)).fetchone()
+        except (OSError, sqlite3.Error, AttributeError):
+            continue
+        if not latest or str(latest[0]) != matches[0][0]:
+            continue
+        if not _opening_account_matches(store, account):
+            return
+        _record_historical_opening(cid, greeted, opening, history, matches[0], row["message_id"], float(cfg["cooldown"]))
+
+
 def _opening_needed(cid: str, greeted: set[str]) -> bool:
     """这一轮要不要发开场。
 
@@ -6026,12 +6104,14 @@ def _location_card_after_inbound(rows, account, cid, plan, now):
 
 
 def _restore_unsent_appointment(store, cfg, account):
-    """Only restore a recent unsubmitted notification with a current appointment."""
+    """Restore only unsubmitted steps of a still-current appointment."""
     with rlog._welcome_conn() as db:
         pending = db.execute("""SELECT d.*,l.msg_time,l.in_text,l.dify_turn,l.in_type
             FROM reply_deliveries d JOIN reply_log l USING(conv_id,message_id)
-            WHERE d.account_id=? AND d.active=0 AND d.step=0 AND d.started_at=0 AND d.retries BETWEEN 3 AND 6
-              AND d.receipts_json='[]' AND d.created_at>=? AND l.status='unknown' AND l.last_step='partial'
+            WHERE d.account_id=? AND d.active=0 AND d.started_at=0
+              AND ((d.step=0 AND d.retries BETWEEN 3 AND 6 AND d.receipts_json='[]')
+                   OR (d.step=1 AND d.retries=3))
+              AND d.created_at>=? AND l.status='unknown' AND l.last_step='partial'
               AND l.error='回复步骤超过恢复时限或发送条件已变化'""",
             (account, time.time() - APPOINTMENT_RECOVERY_MAX_AGE)).fetchall()
     for row in pending:
@@ -6045,14 +6125,22 @@ def _restore_unsent_appointment(store, cfg, account):
                 or _reply_plan_identity(cfg, plan["dify_turn"] or _inbound_hint(plan), account) != plan["identity"]):
             continue
         history = _delivery_history(store, account, cid, mid, plan["msg_time"])
-        if (not history or len(history) != 1 or not _inbound_search_anchor(store, account, cid)
-                or not _registration_visible(store, account, cid, mid, plan["in_text"])
-                or _brain.appointment_delivery_permission(plan["trace_id"], cid) != "allow"):
+        if not history:
+            continue
+        if plan["step"] == 1:
+            if (len(history) != 2 or history[1][2] != account
+                    or json.loads(plan["receipts_json"]) != [f"{cid}:{history[1][0]}"]
+                    or not _delivery_part_matches(parts[0], history[1][3], history[1][4])):
+                continue
+        elif (len(history) != 1 or not _inbound_search_anchor(store, account, cid)
+              or not _registration_visible(store, account, cid, mid, plan["in_text"])):
+            continue
+        if _brain.appointment_delivery_permission(plan["trace_id"], cid) != "allow":
             continue
         with rlog._welcome_conn() as db:
             changed = db.execute("""UPDATE reply_deliveries SET active=1 WHERE account_id=? AND conv_id=?
-                AND message_id=? AND active=0 AND step=0 AND started_at=0 AND retries=? AND receipts_json='[]'""",
-                (account, cid, mid, plan["retries"])).rowcount
+                AND message_id=? AND active=0 AND step=? AND started_at=0 AND retries=? AND receipts_json=?""",
+                (account, cid, mid, plan["step"], plan["retries"], plan["receipts_json"])).rowcount
             if changed:
                 return True
     return False
@@ -6109,7 +6197,8 @@ def _resume_reply_deliveries(store, cfg, account, *,
                               and _registration_visible(store, account, cid, mid, plan["in_text"]))
         recheck_appointment = registration_check or part.get("appointment_confirmation") is True
         age_limit = APPOINTMENT_RECOVERY_MAX_AGE if recheck_appointment else RECOVERY_REPLY_MAX_AGE
-        if not authorized or now - plan["created_at"] > age_limit or (plan["retries"] >= 3 and not registration_check):
+        retry_limit = 4 if part.get("appointment_confirmation") is True else 3
+        if not authorized or now - plan["created_at"] > age_limit or (plan["retries"] >= retry_limit and not registration_check):
             rlog.close_reply_delivery(account, cid, mid, "回复步骤超过恢复时限或发送条件已变化")
             continue
         if (rows is None or cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions()
@@ -6489,6 +6578,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
     items = rlog.pending(include_failed=True, exclude_conversations=snapshot_deferred)
     if (not items and account and cfg.get("_reply_mode_enabled") and _reply_source_identity()[0] == "agent"
             and (not snapshot_deferred or not rlog.pending(limit=1))):
+        now = time.monotonic()
+        if now >= vars(store).get("_next_opening_audit", 0):
+            store._next_opening_audit = now + 60
+            _reconcile_opening_gaps(store, cfg, account, greeted)
         _restore_catchup(store, cfg, account)
         items = rlog.pending(include_failed=True, exclude_conversations=snapshot_deferred)
     if not items and snapshot_deferred and desktop_send_ready("health")[0]:
