@@ -2,6 +2,15 @@ import http from './http'
 import type { AgentDevice, Factory, OkResult, PageQuery, PageResult, ServicePosition } from './types'
 import type { ConfigSyncEvidence } from '../components/agent/config-sync-view'
 
+export interface OpeningRecontact {
+  eligible: boolean
+  opening_version: string
+  device_code: string
+  enabled: boolean
+  wait_minutes: number
+  message: string
+}
+
 export type ReplyProvider = 'agent' | 'dify'
 export interface ReplyModeStatus {
   id: string
@@ -432,6 +441,10 @@ export const agentApi = {
     http.post<OkResult>('/api/v1/agent-opening/reorder', payload),
   flowGet: (positionId: number | string) =>
     http.get<AgentFlow>(`/api/v1/agent-flow`, { params: { position_id: positionId } }),
+  openingRecontactGet: (positionId: number) =>
+    http.get<OpeningRecontact>('/api/v1/agent-flow/opening-recontact', { params: { position_id: positionId } }),
+  openingRecontactSave: (positionId: number, settings: OpeningRecontact) =>
+    http.put<OpeningRecontact>('/api/v1/agent-flow/opening-recontact', { ...settings, position_id: positionId }),
   flowMigrate: (positionId: number | string) =>
     http.post<AgentFlow>('/api/v1/agent-flow/migrate', { position_id: positionId }),
   flowSave: (payload: AgentFlow, options?: { usePositionOpening: boolean; createSharedOpening: boolean; openingVersion: string | null }) =>

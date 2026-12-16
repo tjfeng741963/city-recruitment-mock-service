@@ -226,6 +226,7 @@ class Brain:
                     version = version if isinstance(version, str) and re.fullmatch(r"[0-9a-fA-F]{64}", version) else None
                     result = {"ok": bool(items), "position_id": position_id, "version": version,
                         "synced_at": stamp, "provider": data.get("provider", "agent"),
+                        "opening_recontact": data.get("opening_recontact"),
                         "items": [{"seq": int(item.get("seq") or 0), "kind": str(item.get("kind") or "text"),
                             "content": str(item.get("content") or ""), "media_name": str(item.get("media_name") or ""),
                             "delay_ms": int(item.get("delay_ms") if item.get("delay_ms") is not None else 2000),
@@ -372,6 +373,17 @@ class Brain:
                 return False
         finally:
             self._report_lock.release()
+
+    def report_opening_followup(self, version: str, policy: dict, rounds: list[dict]) -> bool:
+        try:
+            data = self._post("/api/v1/agent/opening/log", {
+                "device_code": self.device_code, "account_id": policy["account_id"],
+                "generation": policy["generation"], "opening_version": version, "opening_rounds": rounds,
+            }, timeout=self._config_timeout)
+            return data.get("ok") is True
+        except Exception as exc:  # Server evidence is retried from the local opening ledger.
+            log(f"    [开场复聊] 回执上报失败：{exc}")
+            return False
 
     def log_receipt(
         self,

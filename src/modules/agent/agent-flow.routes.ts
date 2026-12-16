@@ -9,7 +9,8 @@ import { flowLocationLabel, flowLocationOptions, validFlowCoordinates, WORK_LOCA
 import { interviewLocation } from "../../shared/interview-location.js";
 import { openingVersion } from "../../shared/opening-version.js";
 import { parseOpeningLocation } from "../../shared/opening-location.js";
-import { recontactDeviceStatus, recontactFlowStage } from "../recontact/recontact.js";
+import { liveOpeningRecontact, openingRecontactConfig } from "../recontact/opening-recontact.js";
+import { cancelInvalidRecontacts, recontactDeviceStatus, recontactFlowStage } from "../recontact/recontact.js";
 import { matchingOpeningLayout, openingLayout, openingLocationReply, openingNodes, saveSharedOpening,
   sharedOpeningParts, SHARED_OPENING_LIMIT, splitSharedOpening, storedOpeningLayout, unverifiedOpeningNumbers,
   validateOpeningGroups, validateSharedOpening, type SharedOpeningPart } from "./shared-opening.js";
@@ -379,6 +380,47 @@ export async function registerAgentFlowRoutes(app: FastifyInstance, db: Database
     } catch (error) {
       return reply.code(422).send({ detail: error instanceof Error ? error.message : "配置摘要无效" });
     }
+  });
+
+  function openingFollowup(positionId: number) {
+    const { rule, version, eligible } = openingRecontactConfig(db,positionId);
+    return { eligible, opening_version:version, device_code:rule?.device_code ?? "",
+      enabled:Boolean(rule && liveOpeningRecontact(db,positionId,rule.device_code)),
+      wait_minutes:rule?.wait_minutes ?? 30, message:rule?.message ?? "" };
+  }
+
+  app.get<{ Querystring: { position_id?: string } }>("/api/v1/agent-flow/opening-recontact", async (request, reply) => {
+    if (request.auth?.role !== "admin") return reply.code(403).send({ detail: "Admin access required" });
+    return openingFollowup(finiteInt(request.query.position_id,0,1));
+  });
+
+  app.put<{ Body: Json }>("/api/v1/agent-flow/opening-recontact", async (request, reply) => {
+    if (request.auth?.role !== "admin") return reply.code(403).send({ detail: "Admin access required" });
+    const body = request.body ?? {};
+    const position = finiteInt(body.position_id,0,1);
+    if (!position || typeof body.enabled!=="boolean") return reply.code(422).send({detail:"缺少有效的岗位或启用状态"});
+    const { rule, version, eligible } = openingRecontactConfig(db,position);
+    if (body.enabled) {
+      const device = str(body.device_code).trim();
+      const wait = finiteInt(body.wait_minutes,0,1,1440);
+      const message = str(body.message).trim();
+      const bridge = deviceStore.status(device);
+      if (body.opening_version!==version) return reply.code(409).send({detail:"岗位开场已变化，请刷新核对"});
+      if (!eligible || !device || !bridge?.account_id || devicePositionId(db,device)!==position
+        || deviceReplyProvider(db,device)!=="agent" || !recontactDeviceStatus(db,device).enabled)
+        return reply.code(409).send({detail:"请选用已开启复聊的系统 Agent 账号，并核对该岗位的旧开场"});
+      if (!wait || !message || message.length>2000) return reply.code(422).send({detail:"请输入 1–1440 分钟和一条 2000 字以内的复聊话术"});
+      if (rule?.device_code!==device || rule.account_id!==bridge.account_id || rule.opening_version!==version
+        || rule.wait_minutes!==wait || rule.message!==message) {
+        db.prepare(`INSERT OR REPLACE INTO recontact_opening_rules
+          (position_id,device_code,account_id,opening_version,enabled_at,wait_minutes,message) VALUES (?,?,?,?,?,?,?)`)
+          .run(position,device,bridge.account_id,version,Date.now(),wait,message);
+      }
+    } else {
+      db.prepare("DELETE FROM recontact_opening_rules WHERE position_id=?").run(position);
+    }
+    cancelInvalidRecontacts(db,{positionId:position,stage:"recruitment_opening"});
+    return openingFollowup(position);
   });
 
   app.get<{ Querystring: { position_id?: string } }>("/api/v1/agent-flow", async (request, reply) => {

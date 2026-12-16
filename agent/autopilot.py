@@ -4974,6 +4974,80 @@ def _attempt_opening_card(store: Store, cid: str, seq: int, version: str, text_i
     return status
 
 
+_opening_followup_report_at = 0.0
+_opening_followup_reported: set[tuple] = set()
+
+
+def _report_opening_followups(store: Store, account: str) -> None:
+    global _opening_followup_report_at
+    if not _brain or _brain.reply_provider != "agent" or time.monotonic() < _opening_followup_report_at:
+        return
+    _opening_followup_report_at = time.monotonic() + 30
+    opening = _brain.opening()
+    policy = opening.get("opening_recontact")
+    version = opening.get("version")
+    items = opening.get("items", [])
+    if not isinstance(policy, dict) or policy.get("account_id") != account or not version or len(items) != 2:
+        return
+    seq = policy.get("card_seq")
+    enabled_at = policy.get("enabled_at")
+    card = _location_value(items[1].get("location"))
+    if not card or items[1].get("seq") != seq or type(enabled_at) is not int:
+        return
+    try:
+        rows = rlog.opening_followup_cards(version, seq, max(enabled_at / 1000, time.time() - 86400))
+        con = store._conn("message.db")
+        if con is None:
+            return
+        rounds, reported, visible = [], [], set()
+        with closing(con):
+            for row in rows:
+                cid, text_id, card_id = row["conv_id"], row["text_id"], row["message_id"]
+                turn = str(row["trigger_id"])
+                key = (account, version, enabled_at, cid, turn, text_id, card_id if row["state"] == "sent" else "")
+                visible.add(key)
+                if key in _opening_followup_reported or len(rounds) >= 20 or not _recipient_other(account, cid):
+                    continue
+                prefix = cid + ":"
+                if not turn.isascii() or not turn.isdecimal() or not text_id.startswith(prefix):
+                    continue
+                outgoing_text = text_id[len(prefix):]
+                if not outgoing_text.isascii() or not outgoing_text.isdecimal() or int(outgoing_text) <= int(turn):
+                    continue
+                outgoing_card = card_id[len(prefix):] if row["state"] == "sent" and card_id.startswith(prefix) else ""
+                if row["state"] == "sent" and not outgoing_card:
+                    continue
+                outgoing = {str(mid): (send_time, kind, body) for mid, send_time, kind, body in con.execute(
+                    """SELECT message_id,send_time,content_type,content FROM message_table
+                       WHERE conversation_id=? AND sender_id=? AND message_id IN (?,?)""",
+                    (cid, account, outgoing_text, outgoing_card))}
+                text_receipt = outgoing.get(outgoing_text)
+                if (not text_receipt or text_receipt[1] not in (0, 2, 573)
+                        or _opening_outbound_text(text_receipt[2]) != _normalize_outbound_text(items[0]["content"])):
+                    continue
+                started = _to_ts(text_receipt[0]) * 1000
+                if started < enabled_at:
+                    continue
+                delivered = None
+                if outgoing_card:
+                    card_receipt = outgoing.get(outgoing_card)
+                    if not card_receipt or card_receipt[1] not in (6, 48) or not _matching_historical_location(card_receipt[2], card):
+                        continue
+                    delivered = _to_ts(card_receipt[0]) * 1000
+                    if delivered < started or not outgoing_card.isascii() or not outgoing_card.isdecimal():
+                        continue
+                    if int(outgoing_card) <= int(outgoing_text):
+                        continue
+                rounds.append({"session_key": cid, "inbound_id": turn, "card_seq": seq,
+                               "started_at": started, "delivered_at": delivered, "card_id": outgoing_card})
+                reported.append(key)
+        _opening_followup_reported.intersection_update(visible)
+        if rounds and _opening_account_matches(store, account) and _brain.report_opening_followup(version, policy, rounds):
+            _opening_followup_reported.update(reported)
+    except (OSError, TypeError, ValueError, sqlite3.Error) as exc:
+        log(f"    [开场复聊] 回执待核对：{exc}")
+
+
 def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
     global _last_reply_at
     if not _brain or getattr(_brain, "reply_provider", "") != "agent":
@@ -9470,6 +9544,10 @@ def main() -> int:
             # 同上：指令泵每轮都跑，登录态下只领刷新二维码指令。
             pump_safely(store, cfg, reporter, wecom_state)
             _flow_report(cfg)
+            if ready and not cfg["dry_run"]:
+                account = _recipient_account(store)
+                if account:
+                    _report_opening_followups(store, account)
         except KeyboardInterrupt:
             log("已停止")
             write_client_state("stopped", detail="用户停止自动回复", wecom_state=wecom_state)

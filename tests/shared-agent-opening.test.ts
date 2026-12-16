@@ -34,6 +34,33 @@ describe("shared Agent opening", () => {
   const pull = async (route: "opening" | "flow", query = "") =>
     (await app.inject({ url: `/api/v1/agent/${route}?device_code=local-device-001${query}`, headers: device })).json();
 
+  it("only configures the verified legacy opening and sends its policy to the bound device", async () => {
+    app.db.prepare("UPDATE service_positions SET status='enabled' WHERE id=?").run(positionId);
+    app.db.prepare("UPDATE bridge_devices SET account_id='account' WHERE device_code='local-device-001'").run();
+    app.db.prepare("INSERT INTO recontact_devices VALUES ('local-device-001','account',?)").run(Date.now()-1000);
+    app.db.prepare(`INSERT INTO position_opening(position_id,seq,kind,content,status) VALUES
+      (?,1,'text','招聘介绍','enabled'),(?,2,'location',?,'enabled')`).run(positionId,positionId,
+        JSON.stringify({lng:113.3,lat:23.1,name:"正门",address:"园区正门"}));
+    const path = "/api/v1/agent-flow/opening-recontact";
+    const initial = await app.inject({url:path+"?position_id="+positionId,headers:admin});
+    expect(initial.json()).toMatchObject({eligible:true,enabled:false,wait_minutes:30});
+    const payload = {position_id:positionId,device_code:"local-device-001",enabled:true,
+      opening_version:initial.json().opening_version,wait_minutes:30,message:"还有想了解的吗？"};
+    expect((await app.inject({method:"PUT",url:path,headers:device,payload})).statusCode).toBe(401);
+    expect((await app.inject({method:"PUT",url:path,headers:admin,payload:{...payload,opening_version:"stale"}})).statusCode).toBe(409);
+    const saved = await app.inject({method:"PUT",url:path,headers:admin,payload});
+    expect(saved.json()).toMatchObject({eligible:true,enabled:true,message:payload.message});
+    expect((await pull("opening")).opening_recontact).toMatchObject({account_id:"account",card_seq:2});
+    const evidence = {device_code:"local-device-001",account_id:"account",generation:"",opening_version:payload.opening_version,
+      opening_rounds:[{session_key:"S:account_candidate",inbound_id:"99",card_seq:2,started_at:Date.now(),delivered_at:null,card_id:""}]};
+    expect((await app.inject({method:"POST",url:"/api/v1/agent/opening/log",headers:admin,payload:evidence})).statusCode).toBe(403);
+    expect((await app.inject({method:"POST",url:"/api/v1/agent/opening/log",headers:device,payload:evidence})).json()).toEqual({ok:true});
+    expect(app.db.prepare("SELECT delivered_at FROM recontact_anchors").get()).toEqual({delivered_at:null});
+    expect((await app.inject({method:"PUT",url:path,headers:admin,payload:{position_id:positionId,enabled:false}})).json())
+      .toMatchObject({eligible:true,enabled:false});
+    expect((await pull("opening")).opening_recontact).toBeUndefined();
+  });
+
   function runOpeningUpgrade() {
     app.db.exec(`DROP TRIGGER shared_opening_insert;
       DROP TRIGGER shared_opening_update;

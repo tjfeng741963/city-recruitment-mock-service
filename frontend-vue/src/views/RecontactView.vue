@@ -166,7 +166,7 @@
               <template #default="{ row }">{{ deviceName(row.device_code) }}</template>
             </el-table-column>
             <el-table-column label="复聊方式" min-width="100">
-              <template #default="{ row }">{{ row.stage === 'interview_reminder' ? '面试前提醒' : row.source === 'auto' || row.source === 'automatic' ? 'AI 自动复聊' : '人工选择复聊' }}</template>
+              <template #default="{ row }">{{ row.stage === 'interview_reminder' ? '面试前提醒' : row.stage === 'recruitment_opening' ? '开场后复聊' : row.source === 'auto' || row.source === 'automatic' ? 'AI 自动复聊' : '人工选择复聊' }}</template>
             </el-table-column>
             <el-table-column label="预计发送" min-width="148">
               <template #default="{ row }">

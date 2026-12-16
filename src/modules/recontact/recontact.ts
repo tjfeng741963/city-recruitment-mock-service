@@ -14,6 +14,7 @@ import { appointmentConsentSignal, appointmentTime, hasDeliveredArrivalForDraft,
 import { interviewRegistrationDetails, pendingRegistrationText } from "../agent/recruitment-acknowledgement.js";
 import { parseInterviewSchedule, type InterviewSchedule, interviewRoundTimes } from "./interview-schedule.js";
 import { interviewReminderBooking } from "./interview-reminder.js";
+import { liveOpeningRecontact } from "./opening-recontact.js";
 
 export type RecontactStage = "work_location" | "interview_invite";
 export type RecontactKind = "text" | "image" | "video" | "location";
@@ -32,7 +33,7 @@ export type RecontactTarget = {
 type Job = {
   id: number; tenant_id: number; position_id: number; conversation_id: number; customer_id: number;
   device_code: string; account_id: string; contact_id: string; provider: Provider; mode_generation: string;
-  source: "auto" | "batch"; stage: RecontactStage | "" | "interview_reminder"; baseline_inbound_id: number;
+  source: "auto" | "batch"; stage: RecontactStage | "" | "interview_reminder" | "recruitment_opening"; baseline_inbound_id: number;
   origin_key: string;
   reminder_json: string | null;
   status: string; reason: string; stop_reason: string; due_at: number; created_at: number; revision:number;
@@ -388,6 +389,14 @@ type Rule = {enabled:number; enabled_at:number; wait_minutes:number; start_minut
 const ruleOf = (db: DatabaseSync,pid:number,stage:string) =>
   db.prepare("SELECT enabled,enabled_at,wait_minutes,start_minute,end_minute,parts_json,second_round_json,schedule_json FROM recontact_rules WHERE position_id=? AND stage=?").get(pid,stage) as Rule | undefined;
 
+function automaticRule(db: DatabaseSync, position: number, stage: string, device: string): Rule | undefined {
+  if (stage !== "recruitment_opening") return ruleOf(db,position,stage);
+  const rule = liveOpeningRecontact(db,position,device);
+  return rule && { enabled:1, enabled_at:rule.enabled_at, wait_minutes:rule.wait_minutes,
+    start_minute:SEND_START, end_minute:SEND_END, second_round_json:null, schedule_json:null,
+    parts_json: JSON.stringify([{kind:"text",value:rule.message,delay_ms:0}]) };
+}
+
 const comparable = (text: string) => text.normalize("NFKC").replace(/[\s，,。；;：:]/gu, "");
 
 function recruitmentDetails(db: DatabaseSync, positionId: number) {
@@ -620,6 +629,33 @@ export function markRecontactAnchor(db: DatabaseSync, input: RecontactAnchorInpu
 const inboundEventSource = (device:string,contact:string,messageId:string) =>
   "bridge-inbound:"+createHash("sha256").update(JSON.stringify([device,contact+":"+messageId])).digest("hex");
 
+export function noteOpeningRecontact(db: DatabaseSync, device: string, position: number, account: string,
+  generation: string, version: string, evidence: Record<string, unknown>[], now=Date.now()) {
+  const rule = liveOpeningRecontact(db,position,device);
+  const current = replyModeRow(db,device);
+  if (!rule || rule.account_id!==account || rule.opening_version!==version || (current?.generation ?? "")!==generation
+    || replyModePending(db,device)) return;
+  const enabledAt = Math.max(rule.enabled_at, Number(deviceAccount(db,device)?.enabled_at ?? now), now-ANCHOR_RECOVERY_MS);
+  for (const row of evidence) {
+    const {session_key: contact, inbound_id: turn, started_at: started, delivered_at: delivered, card_id: card} = row;
+    if (typeof contact!=="string" || contact.length>120 || !isDirectRecipient(account,contact)
+      || typeof turn!=="string" || !/^\d{1,24}$/.test(turn) || typeof started!=="number"
+      || !Number.isSafeInteger(started) || started<enabledAt || started>now+5000
+      || row.card_seq!==rule.cardSeq) continue;
+    if (delivered!==null && (typeof delivered!=="number" || !Number.isSafeInteger(delivered)
+      || delivered<started || delivered>now+5000 || typeof card!=="string" || !/^\d{1,24}$/.test(card))) continue;
+    const inboundSource = inboundEventSource(device,contact,turn);
+    const traceId = "opening:"+createHash("sha256").update(JSON.stringify([device,contact,turn,version,rule.enabled_at])).digest("hex");
+    db.prepare(`INSERT INTO recontact_anchors(trace_id,device_code,contact_id,account_id,position_id,
+      mode_generation,provider,inbound_source,stage,created_at,delivered_at)
+      VALUES (?,?,?,?,?,?,'agent',?,'recruitment_opening',?,?)
+      ON CONFLICT(trace_id) DO UPDATE SET delivered_at=excluded.delivered_at
+      WHERE recontact_anchors.delivered_at IS NULL AND recontact_anchors.consumed=0`)
+      .run(traceId,device,contact,account,position,generation,inboundSource,Math.min(started,now),
+        typeof delivered==="number" ? Math.min(delivered,now) : null);
+  }
+}
+
 function saveCanvasAnchors(db:DatabaseSync,device:string,now:number) {
   const bound=deviceAccount(db,device);
   if (!bound?.account_id || bound.account_id!==bound.enabled_account || bound.enabled_at===null) return;
@@ -669,13 +705,14 @@ export function finishRecontactAnchor(db:DatabaseSync,traceId:string,deviceCode:
 }
 
 function prepareRecontactAnchors(db:DatabaseSync,device:string,now:number) {
-  const anchors=db.prepare(`SELECT a.*,m.id AS inbound_id,c.id AS conversation_id FROM recontact_anchors a
+  const anchors=db.prepare(`SELECT a.*,m.id AS inbound_id,m.wecom_inbound_id,m.content AS question,m.created_at AS inbound_at,c.id AS conversation_id FROM recontact_anchors a
     JOIN agent_messages m ON m.source_event_id=a.inbound_source AND m.direction='inbound' AND m.device_code=a.device_code
     JOIN agent_conversations c ON c.device_code=m.device_code AND c.customer_id=m.customer_id AND c.external_conversation_id=a.contact_id
     WHERE a.device_code=? AND a.consumed=0 AND a.delivered_at>=? AND a.retry_at<=?
-    ORDER BY a.retry_at,a.delivered_at,a.trace_id LIMIT 30`)
+    ORDER BY (a.stage='recruitment_opening'),a.retry_at,a.delivered_at,a.trace_id LIMIT 30`)
     .all(device,now-ANCHOR_RECOVERY_MS,now) as Array<{trace_id:string;conversation_id:number;account_id:string;position_id:number;mode_generation:string;
-    provider:Provider;inbound_id:number;stage:RecontactStage;created_at:number;delivered_at:number;cycle_id:string|null}>;
+    provider:Provider;inbound_id:number;inbound_source:string;contact_id:string;wecom_inbound_id:string|null;question:string;inbound_at:string;
+    stage:RecontactStage|"recruitment_opening";created_at:number;delivered_at:number;cycle_id:string|null}>;
   const defer = db.prepare("UPDATE recontact_anchors SET retry_at=? WHERE trace_id=? AND consumed=0");
   for (const a of anchors) {
     const target=recontactTarget(db,a.conversation_id,0,now,"auto",Boolean(a.cycle_id));
@@ -685,8 +722,29 @@ function prepareRecontactAnchors(db:DatabaseSync,device:string,now:number) {
       defer.run(now + 20_000,a.trace_id);
       continue;
     }
-    const valid = sameContext && !target.reason;
-    const rule = valid ? ruleOf(db,target.position_id,a.stage) : undefined;
+    const valid = sameContext && !target.reason
+      && (a.stage!=="recruitment_opening" || stamp(a.inbound_at)<=a.created_at+999);
+    if (valid && a.stage==="recruitment_opening" && db.prepare(`SELECT 1 FROM recontact_anchors
+      WHERE device_code=? AND inbound_source=? AND position_id=? AND account_id=? AND mode_generation=?
+      AND stage='interview_invite' AND consumed=0 AND created_at>=?`).get(device,a.inbound_source,a.position_id,a.account_id,a.mode_generation,now-ANCHOR_RECOVERY_MS)) {
+      defer.run(now+RECHECK_DELAY_MS,a.trace_id);
+      continue;
+    }
+    const rule = valid ? automaticRule(db,target.position_id,a.stage,device) : undefined;
+    if (valid && a.stage==="recruitment_opening" && rule && a.created_at>=rule.enabled_at) {
+      const opening = liveOpeningRecontact(db,target.position_id,device);
+      if (opening && classifyStage(db,target.position_id,[opening.openingText],"")==="interview_invite") {
+        // Resolve priority after the exact inbound is synced. A second anchor keeps the interview plan's normal lifecycle.
+        const inviteTrace = a.trace_id+":interview";
+        const turnId = a.wecom_inbound_id;
+        if (!interviewDecided(a.question) && turnId && markRecontactAnchor(db,{traceId:inviteTrace,deviceCode:device,
+          sessionKey:a.contact_id,positionId:a.position_id,provider:"agent",stage:"interview_invite",
+          turnId,question:a.question,binding:{accountId:a.account_id,modeGeneration:a.mode_generation}}))
+          db.prepare("UPDATE recontact_anchors SET delivered_at=COALESCE(delivered_at,?) WHERE trace_id=?").run(a.delivered_at,inviteTrace);
+        db.prepare("UPDATE recontact_anchors SET consumed=1 WHERE trace_id=?").run(a.trace_id);
+        continue;
+      }
+    }
     const second = rule?.second_round_json ? JSON.parse(rule.second_round_json) as RecontactRound : undefined;
     const schedule = valid && rule?.schedule_json ? parseInterviewSchedule(JSON.parse(rule.schedule_json)) : undefined;
     if (schedule && target) {
@@ -742,7 +800,7 @@ function prepareRecontactAnchors(db:DatabaseSync,device:string,now:number) {
 }
 
 function timing(db:DatabaseSync, job:Job) {
-  const rule = job.source === "auto" ? ruleOf(db,job.position_id,job.stage) : undefined;
+  const rule = job.source === "auto" ? automaticRule(db,job.position_id,job.stage,job.device_code) : undefined;
   const saved=job.schedule_json?JSON.parse(job.schedule_json):undefined;
   return { enabled:job.source === "batch" || rule?.enabled === 1, secondEnabled:Boolean(rule?.second_round_json),
     start:saved?.window_start ?? rule?.start_minute ?? SEND_START, end:saved?.window_end ?? rule?.end_minute ?? SEND_END };
@@ -767,7 +825,7 @@ function currentReason(db:DatabaseSync,job:Job,now:number): string {
   }
   const schedule = timing(db,job);
   if (!schedule.enabled) return "复聊规则已停用";
-  const liveRule=job.source==="auto"?ruleOf(db,job.position_id,job.stage):undefined;
+  const liveRule=job.source==="auto"?automaticRule(db,job.position_id,job.stage,job.device_code):undefined;
   if (liveRule && liveRule.enabled_at>job.created_at) return "复聊规则已重新启用或切换";
   if (liveRule?.schedule_json && !job.schedule_json) return "面试跟进规则已切换";
   if (job.schedule_json) {
@@ -1203,9 +1261,10 @@ export function conversationRecontactStatus(db: DatabaseSync, deviceCode: string
     WHERE c.device_code=? AND c.customer_id=?`).get(deviceCode,customerId);
   if (!conversation) return;
   const target = recontactTarget(db,Number(conversation.id),0,now,"auto",true);
-  if (!target || !db.prepare("SELECT 1 FROM recontact_rules WHERE position_id=?").get(target.position_id)) return;
+  if (!target || (!db.prepare("SELECT 1 FROM recontact_rules WHERE position_id=?").get(target.position_id)
+    && !liveOpeningRecontact(db,target.position_id,deviceCode))) return;
   const inbound = db.prepare("SELECT source_event_id FROM agent_messages WHERE id=?").get(target.baseline_inbound_id);
-  const anchor = inbound?.source_event_id && db.prepare(`SELECT a.delivered_at,a.consumed,a.cycle_id,t.delivery_status
+  const anchor = inbound?.source_event_id && db.prepare(`SELECT a.delivered_at,a.consumed,a.cycle_id,a.stage,t.delivery_status
     FROM recontact_anchors a LEFT JOIN agent_execution_trace t ON t.trace_id=a.trace_id
     WHERE a.device_code=? AND a.account_id=? AND a.contact_id=? AND a.position_id=? AND a.inbound_source=?
       AND a.provider=? AND a.mode_generation=?
@@ -1224,10 +1283,13 @@ export function conversationRecontactStatus(db: DatabaseSync, deviceCode: string
   if (anchor && !anchor.consumed && anchor.delivered_at && Number(anchor.delivered_at)<now-ANCHOR_RECOVERY_MS)
     return {status:"expired",reason:FOLLOWUP_EXPIRED,due_at:null,round:null};
   let reason = target.reason;
+  if (!reason && anchor && anchor.stage==="recruitment_opening" && !liveOpeningRecontact(db,target.position_id,deviceCode))
+    reason = "开场复聊规则已停用或开场已变更";
   if (!reason && anchor && !anchor.consumed && anchor.delivered_at && anchor.cycle_id && activeJob(db,target))
     reason = WAITING_ON_PREVIOUS_FOLLOWUP;
   if (!reason && anchor && !anchor.delivered_at)
-    reason = anchor.delivery_status==="failed" ? "原回复发送失败" : "原回复尚未确认发出";
+    reason = anchor.stage==="recruitment_opening" ? "开场定位卡待核对"
+      : anchor.delivery_status==="failed" ? "原回复发送失败" : "原回复尚未确认发出";
   if (!reason && anchor) reason = anchor.consumed ? "本轮已核对，未形成复聊排期" : "等待复聊排期";
   return {status:"unplanned",reason:reason || "本轮未记录到地址答复或面试邀约的复聊触发",due_at:null,round:null};
 }

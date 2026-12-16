@@ -48,6 +48,7 @@ describe("agent chat routes", () => {
 
   afterEach(async () => {
     vi.unstubAllGlobals();
+    vi.useRealTimers();
     await app?.close();
     for (const key of [
       "REA_DATABASE_PATH",
@@ -80,8 +81,8 @@ describe("agent chat routes", () => {
     }
     const recordInbound = (turnId: string, content: string) => {
       const event = bridge.inboundEvent(code, `${contact}:${turnId}`, contact, content);
-      app.db.prepare(`INSERT INTO agent_messages(device_code,customer_id,direction,content,status,source_event_id)
-        VALUES (?,?,'inbound',?,'received',?)`).run(code, customerId, content, event);
+      app.db.prepare(`INSERT INTO agent_messages(device_code,customer_id,direction,content,status,source_event_id,created_at)
+        VALUES (?,?,'inbound',?,'received',?,?)`).run(code, customerId, content, event, new Date().toISOString());
     };
     recordInbound("456", question);
     return {
@@ -415,6 +416,8 @@ describe("agent chat routes", () => {
   });
 
   it.each(["ready", "late-inbound", "newer", "cancelled", "changed", "paused"])("仅补一次已核实场次的历史确认问题 %s", async change => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-16T12:00:00+08:00"));
     const { fixture, date } = registrationWithDeliveredSchedule();
     app.db.prepare("UPDATE agent_archive SET name='张小明',phone='13800138000' WHERE session_key=?").run(fixture.contact);
     app.db.prepare("UPDATE agent_messages SET wecom_inbound_id='456' WHERE device_code=? AND direction='inbound'").run(fixture.code);

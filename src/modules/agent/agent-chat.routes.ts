@@ -34,7 +34,8 @@ import { faqMediaForQuestion, normalizeFaqUtterance } from "./faq-media.js";
 import { difySendDelays } from "../dify/dify-invitation.js";
 import { listExecutionTraces, newExecutionTraceId, readExecutionTrace, writeExecutionTrace } from "./execution-trace.js";
 import { updateExecutionTraceDelivery } from "./execution-trace.js";
-import { finishRecontactAnchor, markRecontactAnchor, newInterviewStage, pendingInterviewStage, singleRoundWorkLocationStage, twoRoundLocationStage } from "../recontact/recontact.js";
+import { liveOpeningRecontact } from "../recontact/opening-recontact.js";
+import { finishRecontactAnchor, markRecontactAnchor, noteOpeningRecontact, newInterviewStage, pendingInterviewStage, singleRoundWorkLocationStage, twoRoundLocationStage } from "../recontact/recontact.js";
 import { optionalRecontact } from "../recontact/recontact-effect.js";
 import {
   buildOrchestration,
@@ -811,11 +812,16 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         // 生成卡片时判「缺坐标」直接跳过（2026-11-25 实测踩过）。
         return kind === "location" ? { ...base, location: parseOpeningLocation(item.content) } : base;
       });
+      const followup = request.query.mode !== "flow" && liveOpeningRecontact(db,positionId,deviceCode);
       return {
         position_id: positionId,
         persona: personaOf(db, positionId),
         items,
         opening_version: openingVersion(positionId, items),
+        ...(followup && hasDifyDeviceToken(db,request,deviceCode) && { opening_recontact: {
+          account_id:followup.account_id, generation:replyModeRow(db,deviceCode)?.generation ?? "",
+          card_seq:followup.cardSeq, enabled_at:followup.enabled_at,
+        } }),
       };
     },
   );
@@ -883,6 +889,16 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         return reply.code(403).send({ detail: "Not authenticated" });
       }
       const body = request.body ?? {};
+      if (body.opening_rounds !== undefined) {
+        const device = text(body.device_code).trim();
+        if (!device || !hasDifyDeviceToken(db,request,device)) return reply.code(403).send(ADMIN_REQUIRED);
+        if (!Array.isArray(body.opening_rounds) || body.opening_rounds.length>20
+          || body.opening_rounds.some(row=>!row || typeof row!=="object" || Array.isArray(row)))
+          return reply.code(422).send({detail:"开场回执格式无效"});
+        noteOpeningRecontact(db,device,positionOfDevice(db,device),text(body.account_id),
+          text(body.generation),text(body.opening_version),body.opening_rounds);
+        return {ok:true};
+      }
       const sessionKey = text(body.session_key).trim();
       if (!sessionKey) return reply.code(422).send({ detail: "session_key is required" });
       // 与 opening/state 用同一个截断长度，否则两处查不到同一行

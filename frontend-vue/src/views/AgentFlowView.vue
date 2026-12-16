@@ -208,9 +208,33 @@
               @keydown.right.prevent="inspectorWidth = Math.max(300, inspectorWidth - 20)" />
 
             <aside class="inspector" aria-label="流程属性">
-              <FlowRuntimeInspector v-if="viewMode === 'runtime'" :graph="displayFlow" :node="runtimeNode" :edge="runtimeEdge"
+              <template v-if="viewMode === 'runtime'">
+                <FlowRuntimeInspector :graph="displayFlow" :node="runtimeNode" :edge="runtimeEdge"
                 :legacy="savedFlow?.status !== 'enabled'"
                 @select-node="selectDisplayNode" />
+                <el-form v-if="runtimeNodeKey === 'legacy_2' && openingRecontact?.eligible" label-position="top">
+                  <h4>开场后复聊</h4>
+                  <el-form-item label="定位卡确认发出后，客户一直未回复">
+                    <el-switch v-model="openingRecontact.enabled" aria-label="启用开场后复聊" />
+                  </el-form-item>
+                  <template v-if="openingRecontact.enabled">
+                    <el-form-item label="企微账号">
+                      <el-select v-model="openingRecontact.device_code" class="full-width">
+                        <el-option v-for="device in boundDevices.filter(item => item.reply_provider !== 'dify')"
+                          :key="device.device_code" :label="device.device_name || device.device_code" :value="device.device_code" />
+                      </el-select>
+                    </el-form-item>
+                    <el-form-item label="等待分钟">
+                      <el-input-number v-model="openingRecontact.wait_minutes" :min="1" :max="1440" controls-position="right" />
+                    </el-form-item>
+                    <el-form-item label="复聊话术">
+                      <el-input v-model="openingRecontact.message" type="textarea" :rows="3" :maxlength="2000" show-word-limit />
+                    </el-form-item>
+                    <p class="field-note">最多发送一次。发送时段为北京时间 09:00–21:00。</p>
+                  </template>
+                  <el-button :loading="openingRecontactSaving" @click="saveOpeningRecontact">保存开场复聊</el-button>
+                </el-form>
+              </template>
               <template v-else-if="selectedNode">
                 <div class="inspector-heading">
                   <div>
@@ -467,7 +491,7 @@ import LocationCardPreview from '../components/agent/LocationCardPreview.vue'
 import { activeOpenings, buildAiMediaBranches, buildRuntimeFlow, compareOpeningContents, describeRuntimeNode, type LegacyOpening } from '../components/agent/flow-runtime'
 import { availableFlowMedia, normalizeFlowMediaOptions, type FlowMediaOption } from '../components/agent/flow-media-options'
 import { flowLocationOptions } from '../../../src/shared/flow-location'
-import { agentApi, devicesApi, type AgentDeviceItem, type AgentFlow, type AgentFlowEdge, type AgentFlowNode, type AgentFlowPart, type FlowStateSummary } from '../api/agent'
+import { agentApi, devicesApi, type AgentDeviceItem, type AgentFlow, type AgentFlowEdge, type AgentFlowNode, type AgentFlowPart, type FlowStateSummary, type OpeningRecontact } from '../api/agent'
 import { mediaApi, positionsApi } from '../api/core'
 import type { ServicePosition } from '../api/types'
 import { toArray } from '../utils/format'
@@ -534,6 +558,23 @@ function useOpeningText(part: AgentFlowPart, id: number): void {
   part.body = content
 }
 const openingVersion = ref<string | null>(null)
+const openingRecontact = ref<OpeningRecontact>()
+const openingRecontactSaving = ref(false)
+
+async function saveOpeningRecontact(): Promise<void> {
+  if (!openingRecontact.value) return
+  const id = positionId.value
+  openingRecontactSaving.value = true
+  try {
+    const response = await agentApi.openingRecontactSave(id, openingRecontact.value)
+    if (positionId.value === id) openingRecontact.value = response.data
+    ElMessage.success('开场复聊已保存')
+  } catch (error) {
+    ElMessage.error(errorText(error, '开场复聊保存失败'))
+  } finally {
+    openingRecontactSaving.value = false
+  }
+}
 const clientSync = ref<Record<string, ConfigSyncEvidence | null>>({})
 /** 服务端部署版本；与设备上报的 client_commit 不一致时提示"需更新"。 */
 const serverCommit = ref('')
@@ -647,13 +688,14 @@ async function loadFlow(id: number): Promise<void> {
   pageError.value = ''
   conflict.value = false
   try {
-    const [flowResult, personaResult, mediaResult, devicesResult, contextResult, positionResult] = await Promise.all([
+    const [flowResult, personaResult, mediaResult, devicesResult, contextResult, positionResult, openingRecontactResult] = await Promise.all([
       agentApi.flowGet(id),
       agentApi.personaGet(id),
       mediaApi.list({ page: 1, page_size: 1000 }).catch(() => null),
       devicesApi.list({ page: 1, page_size: 1000 }).catch(() => null),
       agentApi.context({ position_id: id }).catch(() => null),
       positionsApi.get(id).catch(() => null),
+      agentApi.openingRecontactGet(id).catch(() => null),
     ])
     if (sequence !== loadSequence) return
     if (positionResult) positions.value = positions.value.map(position => position.id === id ? positionResult.data : position)
@@ -661,6 +703,7 @@ async function loadFlow(id: number): Promise<void> {
     savedFlow.value = JSON.parse(JSON.stringify(flow.value))
     legacyOpenings.value = activeOpenings((personaResult.data.openings || []) as unknown as LegacyOpening[])
     openingVersion.value = personaResult.data.opening_version || null
+    openingRecontact.value = openingRecontactResult?.data
     aiFacts.value = (contextResult?.data.facts || {}) as Record<string, string>
     aiContextAvailable.value = contextResult !== null
     devicesAvailable.value = devicesResult !== null
@@ -683,6 +726,7 @@ async function loadFlow(id: number): Promise<void> {
     flow.value = null
     savedFlow.value = null
     openingVersion.value = null
+    openingRecontact.value = undefined
     aiFacts.value = {}
     aiContextAvailable.value = false
     openingsAvailable.value = false
@@ -773,12 +817,14 @@ function showRuntime(): void {
 async function refreshOpeningContext(): Promise<void> {
   const id=positionId.value,sequence=loadSequence
   try {
-    const [persona, context, updated]=await Promise.all([
+    const [persona, context, updated, openingSettings]=await Promise.all([
       agentApi.personaGet(id),agentApi.context({position_id:id}).catch(() => null),agentApi.flowGet(id),
+      agentApi.openingRecontactGet(id).catch(() => null),
     ])
     if(sequence!==loadSequence || id!==positionId.value)return
     legacyOpenings.value = activeOpenings((persona.data.openings||[]) as unknown as LegacyOpening[])
     openingVersion.value = persona.data.opening_version || null
+    openingRecontact.value = openingSettings?.data
     openingsAvailable.value = legacyOpenings.value.length > 0
     if (context) aiFacts.value = (context.data.facts||{}) as Record<string,string>
     const latest = normalizeFlow(updated.data)

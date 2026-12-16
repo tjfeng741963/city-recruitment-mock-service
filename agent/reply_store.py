@@ -850,6 +850,14 @@ def opening_held_question(cid: str) -> dict | None:
         return None
 
 
+def opening_followup_cards(version: str, seq: int, since: float) -> list[dict]:
+    with _welcome_conn() as con:
+        return [dict(row) for row in con.execute(
+            """SELECT conv_id,text_id,trigger_id,state,message_id FROM opening_cards
+               WHERE version=? AND seq=? AND created_at>=? AND trigger_id<>''
+               ORDER BY created_at""", (version, seq, since))]
+
+
 def pending_opening_cards(now: float) -> list[dict]:
     with _welcome_conn() as con:
         return [dict(row) for row in con.execute(
