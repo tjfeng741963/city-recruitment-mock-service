@@ -429,6 +429,51 @@ function normalizeReply(parsed: Record<string, unknown>) {
   };
 }
 
+function checkReplyMedia(db: DatabaseSync, positionId: number, facts: Record<string, string>,
+  input: string, messages: ReturnType<typeof normalizeReply>["messages"]) {
+  const hasAttachment = messages.some(item => item.type !== "text");
+  const wording = messages.map(item => item.content).join(" ");
+  const mediaContext = hasAttachment || /照片|图片|视频|实拍|发图|张图/.test(input + wording);
+  if (!mediaContext) return messages;
+
+  // 岗位问答中人工指定的素材由 faqMediaForQuestion 独立核对。这里控制模型自行挑选的附件。
+  const available = db.prepare(`SELECT name,kind,position_id FROM media_assets a
+    WHERE status='enabled' AND position_id IN (0,?)
+      AND NOT EXISTS (SELECT 1 FROM media_assets prior WHERE prior.sha256=a.sha256
+        AND length(a.sha256)=64 AND prior.id<>a.id AND prior.status='disabled'
+        AND prior.position_id<>a.position_id)`).all(positionId) as Array<{name:string; kind:string; position_id:number}>;
+  const onsite = /车间|宿舍|住宿|饭堂|食堂|伙食|厂区|工作环境|工作内容|实拍|现场/.test(input + wording);
+  const attachments: typeof messages = [];
+  const texts: typeof messages = [];
+  let removedClaim = false;
+  for (const item of messages) {
+    if (item.type !== "text") {
+      const key = item.name?.trim() || "";
+      const name = facts[key] || key;
+      const asset = available.find(row => row.kind === item.type && row.name === name);
+      if (asset && (asset.position_id === positionId || !onsite && !/车间|宿舍|食堂|饭堂|伙食|厂区|现场/.test(name))) {
+        attachments.push({ type: item.type, name });
+      }
+      continue;
+    }
+    const content = (item.content || "").split(/(?<=[。！？!?\n])/u).filter(sentence => {
+      const claim = /(?:刚刚?|已经?|重新|再|补|转|试着|先).{0,8}发(?:送|给|你|了|个|一|张|过)|发(?:送)?(?:给)?你了|发过去了|请查收|往上翻|看看.{0,4}收到|(?:图片|视频|照片|图).{0,8}(?:已发|发了|发给你)/u.test(sentence);
+      if (claim) removedClaim = true;
+      return !claim;
+    }).join("").trim();
+    if (content) texts.push({ type: "text", content });
+  }
+  if (!attachments.length && (hasAttachment || removedClaim)) {
+    const notice = "这个岗位的现场图片或视频还需要核实。";
+    const last = texts.at(-1);
+    if (last) last.content += notice;
+    else texts.push({ type: "text", content: notice });
+  } else if (attachments.length && !texts.length) {
+    texts.push({ type: "text", content: "这是这个岗位的现场资料。" });
+  }
+  return [...texts, ...attachments];
+}
+
 // 常见疑问/应答词：客户随口一句「好的」「在哪」不能被当成姓名。
 const BACKFILL_NAME_STOPWORDS = new Set([
   "你好", "您好", "在吗", "在么", "好的", "好吧", "可以", "行吧", "谢谢", "多谢",
@@ -1653,37 +1698,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         };
       }
 
-      // 媒体名兜底 + 串岗防线（2026-11-17 模拟实测抓到两类问题）：
-      // ① 模型偶尔会把事实卡字段名「interview_address_image」本身当成
-      //    图片文件名输出——命中事实卡媒体字段 → 替换成字段值（真实文件名）
-      // ② 模型可能输出不属于本岗位的媒体名（通用池之外的）——直接剥掉，
-      //    绝不把广州的地点图发给深圳的客户。可发集合 = 通用池 ∪ 本岗位绑定
-      {
-        const allowed = new Set(
-          (
-            db
-              .prepare(
-                "SELECT name FROM media_assets WHERE status='enabled' AND (position_id=0 OR position_id=?)",
-              )
-              .all(positionId) as Array<{ name: string }>
-          ).map((row) => row.name),
-        );
-        const resolved: typeof replyPayload.messages = [];
-        for (const message of replyPayload.messages) {
-          if (message.type !== "image" && message.type !== "video") {
-            resolved.push(message);
-            continue;
-          }
-          const key = String(message.name ?? "").trim();
-          if (!key) continue;
-          const value = facts[key];
-          const name = value && value !== key ? value : key;
-          if (!allowed.has(name)) continue;
-          message.name = name;
-          resolved.push(message);
-        }
-        replyPayload.messages = resolved;
-      }
+      replyPayload.messages = checkReplyMedia(db, positionId, facts, input, replyPayload.messages);
 
       const positionData = safeJson(positionRow(db, positionId)?.data_json ?? "");
       const locationChoice = !replyPayload.handoff && !replyPayload.done

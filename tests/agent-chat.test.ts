@@ -1139,6 +1139,32 @@ describe("agent chat routes", () => {
     expect(anchors()).toEqual([]);
   });
 
+  it("现场素材按岗位核对，不能用通用宿舍图和已停用视频的同文件副本冒充", async () => {
+    const fixture = recontactFixture("有车间视频和宿舍照片吗？工资多少？");
+    const add = app.db.prepare("INSERT INTO media_assets(name,kind,storage_path,sha256,position_id,status) VALUES (?,?,?,?,?,?)");
+    add.run("外厂宿舍.jpg", "image", "d.jpg", "d".repeat(64), 0, "enabled");
+    add.run("旧岗位车间.mp4", "video", "v.mp4", "a".repeat(64), 0, "disabled");
+    add.run("副本.mp4", "video", "copy.mp4", "a".repeat(64), positionId, "enabled");
+    mockAgentReply({ messages: [
+      { type: "text", content: "22元/小时。刚给你发了车间参观的视频，你看看收到没？宿舍和饭堂的图我这边再试着发一次～" },
+      { type: "image", name: "外厂宿舍.jpg" }, { type: "video", name: "副本.mp4" },
+    ] });
+    const result = (await fixture.chat({ ordered_reply: true })).json();
+    expect(result.reply.messages).toEqual([{ type: "text", content: "22元/小时。这个岗位的现场图片或视频还需要核实。" }]);
+    const session = app.db.prepare("SELECT context_json FROM agent_session WHERE session_key=?").get(fixture.contact);
+    expect(String(session?.context_json)).not.toMatch(/刚给你发|外厂宿舍|副本.mp4/);
+  });
+
+  it("当前岗位的素材仍可发送，回执前不声称客户已收到", async () => {
+    const fixture = recontactFixture("宿舍照片没收到");
+    app.db.prepare("INSERT INTO media_assets(name,kind,storage_path,sha256,position_id) VALUES (?,?,?,?,?)")
+      .run("本岗宿舍.jpg", "image", "img.jpg", "b".repeat(64), positionId);
+    mockAgentReply({ messages: [{ type: "text", content: "重新发你了，往上翻看一下" }, { type: "image", name: "本岗宿舍.jpg" }] });
+    expect((await fixture.chat({ ordered_reply: true })).json().reply.messages).toEqual([
+      { type: "text", content: "这是这个岗位的现场资料。" }, { type: "image", name: "本岗宿舍.jpg" },
+    ]);
+  });
+
   it("上下文把岗位事实整理成 facts，空字段不出现", async () => {
     const res = await app.inject({
       method: "GET",

@@ -548,6 +548,32 @@ def test_readback_failure_is_unknown_not_sent(agent, detail):
     assert agent.rlog.pending(include_failed=True) == []
 
 
+@pytest.mark.parametrize("inline", [True, False])
+@pytest.mark.parametrize("outcome", ["sent", "unknown", "error", "missing"])
+def test_auto_media_requires_its_own_receipt_after_text(agent, monkeypatch, inline, outcome):
+    reply = agent._brain.chat.return_value
+    reply.update(trace_id="asset", parts=["岗位资料"], medias=[] if inline else [("video", "现场.mp4")])
+    agent.core_send.split_media_marks.return_value = ("岗位资料", [("视频", "现场.mp4")] if inline else [])
+    text_send = MagicMock(return_value=("sent", "ok", "S:customer:11"))
+    media_send = MagicMock(return_value=(outcome, "media", "S:customer:12" if outcome == "sent" else ""))
+    if outcome == "error":
+        media_send.side_effect = OSError("unavailable")
+    monkeypatch.setattr(agent, "_send_text", text_send)
+    monkeypatch.setattr(agent, "_send_agent_media_readback", media_send)
+    monkeypatch.setattr(agent.media_fetch, "ensure_media", lambda *a, **kw: (outcome != "missing", "asset"))
+    agent.drain(MagicMock(), CFG)
+    expected = "sent" if outcome == "sent" else "unknown"
+    assert _status_of(agent.rlog) == expected
+    assert agent._brain.log_delivery.call_args.args[1] == expected
+    if outcome == "missing":
+        media_send.assert_not_called()
+    else:
+        assert media_send.call_args.args[2:4] == ("现场.mp4", "video")
+    agent.rlog.recover_interrupted_replies()
+    agent.drain(MagicMock(), CFG)
+    text_send.assert_called_once()
+
+
 def test_success_resets_backoff_counter(agent):
     agent.core_send.send.return_value = {"ok": False, "detail": "失败一"}
     agent.drain(MagicMock(), CFG)
