@@ -1768,10 +1768,13 @@ def _recipient_search_choice(store: Store, cid: str, names=None, *, allow_sessio
             search = signature
         elif re.fullmatch(r"[A-Za-z0-9]{1,2}(?: +[A-Za-z0-9]{1,2})+", primary):
             search = max(primary.split(), key=len)
-    if not search and allow_session and allow_short:
+    if allow_session and allow_short and (not search or _misrouted_search_held(_recipient_account(store), cid, search)):
         anchor = _inbound_search_anchor(store, _recipient_account(store), cid)
         if anchor:
             return _UNNAMED_CHAT, anchor[1], False
+        if not search and allow_cursor_hint and cid in recipient_locator.unread_targets(store):
+            # This sentinel can only use a visible unread row. Never paste it into search.
+            return _UNNAMED_CHAT, _UNNAMED_CHAT, False
     return (primary, search, False) if search else ("", "", False)
 
 
@@ -2812,9 +2815,13 @@ def _chat_transcript(hwnd: int) -> bytes | None:
         top = max(64, int(height * .10))
         if bottom <= top or right <= left:
             return None
-        crop = b"".join(pixels[(y * width + left) * 4:(y * width + right) * 4]
-                        for y in range(top, bottom))
-        return encode_png(right - left, bottom - top, crop)
+        # Read at double size so the Windows recognizer can see short chat bubbles.
+        w, h, enlarged = grab(hwnd, scale=2.0, method="screen")
+        if (w, h) != (width * 2, height * 2) or win.win32gui.GetForegroundWindow() != hwnd:
+            return None
+        crop = b"".join(enlarged[(y * w + left * 2) * 4:(y * w + right * 2) * 4]
+                        for y in range(top * 2, bottom * 2))
+        return encode_png((right - left) * 2, (bottom - top) * 2, crop)
     except (AttributeError, TypeError, ValueError, OSError):
         return None
 
@@ -2931,8 +2938,12 @@ try {
             if ($env:CITY_RECRUIT_HEADING_WORDS -eq '1') {
                 $dots=@($recognized.Lines.Words | Where-Object { $_.Text -eq [string][char]0xB7 } |
                     ForEach-Object { ,@($_.BoundingRect.X,$_.BoundingRect.Y,$_.BoundingRect.Width,$_.BoundingRect.Height) })
-                @{text=$recognized.Text; dots=$dots} | ConvertTo-Json -Compress -Depth 4
-            } else { $recognized.Text }
+                $lines=@(foreach ($line in $recognized.Lines) {
+                    $first=$line.Words[0].BoundingRect
+                    @{text=$line.Text; x=$first.X; y=$first.Y; height=$first.Height}
+                })
+                @{text=$recognized.Text; dots=$dots; lines=$lines} | ConvertTo-Json -Compress -Depth 4
+            } else { $recognized.Lines | ForEach-Object { $_.Text } }
         }
     } finally { $im.Dispose() }
 } finally { $s.Dispose() }
@@ -3180,7 +3191,7 @@ def _recipient_heading_verdict(heading: _RecipientHeading | None, name: str,
 
 
 @contextmanager
-def _check_recipient_at_enter(enabled, check, *, before_paste=None):
+def _check_recipient_at_enter(enabled, check, *, before_paste=None, list_navigation=None, select_row=None):
     """Gate existing input events on the current recipient."""
     if not enabled:
         yield
@@ -3191,9 +3202,13 @@ def _check_recipient_at_enter(enabled, check, *, before_paste=None):
     def checked_tap(key: str) -> None:
         if key == "enter" and not check():
             raise _RecipientUnverified
+        if key == "enter" and select_row and select_row():
+            return
         tap(key)
 
     def checked_hotkey(*keys: str) -> None:
+        if list_navigation and list_navigation() and keys in (("ctrl", "f"), ("ctrl", "a"), ("ctrl", "v")):
+            return
         if keys == ("ctrl", "v") and not before_paste():
             raise _RecipientUnverified
         hotkey(*keys)
@@ -3265,9 +3280,10 @@ def _search_has_competitor(peer: str, term: str, owners: dict, session_aliases) 
 
 def _search_needs_cursor(store: Store, account: str, peer: str, term: str) -> bool:
     """Search can also select a different contact's remark or a group title."""
-    # Short ASCII queries also match pinyin initials and phone digits absent from the alias list.
-    if (re.fullmatch(r"[a-zA-Z0-9]{1,2}", term)
-            or not any(ch.isalnum() or unicodedata.category(ch) == "So" for ch in term)):
+    # Even a unique emoji can leave the previous chat open. Short queries also
+    # match initials and phone digits which are absent from the alias index.
+    key = _recipient_search_key(term)
+    if not _opening_recovery_term_safe(key) or key.isnumeric():
         return True
     names = _recipient_names(store, allow_missing_remarks=True)
     if names is None:
@@ -3294,6 +3310,100 @@ def _only_target_opened(before: dict, after: dict, cid: str) -> bool:
         return False
     return all(other in after and not recipient_locator.advanced(before, after, other)
                and after[other][2] >= previous[2] for other, previous in before.items() if other != cid)
+
+
+def _unread_badges(width: int, height: int, pixels: bytes, divider: int) -> list[tuple[int, int]]:
+    """Locate red counters along the avatar column, excluding the app navigation rail."""
+    bands = []
+    for y in range(60, height - 12):
+        red = []
+        for x in range(divider // 3, divider // 2):
+            offset = (y * width + x) * 4
+            b, g, r = pixels[offset:offset + 3]
+            if r >= 220 and g < 120 and b < 120 and abs(g - b) < 45:
+                red.append(x)
+        if len(red) < 3:
+            continue
+        if not bands or y - bands[-1][-1][0] > 2:
+            bands.append([])
+        bands[-1].append((y, min(red), max(red)))
+    badges = []
+    for band in bands:
+        left, right = min(row[1] for row in band), max(row[2] for row in band)
+        top, bottom = band[0][0], band[-1][0]
+        if 8 <= bottom - top <= 26 and 9 <= right - left <= 38:
+            badges.append(((left + right) // 2, (top + bottom) // 2))
+    return badges
+
+
+def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | None:
+    """A visible list row is a navigation hint. Only the target cursor may authorize sending."""
+    unread = {key for key, cursor in cursors.items() if cursor[2] > 0}
+    if cid not in unread or not hwnd:
+        return None
+    try:
+        rows = [(bool(row.get("sticked")), int(row["last_time"]), row["id"])
+                for row in store.sessions(limit=-1, with_names=False) if row["id"] in unread]
+        if {row[2] for row in rows} != unread or len({row[:2] for row in rows}) != len(rows):
+            return None
+        rows.sort(reverse=True)
+        from screenshot import grab
+        width, height, pixels = grab(hwnd, method="screen")
+        divider = _chat_pane_left(pixels, width, height)
+        if not divider or win.win32gui.GetForegroundWindow() != hwnd:
+            return None
+        badges = _unread_badges(width, height, pixels, divider)
+        if len(badges) != len(rows):
+            return None
+        x, y = badges[[row[2] for row in rows].index(cid)]
+        return x + (divider - x) // 3, y + 14
+    except (AttributeError, ImportError, OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+        return None
+
+
+def _history_result(lines: list, term: str, width: int, height: int) -> tuple[int, int] | None:
+    """Only accept an exact preview in the chat-history section of the search popup."""
+    matches = []
+    section_y = None
+    for line in sorted(lines, key=lambda item: item["y"]):
+        value = "".join(line["text"].split())
+        x, y, size = int(line["x"]), int(line["y"]), int(line["height"])
+        if value == "聊天记录":
+            section_y = y
+        elif "全局搜索" in value:
+            section_y = None
+        elif (section_y is not None and value == term and 0 < size <= 60
+              and section_y + size < y < height - size and size < x < width - size):
+            matches.append((x + size // 2, y + size // 2))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _history_row(hwnd: int, term: str) -> tuple[int, int] | None:
+    from screenshot import encode_png, grab
+
+    try:
+        width, height, pixels = grab(hwnd, scale=2.0, method="screen")
+        # Keep both the search section label and the preview, excluding most of the chat.
+        right = min(width, 940)
+        crop = b"".join(pixels[y * width * 4:(y * width + right) * 4] for y in range(height))
+        result = json.loads(_read_recipient_ocr((encode_png(right, height, crop),), "zh-Hans-CN", words=True))
+        point = _history_result(result["lines"], term, right, height)
+        if not point:
+            return None
+        x, y = point
+        if not 220 < x < 800 or y < 155:
+            return None
+        # OCR can take a moment. The matching line must still be in the same place.
+        w, h, fresh = grab(hwnd, scale=2.0, method="screen")
+        if (width, height) != (w, h) or win.win32gui.GetForegroundWindow() != hwnd:
+            return None
+        for row in range(y - 12, y + 12):
+            start = (row * width + x - 16) * 4
+            if pixels[start:start + 160] != fresh[start:start + 160]:
+                return None
+        return x // 2, y // 2
+    except (AttributeError, OSError, KeyError, TypeError, ValueError, IndexError):
+        return None
 
 
 def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
@@ -3366,18 +3476,18 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return "blocked", _RECIPIENT_BLOCKED, ""
     original_search = search_name
     cursor_guard = use_native_search and (
-        _search_needs_cursor(store, account, peer, search_name)
+        name == _UNNAMED_CHAT or _search_needs_cursor(store, account, peer, search_name)
         or (search_name not in name and _search_needs_cursor(store, account, peer, name))
     )
     inbound_anchor = None
     transcript = None
     if use_native_search and not binding and not private_notice and not managed and (
-            cursor_guard or name == _UNNAMED_CHAT or len(_recipient_search_key(search_name)) <= 1):
+            cursor_guard or name == _UNNAMED_CHAT):
         inbound_anchor = _inbound_search_anchor(store, account, cid)
         if inbound_anchor:
             cursor_guard = True
             search_name = inbound_anchor[1]
-        elif name == _UNNAMED_CHAT:
+        elif name == _UNNAMED_CHAT and search_name != _UNNAMED_CHAT:
             return "blocked", _RECIPIENT_ALIAS_MISSING, ""
     search_guard = search_guard or cursor_guard
     strict_search = strict_search or cursor_guard
@@ -3389,6 +3499,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     search_pid = None
     search_from_main = False
     search_paste_authorized = False
+    unread_row = None
     picker_seen_during_search = False
     opening_picker_before_search_paste = False
     phase = "start"
@@ -3464,7 +3575,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 store, cid, allow_session=False, allow_cursor_hint=cursor_guard)
             if current_name != name or current_search != original_search:
                 return False
-        if use_native_search and not use_binding_cache:
+        if use_native_search and not use_binding_cache and original_search != _UNNAMED_CHAT:
             current_name, current_search, _ = _recipient_search_choice(store, cid, allow_cursor_hint=cursor_guard)
             if current_name != name or current_search != original_search:
                 return False
@@ -3474,6 +3585,32 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if transcript is not None and _chat_transcript(header_frame[0]) != transcript:
             return False
         return not heading or _recipient_heading() == heading
+
+    def list_navigation() -> bool:
+        return phase == "search" and unread_row is not None
+
+    def select_row() -> bool:
+        if phase != "search" or not (unread_row or inbound_anchor):
+            return False
+        hwnd = search_enter_frame[0]
+        if unread_row:
+            point = _unread_row(store, cid, cursors_before, hwnd)
+            if point != unread_row:
+                raise _RecipientUnverified("ambiguous_search_target")
+        else:
+            point = _history_row(hwnd, search_name)
+            if not point or _inbound_search_anchor(store, account, cid) != inbound_anchor:
+                raise _RecipientUnverified("history_row_unverified")
+        if (not _opening_account_matches(store, account) or win.win32gui.GetForegroundWindow() != hwnd
+                or (dispatch_guard is not None and not dispatch_guard())):
+            raise _RecipientUnverified("foreground_changed_after_search")
+        left, top, right, bottom = win.win32gui.GetWindowRect(hwnd)
+        x, y = point
+        if not (0 < x < right - left and 0 < y < bottom - top):
+            raise _RecipientUnverified("ambiguous_search_target")
+        win.click(left + x, top + y)
+        event("recipient_row_selected", source="unread" if unread_row else "history")
+        return True
 
     def authorize_enter() -> bool:
         nonlocal send_enter_verified, search_enter_frame, dispatch_after
@@ -3506,6 +3643,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             return True
         if phase != "search" or not search_before:
             return False
+        if list_navigation():
+            search_enter_frame = search_before
+            return not open_only or authorize is None or authorize()
         search = _recipient_search_field()
         if not search or search == search_before or search[0] != search_before[0]:
             return False
@@ -3548,7 +3688,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         )
 
     def on_step(message: str) -> None:
-        nonlocal transcript
+        nonlocal transcript, unread_row
         nonlocal heading, header_frame, search_before, search_enter_frame, search_pid, search_from_main, search_paste_authorized, phase
         nonlocal send_enter_dispatched, core_step, sent_after, message_watermark
         # The core's start message contains the entire body. Keep only the
@@ -3575,6 +3715,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             raise _ReplyRoundChanged()
         if step == "步骤0":
             search_before = _recipient_search_field() if search_guard and strict_search else None
+            if cursor_guard and search_before and not managed and not private_notice:
+                unread_row = _unread_row(store, cid, cursors_before, search_before[0])
+            if search_name == _UNNAMED_CHAT and not unread_row:
+                raise _RecipientUnverified("ambiguous_search_target")
         if step == "步骤1":
             phase = "chat"
             foreground = _foreground_sample()
@@ -3597,7 +3741,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                         raise _RecipientUnverified("foreground_changed_after_search")
                 else:
                     reject_picker(foreground, "recipient_picker_open")
-            if search_enter_frame is not None and _recipient_search_field() == search_enter_frame:
+            if search_enter_frame is not None and not unread_row and _recipient_search_field() == search_enter_frame:
                 raise _RecipientUnverified("search_did_not_close")
             if cursor_guard:
                 header_frame = _chat_header_frame()
@@ -3729,7 +3873,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             event("result", outcome="blocked", reason_code="ambiguous_search_no_unread")
             return "blocked", _RECIPIENT_BLOCKED, ""
     try:
-        with _check_recipient_at_enter(True, authorize_enter, before_paste=authorize_body_paste):
+        with _check_recipient_at_enter(True, authorize_enter, before_paste=authorize_body_paste,
+                                       list_navigation=list_navigation, select_row=select_row):
             if open_only:
                 # Attachment sends reuse the standard composer cleanup, stopping before any text paste.
                 result = core_send.send(store, search_name, search_name, expect_id=cid, dry=not prepare_draft,
@@ -3750,7 +3895,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         stage = str(exc) or phase
         if evidence is not None and not send_enter_verified and core_step < 4:
             evidence["unsent"] = True
-            if stage in ("search", "search_did_not_close", "inbound_not_visible") or (
+            if stage in ("search", "search_did_not_close", "inbound_not_visible", "history_row_unverified") or (
                     inbound_anchor and stage == "ambiguous_search_target"):
                 evidence["search_stuck"] = True
             elif stage == "ambiguous_search_target":
@@ -5611,8 +5756,80 @@ def _catchup_still_unanswered(store, account, row, *, after_opening=False):
     return expected in (_opening_outbound_text(raw), _normalize_outbound_text(_pb_text(raw) or ""))
 
 
+_WRONG_OPENING = "开场第 1 项未完成，已有 0 项执行成功：回读发现消息落到其他会话，请核对实际落点"
+
+
+def _misrouted_opening_evidence(store, account, row):
+    """One observed wrong-chat copy, no original-chat sends, and the same unanswered turn."""
+    cid = row["conv_id"]
+    finished = float(row["replied_at"] or 0)
+    if (not finished or time.time() - finished < 15 or not _opening_account_matches(store, account)
+            or not _catchup_still_unanswered(store, account, row)
+            or _missing_name_recovery_history(store, account, cid, row) != 0
+            or not _inbound_search_anchor(store, account, cid)):
+        return ""
+    expected = _normalize_outbound_text(row["reply_text"])
+    if not expected:
+        return ""
+    copies = _outbound_snapshot(store, cid, include_type_zero=True,
+                                sent_after=finished - 15, sent_before=finished + 2)
+    matches = [key for key, value in (copies or {}).items() if value == expected]
+    if len(matches) != 1:
+        return ""
+    other, _, mid = matches[0].rpartition(":")
+    peer = _recipient_other(account, other)
+    return mid if mid.isdigit() and peer and peer != _recipient_other(account, cid) else ""
+
+
+def _restore_misrouted_opening(store, cfg, account, cutoff):
+    """Use the ordinary catch-up queue exactly once for a proven first-item misroute."""
+    if _recipient_binding_enabled or rlog._queue_account != account:
+        return False
+    eligible = f"""scene='开场' AND status='unknown' AND last_step='unknown'
+        AND attempts=1 AND msg_time>=? AND error=? AND reply_text<>''
+        AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE}
+        AND NOT EXISTS (SELECT 1 FROM reply_log other WHERE other.conv_id=selected.conv_id
+                        AND other.id<>selected.id AND other.status IN ('sent','unknown'))
+        AND NOT EXISTS (SELECT 1 FROM opening_cards WHERE conv_id=selected.conv_id)
+        AND NOT EXISTS (SELECT 1 FROM welcome_deliveries WHERE conv_id=selected.conv_id AND state<>'cancelled')
+        AND NOT EXISTS (SELECT 1 FROM reply_recoveries WHERE conv_id=selected.conv_id AND message_id=selected.message_id)
+        AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides WHERE account_id=? AND conv_id=selected.conv_id AND paused=1)"""
+    params = (cutoff, _WRONG_OPENING, account)
+    with rlog._welcome_conn() as db:
+        rows = db.execute(f"SELECT * FROM reply_log selected WHERE {eligible} ORDER BY msg_time DESC LIMIT 10",
+                          params).fetchall()
+    for raw in rows:
+        row = dict(raw)
+        cid = row["conv_id"]
+        if (not _recipient_other(account, cid) or cid in remote_cfg.takeover_sessions()
+                or cid in remote_cfg.abandoned_sessions() or not match_target(row, cfg["target"])
+                or is_system_conv(cid, row["conv_name"])):
+            continue
+        wrong_mid = _misrouted_opening_evidence(store, account, row)
+        if not wrong_mid:
+            continue
+        with rlog._welcome_conn() as db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute(f"""UPDATE reply_log AS selected SET status='pending',
+                last_step='catchup-queued',error=NULL,attempts=0 WHERE {eligible}
+                AND id=? AND replied_at=? AND reply_text=?""",
+                (*params, row["id"], row["replied_at"], row["reply_text"])).rowcount
+            if not changed:
+                continue
+            db.execute("""INSERT INTO reply_recoveries
+                (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)
+                VALUES (?,?,?,?,'unknown',?,?)""",
+                (cid, row["message_id"], "自动补回", f"已核对其他会话出站 {wrong_mid} 和原私聊零出站",
+                 row["error"], time.time()))
+        log("misrouted_opening_reconciled", scope="queue", conv_id=cid, message_id=row["message_id"])
+        return True
+    return False
+
+
 def _restore_catchup(store, cfg, account):
     cutoff = time.time() - 24 * 3600
+    if _restore_misrouted_opening(store, cfg, account, cutoff):
+        return
     if _recipient_binding_enabled and not remote_cfg.recipient_binding_account_active(account):
         return
     bindings = remote_cfg.recipient_bindings(account) if _recipient_binding_enabled else {}
