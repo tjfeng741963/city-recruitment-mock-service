@@ -781,7 +781,7 @@ def test_chat_transcript_includes_lower_bubbles_but_excludes_toolbar_and_draft(c
     agent.win.win32gui.GetForegroundWindow.return_value = 1
     monkeypatch.setattr(agent.compat, "detect_input_box", lambda *_: (310, 480, 770, 590), raising=False)
     enlarged = bytearray(1600 * 1200 * 4)
-    for x, y, label in [(360, 410, b"bubble"), (360, 460, b"toolbar"), (360, 520, b"draft"),
+    for x, y, label in [(360, 440, b"bubble"), (360, 460, b"toolbar"), (360, 520, b"draft"),
                         (230, 410, b"sidebar"), (790, 410, b"profile")]:
         position = (y * 2 * 1600 + x * 2) * 4
         enlarged[position:position + len(label)] = label
@@ -932,7 +932,24 @@ def test_registration_context_needs_ordered_unique_fragments_or_exact_number_and
     assert agent._registration_visible(store, ACCOUNT, CID, "4", visible) is (case in ("pair", "phone"))
 
 
-@pytest.mark.parametrize("case", ["eligible", "timeout", "context", "newer", "sent", "changed", "paused", "denied", "attempted"])
+@pytest.mark.parametrize("change", ["same", "copied", "partial", "outbound", "other-card", "card-after"])
+def test_registration_history_can_use_an_earlier_unique_question_on_the_last_line(client, change):
+    agent, store, _ = client
+    question = "做短期的话招吗"
+    store.add(message(0, 99, text="工厂正门".encode(), sender=ACCOUNT, kind=6))
+    store.add(message(1, 100, text=question, sender=ACCOUNT if change == "outbound" else PEER))
+    store.add(message(2, 101, text="这周可以安排面试吗"))
+    store.add(message(3, 102, text="张小明13800138000"))
+    if change == "copied":
+        store.add(message(4, 103, text=question, cid="R:group", sender=ACCOUNT))
+    card = "另一厂区" if change == "other-card" else "工厂正门"
+    visible = card + "\n" + (question[:-1] if change == "partial" else question)
+    if change == "card-after":
+        visible = question + "\n" + card
+    assert agent._registration_visible(store, ACCOUNT, CID, "3", visible) is (change == "same")
+
+
+@pytest.mark.parametrize("case", ["eligible", "timeout", "context", "cropped", "expired", "newer", "sent", "changed", "paused", "denied", "attempted"])
 def test_unsent_appointment_rechecks_only_latest_registration(client, monkeypatch, case):
     agent, store, ledger = client
     stamp = int(time.time()) - 120
@@ -944,7 +961,10 @@ def test_unsent_appointment_rechecks_only_latest_registration(client, monkeypatc
     parts = [{"kind": "text", "body": "面试通知"}, {"kind": "location", "appointment_confirmation": True,
               "card": {"name": "正门", "address": "面试点", "lng": 113.2, "lat": 23.8}}]
     assert ledger.stage_reply_delivery(ACCOUNT, CID, "2", "intent", "trace", "Agent", parts)
-    attempts = {"timeout": 4, "context": 5, "attempted": 6}.get(case, 3)
+    attempts = {"timeout": 4, "context": 5, "cropped": 6, "attempted": 7}.get(case, 3)
+    if case in ("expired", "cropped"):
+        with ledger._welcome_conn() as db:
+            db.execute("UPDATE reply_deliveries SET created_at=created_at-?", (7300 if case == "expired" else 4000,))
     for _ in range(attempts):
         assert ledger.begin_delivery_part(ACCOUNT, CID, "2", 0, time.time())
         assert ledger.defer_delivery_part(ACCOUNT, CID, "2", 0, time.time()-1, "未提交")
@@ -958,7 +978,7 @@ def test_unsent_appointment_rechecks_only_latest_registration(client, monkeypatc
     monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
     monkeypatch.setattr(agent, "_brain", MagicMock())
     agent._brain.appointment_delivery_permission.return_value = "hold" if case == "denied" else "allow"
-    eligible = case in ("eligible", "timeout", "context")
+    eligible = case in ("eligible", "timeout", "context", "cropped")
     assert agent._restore_unsent_appointment(store, CFG, ACCOUNT) is eligible
     assert not agent._restore_unsent_appointment(store, CFG, ACCOUNT)
     assert len(ledger.active_reply_deliveries(ACCOUNT)) == int(eligible)

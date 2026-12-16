@@ -259,6 +259,7 @@ GREET_STATE = ROOT / ".greeted.json"
 GREET_STATE_LIMIT = 2000                     # 只留最近 N 个会话，文件不会无限长
 REPORT_INTERVAL = 30.0                       # 心跳/上报间隔（按时间戳判断，不 sleep）
 RECOVERY_REPLY_MAX_AGE = 3600
+APPOINTMENT_RECOVERY_MAX_AGE = 2 * 3600
 OPENING_RESTART_CARD_EVIDENCE_SECONDS = 90
 _MAX_WECOM_SECONDS_TIMESTAMP = 32_503_680_000
 REVIEWED_TITLE_RETRY_WINDOW = 15 * 60
@@ -1751,15 +1752,17 @@ def _registration_context(db, account, cid, phone, visible):
     """Match ordered, independent portions of the original chat after history navigation."""
     from difflib import SequenceMatcher
 
-    screen = "".join(visible.split())
+    lines = ["".join(line.split()) for line in visible.splitlines()]
+    screen = "".join(lines)
     numbers = re.findall(r"(?<!\d)1[3-9]\d{9}(?!\d)", screen)
     if numbers and numbers != [phone]:
         return False
     rows = db.execute("""SELECT message_id,CAST(sender_id AS TEXT),content_type,content
-        FROM message_table WHERE conversation_id=? AND content_type IN (0,2,573)
+        FROM message_table WHERE conversation_id=? AND content_type IN (0,2,573,6,48)
         ORDER BY send_time DESC,message_id DESC LIMIT 12 OFFSET 1""", (cid,)).fetchall()
     matches = []
-    for mid, sender, kind, raw in reversed(rows):
+    for index in reversed(range(len(rows))):
+        mid, sender, kind, raw = rows[index]
         text = _read_message_text(raw, kind)
         if len(text) < 6 or len(text) > 500 or re.search(r"\d{8}", text):
             continue
@@ -1773,6 +1776,17 @@ def _registration_context(db, account, cid, phone, visible):
             hits = db.execute("""SELECT conversation_id,message_id FROM message_table
                 WHERE instr(CAST(content AS BLOB),?)>0 LIMIT 2""", (fragment.encode(),)).fetchall()
             if len(hits) == 1 and tuple(hits[0]) == (cid, mid):
+                # WeCom can scroll a previous question into view instead of
+                # the searched one. Require its entire unique incoming bubble.
+                if (index + 1 < len(rows) and sender == _recipient_other(account, cid)
+                        and fragment == text and lines.count(text) == 1
+                        and re.fullmatch(r"[\u4e00-\u9fff]{6,18}(?:吗|么|呢|嘛|呀)[?？]?", text)):
+                    _, previous_sender, previous_kind, card = rows[index + 1]
+                    if previous_sender == account and previous_kind in (6, 48) and isinstance(card, bytes):
+                        above = lines[:lines.index(text)]
+                        if any(word.encode() in card for line in above
+                               for word in re.findall(r"[\u4e00-\u9fff]{4}", line)):
+                            return True
                 if any(end <= span.b and length + span.size >= 16 for end, length in matches):
                     return True
                 matches.append((span.b + span.size, span.size))
@@ -2920,7 +2934,9 @@ def _chat_transcript(hwnd: int) -> bytes | None:
         # above the toolbar and outside the composer even when it expands.
         if box:
             left, bottom, right, _ = box
-            bottom -= 40
+            # The final bubble can start 40 px above the composer. Preserve
+            # its text while keeping the toolbar and the draft outside OCR.
+            bottom -= 20
         else:
             left = _chat_pane_left(pixels, width, height)
             if left is None:
@@ -5936,14 +5952,14 @@ def _location_card_after_inbound(rows, account, cid, plan, now):
 
 
 def _restore_unsent_appointment(store, cfg, account):
-    """Limit pre-submit registration recovery to the original retry budget again."""
+    """Only restore a recent unsubmitted notification with a current appointment."""
     with rlog._welcome_conn() as db:
         pending = db.execute("""SELECT d.*,l.msg_time,l.in_text,l.dify_turn,l.in_type
             FROM reply_deliveries d JOIN reply_log l USING(conv_id,message_id)
-            WHERE d.account_id=? AND d.active=0 AND d.step=0 AND d.started_at=0 AND d.retries BETWEEN 3 AND 5
+            WHERE d.account_id=? AND d.active=0 AND d.step=0 AND d.started_at=0 AND d.retries BETWEEN 3 AND 6
               AND d.receipts_json='[]' AND d.created_at>=? AND l.status='unknown' AND l.last_step='partial'
               AND l.error='回复步骤超过恢复时限或发送条件已变化'""",
-            (account, time.time() - RECOVERY_REPLY_MAX_AGE)).fetchall()
+            (account, time.time() - APPOINTMENT_RECOVERY_MAX_AGE)).fetchall()
     for row in pending:
         plan = dict(row)
         cid, mid = plan["conv_id"], plan["message_id"]
@@ -6014,10 +6030,12 @@ def _resume_reply_deliveries(store, cfg, account, *,
             if now - plan["started_at"] > 120:
                 rlog.close_reply_delivery(account, cid, mid, "本次发送未取得唯一企微回执，已保留步骤")
             continue
-        registration_check = (index == 0 and 3 <= plan["retries"] < 6 and len(plan["parts"]) == 2
+        registration_check = (index == 0 and 3 <= plan["retries"] < 7 and len(plan["parts"]) == 2
                               and plan["parts"][1].get("appointment_confirmation") is True
                               and _registration_visible(store, account, cid, mid, plan["in_text"]))
-        if not authorized or now - plan["created_at"] > RECOVERY_REPLY_MAX_AGE or (plan["retries"] >= 3 and not registration_check):
+        recheck_appointment = registration_check or part.get("appointment_confirmation") is True
+        age_limit = APPOINTMENT_RECOVERY_MAX_AGE if recheck_appointment else RECOVERY_REPLY_MAX_AGE
+        if not authorized or now - plan["created_at"] > age_limit or (plan["retries"] >= 3 and not registration_check):
             rlog.close_reply_delivery(account, cid, mid, "回复步骤超过恢复时限或发送条件已变化")
             continue
         if (rows is None or cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions()
@@ -6075,7 +6093,7 @@ def _resume_reply_deliveries(store, cfg, account, *,
         if not rlog.begin_delivery_part(account, cid, mid, index, time.time()):
             continue
         appointment_card = part.get("appointment_confirmation") is True
-        if appointment_card or registration_check:
+        if recheck_appointment:
             permission = _brain.appointment_delivery_permission(plan["trace_id"], cid)
             if permission != "allow":
                 if permission == "hold":
