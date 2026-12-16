@@ -7,6 +7,7 @@ import { NOOP_NOTIFIER, type StreamNotifier } from "./stream-events.js";
 import { foregroundMessageWaiting, mainReplyBusy, noteRecontactCapability, queueDueRecontact, reconcileRecontact, recontactCommandInfo, revokeRecontactDevice } from "../recontact/recontact.js";
 import { optionalRecontact } from "../recontact/recontact-effect.js";
 import { appointmentCommandValid, completeAppointmentRemark } from "../agent/appointment-dispatch.js";
+import { buildArchiveNoticeLine } from "../agent/archive-notify.js";
 import { isAssignedCloudAgent } from "../agent/cloud-agent-assignment.js";
 import { accountPaused } from "../agent/reply-owner.js";
 import { recoveredGroupNoticeIsCurrent } from "../agent/appointment-group-recovery.js";
@@ -582,6 +583,53 @@ export class DeviceBridgeStore {
    * 也发不出去；客户端只要 `refresh_login_qr`，不能去碰消息队列（碰了会把
    * 真实待发消息白占 60 秒租约）。
    */
+  // A group send can finish just after the sender's readback. Only a dated,
+  // unclaimed observation from that same send window can complete the notice.
+  private reconcileGroupObservations(code: string, account: string): void {
+    const pending = this.db.prepare(`SELECT b.id, b.contact_id, b.content, a.session_key, a.name, a.phone,
+        a.position_id, a.interview_date, a.interview_time, a.interview_address
+      FROM bridge_commands b JOIN agent_archive a ON b.idempotency_key='group-notify:'||a.session_key
+      JOIN agent_conversations c ON c.device_code=b.device_code AND c.external_conversation_id=a.session_key
+      WHERE b.device_code=? AND b.status='unknown' AND b.kind='message' AND b.contact_id LIKE 'R:%'
+        AND b.simulated=0 AND b.message_id='' AND b.lease_token<>'' AND b.receipt_at BETWEEN b.created_at AND b.lease_until
+        AND c.account_id=? AND a.session_key LIKE 'S:%' AND a.interview_confirmed=1 AND a.group_notified=0
+        AND NOT EXISTS (SELECT 1 FROM device_events e WHERE e.device_code=b.device_code
+          AND e.event_type='account_rebound' AND unixepoch(e.created_at)*1000>=b.created_at-999)`).all(code, account);
+    if (!pending.length) return;
+    const group = resolveDeviceInviteGroup(this.db, code, deviceInviteGroupBinding(this.db, code));
+    if (!group) return;
+    for (const row of pending) {
+      if (row.contact_id !== group.conv_id || !row.name || !row.phone || !row.interview_date || !row.interview_time) continue;
+      const content = buildArchiveNoticeLine(this.db, {
+        name: String(row.name), phone: String(row.phone), positionId: Number(row.position_id),
+        interviewDate: String(row.interview_date), interviewTime: String(row.interview_time),
+        interviewAddress: String(row.interview_address || ""),
+      });
+      if (row.content !== content) continue;
+      const matches = this.db.prepare(`SELECT o.event_id,o.content_hash,m.created_at
+        FROM bridge_commands b JOIN bridge_outbound o ON o.device_code=b.device_code AND o.contact_id=b.contact_id
+        JOIN agent_messages m ON m.device_code=b.device_code AND m.customer_id=b.customer_id
+          AND m.source_event_id=o.source_event_id AND m.direction='outbound' AND m.status='sent' AND m.content=b.content
+        WHERE b.id=? AND unixepoch(m.created_at)*1000 BETWEEN max(b.created_at,b.lease_until-60000)-999 AND b.receipt_at
+          AND NOT EXISTS (SELECT 1 FROM bridge_commands other WHERE other.device_code=b.device_code AND other.id<>b.id
+            AND (other.message_id=o.event_id OR (other.contact_id=b.contact_id AND other.content=b.content
+              AND other.lease_until>=b.lease_until-60000 AND other.lease_until-60000<=b.receipt_at)))
+        LIMIT 2`).all(row.id);
+      if (matches.length !== 1) continue;
+      const observed = matches[0];
+      const event = String(observed.event_id);
+      if (!event.startsWith(group.conv_id + ":") || !/^\d+$/.test(event.slice(group.conv_id.length + 1))
+          || observed.content_hash !== digest(JSON.stringify([group.conv_id, content, observed.created_at]))) continue;
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const updated = this.db.prepare(`UPDATE bridge_commands SET status='succeeded',message_id=?,error=''
+          WHERE id=? AND status='unknown' AND message_id='' AND content=?`).run(event, row.id, content);
+        if (updated.changes) this.db.prepare("UPDATE agent_archive SET group_notified=1 WHERE session_key=?").run(row.session_key);
+        this.db.exec("COMMIT");
+      } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+    }
+  }
+
   claim(code: string, onlyKind = "", supportsRecontact = false, supportsAppointment = false, deferRecontact = false, supportsInterviewFollowup = false, supportsManualAttachment = false):
     (BridgeCommand & { nickname: string } & Partial<NonNullable<ReturnType<typeof recontactCommandInfo>>>) | null {
     this.expireClaims(code);
@@ -594,6 +642,7 @@ export class DeviceBridgeStore {
     // 网页上点了也没反应）。消息指令仍要求 online，与原来一致。
     const offlineAllowed = onlyKind === "refresh_login_qr" || onlyKind === "set_remark";
     if (device?.state !== "online" && !(offlineAllowed && heartbeatFresh)) return null;
+    if (!onlyKind && device?.account_id) this.reconcileGroupObservations(code, device.account_id);
     const now = this.now();
     deferRecontact = deferRecontact || optionalRecontact(this.db,()=>mainReplyBusy(this.db,code,now)
       || foregroundMessageWaiting(this.db,code,now))!==false;

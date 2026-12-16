@@ -1465,10 +1465,13 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     const draftSlot = consentDraft && !consentDraft.interview_confirmed
       && appointmentTime(String(consentDraft.interview_date || ""), String(consentDraft.interview_time || "")) > Date.now()
       ? { date: String(consentDraft.interview_date), time: String(consentDraft.interview_time) } : undefined;
-    if (confirmationIdentity && draftSlot && deliveredRecruitment?.text
-        && deliveredReminderForDraft(db, deviceCode, sessionKey, confirmationIdentity.account_id, turnId,
-          input, draftSlot, interviewHours || "", deliveredRecruitment.text)) {
-      recentPrompts.push(deliveredRecruitment.text);
+    if (confirmationIdentity && draftSlot && deliveredRecruitment?.text) {
+      const reminder = deliveredReminderForDraft(db, deviceCode, sessionKey, confirmationIdentity.account_id,
+        turnId, input, draftSlot, interviewHours || "", deliveredRecruitment.text);
+      if (reminder === "pending") {
+        return { ok: false, code: "reply_mode_pending", error: "appointment_inbound_pending", detail: "等待原私聊的面试答复同步" };
+      }
+      if (reminder) recentPrompts.push(deliveredRecruitment.text);
     }
     const recentInvitation = () => consentEnabled && !sessionReset
       ? recentAgentAppointment(db, deviceCode, sessionKey, turnId, recentPrompts, interviewHours) : undefined;

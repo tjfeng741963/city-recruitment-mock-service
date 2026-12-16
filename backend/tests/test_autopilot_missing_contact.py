@@ -289,7 +289,7 @@ def client(monkeypatch, tmp_path):
     return agent, WeComSnapshot(tmp_path), ledger
 
 
-def _short_nickname_drain(client, monkeypatch, tmp_path, nickname, question="岗位还有吗"):
+def _short_nickname_drain(client, monkeypatch, tmp_path, nickname, question="岗位还有吗", *, waiting=False):
     """短昵称 + 另一位候选人各一条来信，跑一轮 drain。"""
     agent, store, ledger = client
     other, cid = "other_peer", f"S:{ACCOUNT}_other_peer"
@@ -304,6 +304,11 @@ def _short_nickname_drain(client, monkeypatch, tmp_path, nickname, question="岗
     brain = MagicMock(reply_provider="agent")
     brain.flow.return_value = {"nodes": []}
     brain.chat.return_value = {"ok": True, "reply": "请看岗位地址。", "trace_id": "reply-trace"}
+    if waiting:
+        brain.chat.side_effect = [
+            {"ok": False, "code": "reply_mode_pending", "detail": "appointment_inbound_pending"},
+            brain.chat.return_value, brain.chat.return_value,
+        ]
     send = MagicMock(return_value=("sent", "confirmed", "3"))
     monkeypatch.setattr(agent, "_brain", brain)
     monkeypatch.setattr(agent, "_guard_recipient", True)
@@ -316,6 +321,16 @@ def _short_nickname_drain(client, monkeypatch, tmp_path, nickname, question="岗
 
     result = agent.drain(store, {**CFG, "cooldown": 0})
     return store, ledger, brain, send, cid, result
+
+
+def test_appointment_inbound_pending_only_defers_this_chat(client, monkeypatch, tmp_path):
+    store, ledger, brain, send, other, result = _short_nickname_drain(
+        client, monkeypatch, tmp_path, "甚", question="可以", waiting=True)
+    assert (result["blocked"], result["sent"]) == (1, 1)
+    assert send.call_args.args[2] == other
+    assert client[0].drain(store, {**CFG, "cooldown": 0})["sent"] == 1
+    assert brain.chat.call_args.args == ("可以", CID)
+    assert [call.args[2] for call in send.call_args_list] == [other, CID]
 
 
 @pytest.mark.parametrize("nickname", ["风", "A", "Z.", "😔", "   "])

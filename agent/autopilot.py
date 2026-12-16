@@ -7192,6 +7192,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     faq_media_plan = res.get("faq_media") is True
                 if res.get("code") == "reply_mode_pending":
                     stats["blocked"] += 1
+                    if res.get("detail") == "appointment_inbound_pending":
+                        continue  # Only this chat is waiting for the device's inbound sync.
                     break  # The server generated no reply. Keep the inbound pending.
                 if res.get("skip"):
                     if not dry:

@@ -105,6 +105,8 @@ Key 由服务端加密保存，接口响应只显示是否配置。同一地址�
 
 正式企微私聊的 `POST /api/v1/agent/chat` 支持同一轮两位报名人各自提供姓名和手机号。按设备、账号、会话、岗位保存配对资料。信息不全时追问缺项，姓名和号码对应关系有歧义时要求核对。两人确认同一场次后，分别向该账号绑定的报名群发出登记，按每条群消息核对回执。
 
+客户答应已核实的面试邀约时，若该条来信尚在同步，`POST /api/v1/agent/chat` 返回 `{ok:false, code:"reply_mode_pending", error:"appointment_inbound_pending"}`。客户端保留当前轮次，继续处理其他会话，待原私聊来信同步后再核验预约。
+
 报名通知群从 `GET /api/v1/agent/devices/:code/groups` 返回的已同步群中选择。群条目的 `selectable` 表示当前账号下能否唯一核对该群。更新 `group_chat` 时，空字符串解除绑定。重新保存唯一可识别的旧群名也会保存为企微群会话 ID，无法核对的新值返回 422。Agent 和手动登记使用群 ID。入队与领取时均核对目标群，`group_notified` 在收到目标群的真实成功回执后写入。`notify_detail` 可说明绑定或发送失败原因。
 
 预约备注：账号创建/更新接口接受 `appointment_dispatch_enabled`（默认 false）、`appointment_remark_template`（默认 `{姓名}{手机号}`）、`appointment_notice_template`（默认带完整时间地点，≤500 字）、`appointment_group_template`（默认 `{姓名}{手机号}{公司}{面试日期} {面试时间}`，≤200 字）。备注模板必须包含姓名和手机号，实际备注超过32字则不执行；通知模板和群模板必须包含 `{姓名}`，支持 `{手机号}`、`{城市}`、`{面试日期}`、`{面试时间}`、`{面试地址}`，且不允许控制字符。群模板另支持 `{公司}`，默认格式日期为 M/D，企微昵称和登记备注不参与渲染。开启后，新确认的预约在备注读回核验后生成私聊和群通知。私聊 `appointment_notice` 发送模板文字，实际正文留档在 `appointment_dispatch.notice`。匹配到唯一且有坐标的岗位面试点时，另生成 `appointment_location` 原生定位卡，依赖 `after_command_id` 所指的私聊文字。报名群沿用 `group_chat`，`group-notify` 只发送群模板，群绑定失效按 30 秒 / 2 分钟 / 10 分钟退避。

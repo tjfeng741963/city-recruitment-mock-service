@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildServer } from "../src/server.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
+import { buildArchiveNoticeLine } from "../src/modules/agent/archive-notify.js";
 import { cancelInvalidRecontacts, queueDueRecontact, setRecontactDevice } from "../src/modules/recontact/recontact.js";
 
 // Agent 会话接口（src/modules/agent/agent-chat.routes.ts）
@@ -413,7 +414,7 @@ describe("agent chat routes", () => {
     expect(result.location_card).toBeUndefined();
   });
 
-  it.each(["ready", "newer", "cancelled", "changed", "paused"])("仅补一次已核实场次的历史确认问题 %s", async change => {
+  it.each(["ready", "late-inbound", "newer", "cancelled", "changed", "paused"])("仅补一次已核实场次的历史确认问题 %s", async change => {
     const { fixture, date } = registrationWithDeliveredSchedule();
     app.db.prepare("UPDATE agent_archive SET name='张小明',phone='13800138000' WHERE session_key=?").run(fixture.contact);
     app.db.prepare("UPDATE agent_messages SET wecom_inbound_id='456' WHERE device_code=? AND direction='inbound'").run(fixture.code);
@@ -428,12 +429,12 @@ describe("agent chat routes", () => {
     queueDueRecontact(app.db, fixture.code, Date.now());
     const steps = app.db.prepare("SELECT content FROM recontact_steps").all();
     const prompt = "面试安排是" + date + " 12:00，你确定能来吗？";
-    expect(steps).toEqual(["ready","paused"].includes(change) ? [{ content: prompt }] : []);
+    expect(steps).toEqual(["ready","late-inbound","paused"].includes(change) ? [{ content: prompt }] : []);
     expect(app.db.prepare("SELECT interview_confirmed,group_notified FROM agent_archive").get())
       .toMatchObject({ interview_confirmed: 0, group_notified: 0 });
     const bridge = new DeviceBridgeStore(app.db);
     const command = bridge.claim(fixture.code, "", true);
-    if (change !== "ready") {
+    if (change !== "ready" && change !== "late-inbound") {
       expect(command).toBeNull();
       return;
     }
@@ -446,16 +447,59 @@ describe("agent chat routes", () => {
     bridge.saveGroups(fixture.code, [{ conv_id: "R:registration", name: "预约报名群" }], "account");
     app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.group_chat','R:registration') WHERE json_extract(data_json,'$.device_code')=?")
       .run(fixture.code);
-    fixture.recordInbound("459", "好");
-    app.db.prepare("UPDATE agent_messages SET created_at=? WHERE device_code=? AND direction='inbound' AND content='好'")
-      .run(new Date().toISOString(), fixture.code);
-    mockAgentReply({ skip: true });
-    const accepted = await fixture.chat({ text: "好", turn_id: "459", ordered_reply: true, durable_appointment_delivery: true });
+    const answer = change === "late-inbound" ? "可以" : "好";
+    const turn = { text: answer, turn_id: "459", ordered_reply: true, durable_appointment_delivery: true };
+    const model = mockAgentReply({ skip: true });
+    if (change === "late-inbound") {
+      expect((await fixture.chat(turn)).json()).toMatchObject({
+        ok: false, code: "reply_mode_pending", error: "appointment_inbound_pending",
+      });
+      expect(model).not.toHaveBeenCalled();
+      expect(app.db.prepare("SELECT interview_confirmed FROM agent_archive").get()?.interview_confirmed).toBe(0);
+    }
+    fixture.recordInbound("459", answer);
+    app.db.prepare("UPDATE agent_messages SET created_at=? WHERE device_code=? AND direction='inbound' AND content=?")
+      .run(new Date().toISOString(), fixture.code, answer);
+    const accepted = await fixture.chat(turn);
     expect(accepted.json().archive.interview_confirmed).toBe(true);
     expect(accepted.json()).toMatchObject({ appointment_confirmation: true, location_card: point });
     expect(app.db.prepare("SELECT contact_id,status FROM bridge_commands WHERE idempotency_key=?")
       .get("group-notify:" + fixture.contact)).toMatchObject({ contact_id: "R:registration", status: "queued" });
   });
+
+  it.each(["unique", "duplicate", "different-group", "old", "changed", "no-time", "wrong-account"])(
+    "群回执晚到时只用原账号在绑定群内唯一的真实出站核销 %s", change => {
+      const { fixture, date } = registrationWithDeliveredSchedule();
+      const { code, contact } = fixture;
+      let now = Date.now();
+      const bridge = new DeviceBridgeStore(app.db, () => now);
+      const group = "R:registration";
+      bridge.saveGroups(code, [{ conv_id: group, name: "预约报名群" }], "account");
+      app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.group_chat',?) WHERE json_extract(data_json,'$.device_code')=?")
+        .run(group, code);
+      app.db.prepare("UPDATE agent_archive SET interview_confirmed=1,name='张小明',phone='13800138000' WHERE session_key=?").run(contact);
+      const content = buildArchiveNoticeLine(app.db, { name: "张小明", phone: "13800138000", positionId,
+        interviewDate: date, interviewTime: "12:00", interviewAddress: "" });
+      const customerId = bridge.contact(code, group, "预约报名群");
+      const cmd = bridge.enqueue({deviceCode:code, customerId, content, idempotencyKey:"group-notify:" + contact});
+      const claimed = bridge.claim(code)!;
+      expect(claimed.id).toBe(cmd.id);
+      now += 12000;
+      bridge.receipt(code, cmd.id, claimed.lease_token, "unknown");
+      const target = change === "different-group" ? "R:other" : group;
+      const stamp = new Date(now - (change === "old" ? 30000 : 700)).toISOString();
+      bridge.observeOutbound(code, target + ":461", target, content, "预约报名群", change === "no-time" ? undefined : stamp);
+      if (change === "duplicate") bridge.observeOutbound(code, target + ":462", target, content, "预约报名群", stamp);
+      if (change === "changed") app.db.prepare("UPDATE agent_archive SET interview_time='13:00'").run();
+      if (change === "wrong-account") app.db.prepare("UPDATE agent_conversations SET account_id='different' WHERE external_conversation_id=?").run(contact);
+      const restarted = new DeviceBridgeStore(app.db, () => now);
+      expect(restarted.claim(code)).toBeNull();
+      expect(restarted.claim(code)).toBeNull();
+      expect(restarted.command(cmd.id)).toMatchObject(change === "unique"
+        ? { status: "succeeded", message_id: group + ":461" } : { status: "unknown" });
+      expect(app.db.prepare("SELECT group_notified FROM agent_archive WHERE session_key=?").get(contact)?.group_notified)
+        .toBe(Number(change === "unique"));
+    });
 
   it("records separately submitted details without asking for a slot or promising an unbooked one", async () => {
     const fixture = recontactFixture("可以来面试");

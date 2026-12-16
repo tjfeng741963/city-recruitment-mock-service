@@ -324,7 +324,7 @@ export function latestRecruitmentOutbound(db: DatabaseSync, code: string, sessio
 
 /** A reminder sent outside model history must be the actual question this customer answered. */
 export function deliveredReminderForDraft(db: DatabaseSync, code: string, session: string, account: string,
-  turnId: string, input: string, draft: AppointmentSlot, configured: string, prompt: string): boolean {
+  turnId: string, input: string, draft: AppointmentSlot, configured: string, prompt: string): boolean | "pending" {
   if (!isAppointmentConfirmationPrompt(prompt)) return false;
   const latest = appointmentOutbounds(db, code, session, turnId)[0];
   const outboundId = latest && eventNumber(session, latest.eventId);
@@ -332,12 +332,12 @@ export function deliveredReminderForDraft(db: DatabaseSync, code: string, sessio
   if (!latest || latest.content !== prompt || outboundId === undefined || inboundId === undefined || outboundId >= inboundId) return false;
   const slot = appointmentSlotFromPrompt(prompt, localDate(latest.millis), configured);
   if (!slot || slot.date !== draft.date || slot.time !== draft.time) return false;
-  const row = db.prepare(`SELECT c.content, m.content AS observed, i.content AS answer
+  const row = db.prepare(`SELECT c.content, m.content AS observed, i.id AS inbound_id, i.content AS answer
     FROM bridge_commands c JOIN bridge_outbound o ON o.device_code=c.device_code
       AND o.contact_id=c.contact_id AND o.event_id=c.message_id
     JOIN agent_messages m ON m.device_code=c.device_code AND m.customer_id=c.customer_id
       AND m.source_event_id=o.source_event_id AND m.direction='outbound' AND m.status='sent'
-    JOIN agent_messages i ON i.device_code=c.device_code AND i.customer_id=c.customer_id
+    LEFT JOIN agent_messages i ON i.device_code=c.device_code AND i.customer_id=c.customer_id
       AND i.source_event_id=? AND i.direction='inbound' AND i.status='received'
     WHERE c.device_code=? AND c.contact_id=? AND c.message_id=?
       AND c.status='succeeded' AND c.simulated=0 AND c.receipt_at IS NOT NULL
@@ -346,14 +346,16 @@ export function deliveredReminderForDraft(db: DatabaseSync, code: string, sessio
         OR (c.kind='recontact' AND EXISTS (SELECT 1 FROM recontact_steps s JOIN recontact_jobs j ON j.id=s.job_id
            WHERE s.command_id=c.id AND j.device_code=c.device_code AND j.contact_id=c.contact_id
              AND j.account_id=? AND j.origin_key='registration-slot:'||j.baseline_inbound_id)))
-      AND julianday(i.created_at)>=julianday(m.created_at)
+      AND (i.id IS NULL OR julianday(i.created_at)>=julianday(m.created_at))
       AND NOT EXISTS (SELECT 1 FROM agent_messages other
         WHERE other.device_code=c.device_code AND other.customer_id=c.customer_id
           AND (julianday(other.created_at),other.id)>(julianday(m.created_at),m.id)
-          AND (julianday(other.created_at),other.id)<(julianday(i.created_at),i.id))`)
+          AND (i.id IS NULL OR (julianday(other.created_at),other.id)<(julianday(i.created_at),i.id)))`)
     .get(inboundSource(code, session, turnId), code, session, latest.eventId, account, account);
-  return Boolean(row && normalize(String(row.content)) === prompt && normalize(String(row.observed)) === prompt
-    && normalize(String(row.answer)) === normalize(input));
+  if (!row || normalize(String(row.content)) !== prompt || normalize(String(row.observed)) !== prompt) return false;
+  // The chat request and the device's message sync run independently.
+  if (row.inbound_id === null) return ["ack", "accept"].includes(appointmentConsentSignal(input)) ? "pending" : false;
+  return normalize(String(row.answer)) === normalize(input);
 }
 
 /** A draft and an actual matching arrival message justify asking for consent again. */
