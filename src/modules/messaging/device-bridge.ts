@@ -10,7 +10,7 @@ import { appointmentCommandValid, completeAppointmentRemark } from "../agent/app
 import { buildArchiveNoticeLine } from "../agent/archive-notify.js";
 import { isAssignedCloudAgent } from "../agent/cloud-agent-assignment.js";
 import { accountPaused } from "../agent/reply-owner.js";
-import { recoveredGroupNoticeIsCurrent } from "../agent/appointment-group-recovery.js";
+import { recoverMissingGroupNotices, recoveredGroupNoticeIsCurrent } from "../agent/appointment-group-recovery.js";
 import { APPLICANT_GROUP_PREFIX, applicantNoticeIsCurrent } from "../agent/multi-applicant-registration.js";
 import { MANUAL_ATTACHMENT_ABANDONED, manualAttachmentCurrent } from "../agent/conversation-attachments.js";
 
@@ -642,7 +642,10 @@ export class DeviceBridgeStore {
     // 网页上点了也没反应）。消息指令仍要求 online，与原来一致。
     const offlineAllowed = onlyKind === "refresh_login_qr" || onlyKind === "set_remark";
     if (device?.state !== "online" && !(offlineAllowed && heartbeatFresh)) return null;
-    if (!onlyKind && device?.account_id) this.reconcileGroupObservations(code, device.account_id);
+    if (!onlyKind && device?.account_id) {
+      this.reconcileGroupObservations(code, device.account_id);
+      recoverMissingGroupNotices(this.db, code, device.account_id);
+    }
     const now = this.now();
     deferRecontact = deferRecontact || optionalRecontact(this.db,()=>mainReplyBusy(this.db,code,now)
       || foregroundMessageWaiting(this.db,code,now))!==false;

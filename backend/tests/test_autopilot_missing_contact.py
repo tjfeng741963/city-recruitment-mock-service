@@ -755,6 +755,57 @@ def test_find_original_turn_from_account_and_unique_inbound(client, name):
     assert agent._inbound_search_anchor(store, ACCOUNT, CID) is None
 
 
+@pytest.mark.parametrize("case", ["gap", "card", "older", "intervening", "takeover", "other-account", "duplicate", "paused"])
+def test_rescan_opening_gap_once_from_the_original_outbox(client, monkeypatch, case):
+    agent, store, ledger = client
+    stamp = int(time.time()) - (4000 if case == "older" else 80)
+    ledger.queue_context(ACCOUNT, "worker")
+    row = message(1, stamp, text="做暑假工")
+    store.add(row)
+    ledger.record_incoming(row)
+    store.add(message(2, stamp+5, sender=ACCOUNT, text="岗位招聘正文"))
+    if case in ("intervening", "duplicate", "card"):
+        store.add(message(3, stamp+10, kind=48 if case == "card" else 2,
+                          sender=PEER if case == "intervening" else ACCOUNT,
+                          text="岗位招聘正文" if case == "duplicate" else "变动"))
+    if case == "paused":
+        with ledger._welcome_conn() as db:
+            db.execute("INSERT INTO reply_queue_overrides(account_id,conv_id,paused,version) VALUES (?,?,1,'v')", (ACCOUNT, CID))
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: case != "other-account")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID} if case == "takeover" else set())
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent, "_save_greeted", MagicMock())
+    monkeypatch.setattr(agent, "_brain", MagicMock(reply_provider="agent"))
+    agent._brain.opening.return_value = {"ok":True, "version":"v", "items":[
+        {"seq":1, "kind":"text", "content":"岗位招聘正文"},
+        {"seq":2, "kind":"location", "location":{"name":"正门","address":"面试点","lng":113.2,"lat":23.8}}]}
+    for _ in range(2):
+        agent._reconcile_opening_gaps(store, {**CFG, "cooldown":2}, ACCOUNT, set())
+    cards = ledger.pending_opening_cards(time.time()+30)
+    assert [card["text_id"] for card in cards] == ([CID + ":2"] if case == "gap" else [])
+    assert agent._brain.log_receipt.call_count == int(case == "gap")
+
+
+@pytest.mark.parametrize("nickname", ["张先生", " ", "🐾", "1a b", ".", "9"])
+def test_short_job_questions_identify_only_the_original_chat(client, nickname):
+    agent, store, _ = client
+    store.names = {PEER: nickname, "other": nickname}
+    store.add(message(1, 100, text="想做暑假工？"))
+    assert agent._inbound_search_anchor(store, ACCOUNT, CID) == ("1", "想做暑假工")
+    assert agent._visible_inbound_matches(store, CID, ("1", "想做暑假工"), "想做暑假工？")
+    store.add(message(2, 101, sender="other", cid=f"S:{ACCOUNT}_other", text="想做暑假工!"))
+    assert agent._inbound_search_anchor(store, ACCOUNT, CID) is None
+    store.add(message(3, 102, text="包住吗"))
+    store.add(message(4, 103, text="夜班吗"))
+    anchor = agent._inbound_search_anchor(store, ACCOUNT, CID)
+    assert anchor == ("4", "夜班吗")
+    assert agent._visible_inbound_matches(store, CID, anchor, "包住吗\n夜班吗")
+    assert not agent._visible_inbound_matches(store, CID, anchor, "夜班吗")
+    assert not agent._visible_inbound_matches(store, CID, anchor, "夜班吗\n包住吗")
+    store.add(message(5, 104, sender="other", cid=f"S:{ACCOUNT}_other", text="上夜班吗"))
+    assert agent._inbound_search_anchor(store, ACCOUNT, CID) is None
+
+
 @pytest.mark.parametrize("text", ["我是boss上联系的", "BOSS直聘上沟通过的", "我在boss上咨询过"])
 def test_job_source_anchor_must_be_unique_even_across_capitalization(client, text):
     agent, store, _ = client
@@ -947,6 +998,45 @@ def test_registration_history_can_use_an_earlier_unique_question_on_the_last_lin
     if change == "card-after":
         visible = question + "\n" + card
     assert agent._registration_visible(store, ACCOUNT, CID, "3", visible) is (change == "same")
+
+
+@pytest.mark.parametrize("case", ["confirmed", "no-text", "changed", "denied", "sent", "newer", "tried", "expired"])
+def test_appointment_gap_recovers_only_the_unsubmitted_card(client, monkeypatch, case):
+    agent, store, ledger = client
+    stamp = int(time.time()) - 55
+    row = message(1, stamp, text="好")
+    ledger.queue_context(ACCOUNT, "worker")
+    ledger.record_incoming(row)
+    parts = [{"kind":"text", "body":"明天面试通知"},
+             {"kind":"location", "appointment_confirmation":True,
+              "card":{"name":"正门","address":"测试地址","lng":113.2,"lat":23.8}}]
+    assert ledger.stage_reply_delivery(ACCOUNT, CID, "1", "intent", "trace", "Agent", parts)
+    assert ledger.begin_delivery_part(ACCOUNT, CID, "1", 0, time.time())
+    assert ledger.confirm_delivery_part(ACCOUNT, CID, "1", 0, CID+":2")
+    for _ in range(4 if case == "tried" else 3):
+        assert ledger.begin_delivery_part(ACCOUNT, CID, "1", 1, time.time())
+        assert ledger.defer_delivery_part(ACCOUNT, CID, "1", 1, time.time()-1, "卡片未提交")
+    ledger.close_reply_delivery(ACCOUNT, CID, "1", "回复步骤超过恢复时限或发送条件已变化")
+    if case == "expired":
+        with ledger._welcome_conn() as db:
+            db.execute("UPDATE reply_deliveries SET created_at=created_at-7300")
+    history = [(1,stamp,PEER,2,"好")]
+    if case != "no-text":
+        history.append((2,stamp+5,ACCOUNT,2,"变动" if case == "changed" else "明天面试通知"))
+    if case == "sent":
+        history.append((3,stamp+7,ACCOUNT,48,b"card"))
+    if case == "newer":
+        history.append((3,stamp+7,PEER,2,"不去了"))
+    monkeypatch.setattr(agent, "_reply_plan_identity", lambda *_:"intent")
+    monkeypatch.setattr(agent, "_delivery_history", lambda *_:history)
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent, "_brain", MagicMock())
+    agent._brain.appointment_delivery_permission.return_value = "hold" if case == "denied" else "allow"
+    assert agent._restore_unsent_appointment(store, CFG, ACCOUNT) is (case == "confirmed")
+    assert not agent._restore_unsent_appointment(store, CFG, ACCOUNT)
+    if case == "confirmed":
+        assert ledger.active_reply_deliveries(ACCOUNT)[0]["step"] == 1
 
 
 @pytest.mark.parametrize("case", ["eligible", "timeout", "context", "cropped", "expired", "newer", "sent", "changed", "paused", "denied", "attempted"])
