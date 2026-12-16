@@ -751,7 +751,8 @@ def test_shared_display_name_uses_the_original_peers_own_alternative(client):
 
 
 @pytest.mark.parametrize("name", ["张先生", "🐾", ".", " ", "1a b"])
-@pytest.mark.parametrize("change", ["none", "wrong-chat", "switched", "account", "stuck", "no-match"])
+@pytest.mark.parametrize("change", ["none", "wrong-chat", "switched", "account", "stuck", "no-match",
+                                    "expanded-composer", "switched-after-paste"])
 def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch, name, change):
     agent, store, _ = client
     store.names = {PEER: name, "rival": name}
@@ -772,7 +773,8 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
     visible = b"chat"
     monkeypatch.setattr(agent, "_chat_transcript", lambda hwnd: visible)
     monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *args, **kw:
-                        "另一位\n什么岗位" if change == "wrong-chat" else "做 寒 假 工\n什么岗位")
+                        "另一位\n什么岗位" if change == "wrong-chat" or visible == b"wrong"
+                        else "做 寒 假 工\n什么岗位")
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"4": "岗位介绍"}]))
     monkeypatch.setattr(agent.win, "tap", MagicMock(), raising=False)
     monkeypatch.setattr(agent.win, "hotkey", MagicMock(), raising=False)
@@ -789,6 +791,10 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
         if change == "account":
             store.account = "different"
         agent.win.hotkey("ctrl", "v")
+        if change == "expanded-composer":
+            visible = b"same inbound with smaller chat area"
+        if change == "switched-after-paste":
+            visible = b"wrong"
         log("步骤3 输入框校验通过")
         agent.win.tap("enter")
         return {"ok": True, "conversation_id": CID}
@@ -800,13 +806,13 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
         agent.win.click.assert_not_called()
     else:
         agent.win.click.assert_called_once_with(162, 150)
-    if change == "none":
+    if change in ("none", "expanded-composer"):
         assert result[0] == "sent"
         agent.win.tap.assert_called_once_with("enter")
     else:
         assert result[0] == "blocked" and evidence["unsent"]
         agent.win.tap.assert_not_called()
-        assert agent.win.hotkey.call_count == 1
+        assert agent.win.hotkey.call_count == (2 if change == "switched-after-paste" else 1)
         if change in ("stuck", "wrong-chat", "no-match"):
             assert evidence["search_stuck"]
 
@@ -895,6 +901,7 @@ def test_only_unique_minute_can_locate_an_unread_badge_in_partial_list(client, m
     monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *a, **kw:
                         '{"lines":[{"text":"' + stamp_text + '","y":208}]}')
     rows = [(False, stamp, CID), (False, stamp - 120, "rival")]
+    assert agent._unread_time_row(rows, CID, [], 1, 292) == (116, 104)
     assert agent._unread_time_row(rows, CID, [(110, 100)], 1, 292) == (110, 100)
     assert agent._unread_time_row(rows, CID, [(110, 170)], 1, 292) is None
     rows.append((False, stamp + 1, "another"))
@@ -940,7 +947,7 @@ def test_history_single_row_requires_one_avatar_and_the_history_section(client):
     assert agent._single_history_avatar(lines, pixels, width) is None
 
 
-@pytest.mark.parametrize("case", ["held", "unread", "sent", "paused", "newer", "duplicate", "unknown"])
+@pytest.mark.parametrize("case", ["held", "unread", "sent", "paused", "newer", "duplicate", "unknown", "before-enter"])
 def test_retry_verified_chat_once_after_an_unopened_history_result(client, tmp_path, monkeypatch, case):
     agent, store, ledger = client
     now = int(time.time())
@@ -955,7 +962,8 @@ def test_retry_verified_chat_once_after_an_unopened_history_result(client, tmp_p
     assert agent._inbound_search_anchor(store, ACCOUNT, CID) == (None if case == "unread" else ("1", row["text"]))
     ledger.queue_context(ACCOUNT, "before")
     assert ledger.record_incoming(row)
-    assert ledger.mark_recipient_blocked("1", CID, agent._AMBIGUOUS_RECIPIENT)
+    error = agent._RECIPIENT_BLOCKED if case == "before-enter" else agent._AMBIGUOUS_RECIPIENT
+    assert ledger.mark_recipient_blocked("1", CID, error)
     if case == "sent":
         store.add(message(2, now - 600, sender=ACCOUNT, text="开场"))
     elif case == "newer":
@@ -971,8 +979,8 @@ def test_retry_verified_chat_once_after_an_unopened_history_result(client, tmp_p
     monkeypatch.setattr(agent, "wal_signature", lambda *_: "current")
     monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
     monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
-    assert agent._restore_history_search(store, CFG, ACCOUNT, now - 86400) == (case in ("held", "unread"))
-    if case in ("held", "unread"):
+    assert agent._restore_history_search(store, CFG, ACCOUNT, now - 86400) == (case in ("held", "unread", "before-enter"))
+    if case in ("held", "unread", "before-enter"):
         assert ledger.pending()[0]["last_step"] == "catchup-queued"
         assert ledger.mark_recipient_blocked("1", CID, agent._STUCK_SEARCH)
         ledger = load_reply_store(tmp_path / "reply.db")

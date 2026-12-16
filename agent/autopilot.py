@@ -2840,9 +2840,18 @@ def _chat_transcript(hwnd: int) -> bytes | None:
             return None
         width, height, pixels = grab(hwnd, method="screen")
         box = compat.detect_input_box(pixels, width, height)
-        if not box or win.win32gui.GetForegroundWindow() != hwnd:
+        if win.win32gui.GetForegroundWindow() != hwnd:
             return None
-        left, bottom, right, _ = box
+        # The selected draft is no longer a white rectangle. Keep the proof
+        # above the toolbar and outside the composer even when it expands.
+        if box:
+            left, bottom, right, _ = box
+            bottom = min(bottom - 40, int(height * .52))
+        else:
+            left = _chat_pane_left(pixels, width, height)
+            if left is None:
+                return None
+            bottom, right = int(height * .45), min(left + 380, width - 4)
         top = max(64, int(height * .10))
         if bottom <= top or right <= left:
             return None
@@ -3390,8 +3399,15 @@ def _unread_time_row(rows, cid, badges, hwnd, divider):
     matches = []
     for line in result["lines"]:
         value = "".join(line["text"].split()).replace("：", ":").lstrip("0")
-        if value == clock:
-            matches.extend((x, y) for x, y in badges if -10 <= int(line["y"]) // 2 - y <= 15)
+        y = int(line["y"]) // 2
+        if value != clock or not 60 <= y < height // 2 - 32:
+            continue
+        if badges:
+            matches.extend((x, center) for x, center in badges if -10 <= y - center <= 15)
+        else:
+            # Only navigation. The target must be unread and its own cursor
+            # must advance alone after selection, even if the badge was clipped.
+            matches.append((divider * 2 // 5, y))
     return matches[0] if len(matches) == 1 else None
 
 
@@ -3409,9 +3425,6 @@ def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | 
         if not divider or win.win32gui.GetForegroundWindow() != hwnd:
             return None
         badges = _unread_badges(width, height, pixels, divider)
-        if not badges:
-            log("unread_row_missing", scope="send", unread=len(unread), divider=divider)
-            return None
         if (len(badges) == len(rows) and {row[2] for row in rows} == unread
                 and len({row[:2] for row in rows}) == len(rows)):
             rows.sort(reverse=True)
@@ -3732,8 +3745,21 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if cursor_guard and (not header_frame or not _opening_account_matches(store, account)
                              or _chat_header_frame() != header_frame):
             return False
-        if transcript is not None and _chat_transcript(header_frame[0]) != transcript:
-            return False
+        if transcript is not None:
+            current = _chat_transcript(header_frame[0])
+            if current != transcript:
+                if phase != "send" or not current or not inbound_anchor:
+                    return False
+                # A long selected draft can change the height of the chat.
+                # Prove the same unique inbound again in the new, stable view.
+                visible = _read_recipient_ocr((current,), "zh-Hans-CN")
+                if (not _visible_inbound_matches(store, cid, inbound_anchor, visible)
+                        or _inbound_search_anchor(store, account, cid) != inbound_anchor
+                        or _chat_transcript(header_frame[0]) != current
+                        or _chat_header_frame() != header_frame or not _opening_account_matches(store, account)):
+                    event("inbound_recheck_failed")
+                    return False
+                event("original_inbound_reverified")
         return not heading or _recipient_heading() == heading
 
     def list_navigation() -> bool:
@@ -5997,9 +6023,9 @@ def _restore_history_search(store, cfg, account, cutoff):
     """One history-based attempt after navigation stopped before the first paste."""
     if _recipient_binding_enabled or rlog._queue_account != account:
         return False
-    reason = "零出站已复核，按原会话未读行或独立搜索区域定位并核对"
+    reason = "零出站已复核，按未读时间或独有来信定位并在草稿展开后复核原文"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
-        AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?)
+        AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?,?)
         AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE}
         AND NOT EXISTS (SELECT 1 FROM reply_log other WHERE other.conv_id=selected.conv_id
                         AND (other.status IN ('sent','unknown') OR other.last_step IN ('sending','partial')))
@@ -6010,7 +6036,7 @@ def _restore_history_search(store, cfg, account, cutoff):
         AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=selected.conv_id
                         AND r.message_id=selected.message_id AND (r.finished_at IS NULL OR r.reason=?
                             OR r.operator<>'自动补回' OR r.outcome<>'held'))"""
-    params = (cutoff, _AMBIGUOUS_RECIPIENT, _STUCK_SEARCH, account, reason)
+    params = (cutoff, _AMBIGUOUS_RECIPIENT, _STUCK_SEARCH, _RECIPIENT_BLOCKED, account, reason)
     with rlog._welcome_conn() as db:
         rows = db.execute(f"SELECT * FROM reply_log selected WHERE {eligible} ORDER BY msg_time DESC", params).fetchall()
     for raw in rows:
