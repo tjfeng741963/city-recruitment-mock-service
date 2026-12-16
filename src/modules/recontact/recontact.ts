@@ -247,7 +247,8 @@ export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Da
   const intent = optOut ? "do_not_contact" : low || invitation?.stage === "declined" ? "low" : "unclassified";
   let reason = "";
   if (row.device_status !== "enabled") reason = "账号已停用";
-  else if (!contact_id || contact_id !== row.external_conversation_id || !isDirectRecipient(account_id,contact_id) || !nickname.trim()
+  else if (!contact_id || contact_id !== row.external_conversation_id || !isDirectRecipient(account_id,contact_id)
+    || (!nickname.trim() && !latest?.source_event_id?.startsWith("bridge-inbound:"))
     || db.prepare("SELECT COUNT(*) AS n FROM agent_conversations WHERE device_code=? AND external_conversation_id=?").get(device_code,contact_id)?.n !== 1
     || (binding && binding.status !== "verified")) reason = "当前企微账号无法核对该私聊";
   else if (replyModePending(db,device_code)) reason = "回复模式正在切换";

@@ -927,6 +927,33 @@ def test_single_preview_above_global_search_when_ocr_omits_heading(client, term,
     assert agent._history_highlight(lines, pixels, width, term) is None
 
 
+@pytest.mark.parametrize("case", ["short", "same-text", "no-badge", "stale", "wrong-peer", "milliseconds"])
+def test_unread_preview_selects_only_one_current_row(client, monkeypatch, case):
+    import json
+
+    agent, store, _ = client
+    now = int(time.time())
+    store.add(message(1, now, sender="other" if case == "wrong-peer" else PEER, text="您好"))
+    store.session_rows = [{"id": CID, "last_time": now * 1000 if case == "milliseconds" else now}]
+    screenshot = MagicMock()
+    screenshot.grab.return_value = (1024, 700, bytes(1024 * 700 * 4))
+    monkeypatch.setitem(sys.modules, "screenshot", screenshot)
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    monkeypatch.setattr(agent, "_chat_pane_left", lambda *_: 292)
+    badges = [(110, 164)] if case == "no-badge" else [(110, 100), (110, 164)]
+    monkeypatch.setattr(agent, "_unread_badges", lambda *_: badges)
+    lines = [{"y": 254, "text": "您 好" if case != "stale" else "您好呀"}]
+    if case == "same-text":
+        lines.append({"y": 380, "text": "您好"})
+    if case == "milliseconds":
+        lines = [{"y": 254, "text": "刚刚"}]
+    monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *args, **kw: json.dumps({"lines": lines}))
+    cursors = {CID: (1, 1, 1), "other": (1, 1, 2)}
+    result = agent._unread_row(store, CID, cursors, 1)
+    assert result == ((170, 114) if case in ("short", "milliseconds") else None)
+
+
 def test_only_unique_minute_can_locate_an_unread_badge_in_partial_list(client, monkeypatch):
     agent, _, _ = client
     stamp = int(time.time()) // 60 * 60

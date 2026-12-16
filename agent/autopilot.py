@@ -3431,13 +3431,42 @@ def _unread_time_row(rows, cid, badges, hwnd, divider):
     return None
 
 
+def _unread_preview_row(store, cid, badges, hwnd, divider):
+    """Use short text only within the visible list. Never search the account for a greeting."""
+    if not badges:
+        return None
+    recent = store.messages(cid, limit=1)
+    if not recent or str(recent[0].get("sender_id")) != _recipient_other(_recipient_account(store), cid):
+        return None
+    preview = "".join(str(recent[0].get("text") or "").split())
+    if not 1 <= len(preview) <= 9 or not 0 <= time.time() - _to_ts(recent[0].get("time")) < 86400:
+        return None
+    from screenshot import encode_png, grab
+
+    width, height, pixels = grab(hwnd, scale=2.0, method="screen")
+    left, right = (min(x for x, _ in badges) + 10) * 2, (divider - 52) * 2
+    if not 0 < left < right < width or win.win32gui.GetForegroundWindow() != hwnd:
+        return None
+    column = b"".join(pixels[(y * width + left) * 4:(y * width + right) * 4] for y in range(height))
+    image = encode_png(right - left, height, column)
+    result = _read_recipient_ocr((image,), "zh-Hans-CN", words=True)
+    if not result:
+        return None
+    hits = [int(line["y"]) // 2 for line in json.loads(result)["lines"]
+            if "".join(line["text"].split()) == preview]
+    if len(hits) != 1:
+        return None
+    matches = [(x, y) for x, y in badges if 15 <= hits[0] - y <= 38]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | None:
     """A visible list row is a navigation hint. Only the target cursor may authorize sending."""
     unread = {key for key, cursor in cursors.items() if cursor[2] > 0}
     if cid not in unread or not hwnd:
         return None
     try:
-        rows = [(bool(row.get("sticked")), int(row["last_time"]), row["id"])
+        rows = [(bool(row.get("sticked")), _to_ts(row["last_time"]), row["id"])
                 for row in store.sessions(limit=-1, with_names=False) if row["id"] in unread]
         from screenshot import grab
         width, height, pixels = grab(hwnd, method="screen")
@@ -3452,7 +3481,10 @@ def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | 
         else:
             badge = _unread_time_row(rows, cid, badges, hwnd, divider)
             if not badge:
-                log("unread_row_ambiguous", scope="send", badges=len(badges), rows=len(rows), unread=len(unread))
+                badge = _unread_preview_row(store, cid, badges, hwnd, divider)
+            if not badge:
+                log("unread_row_ambiguous", scope="send", badges=len(badges), rows=len(rows), unread=len(unread),
+                    listed=any(key == cid for _, _, key in rows))
                 return None
             x, y = badge
         return x + (divider - x) // 3, y + 14
@@ -7827,7 +7859,10 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
     if not account or _recipient_account(store) != account:
         return "failed", "本机企微登录账号与复聊指令不匹配", ""
     peer = _recipient_other(account, cid)
-    if (not isinstance(content, str) or not content.strip() or not name or not peer
+    # Blank display names require the bridge event for the exact latest inbound.
+    # authorize() checks that event and _send_text must prove the original chat.
+    if (not isinstance(content, str) or not content.strip() or not peer
+            or (not name and not inbound_source.startswith("bridge-inbound:"))
             or is_system_conv(cid, name) or type(inbound_before) is not int or inbound_before < 0
             or kind not in ("text", "location", "image", "video")):
         return "failed", "复聊指令缺少有效的内容或会话资料", ""

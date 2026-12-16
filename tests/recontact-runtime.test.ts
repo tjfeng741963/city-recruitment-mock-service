@@ -43,6 +43,18 @@ describe("recontact device delivery", () => {
     return queueRecontactBatch(db,target,parts,"test-batch",target.baseline_inbound_id,now);
   }
 
+  it("uses an account-bound inbound for whitespace-only nicknames and rejects an unverified source", () => {
+    db.prepare("UPDATE agent_conversations SET nickname=? WHERE id=?").run("   ", conversationId);
+    expect(recontactTarget(db, conversationId, 0, now)?.reason).toBeTruthy();
+    const source = bridge.inboundEvent(code, cid + ":55", cid, "在哪里上班");
+    db.prepare("UPDATE agent_messages SET source_event_id=? WHERE device_code=? AND customer_id=?")
+      .run(source, code, customerId);
+    expect(recontactTarget(db, conversationId, 0, now)?.reason).toBe("");
+    expect(queue()).toBeGreaterThan(0);
+    const command = bridge.claim(code, "", true);
+    expect(command).toMatchObject({contact_id:cid, recontact_account_id:"account", recontact_inbound_source:source});
+  });
+
   it("only claims on compatible clients and waits from the previous positive receipt", () => {
     expect(queue()).toBeGreaterThan(0);
     expect(bridge.claim(code)).toBeNull();

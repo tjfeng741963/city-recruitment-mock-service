@@ -58,6 +58,27 @@ def assert_receipt(bridge, status, message_id="", reason=""):
     assert reason in result["error"]
 
 
+@pytest.mark.parametrize("evidence", ["current", "newer", "missing", "other-account"])
+def test_blank_recontact_requires_device_bound_latest_inbound(setup, evidence):
+    agent, store, bridge, command = setup
+    command.update(nickname="   ", recontact_kind="text", content="面试能到场吗？")
+    if evidence != "missing":
+        identity = json.dumps([bridge.device_code, CID + ":1"], separators=(",", ":"))
+        command["recontact_inbound_source"] = "bridge-inbound:" + sha256(identity.encode()).hexdigest()
+    if evidence == "newer":
+        agent._recontact_latest_inbound.return_value = (INBOUND, "2")
+    if evidence == "other-account":
+        store.self_id.return_value = "other"
+    agent.pump_commands(store, {"cooldown": 0}, bridge=bridge)
+    if evidence == "current":
+        assert_receipt(bridge, "succeeded", CID + ":11")
+        assert agent._send_text.call_args.kwargs["require_recipient"]
+        assert agent._send_text.call_args.args[2] == CID
+    else:
+        agent._send_text.assert_not_called()
+        assert_receipt(bridge, "failed")
+
+
 def test_location_uses_text_sender_and_confirmed_target_receipt(setup):
     agent, store, bridge, command = setup
     assert agent.pump_commands(store, {"cooldown": 0}, bridge=bridge)["sent"] == 1
