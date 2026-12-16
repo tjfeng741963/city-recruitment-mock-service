@@ -2441,6 +2441,14 @@ def _contact_welcome_unsent(store: Store, account: str, cid: str) -> bool:
     return False
 
 
+def _same_ambiguous_search(store: Store, account: str, peer: str, row: dict,
+                           name: str, search: str) -> bool:
+    """A failed search is evidence about one inbound and alias, never the whole contact."""
+    return (row.get("error") == _AMBIGUOUS_RECIPIENT
+            and _recipient_key(row.get("conv_name") or "") == _recipient_key(name)
+            and _search_needs_cursor(store, account, peer, search))
+
+
 def _recover_missing_direct_names(store: Store, cfg: dict, account: str, *, bound=()) -> None:
     cutoff = time.time() - RECOVERY_REPLY_MAX_AGE
     title_retry = _guard_recipient and not _recipient_binding_enabled
@@ -2460,6 +2468,8 @@ def _recover_missing_direct_names(store: Store, cfg: dict, account: str, *, boun
             continue
         row = rlog.recipient_blocked(cid, title_retry=title_retry)
         if not row or rlog.delivery_paused(account, cid, row["message_id"]):
+            continue
+        if _same_ambiguous_search(store, account, peer, row, name, search):
             continue
         nickname = str(names[0].get(peer) or name)
         if not match_target({"conv_id": cid, "conv_name": nickname}, cfg["target"]):
@@ -2553,6 +2563,7 @@ def _refresh_recipient_recoveries(store: Store) -> None:
         if (blocked and blocked["msg_time"] >= now - RECOVERY_REPLY_MAX_AGE
                 and not rlog.delivery_paused(account, cid, blocked["message_id"])
                 and search and not _picker_search_held(account, cid, search)
+                and not _same_ambiguous_search(store, account, _recipient_other(account, cid), blocked, name, search)
                 and not _misrouted_search_held(account, cid, search)):
             outbound = _missing_name_recovery_history(store, account, cid, blocked)
             rlog.restore_recipient_blocked(
@@ -2587,6 +2598,7 @@ _RecipientHeading = tuple[int, bytes, bytes, _TitleRaster, bool]
 _recipient_proof: tuple[str, _RecipientHeading] | None = None
 _recipient_cursor_frame: tuple[int, str] | None = None
 _RECIPIENT_BLOCKED = "发送前无法核对企微当前会话，已保留待回复记录"
+_AMBIGUOUS_RECIPIENT = "搜索后无法确认原私聊，已暂停本条重试，设置唯一备注后可恢复"
 _LOCATION_INPUT_UNVERIFIED = "无法核对企微位置卡输入框，位置卡未粘贴"
 _UNSTARTED_OPENING_RECIPIENT_BLOCKED = "开场尚未认领，收件人待核对"
 _RECIPIENT_ALIAS_MISSING = rlog.RECIPIENT_ALIAS_MISSING
@@ -3592,7 +3604,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         cursors_before = _fresh_cursors(store, account)
         if cid not in cursors_before or cursors_before[cid][2] <= 0:
             if evidence is not None:
-                evidence["unsent"] = True
+                evidence.update(unsent=True, ambiguous_search=True)
             event("result", outcome="blocked", reason_code="ambiguous_search_no_unread")
             return "blocked", _RECIPIENT_BLOCKED, ""
     try:
@@ -3617,6 +3629,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         stage = str(exc) or phase
         if evidence is not None and not send_enter_verified and core_step < 4:
             evidence["unsent"] = True
+            if stage == "ambiguous_search_target":
+                evidence["ambiguous_search"] = True
         event("result", level="warning", outcome="blocked", reason_code="recipient_unverified",
               verification_stage=stage, duration_ms=int((monotonic() - started) * 1000))
         if picker_seen_during_search and account and core_step < 2:
@@ -6243,8 +6257,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                         return stats
                                     elif status == "blocked" and not reviewed_opening:
                                         if detail in (_RECIPIENT_ALIAS_MISSING, _RECIPIENT_BLOCKED):
+                                            hold_reason = _AMBIGUOUS_RECIPIENT if opening_evidence.get("ambiguous_search") else detail
                                             if not opening_evidence.get("unsent") or not rlog.mark_recipient_blocked(
-                                                    mid, cid, detail, reserved_unsent=True):
+                                                    mid, cid, hold_reason, reserved_unsent=True):
                                                 rlog.mark_held(mid, cid, detail, "开场")
                                         else:
                                             rlog.mark_failed(mid, cid, detail, "开场")
@@ -6846,8 +6861,11 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     if not rlog.mark_recipient_blocked(mid, cid, detail, reserved_unsent=True):
                         rlog.mark_held(mid, cid, detail, scene)
                 elif status == "blocked" and detail == _RECIPIENT_BLOCKED:
-                    if not ((send_evidence.get("picker_hold") or send_evidence.get("misroute_hold")) and not confirmed_parts
-                            and rlog.mark_recipient_blocked(mid, cid, detail, reserved_unsent=True)):
+                    ambiguous = send_evidence.get("ambiguous_search") and send_evidence.get("unsent")
+                    hold_reason = _AMBIGUOUS_RECIPIENT if ambiguous else detail
+                    recoverable = ambiguous or send_evidence.get("picker_hold") or send_evidence.get("misroute_hold")
+                    if not (recoverable and not confirmed_parts
+                            and rlog.mark_recipient_blocked(mid, cid, hold_reason, reserved_unsent=True)):
                         rlog.mark_held(mid, cid, detail, scene)
                 else:
                     rlog.mark_failed(mid, cid, detail, scene, text)

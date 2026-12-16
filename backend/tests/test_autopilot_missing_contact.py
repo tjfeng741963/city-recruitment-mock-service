@@ -726,6 +726,72 @@ def test_recovery_requeues_names_shared_or_substring_of_others(client, rival):
     assert [(r["message_id"], r["last_step"]) for r in ledger.pending()] == [("1", "name-recovery-queued")]
 
 
+@pytest.mark.parametrize("first_contact", [True, False])
+@pytest.mark.parametrize("change", ["remark", "rival-renamed", "new-inbound"])
+def test_ambiguous_search_waits_for_new_evidence_without_blocking_other_chats(
+    client, monkeypatch, tmp_path, first_contact, change,
+):
+    agent, store, ledger = client
+    other = f"S:{ACCOUNT}_second"
+    store.names = {PEER: "张先生", "rival": "Ai 张先生", "second": "下一位"}
+    stamp = int(time.time()) - 30
+    for mid, sender, cid in [(1, PEER, CID), (2, "second", other)]:
+        row = message(mid, stamp + mid, cid=cid, sender=sender, text="你好")
+        row["conv_name"] = store.names[sender]
+        store.add(row)
+        assert ledger.record_incoming(row)
+
+    brain = MagicMock(reply_provider="agent")
+    brain.flow.return_value = {"nodes": []}
+    brain.opening.return_value = {
+        "ok": True, "items": [{"seq": 1, "kind": "text", "content": "岗位介绍", "delay_ms": 0}],
+    }
+    brain.chat.return_value = {"ok": True, "reply": "接着聊", "trace_id": "reply-trace"}
+    calls = []
+
+    def send(store, name, cid, text, *, evidence, **options):
+        calls.append((cid, name, text))
+        if len(calls) == 1:
+            evidence.update(unsent=True, ambiguous_search=True)
+            return "blocked", agent._RECIPIENT_BLOCKED, ""
+        return "sent", "confirmed", f"{cid}:{10 + len(calls)}"
+
+    monkeypatch.setattr(agent, "_brain", brain)
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_send_text", send)
+    monkeypatch.setattr(agent, "_flow_state", agent.flow_state_mod.FlowState(tmp_path / "flow.db"))
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    agent._save_greeted({other} if first_contact else {CID, other})
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    cfg = {**CFG, "cooldown": 0}
+    agent.drain(store, cfg)
+    first_body = "岗位介绍" if first_contact else "接着聊"
+    assert calls == [(CID, "张先生", first_body), (other, "下一位", "接着聊")]
+    monkeypatch.setattr(agent, "rlog", load_reply_store(tmp_path / "reply.db"))
+    for _ in range(3):
+        agent.drain(store, cfg)
+    assert len(calls) == 2
+    expected = "张先生"
+    if change == "remark":
+        expected = "张先生Z1234"
+        with closing(store._conn("user.db")) as conn, conn:
+            conn.execute("INSERT INTO external_user_relation_v3 VALUES (?, ?, '')", (PEER, expected))
+    elif change == "rival-renamed":
+        store.names["rival"] = "另一位"
+    else:
+        latest = message(3, stamp + 10, text="？")
+        latest["conv_name"] = expected
+        store.add(latest)
+        assert agent.rlog.record_incoming(latest)
+    agent.drain(store, cfg)
+    agent.drain(store, cfg)
+    recovered = [(CID, expected, first_body)]
+    if first_contact and change == "new-inbound":
+        # The follow-up question also needs an answer after the missing opening.
+        recovered.append((CID, expected, "接着聊"))
+    assert calls[2:] == recovered
+
 
 @pytest.mark.parametrize("changed", [None, "newer-inbound", "already-replied"])
 @pytest.mark.parametrize("title", ["小e（工作时间09~18点）", "松下11/30温志添"])

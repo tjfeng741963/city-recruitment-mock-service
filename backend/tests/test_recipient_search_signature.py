@@ -179,13 +179,13 @@ def test_short_search_can_match_unlisted_remarks_or_pinyin(search, name):
 
 
 @pytest.mark.parametrize("nickname", ["🐟", ".", "¯", "1a b"])
-@pytest.mark.parametrize("change", ["target", "wrong", "both", "unread", "window", "renamed", "account", "no-frame"])
+@pytest.mark.parametrize("change", ["target", "wrong", "both", "unread", "already-read", "window", "renamed", "account", "no-frame"])
 @pytest.mark.parametrize("open_only", [False, True])
 def test_ambiguous_search_requires_original_unread_and_stable_frame(search, monkeypatch, change, open_only, nickname):
     agent, store, _ = search
     cid, other = "S:self_one", "S:self_two"
     store.contacts.return_value = {"one": nickname, "two": "🐟"}
-    before = {cid: (1, 2, 1), other: (1, 3, 1)}
+    before = {cid: (1, 2, int(change != "already-read")), other: (1, 3, 1)}
     after = {cid: (1, 2, int(change in ("wrong", "unread"))), other: (1, 3, int(change not in ("wrong", "both")))}
     monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", MagicMock(side_effect=[before, after]))
     monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: store.self_id() == "self")
@@ -218,8 +218,15 @@ def test_ambiguous_search_requires_original_unread_and_stable_frame(search, monk
         return {"ok": True, "conversation_id": cid}
 
     agent.core_send.send.side_effect = sender
+    evidence = {}
     result = agent._send_text(store, nickname, cid, "答复", route="reply_card_recovery" if open_only else "auto",
-                              open_only=open_only, authorize=lambda: True, log_fn=MagicMock())
+                              open_only=open_only, authorize=lambda: True, log_fn=MagicMock(), evidence=evidence)
+    if change in ("wrong", "both", "unread", "already-read"):
+        assert evidence["unsent"] and evidence["ambiguous_search"]
+    if change == "already-read":
+        assert result[0] == "blocked"
+        agent.core_send.send.assert_not_called()
+        return
     if change == "target":
         assert result[0] == ("ready" if open_only else "sent")
         if open_only:
