@@ -914,7 +914,25 @@ def test_registration_proof_is_local_and_bound_to_latest_private_turn(client, ca
     assert agent._registration_visible(store, ACCOUNT, CID, mid, visible) is (case == "exact")
 
 
-@pytest.mark.parametrize("case", ["eligible", "timeout", "newer", "sent", "changed", "paused", "denied", "attempted"])
+@pytest.mark.parametrize("case", ["pair", "single", "reversed", "shared", "wrong-chat", "phone", "different-number"])
+def test_registration_context_needs_ordered_unique_fragments_or_exact_number_and_invite(client, case):
+    agent, store, _ = client
+    first = "这周可以安排面试吗"
+    second = "最近一场是下周一中午十二点"
+    invite = "面试安排已确定，请发送姓名和手机号"
+    store.add(message(1, 101, text=first))
+    store.add(message(2, 102, text=second, sender=ACCOUNT))
+    store.add(message(3, 103, text=invite, sender=ACCOUNT))
+    store.add(message(4, 104, text="张小明13800138000"))
+    if case == "shared":
+        store.add(message(5, 105, cid="R:group", text=second, sender=ACCOUNT))
+    visible = {"single": first, "reversed": second+"\n"+first, "wrong-chat": "别人的聊天记录",
+               "phone": invite+"\n张晓明13800138000", "different-number": invite+"\n张晓明13800138001"}.get(
+                   case, first[:-1] + "呀\n" + second)
+    assert agent._registration_visible(store, ACCOUNT, CID, "4", visible) is (case in ("pair", "phone"))
+
+
+@pytest.mark.parametrize("case", ["eligible", "timeout", "context", "newer", "sent", "changed", "paused", "denied", "attempted"])
 def test_unsent_appointment_rechecks_only_latest_registration(client, monkeypatch, case):
     agent, store, ledger = client
     stamp = int(time.time()) - 120
@@ -926,7 +944,7 @@ def test_unsent_appointment_rechecks_only_latest_registration(client, monkeypatc
     parts = [{"kind": "text", "body": "面试通知"}, {"kind": "location", "appointment_confirmation": True,
               "card": {"name": "正门", "address": "面试点", "lng": 113.2, "lat": 23.8}}]
     assert ledger.stage_reply_delivery(ACCOUNT, CID, "2", "intent", "trace", "Agent", parts)
-    attempts = {"timeout": 4, "attempted": 5}.get(case, 3)
+    attempts = {"timeout": 4, "context": 5, "attempted": 6}.get(case, 3)
     for _ in range(attempts):
         assert ledger.begin_delivery_part(ACCOUNT, CID, "2", 0, time.time())
         assert ledger.defer_delivery_part(ACCOUNT, CID, "2", 0, time.time()-1, "未提交")
@@ -940,7 +958,7 @@ def test_unsent_appointment_rechecks_only_latest_registration(client, monkeypatc
     monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
     monkeypatch.setattr(agent, "_brain", MagicMock())
     agent._brain.appointment_delivery_permission.return_value = "hold" if case == "denied" else "allow"
-    eligible = case in ("eligible", "timeout")
+    eligible = case in ("eligible", "timeout", "context")
     assert agent._restore_unsent_appointment(store, CFG, ACCOUNT) is eligible
     assert not agent._restore_unsent_appointment(store, CFG, ACCOUNT)
     assert len(ledger.active_reply_deliveries(ACCOUNT)) == int(eligible)

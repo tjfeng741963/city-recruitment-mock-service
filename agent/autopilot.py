@@ -1747,6 +1747,39 @@ def _inbound_search_anchor(store: Store, account: str, cid: str) -> tuple[str, s
     return None
 
 
+def _registration_context(db, account, cid, phone, visible):
+    """Match ordered, independent portions of the original chat after history navigation."""
+    from difflib import SequenceMatcher
+
+    screen = "".join(visible.split())
+    numbers = re.findall(r"(?<!\d)1[3-9]\d{9}(?!\d)", screen)
+    if numbers and numbers != [phone]:
+        return False
+    rows = db.execute("""SELECT message_id,CAST(sender_id AS TEXT),content_type,content
+        FROM message_table WHERE conversation_id=? AND content_type IN (0,2,573)
+        ORDER BY send_time DESC,message_id DESC LIMIT 12 OFFSET 1""", (cid,)).fetchall()
+    matches = []
+    for mid, sender, kind, raw in reversed(rows):
+        text = _read_message_text(raw, kind)
+        if len(text) < 6 or len(text) > 500 or re.search(r"\d{8}", text):
+            continue
+        for span in SequenceMatcher(None, text, screen, autojunk=False).get_matching_blocks():
+            fragment = text[span.a:span.a + span.size]
+            if span.size < 6 or len(re.findall(r"[\u4e00-\u9fff]", fragment)) < 4:
+                continue
+            if (numbers and sender == account and span.b + span.size <= screen.index(phone)
+                    and re.search("手机|电话|姓名", text)):
+                return True
+            hits = db.execute("""SELECT conversation_id,message_id FROM message_table
+                WHERE instr(CAST(content AS BLOB),?)>0 LIMIT 2""", (fragment.encode(),)).fetchall()
+            if len(hits) == 1 and tuple(hits[0]) == (cid, mid):
+                if any(end <= span.b and length + span.size >= 16 for end, length in matches):
+                    return True
+                matches.append((span.b + span.size, span.size))
+    log("registration_context_unmatched", scope="send", unique_parts=len(matches), number_visible=bool(numbers))
+    return False
+
+
 def _registration_visible(store, account, cid, mid, visible):
     """After history navigation, compare the latest private registration locally only."""
     peer = _recipient_other(account, cid)
@@ -1761,14 +1794,19 @@ def _registration_visible(store, account, cid, mid, visible):
                 return False
             registration = "".join(_read_message_text(row[3], row[2]).split())
             match = re.fullmatch(r"[\u4e00-\u9fff]{2,5}[，,]?(1[3-9]\d{9})", registration)
-            if not match or ["".join(line.split()) for line in visible.splitlines()].count(registration) != 1:
+            if not match or not visible:
                 return False
             # A group copy cannot prove identity. A second private chat with the same
             # number makes this evidence ambiguous even when the names differ.
             hits = db.execute("""SELECT conversation_id,message_id FROM message_table
                 WHERE conversation_id LIKE 'S:%' AND instr(CAST(content AS BLOB),?)>0 LIMIT 2""",
                 (match[1].encode(),)).fetchall()
-            return len(hits) == 1 and hits[0][0] == cid and str(hits[0][1]) == str(mid)
+            if len(hits) != 1 or hits[0][0] != cid or str(hits[0][1]) != str(mid):
+                return False
+            copies = ["".join(line.split()) for line in visible.splitlines()].count(registration)
+            if copies:
+                return copies == 1
+            return _registration_context(db, account, cid, match[1], visible)
     except (AttributeError, OSError, ValueError, TypeError, sqlite3.Error):
         return False
 
@@ -5898,11 +5936,11 @@ def _location_card_after_inbound(rows, account, cid, plan, now):
 
 
 def _restore_unsent_appointment(store, cfg, account):
-    """Allow two bounded checks of a registration after the regular three pre-submit vetoes."""
+    """Limit pre-submit registration recovery to the original retry budget again."""
     with rlog._welcome_conn() as db:
         pending = db.execute("""SELECT d.*,l.msg_time,l.in_text,l.dify_turn,l.in_type
             FROM reply_deliveries d JOIN reply_log l USING(conv_id,message_id)
-            WHERE d.account_id=? AND d.active=0 AND d.step=0 AND d.started_at=0 AND d.retries IN (3,4)
+            WHERE d.account_id=? AND d.active=0 AND d.step=0 AND d.started_at=0 AND d.retries BETWEEN 3 AND 5
               AND d.receipts_json='[]' AND d.created_at>=? AND l.status='unknown' AND l.last_step='partial'
               AND l.error='回复步骤超过恢复时限或发送条件已变化'""",
             (account, time.time() - RECOVERY_REPLY_MAX_AGE)).fetchall()
@@ -5976,7 +6014,7 @@ def _resume_reply_deliveries(store, cfg, account, *,
             if now - plan["started_at"] > 120:
                 rlog.close_reply_delivery(account, cid, mid, "本次发送未取得唯一企微回执，已保留步骤")
             continue
-        registration_check = (index == 0 and plan["retries"] in (3, 4) and len(plan["parts"]) == 2
+        registration_check = (index == 0 and 3 <= plan["retries"] < 6 and len(plan["parts"]) == 2
                               and plan["parts"][1].get("appointment_confirmation") is True
                               and _registration_visible(store, account, cid, mid, plan["in_text"]))
         if not authorized or now - plan["created_at"] > RECOVERY_REPLY_MAX_AGE or (plan["retries"] >= 3 and not registration_check):
