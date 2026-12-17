@@ -785,7 +785,7 @@ export class DeviceBridgeStore {
           SELECT ?,?,?,?,?,?,?,?,'manual_attachment',?,'claimed',?,?
           WHERE NOT EXISTS (SELECT 1 FROM bridge_commands WHERE device_code=? AND status IN ('claimed','queued'))`)
           .run(id, code, target.tenant_id, target.customer_id, target.contact_id, prompt, key, now,
-            JSON.stringify(attachment), randomBytes(24).toString("hex"), now + 30_000, code);
+            JSON.stringify(attachment), randomBytes(24).toString("hex"), now + 60_000, code);
         if (!inserted.changes) return null;
         return { ...this.command(id)!, nickname: target.nickname, attachment };
       }) ?? null;

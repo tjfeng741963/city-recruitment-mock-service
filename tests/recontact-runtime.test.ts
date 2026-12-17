@@ -60,6 +60,50 @@ describe("recontact device delivery", () => {
     return bridge.claim(code, "", true, true, false, true, true);
   }
 
+  it("allows normal desktop verification latency when recovering a registration", () => {
+    heldRegistration();
+    const command = claimRegistration()!;
+    expect(command.lease_until).toBe(now + 60_000);
+    now += 40_308;
+    bridge.receipt(code, command.id, command.lease_token, "succeeded", cid + ":42");
+    expect(claimRegistration()).toBeNull();
+  });
+
+  it.each(["failed", "unknown", "changed", "answered", "unrelated"])(
+    "rechecks the conversation before one retry after a pre-send veto past expiry: %s", scenario => {
+      const { prompt } = heldRegistration();
+      const command = claimRegistration()!;
+      db.prepare("UPDATE bridge_commands SET lease_until=created_at+30000 WHERE id=?").run(command.id);
+      now += 32_083;
+      const reason = scenario === "unrelated" ? "客户端异常" : "发送前无法核对企微当前会话，已保留待回复记录";
+      bridge.receipt(code, command.id, command.lease_token, scenario === "unknown" ? "unknown" : "failed", "", false, reason);
+      function refresh() {
+        bridge.heartbeat(code, "online", "account");
+        db.prepare("UPDATE client_reply_queue SET observed_at=?,received_at=?").run(now, now);
+        db.prepare("UPDATE windows_runtime_health SET observed_at=?").run(now);
+      }
+      refresh();
+      expect(claimRegistration()).toBeNull();
+      now += 120_001;
+      refresh();
+      if (scenario === "changed") db.exec("UPDATE agent_archive SET name='小陈'");
+      if (scenario === "answered") bridge.observeOutbound(code, cid + ":42", cid, prompt, "测试联系人", new Date(now).toISOString());
+      bridge = new DeviceBridgeStore(db, () => now);
+      const retry = claimRegistration();
+      if (scenario !== "failed") {
+        expect(retry).toBeNull();
+        return;
+      }
+      expect(retry).toMatchObject({ contact_id: cid, content: prompt, lease_until: now + 60_000 });
+      expect(retry!.id).not.toBe(command.id);
+      now += 61_000;
+      bridge.receipt(code, retry!.id, retry!.lease_token, "failed", "", false, reason);
+      now += 120_001;
+      refresh();
+      expect(claimRegistration()).toBeNull();
+      expect(db.prepare("SELECT count(*) AS n FROM bridge_commands WHERE status='failed'").get()).toEqual({ n: 2 });
+    });
+
   it.each([["", "", "姓名和手机号"], ["小陈", "", "手机号"], ["", "13800000000", "姓名"]])(
     "recovers only the missing registration fields once after consent %s %s", (name, phone, missing) => {
       const { prompt } = heldRegistration(name, phone, missing);

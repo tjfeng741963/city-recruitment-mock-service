@@ -1078,6 +1078,7 @@ function pendingRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, no
 }
 
 const STUCK_PRIVATE_SEARCH = "企微搜索未进入原私聊，等待新的来信或会话信息";
+const PRIVATE_CHAT_VETO = "发送前无法核对企微当前会话，已保留待回复记录";
 
 // A confirmed appointment can still lack contact details. Only replay the
 // original question when both the trace and local journal prove it never started.
@@ -1101,7 +1102,7 @@ function heldRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, now: 
       AND i.status='received' AND i.content=json_extract(item.value,'$.preview')
       AND t.engine='agent' AND t.position_id=a.position_id AND t.status='succeeded' AND t.request_text=i.content
       AND t.delivery_status='failed' AND t.delivery_message_id=''
-      AND t.delivery_detail='发送前无法核对企微当前会话，已保留待回复记录'
+      AND t.delivery_detail=?
       AND julianday(t.created_at)>=julianday(i.created_at) AND julianday(t.delivery_at)>=julianday(t.created_at)
       AND json_valid(t.reply_json) AND json_extract(t.reply_json,'$.interview.confirmed')=1
       AND NOT coalesce(json_extract(t.reply_json,'$.handoff'),0) AND NOT coalesce(json_extract(t.reply_json,'$.skip'),0)
@@ -1111,7 +1112,7 @@ function heldRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, now: 
       AND NOT EXISTS (SELECT 1 FROM agent_messages m WHERE m.device_code=i.device_code AND m.customer_id=i.customer_id
         AND m.direction='outbound' AND julianday(m.created_at)>=julianday(i.created_at))`)
     .get(target.customer_id, target.baseline_inbound_id, target.device_code, target.account_id, target.contact_id,
-      target.position_id, now - 60_000, now - 15_000, now - 15_000, STUCK_PRIVATE_SEARCH);
+      target.position_id, now - 60_000, now - 15_000, now - 15_000, STUCK_PRIVATE_SEARCH, PRIVATE_CHAT_VETO);
   if (!row || !/^\d+$/u.test(String(row.wecom_inbound_id))
       || row.source_event_id !== inboundEventSource(target.device_code, target.contact_id, String(row.wecom_inbound_id))
       || !(stamp(String(row.delivery_at)) <= now - 120_000)
@@ -1122,21 +1123,33 @@ function heldRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, now: 
 
 export function nextRegistrationRecovery(db: DatabaseSync, device: string, now: number) {
   if (nextWindow(now, SEND_START, SEND_END) !== now) return;
-  const held = db.prepare(`SELECT c.id,json_extract(item.value,'$.message_id') AS mid
+  const held = db.prepare(`SELECT c.id,json_extract(item.value,'$.message_id') AS mid,previous.id AS previous_id
     FROM client_reply_queue q JOIN json_each(q.items_json) item
     JOIN agent_conversations c ON c.device_code=q.device_code AND c.account_id=q.account_id
       AND c.external_conversation_id=json_extract(item.value,'$.conv_id')
+    LEFT JOIN bridge_commands previous ON previous.device_code=q.device_code
+      AND previous.idempotency_key='registration-details:' || c.external_conversation_id || ':' || json_extract(item.value,'$.message_id')
     WHERE q.device_code=? AND json_extract(item.value,'$.state')='held' AND json_extract(item.value,'$.error')=?
+      AND (previous.id IS NULL OR (
+        previous.status='failed' AND previous.error=? AND previous.message_id='' AND previous.simulated=0
+        AND previous.kind='manual_attachment' AND previous.contact_id=c.external_conversation_id
+        AND previous.customer_id=c.customer_id AND json_extract(previous.attachment_json,'$.account_id')=q.account_id
+        AND previous.content=json_extract(item.value,'$.reply_preview')
+        AND previous.lease_until>previous.created_at AND previous.receipt_at BETWEEN previous.lease_until AND ?
+        AND q.observed_at>previous.receipt_at))
       AND NOT EXISTS (SELECT 1 FROM bridge_commands b WHERE b.device_code=q.device_code AND b.contact_id=c.external_conversation_id
-        AND (b.status IN ('queued','claimed','unknown') OR b.idempotency_key='registration-details:' || b.contact_id || ':' || json_extract(item.value,'$.message_id')))
+        AND (b.status IN ('queued','claimed','unknown') OR b.idempotency_key=previous.idempotency_key || ':retry'))
       AND NOT EXISTS (SELECT 1 FROM recontact_jobs j WHERE j.conversation_id=c.id
         AND j.origin_key='registration-details:' || json_extract(item.value,'$.message_id')
-        AND NOT (j.status='failed' AND j.reason=?))`).all(device, STUCK_PRIVATE_SEARCH, LOCAL_REPLY_HELD);
+        AND NOT (j.status='failed' AND j.reason=?))`).all(device, STUCK_PRIVATE_SEARCH, PRIVATE_CHAT_VETO, now - 120_000, LOCAL_REPLY_HELD);
   for (const candidate of held) {
     const target = recontactTarget(db, Number(candidate.id), 0, now, "auto", false, true);
     if (!target || activeJob(db, target) || legacyWait(db, target)) continue;
     const prompt = heldRegistrationPrompt(db, target, now);
-    if (prompt) return { target, prompt, key: `registration-details:${target.contact_id}:${candidate.mid}` };
+    // Only a definite pre-send veto reported after the lease can get one
+    // further attempt. Keep both receipts and reserve the retry across restarts.
+    const suffix = candidate.previous_id ? ":retry" : "";
+    if (prompt) return { target, prompt, key: `registration-details:${target.contact_id}:${candidate.mid}${suffix}` };
   }
 }
 
