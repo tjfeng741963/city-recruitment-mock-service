@@ -35,6 +35,79 @@ describe("recontact device delivery", () => {
 
   afterEach(() => db.close());
 
+  function heldRegistration(name = "", phone = "", missing = "姓名和手机号") {
+    const prompt = `麻烦发一下你的${missing}，我帮你登记面试。`;
+    const eventId = bridge.inboundEvent(code, cid + ":41", cid, "好的");
+    const at = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+    recordInboundMessage(db, { deviceCode: code, customerId, content: "好的", sentAt: at(10), eventId, wecomInboundId: "41" });
+    db.prepare(`INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time,interview_confirmed)
+      VALUES (?,9,?,?,'2026-11-30','12:00',1)`).run(cid, name, phone);
+    db.prepare(`INSERT INTO agent_execution_trace(trace_id,session_key,device_code,position_id,request_text,status,
+      reply_json,created_at,delivery_status,delivery_detail,delivery_at)
+      VALUES ('trace',?,?,9,'好的','succeeded',?,?,'failed','发送前无法核对企微当前会话，已保留待回复记录',?)`)
+      .run(cid, code, JSON.stringify({ messages: [{ type: "text", content: prompt }],
+        interview: { confirmed: true, date: "2026-11-30", time: "12:00" } }), at(9), at(8));
+    db.prepare(`INSERT INTO client_reply_queue(device_code,account_id,epoch,sequence,observed_at,received_at,total,executable,items_json)
+      VALUES (?,'account','test',1,?,?,1,0,?)`).run(code, now, now, JSON.stringify([{
+        conv_id: cid, state: "held", message_id: "41", preview: "好的", reply_preview: prompt,
+        error: "企微搜索未进入原私聊，等待新的来信或会话信息",
+      }]));
+    db.prepare(`INSERT INTO windows_runtime_health VALUES (?,?,1,1,'','current',0)`).run(code, now);
+    return { prompt, eventId };
+  }
+
+  it.each([["", "", "姓名和手机号"], ["小陈", "", "手机号"], ["", "13800000000", "姓名"]])(
+    "recovers only the missing registration fields once after consent %s %s", (name, phone, missing) => {
+      const { prompt, eventId } = heldRegistration(name, phone, missing);
+      expect(recontactTarget(db, conversationId, 0, now, "batch")?.reason).toBeTruthy();
+      const command = bridge.claim(code, "", true);
+      expect(command).toMatchObject({ kind: "recontact", contact_id: cid, content: prompt, recontact_inbound_source: eventId });
+      expect(authorizeRecontactCommand(db, code, command!.id, command!.lease_token, now).ok).toBe(true);
+      bridge.receipt(code, command!.id, command!.lease_token, "succeeded", cid + ":42");
+      expect(new DeviceBridgeStore(db, () => now).claim(code, "", true)).toBeNull();
+      expect(db.prepare("SELECT status FROM recontact_steps").all()).toEqual([{ status: "sent" }]);
+    });
+
+  it.each([
+    "UPDATE agent_archive SET interview_confirmed=0",
+    "UPDATE agent_archive SET name='陈某',phone='13800000000'",
+    "UPDATE agent_archive SET interview_time='13:00'",
+    "UPDATE agent_execution_trace SET delivery_status='unknown'",
+    "UPDATE agent_execution_trace SET delivery_message_id='posted'",
+    "UPDATE agent_execution_trace SET reply_json=json_set(reply_json,'$.handoff',1)",
+    "UPDATE agent_execution_trace SET reply_json='{'",
+    "UPDATE client_reply_queue SET observed_at=0",
+    "UPDATE client_reply_queue SET items_json=json_set(items_json,'$[0].state','unknown')",
+    "UPDATE client_reply_queue SET items_json=json_set(items_json,'$[0].reply_preview','内容已变化')",
+    "UPDATE agent_messages SET source_event_id='bridge-inbound:other' WHERE content='好的'",
+    "UPDATE client_reply_queue SET items_json=json_set(items_json,'$[0].message_id','40')",
+    "UPDATE client_reply_queue SET items_json=json_set(items_json,'$[0].error','人工暂停')",
+    "UPDATE windows_runtime_health SET backlog=1",
+    "UPDATE agent_conversations SET takeover=1",
+    "UPDATE agent_messages SET created_at=datetime(created_at,'-2 days') WHERE content='好的'",
+  ])("does not resume a held registration when evidence is invalid: %s", sql => {
+    heldRegistration();
+    db.exec(sql);
+    expect(bridge.claim(code, "", true)).toBeNull();
+  });
+
+  it.each(["inbound", "outbound"])("stops a claimed registration prompt on subsequent %s", direction => {
+    heldRegistration();
+    const command = bridge.claim(code, "", true)!;
+    expect(command).toBeTruthy();
+    db.prepare(`INSERT INTO agent_messages(device_code,customer_id,direction,content,status,created_at)
+      VALUES (?,?,?,'新消息',?,?)`).run(code, customerId, direction, direction === "inbound" ? "received" : "sent", new Date(now).toISOString());
+    expect(authorizeRecontactCommand(db, code, command.id, command.lease_token, now).ok).toBe(false);
+  });
+
+  it("keeps a registration failure isolated after the recovery also fails recipient verification", () => {
+    heldRegistration();
+    const command = bridge.claim(code, "", true)!;
+    bridge.receipt(code, command.id, command.lease_token, "failed", "", false, "无法核对原会话");
+    expect(new DeviceBridgeStore(db, () => now).claim(code, "", true)).toBeNull();
+    expect(db.prepare("SELECT status FROM recontact_steps").all()).toEqual([{ status: "failed" }]);
+  });
+
   function queue() {
     const target = recontactTarget(db, conversationId, 0, now)!;
     const parts = parseRecontactParts(db, 9, [
