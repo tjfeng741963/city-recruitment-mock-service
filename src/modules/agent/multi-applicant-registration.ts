@@ -4,7 +4,7 @@ import { devicePositionId } from "../../shared/device-factories.js";
 import { deviceInviteGroupBinding, ensureGroupConversation, resolveDeviceInviteGroup } from "../../shared/invite-group.js";
 import { deviceReplyProvider } from "../dify/dify-reply.js";
 import { isDirectRecipient } from "../messaging/recipient-binding.js";
-import { appointmentConsentSignal, appointmentTime, isUnrelatedAppointmentQuestion } from "./appointment-consent.js";
+import { appointmentConsentSignal, appointmentTime, asksBothToAttend, isUnrelatedAppointmentQuestion } from "./appointment-consent.js";
 import { appointmentSettings, groupNoticeText } from "./appointment-dispatch.js";
 import { archiveNoticeCompany, archiveNoticePosition, DEFAULT_GROUP_TEMPLATE } from "./archive-notify.js";
 import { oldCustomerPolicy } from "./old-customers.js";
@@ -15,7 +15,7 @@ export const APPLICANT_GROUP_PREFIX = "applicant-group-notify:";
 
 type Applicant = { name: string; phone: string };
 type Slot = { date: string; time: string };
-type Invite = Slot & { immediate: boolean; deliveredText: string };
+type Invite = Slot & { immediate: boolean; deliveredText: string; eventNumber?: bigint };
 export type MultiApplicantScope = { code: string; account: string; session: string; position: number };
 type Archive = Applicant & { city: string; interview_confirmed: boolean; interview_date: string; interview_time: string };
 type DraftRow = { people_json: string; accepted_date: string; accepted_time: string; last_turn_id: string };
@@ -31,6 +31,7 @@ const namedOthers = /两个人|我们俩|我们两个|俩人|我们都|我和.{1
 const pluralCommitment = /(?:我们(?:两个人|俩|两个)?|两(?:个人|位|人)|俩人)(?:也|都|一起|会|可以|能|确定|愿意|准时|要|想|一定|将|去|来|参加|到厂|面试|报名|[\s,，]){0,12}(?:来|去|到厂|参加)(?:面试|现场)?(?:[\s,，。.!！;；]|$)/u;
 const uncertainty = /如果|要是|可能|不一定|再看看|还没确定|不去|不来|不能|不行|来不了|去不了|取消|改期|改时间|改到|改成|改天|换到|推迟|提前|吗|么|[?？]/u;
 const changedPlans = /改期|改时间|改天|(?:面试|场次|到场|预约时间).{0,6}(?:改到|改成|换到|推迟|提前)|(?:推迟|提前).{0,6}(?:面试|场次|到场|预约时间)/u;
+const onlyOne = /(?:只有?|就)(?:我|他|她)(?:自己|一个人?|一人)|(?:只有?|就)(?:来|去|到|报名|参加)一(?:位|人|个)/u;
 const sharedContact = /(?:共用|同用|同一个|一样的|都用).{0,10}(?:手机|电话|号码)|(?:手机|电话|号码).{0,10}(?:共用|同用|一样|通用)/u;
 const rejectedName = /面试|报名|电话|手机|我们|你们|可以|参加|一起|时间|同事|朋友|员工|联系|人员|本人|过来|一下|两位|好的/u;
 const validName = (value: string) => !rejectedName.test(value);
@@ -47,6 +48,20 @@ function readDraft(db: DatabaseSync, scope: MultiApplicantScope) {
   return { people, turnId: row.last_turn_id, accepted: row.accepted_date ? { date: row.accepted_date, time: row.accepted_time } : undefined };
 }
 
+/** Recheck the actual two submitted pairs before restoring an older, unaccepted draft. */
+export function submittedPair(db: DatabaseSync, scope: MultiApplicantScope, original: string, primary: Applicant) {
+  const draft = readDraft(db, scope);
+  const text = original.normalize("NFKC").trim();
+  const matches = [...text.matchAll(paired)];
+  if (!draft || draft.accepted || !Array.isArray(draft.people) || draft.people.length !== 2 || matches.length !== 2
+      || text.match(phone)?.length !== 2 || sharedContact.test(text)
+      || !draft.people.every(person => person?.name && validName(person.name)
+        && matches.some(match => person.name === match[1] && person.phone === match[2]))
+      || !draft.people.some(person => person.name === primary.name && person.phone === primary.phone)) return;
+  const other = draft.people.find(person => person.phone !== primary.phone && person.name !== primary.name);
+  if (other) return { people: draft.people, other };
+}
+
 /** Exact submitted pairs only. Never assign two loose phone numbers by line/list order. */
 export function prepareMultiApplicantRegistration(db: DatabaseSync, scope: MultiApplicantScope, input: string, turnId: string,
   prior: (Applicant & { interview_date: unknown; interview_time: unknown; interview_confirmed: unknown }) | undefined,
@@ -59,18 +74,22 @@ export function prepareMultiApplicantRegistration(db: DatabaseSync, scope: Multi
   const collective = namedOthers.test(normalized);
   const multiple = new Set(numbers).size > 1 || (collective
     && (matches.length > 0 || lone.length > 0 || /面试|报名|登记|同行|一起/u.test(normalized)));
-  const cancelsDraft = draft && !isUnrelatedAppointmentQuestion(normalized) && (changedPlans.test(normalized)
-    || ["decline", "tentative"].includes(appointmentConsentSignal(normalized)));
-  const acceptsPrompt = Boolean(draft?.people.length === 2 && currentInvite?.immediate
-    && currentInvite.deliveredText === confirmBoth(currentInvite).normalize("NFKC")
-    && recruitmentAcknowledgement(normalized) === "affirmative");
-  const continuesDraft = draft && (acceptsPrompt || pluralCommitment.test(normalized)
+  const cancelsDraft = draft && (onlyOne.test(normalized) || (!isUnrelatedAppointmentQuestion(normalized)
+    && (changedPlans.test(normalized) || ["decline", "tentative"].includes(appointmentConsentSignal(normalized)))));
+  const answersInvite = draft?.people.length === 2 && currentInvite?.immediate
+    && recruitmentAcknowledgement(normalized) === "affirmative";
+  const acceptsPrompt = answersInvite && asksBothToAttend(currentInvite.deliveredText)
+    && currentInvite.eventNumber !== undefined && currentInvite.eventNumber > BigInt(draft.turnId)
+    && currentInvite.eventNumber < BigInt(turnId)
+    && (!prior?.interview_confirmed || (prior.interview_date === currentInvite.date && prior.interview_time === currentInvite.time));
+  const needsJointConfirmation = answersInvite && !draft.accepted && !prior?.interview_confirmed;
+  const continuesDraft = draft && (acceptsPrompt || needsJointConfirmation || pluralCommitment.test(normalized)
     || matches.length === 1 && draft.people.some(item => item.name === matches[0][1]));
   if (!multiple && !continuesDraft && !cancelsDraft) return;
   if (draft && BigInt(turnId) < BigInt(draft.turnId)) return { people: [], message: "", obsolete: true };
   if (cancelsDraft) return {
     people: draft.people, ambiguous: true,
-    message: "收到，两位的面试安排需要重新确认。确认后我再登记。",
+    message: onlyOne.test(normalized) ? "收到，请问是哪一位参加面试？" : "收到，两位的面试安排需要重新确认。确认后我再登记。",
   };
   if (!prior && !currentInvite && !draft && matches.length < 2 && !/面试|报名|登记/u.test(normalized)) return;
   const people = new Map<string, Applicant>((draft?.people ?? []).map(item => [item.name, { ...item }]));
