@@ -1293,8 +1293,8 @@ describe("agent chat routes", () => {
     expect(anchors()).toEqual([]);
   });
 
-  it("同文件的停用记录不阻止本岗位已启用视频，通用宿舍图仍需核对", async () => {
-    const fixture = recontactFixture("有车间视频和宿舍照片吗？工资多少？");
+  it("同文件的停用记录不阻止本岗位已启用视频，明确要实拍时不代发通用图", async () => {
+    const fixture = recontactFixture("有车间视频和本厂宿舍实拍照片吗？工资多少？");
     const add = app.db.prepare("INSERT INTO media_assets(name,kind,storage_path,sha256,position_id,status) VALUES (?,?,?,?,?,?)");
     add.run("外厂宿舍.jpg", "image", "d.jpg", "d".repeat(64), 0, "enabled");
     add.run("旧岗位车间.mp4", "video", "v.mp4", "a".repeat(64), 0, "disabled");
@@ -1307,6 +1307,87 @@ describe("agent chat routes", () => {
     expect(result.reply.messages).toEqual([{ type: "text", content: "22元/小时。" }, {type:"video", name:"副本.mp4"}]);
     const session = app.db.prepare("SELECT context_json FROM agent_session WHERE session_key=?").get(fixture.contact);
     expect(String(session?.context_json)).not.toMatch(/刚给你发|外厂宿舍|旧岗位车间/);
+  });
+
+  function addRecruitmentMedia() {
+    const add = app.db.prepare("INSERT INTO media_assets(name,kind,storage_path,sha256,position_id,status) VALUES (?,?,?,?,?,?)");
+    add.run("地铁宿舍.jpg", "image", "room.jpg", "a".repeat(64), 0, "enabled");
+    add.run("饭堂伙食.jpg", "image", "food.jpg", "b".repeat(64), 0, "enabled");
+    add.run("raw.mp4", "video", "work.mp4", "c".repeat(64), positionId, "enabled");
+    add.run("宿舍旧视频.mp4", "video", "old.mp4", "d".repeat(64), positionId, "disabled");
+    add.run("外厂宿舍.mp4", "video", "other.mp4", "e".repeat(64), positionId + 10, "enabled");
+    return add;
+  }
+
+  it.each([
+    ["住宿的话，能给我安排下铺嘛？\n宿舍发个视频给我看看", ["地铁宿舍.jpg"]],
+    ["那宿舍环境呢", ["地铁宿舍.jpg"]],
+    ["宿舍怎么样\n可以发个视频给我看看吗", ["地铁宿舍.jpg"]],
+    ["工作视频不用了，宿舍照片发一张", ["地铁宿舍.jpg"]],
+    ["住宿可以安排下铺吗，发个工作视频", ["raw.mp4"]],
+    ["有宿舍和工作视频吗", ["地铁宿舍.jpg", "raw.mp4"]],
+    ["工作和宿舍视频发一下", ["地铁宿舍.jpg", "raw.mp4"]],
+    ["有住宿环境工作视频这些的吗\n有的话可以发几个我看看", ["地铁宿舍.jpg", "raw.mp4"]],
+    ["有车间视频和宿舍照片吗？工资多少？", ["地铁宿舍.jpg", "raw.mp4"]],
+    ["发一下饭堂照片", ["饭堂伙食.jpg"]],
+  ] as const)("按请求分别选取公用参考图和本岗位视频 %s", async (input, names) => {
+    const fixture = recontactFixture(input);
+    addRecruitmentMedia();
+    mockAgentReply({ messages: [
+      { type: "text", content: "22元/小时。这是咱们厂的宿舍实拍。这个岗位的现场图片或视频还需要核实。" },
+      { type: "image", name: "地铁宿舍.jpg" }, { type: "image", name: "地铁宿舍.jpg" },
+      { type: "video", name: "raw.mp4" },
+    ] });
+    const { reply } = (await fixture.chat({ ordered_reply: true })).json();
+    expect(reply.messages.slice(1).map((item: { name: string }) => item.name)).toEqual(names);
+    expect(reply.messages[0].content).toContain("22元");
+    if (names.some(name => name.endsWith(".jpg"))) expect(reply.messages[0].content).toContain("参考");
+    expect(reply.messages[0].content).not.toMatch(/咱们厂|核实|已发|查收/);
+    if (/宿舍.*视频/.test(input)) expect(reply.messages[0].content).toContain("暂无宿舍视频");
+  });
+
+  it("宿舍有专属视频时优先使用，工作视频独立保留", async () => {
+    const fixture = recontactFixture("宿舍视频和工作视频都发一下");
+    addRecruitmentMedia().run("本厂宿舍.mp4", "video", "room.mp4", "f".repeat(64), positionId, "enabled");
+    mockAgentReply({ messages: [{ type: "text", content: "可以的。" }] });
+    const { reply } = (await fixture.chat()).json();
+    expect(reply.messages.slice(1)).toEqual([
+      { type: "video", name: "本厂宿舍.mp4" }, { type: "video", name: "raw.mp4" },
+    ]);
+  });
+
+  it("接着上一句宿舍问题要照片，使用启用的参考图", async () => {
+    const fixture = recontactFixture("宿舍几人间");
+    addRecruitmentMedia();
+    fixture.recordInbound("457", "有照片吗\n能看看不");
+    mockAgentReply({ messages: [{ type: "text", content: "这个岗位的现场图片或视频还需要核实。" }] });
+    const { reply } = (await fixture.chat({ text: "有照片吗\n能看看不", turn_id: "457" })).json();
+    expect(reply.messages).toEqual([
+      { type: "text", content: expect.stringContaining("宿舍参考图") },
+      { type: "image", name: "地铁宿舍.jpg" },
+    ]);
+  });
+
+  it.each(["宿舍几人间", "不用发宿舍照片了", "宿舍视频收到了", "宿舍只要视频，不要照片", "能视频面试吗", "宿舍有监控视频吗",
+    "工作视频看完了", "宿舍的照片挺好的", "工作视频发一下，算了不用了", "我拍了宿舍视频", "上班要带照片吗", "宿舍发个视频，不要参考图"])(
+    "公用素材不能触发无关或拒绝的请求 %s", async input => {
+      const fixture = recontactFixture(input);
+      addRecruitmentMedia();
+      mockAgentReply({ messages: [{ type: "text", content: "好的。" }] });
+      const { reply } = (await fixture.chat()).json();
+      expect(reply.messages.filter((item: { type: string }) => item.type !== "text")).toEqual([]);
+    },
+  );
+
+  it("工作视频和宿舍照片分开发来时只选各自所需的素材", async () => {
+    const fixture = recontactFixture("发个工作视频");
+    addRecruitmentMedia();
+    mockAgentReply({ messages: [{ type: "text", content: "可以。" }] });
+    const first = (await fixture.chat()).json().reply;
+    expect(first.messages.slice(1)).toEqual([{ type: "video", name: "raw.mp4" }]);
+    fixture.recordInbound("457", "那宿舍有图吗");
+    const second = (await fixture.chat({ text: "那宿舍有图吗", turn_id: "457" })).json().reply;
+    expect(second.messages.slice(1)).toEqual([{ type: "image", name: "地铁宿舍.jpg" }]);
   });
 
   it.each([

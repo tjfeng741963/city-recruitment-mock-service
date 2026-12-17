@@ -440,18 +440,83 @@ function videoTopic(value: string) {
   return "";
 }
 
+type ReplyAsset = { name: string; kind: string; position_id: number };
+const environmentTopics = [
+  { key: "dorm", label: "宿舍", pattern: /宿舍|住宿/u },
+  { key: "canteen", label: "食堂", pattern: /食堂|饭堂|伙食/u },
+  { key: "work", label: "工作现场", pattern: /工作|车间|生产|上班|厂区|工厂|流水线|岗位/u },
+] as const;
+const mediaDeclined = /不(?:用|要|必|想)|别发|别给|取消|已收到|看过了|看完了|(?<!没)收到了|(?<!没)收到视频|视频面试|视频通话|视频聊天|监控|带照片|证件照/u;
+const visual = /视频|照片|图片|发图|有图|张图|实拍/u;
+const visualRequest = /有|看|发|给|传|提供|没收到|实拍|想要|来[张个]|^(?:那|还有)?(?:宿舍|住宿|饭堂|食堂|工作|车间|岗位|上班|现场|面试)?(?:环境|的)?(?:视频|照片|图片)(?:呢|吗|嘛)?[?？]*$/u;
+
+function environmentMedia(input: string, previous: string, available: ReplyAsset[], positionId: number) {
+  const selected: ReplyAsset[] = [];
+  const notes: string[] = [];
+  const requested = new Map<string, string>();
+  // “工作和宿舍视频”共用一个格式词，“车间视频和宿舍照片”各自指定格式。
+  let context = previous;
+  for (const clause of input.split(/[，,。！？!?；;\n]/u)) {
+    if (!clause.trim()) continue;
+    if (mediaDeclined.test(clause)) {
+      if (/^(?:算了|还是)?(?:不用了|别发了|取消|不要了)/u.test(clause)) requested.clear();
+      context = "";
+      continue;
+    }
+    const environment = /(?:宿舍|住宿|饭堂|食堂|工作|车间)环境(?:呢|如何|怎么样|能看看吗|能看看嘛)?$/u.test(clause);
+    if (videoTopic(clause)) context = clause;
+    if (!environment && !(visual.test(clause) && visualRequest.test(clause))) continue;
+    const subject = context;
+    for (const { key, pattern } of environmentTopics) {
+      if (!pattern.test(subject)) continue;
+      const tail = subject === clause ? clause.slice(clause.search(pattern)) : clause;
+      const format = tail.match(visual)?.[0] || clause.match(visual)?.[0];
+      requested.set(key, format === "视频" ? "video" : "image");
+    }
+  }
+  if (!requested.size) return;
+  const allowShared = !/实拍|真实|本厂|不要参考/u.test(input);
+  const allowPhoto = !/只要.{0,5}视频|不要(?:参考|照片|图片)/u.test(input);
+  for (const { key, label } of environmentTopics) {
+    const kind = requested.get(key);
+    if (!kind) continue;
+    const matching = available.filter(asset => videoTopic(asset.name) === key);
+    const pick = (format: string) => {
+      const exact = matching.filter(asset => asset.kind === format && asset.position_id === positionId);
+      if (exact.length) return exact.length === 1 ? exact[0] : undefined;
+      if (key === "work" && format === "video") {
+        const unnamed = available.filter(asset => asset.position_id === positionId && asset.kind === format && !videoTopic(asset.name));
+        if (unnamed.length === 1) return unnamed[0];
+      }
+      const shared = matching.filter(asset => asset.kind === format && asset.position_id === 0);
+      return allowShared && shared.length === 1 ? shared[0] : undefined;
+    };
+    const fallback = kind === "video" && key !== "work" && allowPhoto;
+    const asset = pick(kind) ?? (fallback ? pick("image") : undefined);
+    if (!asset) continue;
+    selected.push(asset);
+    if (!asset.position_id || asset.kind !== kind) {
+      const missing = asset.kind !== kind ? "暂无" + label + "视频，" : "";
+      const format = asset.kind === "image" ? "参考图" : "参考视频";
+      notes.push(missing + "这是" + label + format + "，具体以现场为准。");
+    }
+  }
+  return { selected, notes };
+}
+
 function checkReplyMedia(db: DatabaseSync, positionId: number, facts: Record<string, string>,
-  input: string, messages: ReturnType<typeof normalizeReply>["messages"], allowSelection: boolean) {
+  input: string, messages: ReturnType<typeof normalizeReply>["messages"], allowSelection: boolean, previous: string) {
   const hasAttachment = messages.some(item => item.type !== "text");
   const wording = messages.map(item => item.content).join(" ");
-  const mediaContext = hasAttachment || /照片|图片|视频|实拍|发图|张图/.test(input + wording);
+  const mediaContext = hasAttachment || visual.test(input + wording) || input.includes("环境");
   if (!mediaContext) return messages;
 
   // 岗位问答中人工指定的素材由 faqMediaForQuestion 独立核对。这里控制模型自行挑选的附件。
   const available = db.prepare(`SELECT name,kind,position_id FROM media_assets
     WHERE status='enabled' AND position_id IN (0,?)`).all(positionId) as Array<{name:string; kind:string; position_id:number}>;
-  const rejectVideo = /不(?:用|要|必|想)|别发|别给|取消|已收到|看过了|收到视频|视频面试|视频通话|视频聊天/u.test(input);
-  const askVideo = /视频/u.test(input) && /有|看|发|给|传|提供|实拍|^.{0,6}视频[?？。！!]*$/u.test(input) && !rejectVideo;
+  const plan = allowSelection ? environmentMedia(input, previous, available, positionId) : undefined;
+  const rejectVideo = mediaDeclined.test(input);
+  const askVideo = /视频/u.test(input) && visualRequest.test(input) && !rejectVideo;
   const topic = videoTopic(input.match(/(?:车间|工作|岗位|上班|宿舍|住宿|饭堂|食堂|面试)(?:的|环境|现场|实拍)*视频/u)?.[0] || input);
   const candidates = available.filter(asset => asset.position_id === positionId && asset.kind === "video");
   const specific = candidates.filter(asset => topic && videoTopic(asset.name) === topic);
@@ -459,12 +524,12 @@ function checkReplyMedia(db: DatabaseSync, positionId: number, facts: Record<str
     : candidates.filter(asset => !videoTopic(asset.name) || videoTopic(asset.name) === "work");
   const onsiteRequest = /车间|宿舍|住宿|饭堂|食堂|伙食|厂区|工作(?:的)?(?:环境|内容|视频|照片|图片)|实拍|现场/u.test(input);
   const onsite = onsiteRequest || /车间|宿舍|住宿|饭堂|食堂|伙食|厂区|工作环境|工作内容|实拍|现场/u.test(wording);
-  const attachments: typeof messages = [];
+  const attachments: typeof messages = plan?.selected.map(asset => ({ type: asset.kind, name: asset.name })) ?? [];
   const texts: typeof messages = [];
   let removedClaim = false;
   for (const item of messages) {
-    if (item.type === "text") continue;
-    if (item.type === "video" && (rejectVideo || (topic && !suitable.some(asset => asset.name === (facts[item.name || ""] || item.name))))) continue;
+    if (item.type === "text" || plan || rejectVideo) continue;
+    if (item.type === "video" && topic && !suitable.some(asset => asset.name === (facts[item.name || ""] || item.name))) continue;
     const key = item.name?.trim() || "";
     const name = facts[key] || key;
     if (onsiteRequest && /面试|interview/i.test(key + name)) continue;
@@ -473,7 +538,7 @@ function checkReplyMedia(db: DatabaseSync, positionId: number, facts: Record<str
       attachments.push({ type: item.type, name });
     }
   }
-  if (allowSelection && askVideo && suitable.length === 1 && !attachments.some(item => item.type === "video")) {
+  if (!plan && allowSelection && askVideo && suitable.length === 1 && !attachments.some(item => item.type === "video")) {
     attachments.push({ type: "video", name: suitable[0].name });
   }
   // Check introductions against the attachments that survived validation, even
@@ -483,6 +548,7 @@ function checkReplyMedia(db: DatabaseSync, positionId: number, facts: Record<str
   for (const item of messages) {
     if (item.type !== "text") continue;
     const content = (item.content || "").split(/(?<=[。！？!?\n])/u).filter(sentence => {
+      if (plan?.selected.length && /视频|图片|照片|实拍|参考图|张图/u.test(sentence)) return false;
       if (hasVideo && askVideo && /视频/u.test(sentence)
           && (/核实|暂无|没有|暂时没有|发不了|无法发|不方便发/u.test(sentence)
             || (topic !== "interview" && /面试说明/u.test(sentence)))) return false;
@@ -497,7 +563,12 @@ function checkReplyMedia(db: DatabaseSync, positionId: number, facts: Record<str
     }).join("").trim();
     if (content) texts.push({ type: "text", content });
   }
-  if (!attachments.length && (hasAttachment || removedClaim)) {
+  if (plan?.notes.length) {
+    const note = plan.notes.join("");
+    const last = texts.at(-1);
+    if (last) last.content += note;
+    else texts.push({ type: "text", content: note });
+  } else if (!attachments.length && (hasAttachment || removedClaim)) {
     const notice = "这个岗位的现场图片或视频还需要核实。";
     const last = texts.at(-1);
     if (last) last.content += notice;
@@ -1754,7 +1825,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       }
 
       replyPayload.messages = checkReplyMedia(db, positionId, facts, input, replyPayload.messages,
-        !faqMatch && !replyPayload.handoff && !replyPayload.skip && !replyPayload.done);
+        !faqMatch && !replyPayload.handoff && !replyPayload.skip && !replyPayload.done, previousQuestion);
 
       const positionData = safeJson(positionRow(db, positionId)?.data_json ?? "");
       const locationChoice = !replyPayload.handoff && !replyPayload.done
