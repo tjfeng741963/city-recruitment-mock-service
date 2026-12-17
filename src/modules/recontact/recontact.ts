@@ -818,9 +818,7 @@ function nextWindow(now:number,start:number,end:number):number {
 function currentReason(db:DatabaseSync,job:Job,now:number): string {
   if (job.stop_reason) return job.stop_reason;
   const reminder=job.stage==='interview_reminder';
-  const recovery = job.origin_key.startsWith("registration-details:");
-  const target = recontactTarget(db, job.conversation_id, 0, now, reminder || recovery ? "auto" : job.source,
-    reminder || Boolean(job.schedule_json), reminder || recovery);
+  const target = recontactTarget(db,job.conversation_id,0,now,reminder?'auto':job.source,reminder||Boolean(job.schedule_json),reminder);
   if(reminder) {
     const booking=interviewReminderBooking(db,job.device_code,job.account_id,job.contact_id,job.position_id,now);
     const saved=job.reminder_json && JSON.parse(job.reminder_json);
@@ -847,12 +845,9 @@ function currentReason(db:DatabaseSync,job:Job,now:number): string {
   if (!target || target.account_id !== job.account_id || target.contact_id !== job.contact_id || target.tenant_id !== job.tenant_id
     || target.provider !== job.provider || target.mode_generation !== job.mode_generation || target.position_id !== job.position_id)
     return "账号、岗位或回复模式已切换";
-  if (recovery) {
-    const prompt = heldRegistrationPrompt(db, target, now);
-    if (!prompt || prompt !== jobSteps(db, job.id)[0]?.content) return "报名资料或原会话已变化";
-  } else if (target.reason && target.reason !== WAITING_ON_REPLY) return target.reason;
+  if (target.reason && target.reason !== WAITING_ON_REPLY) return target.reason;
   if (!reminder && target.baseline_inbound_id !== job.baseline_inbound_id) return "候选人已回复";
-  if (!recovery && target.reason) return target.reason;
+  if (target.reason) return target.reason;
   if (job.origin_key.startsWith("registration-slot:")) {
     const prompt = pendingRegistrationPrompt(db, target, now);
     if (!prompt || prompt !== jobSteps(db, job.id)[0]?.content) return "报名场次或原会话已变化";
@@ -1084,8 +1079,8 @@ function pendingRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, no
 
 const STUCK_PRIVATE_SEARCH = "企微搜索未进入原私聊，等待新的来信或会话信息";
 
-// Only recover a definite pre-send veto. Recheck the exact inbound, appointment
-// and generated question when the client asks for permission to send.
+// A confirmed appointment can still lack contact details. Only replay the
+// original question when both the trace and local journal prove it never started.
 function heldRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, now: number) {
   if (target.provider !== "agent" || target.reason !== LOCAL_REPLY_HELD
       || now - target.inbound_at >= DAY || target.inbound_at > now) return;
@@ -1099,6 +1094,7 @@ function heldRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, now: 
       WHERE device_code=q.device_code AND session_key=a.session_key ORDER BY created_at DESC,rowid DESC LIMIT 1)
     WHERE q.device_code=? AND q.account_id=? AND a.session_key=? AND a.position_id=?
       AND h.sync_state='current' AND h.backlog=0 AND h.reply_ready=1 AND h.observed_at>=?
+      AND q.received_at>=? AND q.observed_at>=?
       AND a.dify_device_code='' AND a.interview_confirmed=1 AND a.group_notified=0 AND a.arrival_status=''
       AND (a.name='' OR a.phone='') AND json_extract(item.value,'$.state')='held'
       AND json_extract(item.value,'$.error')=? AND json_extract(item.value,'$.message_id')=i.wecom_inbound_id
@@ -1115,7 +1111,7 @@ function heldRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, now: 
       AND NOT EXISTS (SELECT 1 FROM agent_messages m WHERE m.device_code=i.device_code AND m.customer_id=i.customer_id
         AND m.direction='outbound' AND julianday(m.created_at)>=julianday(i.created_at))`)
     .get(target.customer_id, target.baseline_inbound_id, target.device_code, target.account_id, target.contact_id,
-      target.position_id, now - 60_000, STUCK_PRIVATE_SEARCH);
+      target.position_id, now - 60_000, now - 15_000, now - 15_000, STUCK_PRIVATE_SEARCH);
   if (!row || !/^\d+$/u.test(String(row.wecom_inbound_id))
       || row.source_event_id !== inboundEventSource(target.device_code, target.contact_id, String(row.wecom_inbound_id))
       || !(stamp(String(row.delivery_at)) <= now - 120_000)
@@ -1124,20 +1120,27 @@ function heldRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, now: 
   if (row.preview === prompt && row.prompt === prompt) return prompt;
 }
 
-function prepareRegistrationQuestions(db: DatabaseSync, device: string, now: number) {
+export function nextRegistrationRecovery(db: DatabaseSync, device: string, now: number) {
+  if (nextWindow(now, SEND_START, SEND_END) !== now) return;
   const held = db.prepare(`SELECT c.id,json_extract(item.value,'$.message_id') AS mid
     FROM client_reply_queue q JOIN json_each(q.items_json) item
-    JOIN agent_conversations c ON c.device_code=q.device_code AND c.external_conversation_id=json_extract(item.value,'$.conv_id')
+    JOIN agent_conversations c ON c.device_code=q.device_code AND c.account_id=q.account_id
+      AND c.external_conversation_id=json_extract(item.value,'$.conv_id')
     WHERE q.device_code=? AND json_extract(item.value,'$.state')='held' AND json_extract(item.value,'$.error')=?
-    AND NOT EXISTS (SELECT 1 FROM recontact_jobs j WHERE j.conversation_id=c.id
-      AND j.origin_key='registration-details:' || json_extract(item.value,'$.message_id'))`).all(device, STUCK_PRIVATE_SEARCH);
+      AND NOT EXISTS (SELECT 1 FROM bridge_commands b WHERE b.device_code=q.device_code AND b.contact_id=c.external_conversation_id
+        AND (b.status IN ('queued','claimed','unknown') OR b.idempotency_key='registration-details:' || b.contact_id || ':' || json_extract(item.value,'$.message_id')))
+      AND NOT EXISTS (SELECT 1 FROM recontact_jobs j WHERE j.conversation_id=c.id
+        AND j.origin_key='registration-details:' || json_extract(item.value,'$.message_id')
+        AND NOT (j.status='failed' AND j.reason=?))`).all(device, STUCK_PRIVATE_SEARCH, LOCAL_REPLY_HELD);
   for (const candidate of held) {
     const target = recontactTarget(db, Number(candidate.id), 0, now, "auto", false, true);
     if (!target || activeJob(db, target) || legacyWait(db, target)) continue;
     const prompt = heldRegistrationPrompt(db, target, now);
-    if (prompt) enqueueJob(db, target, [{ kind: "text", value: prompt, delay_ms: 0 }],
-      "registration-details:" + candidate.mid, "batch", "", now, now);
+    if (prompt) return { target, prompt, key: `registration-details:${target.contact_id}:${candidate.mid}` };
   }
+}
+
+function prepareRegistrationQuestions(db: DatabaseSync, device: string, now: number) {
   const candidates = db.prepare(`SELECT c.id FROM agent_conversations c
     JOIN bridge_devices b ON b.device_code=c.device_code AND b.account_id=c.account_id
     JOIN agent_archive a ON a.session_key=c.external_conversation_id

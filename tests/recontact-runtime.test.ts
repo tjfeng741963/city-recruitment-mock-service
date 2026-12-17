@@ -56,16 +56,25 @@ describe("recontact device delivery", () => {
     return { prompt, eventId };
   }
 
+  function claimRegistration() {
+    return bridge.claim(code, "", true, true, false, true, true);
+  }
+
   it.each([["", "", "姓名和手机号"], ["小陈", "", "手机号"], ["", "13800000000", "姓名"]])(
     "recovers only the missing registration fields once after consent %s %s", (name, phone, missing) => {
-      const { prompt, eventId } = heldRegistration(name, phone, missing);
+      const { prompt } = heldRegistration(name, phone, missing);
       expect(recontactTarget(db, conversationId, 0, now, "batch")?.reason).toBeTruthy();
-      const command = bridge.claim(code, "", true);
-      expect(command).toMatchObject({ kind: "recontact", contact_id: cid, content: prompt, recontact_inbound_source: eventId });
-      expect(authorizeRecontactCommand(db, code, command!.id, command!.lease_token, now).ok).toBe(true);
+      expect(bridge.claim(code, "", true)).toBeNull();
+      const command = claimRegistration();
+      expect(command).toMatchObject({ kind: "manual_attachment", contact_id: cid, content: prompt,
+        attachment: { kind: "text", account_id: "account" } });
+      expect(() => bridge.receipt(code, command!.id, command!.lease_token, "succeeded", "S:account_other:42")).toThrow();
       bridge.receipt(code, command!.id, command!.lease_token, "succeeded", cid + ":42");
-      expect(new DeviceBridgeStore(db, () => now).claim(code, "", true)).toBeNull();
-      expect(db.prepare("SELECT status FROM recontact_steps").all()).toEqual([{ status: "sent" }]);
+      bridge = new DeviceBridgeStore(db, () => now);
+      expect(claimRegistration()).toBeNull();
+      bridge.observeOutbound(code, cid + ":42", cid, prompt, "测试联系人");
+      expect(claimRegistration()).toBeNull();
+      expect(db.prepare("SELECT content FROM agent_messages WHERE direction='outbound'").all()).toEqual([{ content: prompt }]);
     });
 
   it.each([
@@ -88,24 +97,24 @@ describe("recontact device delivery", () => {
   ])("does not resume a held registration when evidence is invalid: %s", sql => {
     heldRegistration();
     db.exec(sql);
-    expect(bridge.claim(code, "", true)).toBeNull();
+    expect(claimRegistration()).toBeNull();
   });
 
-  it.each(["inbound", "outbound"])("stops a claimed registration prompt on subsequent %s", direction => {
+  it.each(["inbound", "outbound"])("stops registration recovery on subsequent %s while waiting for an idle client", direction => {
     heldRegistration();
-    const command = bridge.claim(code, "", true)!;
-    expect(command).toBeTruthy();
+    expect(bridge.claim(code, "", true, true, true, true, true)).toBeNull();
     db.prepare(`INSERT INTO agent_messages(device_code,customer_id,direction,content,status,created_at)
       VALUES (?,?,?,'新消息',?,?)`).run(code, customerId, direction, direction === "inbound" ? "received" : "sent", new Date(now).toISOString());
-    expect(authorizeRecontactCommand(db, code, command.id, command.lease_token, now).ok).toBe(false);
+    expect(claimRegistration()).toBeNull();
   });
 
   it("keeps a registration failure isolated after the recovery also fails recipient verification", () => {
     heldRegistration();
-    const command = bridge.claim(code, "", true)!;
+    const command = claimRegistration()!;
     bridge.receipt(code, command.id, command.lease_token, "failed", "", false, "无法核对原会话");
-    expect(new DeviceBridgeStore(db, () => now).claim(code, "", true)).toBeNull();
-    expect(db.prepare("SELECT status FROM recontact_steps").all()).toEqual([{ status: "failed" }]);
+    bridge = new DeviceBridgeStore(db, () => now);
+    expect(claimRegistration()).toBeNull();
+    expect(db.prepare("SELECT status FROM bridge_commands").all()).toEqual([{ status: "failed" }]);
   });
 
   function queue() {

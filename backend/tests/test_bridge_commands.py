@@ -103,6 +103,34 @@ def _cfg(**over):
     return cfg
 
 
+@pytest.mark.parametrize("result", ["sent", "blocked", "wrong-account", "wrong-chat"])
+def test_registration_text_recovery_requires_bound_account_and_private_receipt(monkeypatch, result):
+    agent = _load_autopilot()
+    cid = COMMAND["contact_id"]
+    prompt = "麻烦发一下你的姓名和手机号，我帮你登记面试。"
+    command = {**COMMAND, "kind": "manual_attachment", "content": prompt,
+               "attachment": {"kind": "text", "account_id": ACCOUNT_ID}}
+    bridge = FakeBridge(command)
+    monkeypatch.setattr(agent.rlog, "queue_contact_state", lambda _: "held")
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda _, account: account == ACCOUNT_ID and result != "wrong-account")
+
+    def guarded_text(store, name, target, body, **options):
+        assert target == cid and body == prompt and options["require_recipient"]
+        assert options["authorize_before_paste"]() and options["dispatch_guard"]()
+        if result == "blocked":
+            return "blocked", "会话核验未通过", ""
+        return "sent", "", ("S:another" if result == "wrong-chat" else cid) + ":321"
+
+    sender = MagicMock(side_effect=guarded_text)
+    monkeypatch.setattr(agent, "_send_text", sender)
+    agent.pump_commands(_mock_store(), _cfg(), bridge=bridge)
+    assert sender.call_count == int(result != "wrong-account")
+    if result == "sent":
+        assert bridge.receipts[-1][2:] == ("succeeded", cid + ":321")
+    else:
+        assert bridge.receipts[-1][2] in ("failed", "unknown")
+
+
 @pytest.mark.parametrize("recipient_ok", [True, False])
 def test_manual_location_opens_verified_conversation_and_receipts_only_native_card(monkeypatch, recipient_ok):
     autopilot = _load_autopilot()

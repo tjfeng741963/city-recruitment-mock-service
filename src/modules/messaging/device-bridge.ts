@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { DIFY_GROUP_NOTIFICATION_PREFIX, deviceInviteGroupBinding, ensureGroupConversation, resolveDeviceInviteGroup } from "../../shared/invite-group.js";
 import type { MessageChannelProvider, OutboundMessageInput, OutboundMessageResult } from "./message-channel-provider.js";
 import { NOOP_NOTIFIER, type StreamNotifier } from "./stream-events.js";
-import { foregroundMessageWaiting, mainReplyBusy, noteRecontactCapability, queueDueRecontact, reconcileRecontact, recontactCommandInfo, revokeRecontactDevice } from "../recontact/recontact.js";
+import { foregroundMessageWaiting, mainReplyBusy, nextRegistrationRecovery, noteRecontactCapability, queueDueRecontact, reconcileRecontact, recontactCommandInfo, revokeRecontactDevice } from "../recontact/recontact.js";
 import { optionalRecontact } from "../recontact/recontact-effect.js";
 import { appointmentCommandValid, completeAppointmentRemark } from "../agent/appointment-dispatch.js";
 import { buildArchiveNoticeLine } from "../agent/archive-notify.js";
@@ -768,6 +768,27 @@ export class DeviceBridgeStore {
         this.db.prepare("UPDATE bridge_commands SET status='failed' WHERE id=? AND status='queued'").run(next.id);
       }
       next = nextQueued();
+    }
+    // This is the unfinished original reply. The desktop rejects follow-up
+    // campaigns on held conversations. Use the account-bound text sender only
+    // when idle, and reserve the specific inbound in the same transaction.
+    if (!next && !onlyKind && supportsManualAttachment && supportsRecontact && !deferRecontact) {
+      return optionalRecontact(this.db, () => {
+        const recovery = nextRegistrationRecovery(this.db, code, now);
+        if (!recovery) return null;
+        const { target, prompt, key } = recovery;
+        const attachment = { kind: "text", account_id: target.account_id };
+        const id = randomUUID();
+        const inserted = this.db.prepare(`INSERT OR IGNORE INTO bridge_commands
+          (id,device_code,tenant_id,customer_id,contact_id,content,idempotency_key,created_at,kind,attachment_json,
+           status,lease_token,lease_until)
+          SELECT ?,?,?,?,?,?,?,?,'manual_attachment',?,'claimed',?,?
+          WHERE NOT EXISTS (SELECT 1 FROM bridge_commands WHERE device_code=? AND status IN ('claimed','queued'))`)
+          .run(id, code, target.tenant_id, target.customer_id, target.contact_id, prompt, key, now,
+            JSON.stringify(attachment), randomBytes(24).toString("hex"), now + 30_000, code);
+        if (!inserted.changes) return null;
+        return { ...this.command(id)!, nickname: target.nickname, attachment };
+      }) ?? null;
     }
     if (!next) return null;
     // 回复就绪检查只针对「发消息」。登录二维码刷新恰恰发生在未登录、不可能
