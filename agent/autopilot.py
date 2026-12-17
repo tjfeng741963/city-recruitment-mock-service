@@ -1863,6 +1863,8 @@ def _visible_history_pair(store, cid, mid, term, lines):
         if block.size >= 4:
             candidates.append((index, term[block.a:block.a + block.size]))
     if len(candidates) != 1:
+        log("original_exchange_unmatched", scope="send", check="question", candidates=len(candidates),
+            question_chars=len(term))
         return False
     index, question = candidates[0]
     account = _recipient_account(store)
@@ -1877,11 +1879,13 @@ def _visible_history_pair(store, cid, mid, term, lines):
                     WHERE conversation_id=? AND message_id=?)
                 ORDER BY send_time,message_id LIMIT 2""", (cid, cid, mid)).fetchall()
             if len(rows) != 2:
+                log("original_exchange_unmatched", scope="send", check="missing_reply")
                 return False
             incoming, sent = rows
             if (str(incoming[0]) != mid or incoming[1] != peer or sent[1] != account
                     or _bubble_line(_read_message_text(incoming[4], incoming[3])) != term
                     or not 0 < _to_ts(sent[2]) - _to_ts(incoming[2]) <= 600):
+                log("original_exchange_unmatched", scope="send", check="adjacent_records")
                 return False
             # Only the immediate reply, with at most one intervening time label.
             following = lines[index + 1:index + 4]
@@ -1889,21 +1893,27 @@ def _visible_history_pair(store, cid, mid, term, lines):
             if clock:
                 stamp = datetime.fromtimestamp(_to_ts(sent[2]))
                 if (stamp.hour, stamp.minute) != (int(clock[1]), int(clock[2])):
+                    log("original_exchange_unmatched", scope="send", check="reply_time")
                     return False
                 following = following[1:]
             answer = _read_message_text(sent[4], sent[3])
             if not following or not 10 <= len(answer) <= 500:
+                log("original_exchange_unmatched", scope="send", check="reply_unavailable")
                 return False
             screen = "".join(following[:2])
             match = SequenceMatcher(None, answer, screen, autojunk=False).find_longest_match()
             fragment = answer[match.a:match.a + match.size]
             if (match.b >= len(following[0]) or match.a > 12
                     or len(re.findall(r"[\u4e00-\u9fff]", fragment)) < 10 or re.search(r"\d{7}", fragment)):
+                log("original_exchange_unmatched", scope="send", check="reply_fragment",
+                    clock_checked=bool(clock), reply_chars=match.size, starts_on_first=match.b < len(following[0]))
                 return False
             for piece, expected in ((question, incoming[0]), (fragment, sent[0])):
                 hits = db.execute("""SELECT conversation_id,message_id FROM message_table
                     WHERE instr(CAST(content AS BLOB),?)>0 LIMIT 2""", (piece.encode(),)).fetchall()
                 if len(hits) != 1 or tuple(hits[0]) != (cid, expected):
+                    log("original_exchange_unmatched", scope="send", check="uniqueness",
+                        incoming=expected == incoming[0], hits=len(hits))
                     return False
             log("original_exchange_verified", scope="send", question_chars=len(question),
                 reply_chars=len(fragment), clock_checked=bool(clock))
@@ -4197,7 +4207,19 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 raise _RecipientUnverified("search_did_not_close")
             if cursor_guard:
                 header_frame = _chat_header_frame()
-                if not header_frame or not search_enter_frame or header_frame[0] != search_enter_frame[0]:
+                # A selected history row may still be rendering. Read once more
+                # only in the same foreground window and original account.
+                if (not header_frame and inbound_anchor and search_enter_frame
+                        and win.win32gui.GetForegroundWindow() == search_enter_frame[0]
+                        and _opening_account_matches(store, account)):
+                    header_frame = _chat_header_frame()
+                    event("history_header_recheck", recovered=bool(
+                        header_frame and header_frame[0] == search_enter_frame[0]))
+                if not header_frame:
+                    event("history_verification_blocked", check="header_unavailable")
+                    raise _RecipientUnverified("ambiguous_search_target")
+                if not search_enter_frame or header_frame[0] != search_enter_frame[0]:
+                    event("history_verification_blocked", check="window_changed")
                     raise _RecipientUnverified("ambiguous_search_target")
                 after = _fresh_cursors(store, account)
                 if cursors_before.get(cid, (0, 0, 0))[2] > 0:
@@ -4205,10 +4227,19 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                     if after == cursors_before:
                         after = _fresh_cursors(store, account)
                     if not _only_target_opened(cursors_before, after, cid):
+                        event("history_verification_blocked", check="unread_mismatch")
                         raise _RecipientUnverified("ambiguous_search_target")
                 elif inbound_anchor:
-                    if (not _opening_account_matches(store, account) or after != cursors_before
-                            or _inbound_search_anchor(store, account, cid) != inbound_anchor):
+                    if not _opening_account_matches(store, account):
+                        event("history_verification_blocked", check="account_changed")
+                        raise _RecipientUnverified("ambiguous_search_target")
+                    if after != cursors_before:
+                        event("history_verification_blocked", check="cursor_conflict",
+                              target_changed=after.get(cid) != cursors_before.get(cid),
+                              snapshot_empty=not after)
+                        raise _RecipientUnverified("ambiguous_search_target")
+                    if _inbound_search_anchor(store, account, cid) != inbound_anchor:
+                        event("history_verification_blocked", check="anchor_changed")
                         raise _RecipientUnverified("ambiguous_search_target")
                     # The title can finish rendering after the matching bubble. Bind them
                     # only when both stay stable across the same read. Once bound, never
@@ -4234,8 +4265,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                     else:
                         raise _RecipientUnverified("inbound_not_stable")
                     if not transcript:
+                        event("history_verification_blocked", check="transcript_unavailable")
                         raise _RecipientUnverified("inbound_not_visible")
                     if _inbound_search_anchor(store, account, cid) != inbound_anchor:
+                        event("history_verification_blocked", check="anchor_changed_after_read")
                         raise _RecipientUnverified("ambiguous_search_target")
                     event("original_inbound_verified", inbound_id=inbound_anchor[0])
             if guard and retry_missing_heading:

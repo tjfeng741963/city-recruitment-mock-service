@@ -905,7 +905,8 @@ def test_shared_display_name_uses_the_original_peers_own_alternative(client):
 @pytest.mark.parametrize("change", ["none", "wrong-chat", "switched", "account", "stuck", "no-match",
                                     "expanded-composer", "switched-after-paste", "cleared-draft", "caret",
                                     "late-title", "title-keeps-changing", "new-window", "title-after-proof",
-                                    "registration", "registration-switched"])
+                                    "registration", "registration-switched", "header-loading",
+                                    "no-header", "switched-window", "cursor-conflict"])
 def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch, name, change):
     agent, store, _ = client
     store.names = {PEER: name, "rival": name}
@@ -918,7 +919,13 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
     title = (1, "same title")
-    monkeypatch.setattr(agent, "_chat_header_frame", lambda: title)
+    headers = {"header-loading": [None], "no-header": [None, None],
+               "switched-window": [(2, "other window")]}.get(change, [])
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: headers.pop(0) if headers else title)
+    if change == "cursor-conflict":
+        monkeypatch.setattr(agent, "_fresh_cursors", MagicMock(side_effect=[
+            {CID: (1, 2, 0), "other": (1, 2, 1)}, {CID: (1, 2, 0), "other": (1, 3, 0)},
+        ]))
     monkeypatch.setattr(agent, "_history_row", lambda hwnd, term: None if change == "no-match" else (152, 130))
     monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
     agent.win.win32gui.GetForegroundWindow.return_value = 1
@@ -983,7 +990,7 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
         agent.win.click.assert_not_called()
     else:
         agent.win.click.assert_called_once_with(162, 150)
-    if change in ("none", "expanded-composer", "cleared-draft", "caret", "late-title", "registration"):
+    if change in ("none", "expanded-composer", "cleared-draft", "caret", "late-title", "registration", "header-loading"):
         assert result[0] == "sent"
         agent.win.tap.assert_called_once_with("enter")
     else:
