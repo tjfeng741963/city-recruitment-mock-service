@@ -806,6 +806,54 @@ def test_short_job_questions_identify_only_the_original_chat(client, nickname):
     assert agent._inbound_search_anchor(store, ACCOUNT, CID) is None
 
 
+@pytest.mark.parametrize("case", [
+    "extra-glyph", "video", "wrong-chat", "reversed", "independent", "other-author",
+    "conflicting-line", "shared-question", "shared-answer", "duplicate", "late", "intervening",
+    "wrong-time", "other-account", "different-word", "two-edits", "unrelated-message",
+])
+def test_paired_history_requires_two_independent_unique_messages(client, case):
+    agent, store, _ = client
+    store.names = {PEER: "。", "second": "。"}
+    question = "有工作视频吗"
+    answer = "有的，这是咱们这个岗位的面试说明视频，你先看下车间环境和岗位情况"
+    observed = "有工作视颁吗"
+    if case == "extra-glyph":
+        question, observed = "需要带行李嘛", "需要带行李嘛😂"
+        answer = "没有硬性要求，看你自己方便，怎么方便怎么来。当天办理入职当天就安排吃住"
+    store.add(message(1, 100, text=question))
+    if case == "intervening":
+        store.add(message(2, 120, text="先不用发了"))
+    store.add(message(3, 800 if case == "late" else 513, text=answer,
+                      sender=PEER if case == "other-author" else ACCOUNT))
+    if case in ("shared-question", "shared-answer", "conflicting-line"):
+        rival = {"shared-question": "有工作视频么", "shared-answer": answer, "conflicting-line": observed}
+        store.add(message(4, 600, sender="second", cid="R:team", text=rival[case]))
+    lines = [observed, "昨天 " + time.strftime("%H:%M", time.localtime(513)), answer[:17], answer[17:]]
+    if case == "extra-glyph":
+        del lines[1]
+    if case == "wrong-time":
+        lines[1] = "昨天 " + time.strftime("%H:%M", time.localtime(733))
+    if case == "other-account":
+        store.account = "other"
+    if case == "different-word":
+        lines[0] = "有工作视频哦吗"
+    if case == "two-edits":
+        lines[0] = "有工作视吗频"
+    if case == "unrelated-message":
+        lines.insert(1, "另一条不相关的来信")
+    if case == "wrong-chat":
+        lines[0] = "想看宿舍视频"
+    if case == "independent":
+        lines = [observed]
+    if case == "duplicate":
+        lines.insert(0, observed)
+    if case == "reversed":
+        lines.reverse()
+    anchor = ("1", question)
+    matched = agent._visible_inbound_matches(store, CID, anchor, "\n".join(lines))
+    assert matched == (case in ("extra-glyph", "video"))
+
+
 @pytest.mark.parametrize("text", ["我是boss上联系的", "BOSS直聘上沟通过的", "我在boss上咨询过"])
 def test_job_source_anchor_must_be_unique_even_across_capitalization(client, text):
     agent, store, _ = client

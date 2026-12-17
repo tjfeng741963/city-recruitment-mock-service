@@ -1847,6 +1847,71 @@ def _registration_visible(store, account, cid, mid, visible):
         return False
 
 
+def _visible_history_pair(store, cid, mid, term, lines):
+    """A clipped glyph alone proves nothing. Require two unique records from the same exchange."""
+    from difflib import SequenceMatcher
+
+    if not re.fullmatch(r"[\u4e00-\u9fff]{6,18}", term):
+        return False
+    candidates = []
+    for index, line in enumerate(lines):
+        same_width = len(line) == len(term) and sum(a != b for a, b in zip(term, line)) == 1
+        trailing_glyph = len(line) == len(term) + 1 and line.startswith(term)
+        if not (same_width or trailing_glyph):
+            continue
+        block = SequenceMatcher(None, term, line, autojunk=False).find_longest_match()
+        if block.size >= 4:
+            candidates.append((index, term[block.a:block.a + block.size]))
+    if len(candidates) != 1:
+        return False
+    index, question = candidates[0]
+    account = _recipient_account(store)
+    peer = _recipient_other(account, cid)
+    if not peer:
+        return False
+    try:
+        with closing(store._conn("message.db")) as db:
+            rows = db.execute("""SELECT message_id,CAST(sender_id AS TEXT),send_time,content_type,content
+                FROM message_table WHERE conversation_id=? AND content_type<>1011
+                AND (send_time,message_id) >= (SELECT send_time,message_id FROM message_table
+                    WHERE conversation_id=? AND message_id=?)
+                ORDER BY send_time,message_id LIMIT 2""", (cid, cid, mid)).fetchall()
+            if len(rows) != 2:
+                return False
+            incoming, sent = rows
+            if (str(incoming[0]) != mid or incoming[1] != peer or sent[1] != account
+                    or _bubble_line(_read_message_text(incoming[4], incoming[3])) != term
+                    or not 0 < _to_ts(sent[2]) - _to_ts(incoming[2]) <= 600):
+                return False
+            # Only the immediate reply, with at most one intervening time label.
+            following = lines[index + 1:index + 4]
+            clock = re.fullmatch(r"(?:昨天|前天|今天)?(\d{1,2})[:：](\d{2})", following[0]) if following else None
+            if clock:
+                stamp = datetime.fromtimestamp(_to_ts(sent[2]))
+                if (stamp.hour, stamp.minute) != (int(clock[1]), int(clock[2])):
+                    return False
+                following = following[1:]
+            answer = _read_message_text(sent[4], sent[3])
+            if not following or not 10 <= len(answer) <= 500:
+                return False
+            screen = "".join(following[:2])
+            match = SequenceMatcher(None, answer, screen, autojunk=False).find_longest_match()
+            fragment = answer[match.a:match.a + match.size]
+            if (match.b >= len(following[0]) or match.a > 12
+                    or len(re.findall(r"[\u4e00-\u9fff]", fragment)) < 10 or re.search(r"\d{7}", fragment)):
+                return False
+            for piece, expected in ((question, incoming[0]), (fragment, sent[0])):
+                hits = db.execute("""SELECT conversation_id,message_id FROM message_table
+                    WHERE instr(CAST(content AS BLOB),?)>0 LIMIT 2""", (piece.encode(),)).fetchall()
+                if len(hits) != 1 or tuple(hits[0]) != (cid, expected):
+                    return False
+            log("original_exchange_verified", scope="send", question_chars=len(question),
+                reply_chars=len(fragment), clock_checked=bool(clock))
+            return True
+    except (AttributeError, OSError, OverflowError, TypeError, ValueError, sqlite3.Error):
+        return False
+
+
 def _visible_inbound_matches(store: Store, cid: str, anchor: tuple[str, str], visible: str) -> bool:
     """Match a whole bubble, or two exact list boundaries unique to the same original message."""
     mid, term = anchor
@@ -1867,7 +1932,7 @@ def _visible_inbound_matches(store: Store, cid: str, anchor: tuple[str, str], vi
     # stored message containing both fields, including group chats and self sends.
     parts = re.split(r"[/／、]", term)
     if len(parts) < 3 or min(len(parts[0]), len(parts[-1])) < 2:
-        return False
+        return _visible_history_pair(store, cid, mid, term, lines)
     first, last = parts[0], parts[-1]
     if not any(len(line) == len(term) and line.startswith(term[:len(first) + 1])
                and line.endswith(term[-len(last) - 1:])
