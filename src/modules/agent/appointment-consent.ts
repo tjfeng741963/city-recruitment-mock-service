@@ -77,6 +77,15 @@ export function isAppointmentConfirmationPrompt(text: string): boolean {
   return Boolean(attendanceClause(text));
 }
 
+/** Only the attendance question itself can turn a short answer into consent for two. */
+export function asksBothToAttend(text: string): boolean {
+  const prompt = normalize(text);
+  const question = attendanceClause(prompt)?.question.trim();
+  return Boolean(question && prompt.endsWith(question) && !prompt.slice(0, -question.length).includes("?")
+    && !/如果|假如|暂定|要是|可能|不是|取消|改期|还是|或者/u.test(prompt)
+    && /(?:两位|两个人|你们俩|你们两个|二位)(?:都|一起|是否|确定|也|可以|方便|准时|能|会|过){1,6}(?:来|到|去|参加)(?:厂里?|场|现场)?(?:面试)?(?:吗|么|不)?\?*$/u.test(question));
+}
+
 type AppointmentSlot = { date: string; time: string; configuredRange?: true };
 
 const clockText = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
@@ -182,6 +191,17 @@ export function appointmentSlotFromPrompt(prompt: string, day: string, configure
   const dated = segments.filter(part => dateCandidates(part, day).size > 0);
   const available = dated.filter(part => !excludesAppointment(part) && !otherAttendanceActivity.test(part));
   if (dated.length) clause = available.join(",");
+  // “每周一12点-12点半到厂面试，也就是12月21日周一。两位能到吗？”
+  // The recurring hours and the calendar date are in adjacent clauses.
+  if (available.length === 1 && /^也就是/u.test(clause) && !textPoints(clause).length && asksBothToAttend(prompt)) {
+    const recurring = segments[segments.indexOf(clause) - 1] || "";
+    const weekday = /每(?:周|星期)([日一二三四五六天])/u.exec(recurring)?.[1];
+    const [date] = dateCandidates(clause, day);
+    if (!weekday || weekday.replace("天", "日") !== "日一二三四五六"[new Date(date + "T00:00:00Z").getUTCDay()]
+        || !/面试/u.test(recurring) || excludesAppointment(recurring) || otherAttendanceActivity.test(recurring)
+        || textPoints(normalizedPrompt).length !== 2 || rangeStart(recurring, configured, date) === undefined) return;
+    clause = recurring + "," + clause;
+  }
   const dates = dateCandidates(clause, day);
   const times = new Set(textPoints(clause).map(point => point.minutes));
   if (dates.size !== 1) return;
@@ -421,5 +441,6 @@ export function recentAgentAppointment(db: DatabaseSync, code: string, session: 
     && normalize(row.content).split(/[,，。！？?；;!]/u).some(part => rulesOutSlot(part, localDate(row.millis), latest.slot.date, minutes)))) return;
   const immediate = latestIndex === 0;
   if (!immediate && invitations.some(item => item.slot.date !== latest.slot.date || item.slot.time !== latest.slot.time)) return;
-  return { ...latest.slot, immediate, deliveredText: latest.row.content, arrivalInstruction: latest.arrivalInstruction };
+  return { ...latest.slot, immediate, deliveredText: latest.row.content, arrivalInstruction: latest.arrivalInstruction,
+    eventNumber: eventNumber(session, latest.row.eventId) };
 }

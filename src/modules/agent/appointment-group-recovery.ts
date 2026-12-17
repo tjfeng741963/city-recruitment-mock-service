@@ -8,7 +8,10 @@ import type { DeviceBridgeStore } from "../messaging/device-bridge.js";
 import { isDirectRecipient } from "../messaging/recipient-binding.js";
 import { deviceReplyProvider } from "../dify/dify-reply.js";
 import { replyModePending } from "../dify/reply-mode-transition.js";
-import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime } from "./appointment-consent.js";
+import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, asksBothToAttend, isUnrelatedAppointmentQuestion } from "./appointment-consent.js";
+import { allowedPoints, pointToMinutes } from "./interview-time-guard.js";
+import { saveMultiApplicantRegistration, submittedPair, type MultiApplicantScope } from "./multi-applicant-registration.js";
+import { recruitmentAcknowledgement } from "./recruitment-acknowledgement.js";
 import { appointmentSettings, privateAppointmentNotice, renderTemplate } from "./appointment-dispatch.js";
 import { buildArchiveNoticeLine, groupNoticeAlreadyQueued, markGroupNoticeQueued } from "./archive-notify.js";
 import { oldCustomerPolicy } from "./old-customers.js";
@@ -23,8 +26,112 @@ function groupAlreadyContainsRegistration(db: DatabaseSync, group: string, phone
       AND instr(replace(replace(m.content,' ',''),'-',''),?)>0 LIMIT 1`).get(group,since,phone));
 }
 
+/** Replay only observed turns between the original two-person form and the delivered appointment. */
+function jointAcceptance(db: DatabaseSync, scope: MultiApplicantScope, customer: number, start: number,
+  date: string, time: string, hours: string) {
+  const messages = db.prepare(`SELECT m.content,m.direction,m.status,m.wecom_inbound_id,m.source_event_id,
+      date(m.created_at,'+8 hours') day, o.event_id,
+      json_extract(t.reply_json,'$.messages[0].content') delivered,
+      CASE WHEN json_type(t.reply_json,'$.appointment_delivery')='object'
+        THEN json_extract(t.reply_json,'$.appointment_delivery') END plan
+    FROM agent_messages m
+    LEFT JOIN bridge_outbound o ON o.device_code=m.device_code AND o.contact_id=? AND o.source_event_id=m.source_event_id
+    LEFT JOIN agent_execution_trace t ON t.device_code=m.device_code AND t.session_key=o.contact_id
+      AND t.position_id=? AND t.engine='agent' AND t.status='succeeded' AND t.delivery_status='sent'
+      AND t.delivery_message_id=o.event_id AND json_valid(t.reply_json)
+    WHERE m.device_code=? AND m.customer_id=? AND m.id>=? ORDER BY m.id LIMIT 61`)
+    .all(scope.session, scope.position, scope.code, customer, start);
+  if (messages.length > 60) return;
+  const weekday = "日一二三四五六"[new Date(date + "T00:00:00Z").getUTCDay()];
+  let joint = false;
+  let confirmedTurn = "";
+  let lastId = 0n;
+  let delivered = false;
+  for (const [index, row] of messages.entries()) {
+    const incoming = row.direction === "inbound";
+    const id = String(incoming ? row.wecom_inbound_id : String(row.event_id).slice(scope.session.length + 1));
+    if (!/^\d+$/u.test(id) || BigInt(id) <= lastId) return;
+    lastId = BigInt(id);
+    const text = String(row.content);
+    const previous = messages[index - 1];
+    if (!incoming) {
+      if (row.status !== "sent" || !String(row.event_id).startsWith(scope.session + ":")) return;
+      if (row.plan && text === "[位置]") {
+        const plan = JSON.parse(String(row.plan));
+        if (!confirmedTurn || plan.turn_id !== confirmedTurn || plan.account_id !== scope.account
+            || plan.date !== date || plan.time !== time || plan.text !== previous?.content
+            || previous.direction !== "outbound" || messages[index - 2]?.wecom_inbound_id !== confirmedTurn) return;
+        delivered = true;
+      }
+      continue;
+    }
+    if (row.status !== "received" || !String(row.source_event_id).startsWith("bridge-inbound:")) return;
+    if (!index) continue;
+    const affirmative = recruitmentAcknowledgement(text) === "affirmative";
+    const repeatsDay = /^(?:就|就是)?(?:周|星期)([日一二三四五六天])(?:啊|呀|吧)?[。！!]?$/u.exec(text.trim());
+    if (joint && !affirmative && !isUnrelatedAppointmentQuestion(text) && !/^对[啊呀]$/u.test(text.trim())
+        && repeatsDay?.[1].replace("天", "日") !== weekday) return;
+    if (delivered) continue;
+    if (!affirmative || previous.direction !== "outbound" || previous.content !== previous.delivered) continue;
+    const prompt = String(previous.content);
+    const slot = appointmentSlotFromPrompt(prompt, String(previous.day), hours);
+    if (!slot) continue;
+    const exact = slot.date === date && slot.time === time;
+    const inRange = slot.configuredRange && slot.date === date && allowedPoints(hours).includes(pointToMinutes(time) ?? -1);
+    if (!exact && !inRange) return;
+    if (asksBothToAttend(prompt)) joint = true;
+    if (joint && exact) confirmedTurn = id;
+  }
+  if (delivered) return confirmedTurn;
+}
+
+function recoverMissingCompanionNotices(db: DatabaseSync, code: string, account: string) {
+  const rows = db.prepare(`SELECT a.session_key,a.position_id,a.name,a.phone,a.city,a.interview_date,a.interview_time,
+      a.interview_address,p.data_json,c.customer_id,m.id,m.content,m.created_at,b.contact_id,b.content notice
+    FROM agent_multi_applicant_drafts d
+    JOIN agent_archive a USING(session_key,position_id)
+    JOIN service_positions p ON p.id=a.position_id AND p.status='enabled'
+    JOIN agent_conversations c ON c.external_conversation_id=d.session_key AND c.device_code=d.device_code
+      AND c.account_id=d.account_id AND c.state='active' AND c.takeover=0 AND c.recruit_status<>'disqualified'
+    JOIN bridge_contacts bc ON bc.device_code=d.device_code AND bc.customer_id=c.customer_id AND bc.contact_id=d.session_key
+    JOIN agent_messages m ON m.device_code=d.device_code AND m.customer_id=c.customer_id AND m.direction='inbound'
+      AND m.wecom_inbound_id=d.last_turn_id
+    JOIN bridge_commands b ON b.device_code=d.device_code AND b.idempotency_key='group-notify:'||d.session_key
+      AND b.status='succeeded' AND b.simulated=0 AND b.created_at>=d.updated_at
+    JOIN bridge_outbound o ON o.device_code=b.device_code AND o.contact_id=b.contact_id AND o.event_id=b.message_id
+    WHERE d.device_code=? AND d.account_id=? AND d.updated_at>=? AND d.accepted_date='' AND json_valid(d.people_json)
+      AND json_valid(p.data_json) AND b.message_id LIKE b.contact_id||':%'
+      AND a.interview_confirmed=1 AND a.group_notified=1 AND COALESCE(a.arrival_status,'')=''
+      AND a.interview_date>=date('now','+8 hours')`).all(code, account, Date.now() - 86_400_000);
+  if (!rows.length || deviceReplyProvider(db, code) !== "agent" || appointmentSettings(db, code).enabled || accountPaused(db, code)) return;
+  const group = resolveDeviceInviteGroup(db, code, deviceInviteGroupBinding(db, code));
+  const position = devicePositionId(db, code);
+  for (const row of rows) {
+    const session = String(row.session_key);
+    const date = String(row.interview_date), time = String(row.interview_time);
+    if (!group || group.conv_id !== row.contact_id || position !== row.position_id || !isDirectRecipient(account, session)
+        || !(appointmentTime(date, time) > Date.now()) || oldCustomerPolicy(db, code, session) === "paused") continue;
+    const scope = { code, account, session, position };
+    const primary = { name: String(row.name), phone: String(row.phone) };
+    const pair = submittedPair(db, scope, String(row.content), primary);
+    const address = String(row.interview_address || "");
+    if (!pair || row.notice !== buildArchiveNoticeLine(db, { ...primary, positionId: position,
+      interviewDate: date, interviewTime: time, interviewAddress: address })) continue;
+    if (groupAlreadyContainsRegistration(db, group.conv_id, pair.other.phone, String(row.created_at))
+        || db.prepare(`SELECT 1 FROM bridge_commands WHERE contact_id=? AND created_at>=?
+          AND instr(replace(replace(content,' ',''),'-',''),?)>0 LIMIT 1`)
+          .get(group.conv_id, Date.parse(String(row.created_at)), pair.other.phone)) continue;
+    const facts = normalizePositionFacts(JSON.parse(String(row.data_json)));
+    const turn = jointAcceptance(db, scope, Number(row.customer_id), Number(row.id), date, time, String(facts.interview_time || ""));
+    if (!turn) continue;
+    saveMultiApplicantRegistration(db, scope, turn, { people: pair.people, primary, accepted: { date, time }, message: "" },
+      { ...primary, city: String(row.city || ""), interview_confirmed: true, interview_date: date, interview_time: time }, address);
+  }
+}
+
 /** A group can become available after the private booking has already finished. */
 export function recoverMissingGroupNotices(db: DatabaseSync, code: string, account: string) {
+  recoverMissingCompanionNotices(db, code, account);
   const bookings = db.prepare(`SELECT a.session_key,a.position_id,a.interview_date,a.interview_time,
       a.name,a.phone,a.interview_address,c.customer_id
     FROM agent_archive a JOIN agent_conversations c ON c.external_conversation_id=a.session_key

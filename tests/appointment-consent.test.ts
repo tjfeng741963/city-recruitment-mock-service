@@ -129,6 +129,16 @@ describe("contextual appointment consent",()=>{
     expect(appointmentSlotFromPrompt("面试在12月14日周二12点到12点半，你能来吗？", "2026-12-10", configured)).toBeUndefined();
   });
 
+  it("associates recurring hours with their explicit calendar date in a shared invitation", () => {
+    const prompt = "明天（12月18日）没有面试安排，这边是每周一下午12点-12点半到厂里看车间面试，也就是12月21日周一。两位能到吗？";
+    const parse = (text: string) => appointmentSlotFromPrompt(text, "2026-12-17", "周一 下午12点-12点半准时到");
+    expect(parse(prompt)).toEqual({ date: "2026-12-21", time: "12:00", configuredRange: true });
+    expect(parse(prompt.replace("12月21日", "12月22日"))).toBeUndefined();
+    expect(parse(prompt.replace("每周一", "每周二"))).toBeUndefined();
+    expect(parse(prompt.replace("12点半", "13点"))).toBeUndefined();
+    expect(parse(prompt.replace("也就是", "或者"))).toBeUndefined();
+  });
+
   it("preserves an existing booking during an unrelated question", () => {
     expect(resolve("如果有宿舍，怎么收费？", { previousConfirmed: true })).toBe(true);
     expect(resolve("我可能要先问下社保", { previousConfirmed: true, scheduleChanged: true })).toBe(true);
