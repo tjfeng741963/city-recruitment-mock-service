@@ -828,11 +828,11 @@ def test_paired_history_requires_two_independent_unique_messages(client, case):
     if case in ("shared-question", "shared-answer", "conflicting-line"):
         rival = {"shared-question": "有工作视频么", "shared-answer": answer, "conflicting-line": observed}
         store.add(message(4, 600, sender="second", cid="R:team", text=rival[case]))
-    lines = [observed, time.strftime("昨天 %H:%M", time.localtime(513)), answer[:17], answer[17:]]
+    lines = [observed, "昨天 " + time.strftime("%H:%M", time.localtime(513)), answer[:17], answer[17:]]
     if case == "extra-glyph":
         del lines[1]
     if case == "wrong-time":
-        lines[1] = time.strftime("昨天 %H:%M", time.localtime(733))
+        lines[1] = "昨天 " + time.strftime("%H:%M", time.localtime(733))
     if case == "other-account":
         store.account = "other"
     if case == "different-word":
