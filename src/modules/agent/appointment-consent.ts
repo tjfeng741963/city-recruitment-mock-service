@@ -444,6 +444,15 @@ export function recentAgentAppointment(db: DatabaseSync, code: string, session: 
   const candidates = new Set(prompts.map(normalize));
   const outbounds = appointmentOutbounds(db, code, session, turnId);
   const inboundId = eventNumber(session, `${session}:${turnId}`);
+  // A location sent with the invitation is part of that turn. Keep all other
+  // intervening messages, including a later address answer, as a barrier.
+  const [card, preceding] = outbounds;
+  if (card?.content === "[位置]" && preceding && candidates.has(preceding.content)
+      && card.millis - preceding.millis <= 30_000 && inboundId !== undefined) {
+    const textId = eventNumber(session, preceding.eventId);
+    const cardId = eventNumber(session, card.eventId);
+    if (textId !== undefined && cardId === textId + 1n && cardId < inboundId) outbounds.shift();
+  }
   const invitations = outbounds.flatMap((row, index) => {
     if (!row.observed || !candidates.has(row.content)) return [];
     const day = localDate(row.millis);

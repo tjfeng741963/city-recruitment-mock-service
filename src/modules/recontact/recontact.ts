@@ -10,7 +10,7 @@ import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js
 import { directRecipientPeer, isDirectRecipient, readRecipientBinding } from "../messaging/recipient-binding.js";
 import { oldCustomerPolicy } from "../agent/old-customers.js";
 import { accountPaused } from "../agent/reply-owner.js";
-import { appointmentConsentSignal, appointmentTime, hasDeliveredArrivalForDraft, isAppointmentConfirmationPrompt, latestRecruitmentOutbound } from "../agent/appointment-consent.js";
+import { appointmentConsentSignal, appointmentTime, hasDeliveredArrivalForDraft, isAppointmentConfirmationPrompt, latestRecruitmentOutbound, recentAgentAppointment } from "../agent/appointment-consent.js";
 import { interviewRegistrationDetails, interviewRegistrationReply, pendingRegistrationText } from "../agent/recruitment-acknowledgement.js";
 import { parseInterviewSchedule, type InterviewSchedule, interviewRoundTimes } from "./interview-schedule.js";
 import { interviewReminderBooking } from "./interview-reminder.js";
@@ -1081,6 +1081,28 @@ export function foregroundMessageWaiting(db: DatabaseSync, device: string, now: 
     .get(device,now));
 }
 
+// Older replies sometimes asked for a date again after an affirmative short answer.
+// Recover the actual invitation only for a fresh question, never to book on the customer's behalf.
+function visitBeforeDetails(db: DatabaseSync, target: RecontactTarget,
+    draft: { name: string; phone: string; date: string; time: string }, hours: string) {
+  const rows = db.prepare(`SELECT m.direction,m.content,m.wecom_inbound_id,m.source_event_id,o.event_id
+    FROM agent_messages m LEFT JOIN bridge_outbound o ON o.device_code=m.device_code
+      AND o.source_event_id=m.source_event_id AND o.contact_id=?
+    WHERE m.device_code=? AND m.customer_id=? AND m.id<=? ORDER BY julianday(m.created_at) DESC,m.id DESC LIMIT 7`)
+    .all(target.contact_id, target.device_code, target.customer_id, target.baseline_inbound_id);
+  const [phone, name, request, clarification, answer, card, invite] = rows;
+  if (!invite || phone.content !== draft.phone || name.content !== draft.name
+      || request.content !== interviewRegistrationReply("", false)
+      || clarification.content !== "我再确认一下面试场次，方便的话请告诉我你能到厂的日期和时间。"
+      || !/^(?:行|好|可以|好的|没问题)[。！!]?$/u.test(String(answer.content)) || card.content !== "[位置]") return false;
+  if (![phone, name, answer].every(m => m.direction === "inbound" && /^\d+$/.test(String(m.wecom_inbound_id))
+      && m.source_event_id === inboundEventSource(target.device_code, target.contact_id, String(m.wecom_inbound_id)))
+      || ![request, clarification, card, invite].every(m => m.direction === "outbound" && m.event_id)) return false;
+  const slot = recentAgentAppointment(db, target.device_code, target.contact_id, String(answer.wecom_inbound_id),
+    [String(invite.content)], hours, draft);
+  return slot?.immediate && slot.date === draft.date && slot.time === draft.time;
+}
+
 function pendingRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, now: number) {
   if (target.provider !== "agent" || now - target.inbound_at >= DAY || accountPaused(db, target.device_code)) return;
   const row = db.prepare(`SELECT a.name,a.phone,a.interview_date AS date,a.interview_time AS time,
@@ -1102,7 +1124,8 @@ function pendingRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, no
   if (!offer || !interviewRegistrationDetails(row.details, offer, row.name, row.phone)) return;
   const facts = normalizePositionFacts(JSON.parse(row.data_json));
   const hours = String(facts.interview_time || facts.interview_time_text || "");
-  if (!hasDeliveredArrivalForDraft(db, target.device_code, target.contact_id, row.turn, row, hours, offer)) return;
+  if (!hasDeliveredArrivalForDraft(db, target.device_code, target.contact_id, row.turn, row, hours, offer)
+      && !visitBeforeDetails(db, target, row, hours)) return;
   return `面试安排是${row.date} ${row.time}，你确定能来吗？`;
 }
 
@@ -1195,10 +1218,26 @@ function prepareRegistrationQuestions(db: DatabaseSync, device: string, now: num
     ORDER BY m.id DESC LIMIT 20`).all(device, pendingRegistrationText, new Date(now - DAY).toISOString(), now - DAY);
   for (const candidate of candidates) {
     const target = recontactTarget(db, Number(candidate.id), 0, now);
-    if (!target || target.reason || activeJob(db, target) || legacyWait(db, target, false)) continue;
+    if (!target || target.reason || legacyWait(db, target, false)) continue;
     const value = pendingRegistrationPrompt(db, target, now);
-    if (value) enqueueJob(db, target, [{kind:"text", value, delay_ms:0}], "registration-slot:" + target.baseline_inbound_id,
-      "batch", "", now, now);
+    if (!value) continue;
+    db.exec("SAVEPOINT registration_question");
+    try {
+      // Only replace untouched automatic reminders for the exact same inbound.
+      const reminder = db.prepare(`SELECT * FROM recontact_jobs WHERE conversation_id=? AND device_code=?
+        AND account_id=? AND position_id=? AND baseline_inbound_id=? AND revision=1 AND status='scheduled'
+        AND source='auto' AND stage='interview_invite' AND origin_key LIKE 'auto:%'
+        AND NOT EXISTS (SELECT 1 FROM recontact_steps s WHERE s.job_id=recontact_jobs.id AND s.status<>'pending')`)
+        .get(target.id, device, target.account_id, target.position_id, target.baseline_inbound_id) as Job | undefined;
+      if (reminder) cancelJob(db, reminder, "资料已齐，改为确认原面试场次");
+      const created = enqueueJob(db, target, [{kind:"text", value, delay_ms:0}], "registration-slot:" + target.baseline_inbound_id,
+        "batch", "", now, now);
+      if (!created) db.exec("ROLLBACK TO registration_question");
+      db.exec("RELEASE registration_question");
+    } catch (error) {
+      db.exec("ROLLBACK TO registration_question; RELEASE registration_question");
+      throw error;
+    }
   }
 }
 

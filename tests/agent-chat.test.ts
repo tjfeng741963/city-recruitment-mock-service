@@ -418,6 +418,9 @@ describe("agent chat routes", () => {
 
   it.each([
     ["same schedule", "", "", true],
+    ["same schedule followed by a map", "", "map", true],
+    ["map across another question", "", "intervening", false],
+    ["delayed unrelated map", "", "old", false],
     ["conflicting interval", "下午1点-1点半", "", false],
     ["conflicting day", "", "other", false],
     ["another question", "", "question", false],
@@ -436,13 +439,54 @@ describe("agent chat routes", () => {
       .run(fixture.contact, positionId, date);
     app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)")
       .run(fixture.contact, positionId, JSON.stringify([{ role: "agent", reply: { messages: [{ type: "text", content: prompt }] } }]));
-    observeRecruitmentText(fixture, prompt);
+    observeRecruitmentText(fixture, prompt, change === "intervening" ? "453" : "454");
+    if (change === "intervening") observeRecruitmentText(fixture, "你想住宿吗？", "454");
+    if (["map", "intervening", "old"].includes(change)) {
+      new DeviceBridgeStore(app.db).observeOutbound(fixture.code, fixture.contact + ":455", fixture.contact,
+        "[位置]", "测试候选人", new Date(Date.now() - (change === "old" ? 1000 : 56000)).toISOString());
+    }
     mockAgentReply({ skip: true });
     const result = (await fixture.chat({ ordered_reply: true, durable_appointment_delivery: true })).json();
     expect(JSON.stringify(result.reply.messages).includes("姓名和手机号")).toBe(collect);
     expect(result.archive.interview_confirmed).toBe(collect);
     if (collect) expect(result.archive).toMatchObject({ interview_date: date, interview_time: "12:00" });
     expect(result.location_card).toBeUndefined();
+  });
+
+  it.each(["ready", "declined", "changed", "newer", "edited"])("定位卡后确认、复聊后分开发资料只恢复一次待定场次 %s", change => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-18T12:00:00+08:00"));
+    const fixture = recontactFixture(change === "declined" ? "去不了" : "行");
+    const { code, contact, recordInbound } = fixture;
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_time',?) WHERE id=?")
+      .run(change === "changed" ? "周二 下午12点-12点半准时到" : "周一 下午12点-12点半准时到", positionId);
+    app.db.prepare("INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time) VALUES (?,?,'张小明','13800138000','2026-12-21','12:00')")
+      .run(contact, positionId);
+    observeRecruitmentText(fixture, "周一下午12点-12点半能到厂里看车间吗？", "454");
+    observeRecruitmentText(fixture, "[位置]", "455");
+    const bridge = new DeviceBridgeStore(app.db);
+    const append = (id: string, text: string) => {
+      vi.advanceTimersByTime(1000);
+      bridge.observeOutbound(code, contact + ":" + id, contact, text, "测试候选人", new Date().toISOString());
+    };
+    append("457", "我再确认一下面试场次，方便的话请告诉我你能到厂的日期和时间。");
+    append("458", "麻烦发一下你的姓名和手机号，我帮你登记面试。");
+    vi.advanceTimersByTime(1000);
+    recordInbound("459", "张小明");
+    recordInbound("460", "13800138000");
+    app.db.prepare("UPDATE agent_messages SET wecom_inbound_id=CASE content WHEN '张小明' THEN '459' WHEN '13800138000' THEN '460' ELSE '456' END WHERE direction='inbound' AND device_code=?").run(code);
+    append("461", "报名信息已收到，面试时间待安排。");
+    if (change === "newer") recordInbound("462", "去不了");
+    app.db.prepare(`INSERT INTO recontact_jobs(tenant_id,position_id,conversation_id,customer_id,device_code,account_id,contact_id,
+        provider,mode_generation,source,stage,origin_key,baseline_inbound_id,due_at,created_at,revision)
+      SELECT c.tenant_id,?,c.id,c.customer_id,c.device_code,c.account_id,c.external_conversation_id,
+        'agent','','auto','interview_invite','auto:test',m.id,?,?,? FROM agent_conversations c JOIN agent_messages m USING(device_code,customer_id)
+        WHERE m.content='13800138000'`).run(positionId, Date.now()+600000, Date.now(), change === "edited" ? 2 : 1);
+    app.db.prepare("INSERT INTO recontact_steps(job_id,seq,kind,content,value,payload,delay_ms) SELECT id,1,'text','岗位介绍','岗位介绍','岗位介绍',0 FROM recontact_jobs").run();
+    for (let i = 0; i < 2; i++) queueDueRecontact(app.db, code, Date.now(), true, true);
+    const questions = app.db.prepare("SELECT content FROM recontact_steps WHERE content LIKE '面试安排是%'").all();
+    expect(questions).toEqual(change === "ready" ? [{ content: "面试安排是2026-12-21 12:00，你确定能来吗？" }] : []);
+    expect(app.db.prepare("SELECT interview_confirmed,group_notified FROM agent_archive").get()).toMatchObject({ interview_confirmed: 0, group_notified: 0 });
   });
 
   function registrationWithDeliveredSchedule() {
