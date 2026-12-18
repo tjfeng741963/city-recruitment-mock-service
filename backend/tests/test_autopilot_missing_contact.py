@@ -654,6 +654,41 @@ def test_new_contact_clock_pair_requires_two_ordered_inbounds(client, monkeypatc
     assert not agent._restore_history_search(store, CFG, ACCOUNT, first - 1)
 
 
+def test_read_after_failed_unread_navigation_needs_visible_pair_once(client, monkeypatch, tmp_path):
+    agent, store, ledger = client
+    start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
+    row = message(2, start + 3131, text="你好")
+    row["conv_name"] = CID
+    store.add(message(1, start, text="我已经添加了你，现在我们可以开始聊天了。"))
+    store.add(row)
+    ledger.queue_context(ACCOUNT, "before")
+    assert ledger.record_incoming(row)
+    monkeypatch.setattr(agent.time, "time", lambda: start + 7500)
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "stable")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent.recipient_locator, "unread_targets", lambda *_: {CID})
+    assert ledger.mark_recipient_blocked("2", CID, agent._AMBIGUOUS_RECIPIENT)
+    assert agent._restore_history_search(store, CFG, ACCOUNT, start - 1)
+    assert ledger.mark_recipient_blocked("2", CID, agent._AMBIGUOUS_RECIPIENT)
+    monkeypatch.setattr(agent.recipient_locator, "unread_targets", lambda *_: set())
+    monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", lambda *_: {CID: (1, 3, 0)})
+    monkeypatch.setattr(agent, "_recipient_search_field", lambda: (1, b"search"))
+    monkeypatch.setattr(agent, "_opening_pair_row", lambda *_: None)
+    monkeypatch.setattr(agent.time, "time", lambda: start + 8100)
+    assert not agent._restore_history_search(store, CFG, ACCOUNT, start - 1)
+    monkeypatch.setattr(agent, "_opening_pair_row", lambda *_: (134, 330))
+    monkeypatch.setattr(agent.time, "monotonic", lambda: start + 8200)
+    assert agent._restore_history_search(store, CFG, ACCOUNT, start - 1)
+    assert ledger.mark_recipient_blocked("2", CID, agent._AMBIGUOUS_RECIPIENT)
+    restarted = load_reply_store(tmp_path / "reply.db")
+    restarted.queue_context(ACCOUNT, "after")
+    monkeypatch.setattr(agent, "rlog", restarted)
+    monkeypatch.setattr(agent.time, "monotonic", lambda: start + 8400)
+    assert not agent._restore_history_search(store, CFG, ACCOUNT, start - 1)
+
+
 def test_unread_scan_resolves_name_when_session_row_has_no_name(client):
     agent, store, ledger = client
     stamp = int(time.time())
@@ -1739,6 +1774,51 @@ def test_retry_unanswered_unread_by_message_order_only_once(client, monkeypatch,
         assert restarted.mark_recipient_blocked("1", CID, reason)
         monkeypatch.setattr(agent.time, "time", lambda: now + 1000)
         assert not agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
+
+
+@pytest.mark.parametrize("case", ["question", "answered", "other", "newer", "paused", "attempted", "no-card", "unknown"])
+def test_question_after_opening_restores_only_the_unsent_answer(client, monkeypatch, case):
+    agent, store, ledger = client
+    now = int(time.time())
+    question = "你好，请问一下这边是什么类型的厂"
+    row = message(1, now - 3600, text=question)
+    row["conv_name"] = "🍊"
+    store.add(row)
+    store.add(message(2, now - 200, sender=ACCOUNT, text="招聘正文"))
+    store.add(message(3, now - 195, sender=ACCOUNT, kind=6, text="位置"))
+    ledger.queue_context(ACCOUNT, "before")
+    assert ledger.record_incoming(row)
+    cards = [] if case == "no-card" else [(2, "v1", now, "sent", CID + ":3")]
+    ledger.record_opening_evidence(CID, CID + ":2", "1", 1, "招聘正文", cards)
+    response = {"ok": True, "reply": "岗位解答", "parts": ["岗位解答"], "medias": []}
+    ledger.save_reply_plan(CID, "1", "old", response)
+    assert ledger.mark_recipient_blocked("1", CID, agent._STUCK_SEARCH)
+    with ledger._welcome_conn() as db:
+        db.execute("UPDATE reply_log SET scene='Agent' WHERE message_id='1'")
+        db.execute("UPDATE reply_plans SET attempted=?", (int(case == "attempted"),))
+    if case in ("answered", "newer"):
+        store.add(message(4, now - 90, sender=ACCOUNT if case == "answered" else PEER, text="已处理"))
+    if case == "unknown":
+        ledger.mark_unknown("1", CID, "回执不确定")
+    if case == "other":
+        store.add(message(5, now - 80, cid=f"S:{ACCOUNT}_other", sender="other", text=question.replace("，", ",")))
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "stable")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID} if case == "paused" else set())
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent, "_flow_store", lambda: {})
+    anchor = ("1", question)
+    assert agent._visible_inbound_matches(store, CID, anchor, question.replace("，", ",")) == (case != "other")
+    assert not agent._visible_inbound_matches(store, CID, anchor, question + "\n" + question)
+    assert not agent._visible_inbound_matches(store, CID, anchor, question.replace("厂", "店"))
+    agent._restore_catchup(store, CFG, ACCOUNT)
+    expected = [("1", "catchup-after-opening")] if case == "question" else []
+    assert [(r["message_id"], r["last_step"]) for r in ledger.pending()] == expected
+    if expected:
+        assert ledger.mark_recipient_blocked("1", CID, agent._STUCK_SEARCH)
+        ledger.save_reply_plan(CID, "1", "again", response)
+        agent._restore_catchup(store, CFG, ACCOUNT)
+        assert not ledger.pending()
 
 
 def test_opening_uses_only_unique_greeting_question_in_the_target_chat(client):
