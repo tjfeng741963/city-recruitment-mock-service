@@ -40,7 +40,21 @@ const validName = (value: string) => !rejectedName.test(value) && !timingFeedbac
 const scheduleQuestion = /^(?:今[天早晚]|明[天早晚]|后天|(?:周|星期)[一二三四五六日天]|几点|哪天|什么时候)(?:可以|能来|能去|有|有?面试|行)?(?:呢|吗|么|呀|啊)?\??$/u;
 const sameSlot = (a: Slot | undefined, b: Slot | undefined) => Boolean(a && b && a.date === b.date && a.time === b.time);
 const scopeParams = (scope: MultiApplicantScope) => [scope.code, scope.account, scope.session, scope.position] as const;
-const confirmBoth = (slot: Slot) => `两位的报名资料已收到。面试安排是${slot.date} ${slot.time}。两位都能来面试吗？`;
+const countLabel = (count: number) => count === 2 ? "两位" : count + "位";
+const confirmGroup = (slot: Slot, label: string) =>
+  `${label}的报名资料已收到。面试安排是${slot.date} ${slot.time}。${label}都能来面试吗？`;
+
+// Only join complete alternating name/number blocks. Lists with names first
+// and loose numbers afterwards must never be zipped by position.
+function registrationLines(input: string) {
+  const lines = input.normalize("NFKC").trim().split(/\r?\n/u).map(line => line.trim());
+  if (lines.length % 2 || !lines.every((line, index) => index % 2
+    ? /^1[3-9]\d{9}$/u.test(line)
+    : loneName.test(line) && validName(line) && !scheduleQuestion.test(line) && !recruitmentAcknowledgement(line))) {
+    return lines.join("\n");
+  }
+  return lines.filter((_, i) => i % 2 === 0).map((name, i) => name + " " + lines[2 * i + 1]).join("\n");
+}
 
 function readDraft(db: DatabaseSync, scope: MultiApplicantScope) {
   const row = db.prepare(`SELECT people_json,accepted_date,accepted_time,last_turn_id FROM agent_multi_applicant_drafts
@@ -54,7 +68,7 @@ function readDraft(db: DatabaseSync, scope: MultiApplicantScope) {
 /** Recheck the actual two submitted pairs before restoring an older, unaccepted draft. */
 export function submittedPair(db: DatabaseSync, scope: MultiApplicantScope, original: string, primary: Applicant) {
   const draft = readDraft(db, scope);
-  const text = original.normalize("NFKC").trim();
+  const text = registrationLines(original);
   const matches = [...text.matchAll(paired)];
   if (!draft || draft.accepted || !Array.isArray(draft.people) || draft.people.length !== 2 || matches.length !== 2
       || text.match(phone)?.length !== 2 || sharedContact.test(text)
@@ -75,7 +89,7 @@ export function attendanceReply(text: string, prompt: string) {
 export function prepareMultiApplicantRegistration(db: DatabaseSync, scope: MultiApplicantScope, input: string, turnId: string,
   prior: (Applicant & { interview_date: unknown; interview_time: unknown; interview_confirmed: unknown }) | undefined,
   currentInvite: Invite | undefined): Prepared | undefined {
-  const normalized = input.normalize("NFKC").trim();
+  const normalized = registrationLines(input);
   const numbers = normalized.match(phone) ?? [];
   const matches = [...normalized.matchAll(paired)].filter(match => validName(match[1]));
   const lines = normalized.split(/[\n;]/u).map(line => line.trim());
@@ -84,17 +98,20 @@ export function prepareMultiApplicantRegistration(db: DatabaseSync, scope: Multi
     .map(line => loneName.exec(line)?.[1] || "").filter(name => name && validName(name));
   const draft = readDraft(db, scope);
   const collective = namedOthers.test(normalized);
-  const multiple = new Set(numbers).size > 1 || (collective
+  const splitCompanion = prior?.name && prior.phone && matches.length === 1 && input.includes("\n")
+    && matches[0][1] !== prior.name && matches[0][2] !== prior.phone && normalized === matches[0][0];
+  const multiple = splitCompanion || new Set(numbers).size > 1 || (collective
     && (matches.length > 0 || lone.length > 0 || /面试|报名|登记|同行|一起/u.test(normalized)));
   const cancelsDraft = draft && (onlyOne.test(normalized) || (!isUnrelatedAppointmentQuestion(normalized)
     && (changedPlans.test(normalized) || ["decline", "tentative"].includes(appointmentConsentSignal(normalized)))));
-  const reply = draft?.people.length === 2 && currentInvite?.immediate
+  const count = draft?.people.length ?? 0;
+  const reply = count >= 2 && currentInvite?.immediate
     ? attendanceReply(normalized, currentInvite.deliveredText) : undefined;
-  const acceptsPrompt = reply === "affirmative" && draft && currentInvite && asksBothToAttend(currentInvite.deliveredText)
+  const acceptsPrompt = reply === "affirmative" && draft && currentInvite && asksBothToAttend(currentInvite.deliveredText, count)
     && currentInvite.eventNumber !== undefined && currentInvite.eventNumber > BigInt(draft.turnId)
     && currentInvite.eventNumber < BigInt(turnId)
     && (!prior?.interview_confirmed || (prior.interview_date === currentInvite.date && prior.interview_time === currentInvite.time));
-  const needsJointConfirmation = reply && !draft?.accepted && !prior?.interview_confirmed;
+  const needsJointConfirmation = reply && !draft?.accepted && (count > 2 || !prior?.interview_confirmed);
   const continuesDraft = draft && (acceptsPrompt || needsJointConfirmation || pluralCommitment.test(normalized)
     || matches.length === 1 && draft.people.some(item => item.name === matches[0][1]));
   if (!multiple && !continuesDraft && !cancelsDraft) return;
@@ -116,14 +133,20 @@ export function prepareMultiApplicantRegistration(db: DatabaseSync, scope: Multi
     }
     people.set(name, { name, phone: number });
   }
-  if (people.size > 2 || numbers.some(number => !matches.some(match => match[2] === number))) conflict = true;
+  if ((people.size > 2 && [...people.values()].some(person => !person.phone))
+      || numbers.some(number => !matches.some(match => match[2] === number))) conflict = true;
   const knownName = prior?.name || "", knownPhone = prior?.phone || "";
   const previous = knownName && knownPhone ? { name: knownName, phone: knownPhone } : undefined;
   const matchesArchive = [...people.values()].filter(item => item.phone
     && (!knownName || item.name === knownName) && (!knownPhone || item.phone === knownPhone));
   let primary = matchesArchive.length === 1 ? matchesArchive[0] : undefined;
   if (previous && people.get(previous.name)?.phone && !primary) conflict = true;
-  if (previous && !primary && people.size === 1 && /还有|另一|同伴|朋友|同事/u.test(normalized)) {
+  if (previous && !primary && splitCompanion && people.size === 1 && !people.has(previous.name)) {
+    people.delete(matches[0][1]);
+    people.set(previous.name, previous);
+    people.set(matches[0][1], { name: matches[0][1], phone: matches[0][2] });
+    primary = previous;
+  } else if (previous && !primary && people.size === 1 && /还有|另一|同伴|朋友|同事/u.test(normalized)) {
     people.set(previous.name, previous);
     primary = previous;
   }
@@ -136,17 +159,21 @@ export function prepareMultiApplicantRegistration(db: DatabaseSync, scope: Multi
   const priorSlot = prior?.interview_confirmed && appointmentTime(String(prior.interview_date || ""), String(prior.interview_time || "")) > Date.now()
     ? { date: String(prior.interview_date), time: String(prior.interview_time) } : undefined;
   const slot = priorSlot || (currentInvite?.immediate || sameSlot(currentInvite, draft?.accepted) ? currentInvite : undefined);
-  const committed = acceptsPrompt || (pluralCommitment.test(normalized) && !uncertainty.test(normalized));
+  const unchanged = count === people.size && draft?.people.every(person =>
+    people.has(person.name) && (!person.phone || people.get(person.name)?.phone === person.phone));
+  const committed = (unchanged && acceptsPrompt)
+    || (people.size === 2 && pluralCommitment.test(normalized) && !uncertainty.test(normalized));
   const accepted = asksSchedule || uncertainty.test(normalized) ? undefined
-    : committed ? slot : sameSlot(slot, draft?.accepted) ? draft?.accepted : undefined;
+    : committed ? slot : unchanged && sameSlot(slot, draft?.accepted) ? draft?.accepted : undefined;
   const list = [...people.values()];
+  const label = countLabel(list.length);
   const missing = list.filter(item => !item.phone).map(item => item.name);
   const message = list.length < 2
     ? "请把两位的姓名和对应手机号发给我，一人一行。"
     : missing.length ? `请再发一下${missing.join("和")}的手机号。`
-      : !slot ? "两位的报名资料已收到。请问两位打算哪天几点来面试？"
-        : !accepted ? confirmBoth(slot)
-          : "两位的报名资料已收到，按已确认的面试时间登记。";
+      : !slot ? `${label}的报名资料已收到。请问${label}打算哪天几点来面试？`
+        : !accepted ? confirmGroup(slot, label)
+          : `${label}的报名资料已收到，按已确认的面试时间登记。`;
   return { people: list, primary, accepted, message };
 }
 

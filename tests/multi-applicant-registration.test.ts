@@ -4,6 +4,7 @@ import { buildServer } from "../src/server.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
 import { buildArchiveNoticeLine } from "../src/modules/agent/archive-notify.js";
 import { ensureGroupConversation } from "../src/shared/invite-group.js";
+import { guessCustomerName } from "../src/modules/agent/agent-orchestrator.js";
 
 describe("Agent multi-applicant registration", () => {
   const code = "local-device-001", account = "1688858000000001", cid = `S:${account}_7881300000000002`;
@@ -51,6 +52,55 @@ describe("Agent multi-applicant registration", () => {
   afterEach(async () => { await app?.close(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
   const details = "张三 13800138000\n李四13900139000";
+  it("keeps a referral question out of the registration name", async () => {
+    const input = "这边我叫朋友一起过去的话有没介绍费";
+    expect(guessCustomerName(input)).toBe("");
+    const response = await chat(input, "17", at(17));
+    expect(response.archive?.name || "").toBe("");
+    expect(guessCustomerName("我叫张三，带朋友一起去")).toBe("张三");
+  });
+
+  it.each(["正确人数", "只问两位", "只同意两位", "新增后沿用旧确认"])(
+    "matches consecutive split forms and admits only the exact confirmed headcount %s", async condition => {
+      primaryArchive(true);
+      const forms = ["张三\n13800138000", "李四\n13900139000", "王五 \n13700137000", "赵六\n13600136000"];
+      await chat(forms[1], "20", at(20));
+      if (condition === "新增后沿用旧确认") {
+        invite("明天14:00面试，两位都能来吗？", 21);
+        await chat("可以", "22", at(22));
+      }
+      const before = groupCommands().length;
+      const result = await chat(forms.slice(2).join("\n"), "23", at(23));
+      expect(result.reply.messages[0].content).toContain("4位都能来面试吗");
+      expect(groupCommands()).toHaveLength(before);
+      expect(result.archive).toMatchObject(primary);
+      const draft = app.db.prepare("SELECT people_json,accepted_date FROM agent_multi_applicant_drafts WHERE session_key=?").get(cid);
+      expect(JSON.parse(String(draft?.people_json))).toEqual([primary, other,
+        { name: "王五", phone: "13700137000" }, { name: "赵六", phone: "13600136000" }]);
+      expect(draft?.accepted_date).toBe("");
+      invite(condition === "只问两位" ? "明天14:00面试，两位都能来吗？" : result.reply.messages[0].content, 24);
+      const answer = condition === "只同意两位" ? "我们两个人都可以来面试" : "可以";
+      await chat(answer, "25", at(25));
+      if (condition === "正确人数" || condition === "新增后沿用旧确认") {
+        expect(groupCommands()).toHaveLength(4);
+        for (const form of forms) {
+          const [name, number] = form.split(/\s+/u);
+          expect(groupCommands().filter(row => String(row.content).includes(name + " " + number))).toHaveLength(1);
+        }
+        await chat(answer, "25", at(25));
+        expect(groupCommands()).toHaveLength(4);
+      } else expect(groupCommands()).toHaveLength(before);
+    });
+
+  it("retains complete alternating registration lines and rejects loose lists", async () => {
+    const result = await chat("张三\n13800138000\n李四\n13900139000\n王五\n13700137000", "20");
+    expect(result.reply.messages[0].content).toContain("3位");
+    expect(groupCommands()).toHaveLength(0);
+    const invalid = await chat("周七\n郑八\n13500135000\n13400134000", "21");
+    expect(invalid.reply.messages[0].content).toContain("确认每位");
+    expect(groupCommands()).toHaveLength(0);
+  });
+
   it.each(["今天呢", "明天可以吗", "周一呢", "今天面试吗", "几点呢", "还早", "太晚了"])(
     "preserves both registrations when the message batch includes %s", async question => {
       invite("明天14:00面试，你能来吗？", 18);
