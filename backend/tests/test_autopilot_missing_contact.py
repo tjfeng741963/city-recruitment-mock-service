@@ -770,6 +770,22 @@ def test_colored_labels_do_not_identify_a_chat(client, monkeypatch, case):
     assert agent._opening_pair_row(pair, 1, draft) == expected.get(case)
 
 
+def test_preview_preserves_subpixel_text_and_clears_entire_marker(client):
+    agent, _, _ = client
+    neutral = b"\xf7\xf3\xf0\0"
+    # Real gray ClearType stems can have a red fringe. True draft labels
+    # are saturated across an entire word, including gaps between strokes.
+    edge = b"\xa3\xa0\xbd\0"
+    red = b"\x4e\x5a\xfc\0"
+    raw = neutral * 18 + (red * 7 + edge * 3) * 6 + red * 2 + neutral * 2 + edge * 20
+    cleaned, rows = agent._preview_column(raw, 102, name="")
+    assert min(cleaned[18*4:80*4:4]) == 255
+    assert max(cleaned[82*4::4]) < 90
+    assert max(rows[0]) == 79
+    _, rows = agent._preview_column(edge * 102, 102, name="")
+    assert rows == {}
+
+
 def test_job_bubble_excludes_map_and_only_reads_final_incoming_line(client, monkeypatch):
     agent, _, _ = client
     screenshot = MagicMock()
@@ -782,10 +798,12 @@ def test_job_bubble_excludes_map_and_only_reads_final_incoming_line(client, monk
             row[1+x*3:1+(x+length)*3] = bytes([shade]) * length * 3
     draw(270, 104, 530, 85)
     draw(20, 234, 540, 32)
+    rows[240][1+20*3:1+21*3] = b"\x10\x20\x48"
     monkeypatch.setattr(agent, "_transcript_rgb", lambda _: (b"".join(rows), width, height))
     def recognize(images, *a, **kw):
         assert b"\x55\x55\x55" not in images[0]
         assert b"\x20\x20\x20" in images[0]
+        assert b"\x48\x48\x48" in images[0]
         return "收到原文"
     monkeypatch.setattr(agent, "_read_recipient_ocr", recognize)
     assert agent._last_incoming_line(b"immutable") == "收到原文"
@@ -2139,7 +2157,7 @@ def test_read_followup_needs_latest_unique_question_and_confirmed_opening(client
         assert not ledger.pending()
 
 
-@pytest.mark.parametrize("change", ["veto", "unique-long", "map", "unknown", "newer", "sent", "other-chat",
+@pytest.mark.parametrize("change", ["veto", "unique-long", "map", "isolated", "unknown", "newer", "sent", "other-chat",
                                     "other-error", "paused", "unrecognized-recovery"])
 def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypatch, change):
     agent, store, ledger = client
@@ -2149,7 +2167,8 @@ def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypa
     store.add(message(1, now - 6600, sender=ACCOUNT, text="招聘正文"))
     store.add(message(2, now - 6590, sender=ACCOUNT, kind=6, text="位置"))
     store.add(message(3, now - 6100, sender=ACCOUNT, text="进厂可以先看车间和宿舍，具体工作安排会根据意愿确定"))
-    question = "我好像去看过这个厂，都是站着的，有坐着的吗" if change in ("unique-long", "map") else "流水线还是？"
+    long_question = change in ("unique-long", "map", "isolated")
+    question = "我好像去看过这个厂，都是站着的，有坐着的吗" if long_question else "流水线还是？"
     row = message(4, now - 4500, text=question)
     store.add(row)
     draft = "独立岗位，可以到厂看车间"
@@ -2164,14 +2183,16 @@ def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypa
     if change == "unrecognized-recovery":
         reason = "其他原因"
     error = "无法确定" if change == "other-error" else agent._RECIPIENT_BLOCKED
-    if change == "map":
+    if change in ("map", "isolated"):
         reason = "按原来信的独有分句或完整预览复核单条岗位答复"
+        if change == "isolated":
+            reason = "按同帧独立来信和原会话记录复核未发的岗位答复"
         error = agent._STUCK_SEARCH
     with ledger._welcome_conn() as db:
         db.execute("UPDATE reply_plans SET attempted=1")
         db.execute("""UPDATE reply_log SET status='held',scene='Agent',last_step='held',
                     error=?,replied_at=?""", (error, now - 600))
-        if change == "map":
+        if change in ("map", "isolated"):
             db.execute("UPDATE reply_plans SET attempted=0")
             db.execute("UPDATE reply_log SET last_step='recipient-blocked'")
         db.execute("""INSERT INTO reply_recoveries (conv_id,message_id,operator,reason,previous_status,
@@ -2189,7 +2210,7 @@ def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypa
     monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
     monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", lambda *_: {CID: (4, 4, 0)})
     monkeypatch.setattr(agent, "_visible_opening_candidate", lambda *a, **kw: True)
-    assert agent._restore_opening_answer(store, CFG, ACCOUNT, now - 86400) == (change in ("veto", "unique-long", "map"))
+    assert agent._restore_opening_answer(store, CFG, ACCOUNT, now - 86400) == (change == "veto" or long_question)
     assert not agent._restore_opening_answer(store, CFG, ACCOUNT, now - 86400)
 
 
