@@ -3193,6 +3193,45 @@ def _chat_header_frame() -> tuple[int, str] | None:
         return None
 
 
+def _transcript_box(pixels, width, height):
+    """Find the top of the white composer, including when its draft is selected."""
+    box = compat.detect_input_box(pixels, width, height)
+    if len(pixels) != width * height * 4:
+        return box
+    # Selection interrupts the white column in the middle of the composer.
+    # Its side padding spans the toolbar, the draft and the bottom margin.
+    # Follow both edges to avoid treating the selected draft as chat text.
+    if box:
+        left, top, right, base = box
+    else:
+        divider = _chat_pane_left(pixels, width, height)
+        if divider is None:
+            return None
+        for base in range(height - 6, max(height - 100, 0), -2):
+            start = (base * width + divider) * 4
+            row = pixels[start:(base + 1) * width * 4]
+            white = bytes(int(min(b, g, r) >= 252) for b, g, r in zip(row[::4], row[1::4], row[2::4]))
+            run = re.search(b"\x01{140,}", white)
+            if run and run.start() <= 60:
+                left, right = divider + run.start(), divider + run.end() - 1
+                break
+        else:
+            return None
+        top = base
+    def white_at(x, y):
+        offset = (y * width + x) * 4
+        return min(pixels[offset:offset + 3]) >= 252
+
+    edge = base
+    while edge > 0 and white_at(left + 5, edge - 1) and white_at(right - 5, edge - 1):
+        edge -= 1
+    if base - edge >= 60:
+        top = min(top, edge)
+    if base - top < 30:
+        return None
+    return left, top, right, base
+
+
 def _chat_transcript(hwnd: int) -> bytes | None:
     """Read only the chat area between its header and composer, excluding list and profile."""
     from screenshot import encode_png, grab
@@ -3201,21 +3240,18 @@ def _chat_transcript(hwnd: int) -> bytes | None:
         if win.win32gui.GetForegroundWindow() != hwnd:
             return None
         width, height, pixels = grab(hwnd, method="screen")
-        box = compat.detect_input_box(pixels, width, height)
+        box = _transcript_box(pixels, width, height)
         if win.win32gui.GetForegroundWindow() != hwnd:
             return None
-        # The selected draft is no longer a white rectangle. Keep the proof
-        # above the toolbar and outside the composer even when it expands.
+        # Keep the proof above the toolbar and outside the composer.
         if box:
             left, bottom, right, _ = box
             # The final bubble can start 40 px above the composer. Preserve
             # its text while keeping the toolbar and the draft outside OCR.
             bottom -= 20
         else:
-            left = _chat_pane_left(pixels, width, height)
-            if left is None:
-                return None
-            bottom, right = int(height * .45), min(left + 380, width - 4)
+            log("transcript_box_missing", scope="send", width=width, height=height)
+            return None
         top = max(64, int(height * .10))
         if bottom <= top or right <= left:
             return None
@@ -3966,6 +4002,15 @@ def _opening_clock_pair(store, account, cid):
     peer = _recipient_other(account, cid)
     if not peer or _recipient_account(store) != account:
         return None
+
+    def declined(check):
+        # Keep evidence of the first failed check without logging private content.
+        diagnostics = vars(store).setdefault("_opening_pair_checks", {})
+        if diagnostics.get(cid) != check:
+            diagnostics[cid] = check
+            log("opening_pair_ineligible", scope="send", check=check, message_id=str(latest[0]))
+        return None
+
     try:
         database = store._conn("message.db")
         if database is None:
@@ -3994,17 +4039,20 @@ def _opening_clock_pair(store, account, cid):
                 # unique friend event, and require the exact system tip in chat.
                 if reply not in ("你好", "您好") or end <= start:
                     return None
-                name = store.contacts().get(peer, "").strip() or _conversation_peer_name(store, cid)
+                sessions = store.sessions(limit=-1)
+                session_name = next((str(entry.get("name") or "").strip()
+                                     for entry in sessions if entry.get("id") == cid), "")
+                name = store.contacts().get(peer, "").strip() or session_name
                 if not re.fullmatch(r"[\u4e00-\u9fff]{2,10}", name):
-                    return None
+                    return declined("missing_name")
                 names = _recipient_names(store, allow_missing_remarks=True)
                 if not names:
-                    return None
+                    return declined("directory")
                 owners = set(names[2].get(_recipient_key(name), ()))
-                owners.update(owner for alias, owner in _session_aliases(account, store.sessions(limit=-1))
+                owners.update(owner for alias, owner in _session_aliases(account, sessions)
                               if _recipient_key(alias) == _recipient_key(name))
                 if owners != {peer}:
-                    return None
+                    return declined("name_conflict")
                 rivals = database.execute("""SELECT content,content_type FROM message_table
                     WHERE conversation_id<>? AND content_type IN (0,2,573)
                     AND ((send_time>=? AND send_time<?) OR (send_time>=? AND send_time<?))""",
@@ -4012,7 +4060,7 @@ def _opening_clock_pair(store, account, cid):
                 for raw, kind in rivals:
                     text = _read_message_text(raw, kind).strip()
                     if not text or text.startswith(("我已经添加了你", "我已添加你为好友")):
-                        return None
+                        return declined("unreadable_rival" if not text else "another_friend_event")
                 return str(latest[0]), start, end, greeting, reply, name
             # Refuse a visible minute shared with any other chat, even a muted one.
             if database.execute("""SELECT 1 FROM message_table WHERE conversation_id<>?
@@ -4060,24 +4108,50 @@ def _selected_opening_row(store, cid, pair, hwnd, point):
         return False
 
 
-def _same_greeting_glyph(frame):
-    """Compare 你 in the standard first message and the two-character bubble on the same frame."""
+def _transcript_rgb(frame):
+    """Decode the original immutable RGB capture for secondary visual checks."""
     import struct
     import zlib
 
     # _chat_transcript uses screenshot.encode_png (one RGB IDAT, zero filters).
     if not frame or frame[:8] != b"\x89PNG\r\n\x1a\n" or frame[37:41] != b"IDAT":
-        return False
+        return None
     width, height = struct.unpack(">II", frame[16:24])
     if not (520 <= width <= 5000 and 200 <= height <= 5000):
-        return False
+        return None
     stride = width * 3 + 1
     try:
         raw = zlib.decompress(frame[41:41 + int.from_bytes(frame[33:37], "big")])
     except zlib.error:
-        return False
+        return None
     if len(raw) != height * stride or any(raw[::stride]):
+        return None
+    return raw, width, height
+
+
+def _contrast_transcript(frame):
+    """Make the gray time and system lines legible without changing the capture."""
+    decoded = _transcript_rgb(frame)
+    if not decoded:
+        return ""
+    from screenshot import encode_png
+    raw, width, height = decoded
+    stride = width * 3 + 1
+    gray = b"".join(raw[offset + 2:offset + stride:3] for offset in range(0, len(raw), stride))
+    contrast = bytes(max(0, min(255, (level - 126) * 3)) for level in range(256))
+    pixels = bytearray(width * height * 4)
+    pixels[::4] = pixels[1::4] = pixels[2::4] = gray.translate(contrast)
+    image = encode_png(width, height, bytes(pixels))
+    return _read_recipient_ocr((image,), "zh-Hans-CN", enlarge_bubble=True)
+
+
+def _same_greeting_glyph(frame):
+    """Compare 你 in the standard first message and the two-character bubble on the same frame."""
+    decoded = _transcript_rgb(frame)
+    if not decoded:
         return False
+    raw, width, height = decoded
+    stride = width * 3 + 1
     # Only the first part of the two incoming lines reaches the left margin.
     # The gray center tips and clocks are lighter than the black message text.
     bands = []
@@ -4128,6 +4202,12 @@ def _visible_opening_pair(pair, visible, frame=None, *, selected_row=None):
     if len(pair) == 6:
         clock = time.strftime("%H:%M", time.localtime(start)).lstrip("0")
         tip = f"你已添加了{pair[5]}现在可以开始聊天了"
+        if (frame and len(lines) == 4 and lines[0] in (clock, clock.replace(":", ""))
+                and body(lines[2]) == body(greeting) and body(lines[1]) == tip and body(lines[3]) != body(reply)):
+            # A repeated name, changed account or second friend event has already
+            # been excluded by _opening_clock_pair. Require the exact reply too.
+            if _visible_opening_pair(pair, _contrast_transcript(frame)):
+                return True
         if (len(lines) != 4 or lines[0] not in (clock, clock.replace(":", ""))
                 or body(lines[1]) != tip or body(lines[2]) != body(greeting)
                 or body(lines[3]) != body(reply)):
@@ -4141,8 +4221,11 @@ def _visible_opening_pair(pair, visible, frame=None, *, selected_row=None):
         return False
     # Only the optional, centered WeCom system tip may precede the greeting.
     if len(lines) == 5 and ("添加" not in lines[1] or "聊天" not in lines[1]):
-        log("opening_pair_unmatched", scope="send", check="contact_tip")
-        return False
+        contrast = [compact(s) for s in _contrast_transcript(frame).splitlines() if s.strip()]
+        if (len(contrast) != 5 or not re.fullmatch(r"你已添加了.{0,32}现在可以开始聊天了", body(contrast[1]))
+                or body(contrast[2]) != body(greeting)):
+            log("opening_pair_unmatched", scope="send", check="contact_tip")
+            return False
     if body(lines[-3]) != body(greeting):
         log("opening_pair_unmatched", scope="send", check="bubbles",
             greeting_match=body(lines[-3]) == body(greeting), reply_match=body(lines[-1]) == body(reply))
@@ -4416,7 +4499,7 @@ def _single_history_avatar(lines: list, pixels: bytes, width: int) -> tuple[int,
     return left + 36, (rows[0] + rows[-1]) // 2
 
 
-def _history_row(hwnd: int, term: str) -> tuple[int, int] | None:
+def _history_row(hwnd: int, term: str, *, recheck=True) -> tuple[int, int] | None:
     from screenshot import encode_png, grab
 
     try:
@@ -4456,6 +4539,11 @@ def _history_row(hwnd: int, term: str) -> tuple[int, int] | None:
         for row in range(y - 12, y + 12):
             start = (row * width + x - 16) * 4
             if pixels[start:start + 160] != fresh[start:start + 160]:
+                # The result list changed during OCR. Start a fresh, independent
+                # read before any navigation and require a stable second image.
+                log("history_preview_changed", scope="send", recheck=recheck)
+                if recheck:
+                    return _history_row(hwnd, term, recheck=False)
                 return None
         return x // 2, y // 2
     except (AttributeError, OSError, KeyError, TypeError, ValueError, IndexError) as exc:
@@ -5069,7 +5157,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         stage = str(exc) or phase
         if evidence is not None and not send_enter_verified and core_step < 4:
             evidence["unsent"] = True
-            if stage in ("search", "search_did_not_close", "inbound_not_visible", "history_row_unverified",
+            if stage == "send" and (inbound_anchor or opening_pair) and not send_enter_dispatched:
+                evidence["search_stuck"] = True
+            elif stage in ("search", "search_did_not_close", "inbound_not_visible", "history_row_unverified",
                          "inbound_not_stable") or (inbound_anchor and stage in (
                              "ambiguous_search_target", "changed_after_heading")):
                 evidence["search_stuck"] = True
@@ -7203,7 +7293,8 @@ def _restore_history_search(store, cfg, account, cutoff):
                         "按原会话独立核对同一帧内两条来信和两个时间"}
     legacy_read_pair.add("按原会话两个时间复核同一画面中的问候与放大短句")
     legacy_read_pair.add("按原会话两个时间复核同一画面的左侧来信和问候")
-    read_pair_reason = "核对原会话两个时刻及标准问候中相同的首字"
+    legacy_read_pair.add("核对原会话两个时刻及标准问候中相同的首字")
+    read_pair_reason = "在选中草稿前后核对同一聊天区的时刻与原文"
     history_reason = "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?,?)
@@ -7260,7 +7351,7 @@ def _restore_history_search(store, cfg, account, cutoff):
             with rlog._welcome_conn() as db:
                 previous = {item[0] for item in db.execute("""SELECT reason FROM reply_recoveries
                     WHERE conv_id=? AND message_id=?""", (cid, row["message_id"]))}
-            if read_pair and previous and read_pair_reason not in previous:
+            if read_pair and read_pair_reason not in previous:
                 visible = _visible_opening_candidate(store, cid, read_pair=read_pair)
             elif delayed and order_reason in previous and visible_reason not in previous:
                 visible = _visible_opening_candidate(store, cid)
@@ -7274,7 +7365,7 @@ def _restore_history_search(store, cfg, account, cutoff):
                                                               and time.time() - row["replied_at"] >= 120):
                 continue
             if read_pair:
-                if tried and not visible:
+                if (tried or len(read_pair) == 6) and not visible:
                     continue
                 recovery_reason = read_pair_reason
             elif visible_reason in tried or (not unread and unread_reason in tried):
@@ -7323,25 +7414,49 @@ def _restore_history_search(store, cfg, account, cutoff):
     return False
 
 
+def _unsent_text_plan(store, account, row):
+    """Veto an old draft if any conversation has a possible copy since its inbound."""
+    if not isinstance(row["draft"], str) or not row["draft"].strip():
+        return False
+    expected = _normalize_outbound_text(row["draft"])
+    try:
+        with closing(store._conn("message.db")) as db:
+            sent = db.execute("""SELECT content FROM message_table WHERE CAST(sender_id AS TEXT)=?
+                AND send_time>=? AND content_type IN (0,2,573)""", (account, row["msg_time"]))
+            for (raw,) in sent:
+                text = _normalize_outbound_text(_decoded_outbound_text(raw))
+                if not text or text == expected:
+                    return False
+        return True
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
+        return False
+
+
 def _restore_opening_answer(store, cfg, account, cutoff):
     """Restore a text-only answer after the opening and location have both been verified."""
     if _recipient_binding_enabled or rlog._queue_account != account:
         return False
-    previous_reason = "开场已确认，按原问题整句或独有时刻和上条回复复核"
-    reason = "开场已确认，独立核对已选会话时刻和原来信"
-    eligible = f"""SELECT selected.*,c.text_id,c.message_id AS card_id,c.trigger_id FROM reply_log selected
+    previous_reason = "开场已确认，独立核对已选会话时刻和原来信"
+    reason = "保持原聊天边界复核回车前拦截的岗位问题"
+    eligible = f"""SELECT selected.*,c.text_id,c.message_id AS card_id,c.trigger_id,
+                   p.attempted,json_extract(p.response_json,'$.parts[0]') AS draft FROM reply_log selected
         JOIN opening_cards c ON c.conv_id=selected.conv_id
         JOIN reply_plans p ON p.conv_id=selected.conv_id AND p.message_id=selected.message_id
-        WHERE p.account_id=? AND p.attempted=0 AND c.state='sent' AND selected.msg_time>=?
+        WHERE p.account_id=? AND c.state='sent' AND selected.msg_time>=?
         AND selected.status='held' AND selected.scene='Agent' AND selected.attempts=0
-        AND selected.last_step='recipient-blocked'
-        AND ((selected.error=? AND c.trigger_id=selected.message_id) OR
+        AND ((p.attempted=0 AND selected.last_step='recipient-blocked' AND (
+             (selected.error=? AND c.trigger_id=selected.message_id) OR
              (c.trigger_id<>selected.message_id AND selected.replied_at<=? AND (
                (selected.error=? AND NOT EXISTS (SELECT 1 FROM reply_recoveries r
                    WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id))
                OR (selected.error=? AND EXISTS (SELECT 1 FROM reply_recoveries r
                   WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id
-                    AND r.reason IN (?, '开场正文和定位卡均已确认，仅恢复原问题的未发答复'))))))
+                    AND r.reason IN (?, '开场已确认，按原问题整句或独有时刻和上条回复复核',
+                                        '开场正文和定位卡均已确认，仅恢复原问题的未发答复')))))))
+          OR (p.attempted=1 AND selected.last_step='held' AND selected.error=?
+              AND c.trigger_id<>selected.message_id AND selected.replied_at<=?
+              AND EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=selected.conv_id
+                  AND r.message_id=selected.message_id AND r.reason=? AND r.outcome_error=selected.error)))
         AND json_valid(p.response_json) AND json_array_length(p.response_json,'$.parts')=1
         AND json_array_length(p.response_json,'$.medias')=0 AND json_extract(p.response_json,'$.location_card') IS NULL
         AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE} AND NOT {rlog._UNCERTAIN_CONVERSATION_SEND}
@@ -7350,7 +7465,7 @@ def _restore_opening_answer(store, cfg, account, cutoff):
         AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=p.conv_id AND r.message_id=p.message_id
             AND (r.finished_at IS NULL OR r.operator<>'自动补回' OR r.reason=? OR r.outcome IS NOT 'held'))"""
     params = (account, cutoff, _STUCK_SEARCH, time.time() - 30, _AMBIGUOUS_RECIPIENT,
-              _STUCK_SEARCH, previous_reason, reason)
+              _STUCK_SEARCH, previous_reason, _RECIPIENT_BLOCKED, time.time() - 120, previous_reason, reason)
     with rlog._welcome_conn() as db:
         rows = db.execute(eligible, params).fetchall()
     for raw in rows:
@@ -7384,13 +7499,19 @@ def _restore_opening_answer(store, cfg, account, cutoff):
                 continue
         if not _catchup_still_unanswered(store, account, row, after_opening=same_turn):
             continue
+        if row["attempted"]:
+            # Older clients reserved a plan before the final recipient check.
+            # Only a pre-Enter veto with no possible matching outbound can resume.
+            if not _timed_job_question(store, account, cid, mid) or not _unsent_text_plan(store, account, row):
+                continue
         with rlog._welcome_conn() as db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute(eligible + " AND selected.id=? AND selected.replied_at=?",
-                              (*params, row["id"], row["replied_at"])).fetchone():
+            current = db.execute(eligible + " AND selected.id=? AND selected.replied_at=?",
+                                 (*params, row["id"], row["replied_at"])).fetchone()
+            if not current or current["attempted"] != row["attempted"] or current["draft"] != row["draft"]:
                 continue
-            db.execute("DELETE FROM reply_plans WHERE account_id=? AND conv_id=? AND message_id=? AND attempted=0",
-                       (account, cid, mid))
+            db.execute("DELETE FROM reply_plans WHERE account_id=? AND conv_id=? AND message_id=? AND attempted=?",
+                       (account, cid, mid, row["attempted"]))
             step = "catchup-after-opening" if same_turn else "catchup-queued"
             db.execute("UPDATE reply_log SET status='pending', last_step=?,error=NULL WHERE id=?", (step, row["id"]))
             db.execute("""INSERT INTO reply_recoveries
