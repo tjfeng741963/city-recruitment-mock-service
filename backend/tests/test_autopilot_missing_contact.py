@@ -1863,6 +1863,35 @@ def test_question_after_opening_restores_only_the_unsent_answer(client, monkeypa
         assert not ledger.pending()
 
 
+@pytest.mark.parametrize("case", ["match", "old-duplicate", "collision", "new-turn", "wrong-reply",
+                                  "wrong-clock", "wrong-question", "wrong-account", "same-outgoing"])
+def test_repeated_job_question_uses_its_original_clock_and_outbound(client, monkeypatch, case):
+    agent, store, _ = client
+    start = int(time.mktime((*time.localtime()[:3], 17, 44, 28, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + 7200)
+    question = "流水线还是？"
+    answer = "我这边是负责招聘的，来厂里会带你先进车间看一下岗位。"
+    store.add(message(1, start - 1350, sender=ACCOUNT, text=answer))
+    store.add(message(2, start, text=question))
+    if case in ("old-duplicate", "collision", "same-outgoing"):
+        store.add(message(3, start + 1 if case == "collision" else start - 86400,
+                          cid=f"S:{ACCOUNT}_rival", sender="rival", text=answer if case == "same-outgoing" else question))
+    if case == "new-turn":
+        store.add(message(4, start + 55, text="算了"))
+    key = agent._timed_job_question(store, "other" if case == "wrong-account" else ACCOUNT, CID, "2")
+    if case in ("new-turn", "collision", "wrong-account"):
+        assert key is None
+        return
+    assert key
+    clock = "17:45" if case == "wrong-clock" else "17:44"
+    if case == "wrong-reply":
+        answer = "这是另一位工人的历史对话。"
+    if case == "wrong-question":
+        question = "什么流水线"
+    assert agent._visible_timed_question(store, CID, key, f"{answer}\n{clock}\n{question}") == (
+        case in ("match", "old-duplicate"))
+
+
 @pytest.mark.parametrize("case", ["short", "long", "shared", "sent", "later", "paused", "unread", "unknown",
                                   "started", "personal", "partial", "wrong-account"])
 def test_read_followup_needs_latest_unique_question_and_confirmed_opening(client, monkeypatch, case):
@@ -1907,6 +1936,9 @@ def test_read_followup_needs_latest_unique_question_and_confirmed_opening(client
         if case == "long":
             assert not agent._visible_inbound_matches(store, CID, anchor, term)
             assert not agent._visible_inbound_matches(store, CID, anchor, question.replace("坐", "睡"))
+            assert agent._visible_inbound_matches(store, CID, anchor, question.replace("，", "，、") + "？")
+            assert not agent._visible_inbound_matches(store, CID, anchor, "他问" + question)
+            assert not agent._visible_inbound_matches(store, CID, anchor, question + "\n" + question)
     agent._restore_catchup(store, CFG, ACCOUNT)
     expected = [("3", "catchup-queued")] if case in ("short", "long") else []
     assert [(r["message_id"], r["last_step"]) for r in ledger.pending()] == expected
@@ -2204,6 +2236,26 @@ def test_short_bubble_needs_both_unique_clocks_and_exact_selected_row(client, mo
     def selected():
         return agent._selected_opening_row(store, CID, pair, 1, point)
     assert agent._visible_opening_pair(pair, first, b"same", selected_row=selected) == (change == "selected")
+
+
+@pytest.mark.parametrize("case", ["ok", "stale-row", "other-message", "other-clock", "empty", "different-tip"])
+def test_clipped_hello_requires_same_image_incoming_bubbles_and_two_clocks(client, monkeypatch, case):
+    agent, _, _ = client
+    start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
+    greeting = "我已经添加了你，现在我们可以开始聊天了。"
+    pair = ("2", start, start + 3131, greeting, "你好")
+    first = f"1007\n你已添加了，现在可以开始聊天了。\n{greeting}\n10:59\n仿奸"
+    def read(images, language, **kwargs):
+        assert images == (b"same",)
+        if kwargs.get("left_bubbles"):
+            if case == "empty":
+                return ""
+            if case == "different-tip":
+                return "其他人发消息\n你好"
+            return "我已经添加了你\n" + ("您好" if case == "other-message" else "你好")
+        return "10:07\n10:58" if case == "other-clock" else "10:07\n10:59"
+    monkeypatch.setattr(agent, "_read_recipient_ocr", read)
+    assert agent._visible_opening_pair(pair, first, b"same", selected_row=lambda: case != "stale-row") == (case == "ok")
 
 
 @pytest.mark.parametrize("change", ["same", "clock", "bubble", "extra", "other", "no-image"])

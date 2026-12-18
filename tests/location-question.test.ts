@@ -36,6 +36,8 @@ describe("asksForLocation", () => {
   it("does not fire on questions that merely contain 在哪", () => {
     for (const question of [
       "宿舍在哪里",
+      "住在哪里",
+      "住哪儿",
       "住宿在哪",
       "工资在哪里发",
       "食堂在哪",

@@ -98,8 +98,10 @@ export function prepareMultiApplicantRegistration(db: DatabaseSync, scope: Multi
     .map(line => loneName.exec(line)?.[1] || "").filter(name => name && validName(name));
   const draft = readDraft(db, scope);
   const collective = namedOthers.test(normalized);
-  const splitCompanion = prior?.name && prior.phone && matches.length === 1 && input.includes("\n")
-    && matches[0][1] !== prior.name && matches[0][2] !== prior.phone && normalized === matches[0][0];
+  const splitCompanion = prior?.name && prior.phone && matches.length > 0
+    && input.trim().split(/\r?\n/u).length === 2 * matches.length
+    && matches.every((match, index) => match[1] !== prior.name && match[2] !== prior.phone
+      && lines[index] === match[0].trim());
   const multiple = splitCompanion || new Set(numbers).size > 1 || (collective
     && (matches.length > 0 || lone.length > 0 || /面试|报名|登记|同行|一起/u.test(normalized)));
   const cancelsDraft = draft && (onlyOne.test(normalized) || (!isUnrelatedAppointmentQuestion(normalized)
@@ -122,6 +124,7 @@ export function prepareMultiApplicantRegistration(db: DatabaseSync, scope: Multi
   };
   if (!prior && !currentInvite && !draft && matches.length < 2 && !/面试|报名|登记/u.test(normalized)) return;
   const people = new Map<string, Applicant>((draft?.people ?? []).map(item => [item.name, { ...item }]));
+  if (!draft && splitCompanion && prior) people.set(prior.name, { name: prior.name, phone: prior.phone });
   let conflict = sharedContact.test(normalized);
   for (const name of lone) if (!people.has(name)) people.set(name, { name, phone: "" });
   for (const match of matches) {
@@ -141,12 +144,7 @@ export function prepareMultiApplicantRegistration(db: DatabaseSync, scope: Multi
     && (!knownName || item.name === knownName) && (!knownPhone || item.phone === knownPhone));
   let primary = matchesArchive.length === 1 ? matchesArchive[0] : undefined;
   if (previous && people.get(previous.name)?.phone && !primary) conflict = true;
-  if (previous && !primary && splitCompanion && people.size === 1 && !people.has(previous.name)) {
-    people.delete(matches[0][1]);
-    people.set(previous.name, previous);
-    people.set(matches[0][1], { name: matches[0][1], phone: matches[0][2] });
-    primary = previous;
-  } else if (previous && !primary && people.size === 1 && /还有|另一|同伴|朋友|同事/u.test(normalized)) {
+  if (previous && !primary && people.size === 1 && /还有|另一|同伴|朋友|同事/u.test(normalized)) {
     people.set(previous.name, previous);
     primary = previous;
   }

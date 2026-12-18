@@ -2079,8 +2079,12 @@ def _visible_inbound_matches(store: Store, cid: str, anchor: tuple[str, str], vi
             if record:
                 original = _bubble_line(_read_message_text(record[0], record[1]))
                 if term != original and _job_question_clause(original) == term:
-                    expected = original.replace("，", ",")
-                    return sum("".join(lines[i:i + count]).replace("，", ",") == expected
+                    # The highlighted search result can split the punctuation
+                    # into multiple OCR tokens. Keep every clause intact.
+                    def clauses(value):
+                        return re.split(r"[，,、]+", value)
+                    expected = clauses(original)
+                    return sum(clauses("".join(lines[i:i + count])) == expected
                                for i in range(len(lines)) for count in range(1, min(3, len(lines) - i) + 1)) == 1
         except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
             return False
@@ -3328,7 +3332,16 @@ $f=ReadResult ($file::GetFileFromPathAsync($env:CITY_RECRUIT_HEADING_IMAGE)) $fi
 $s=ReadResult ($f.OpenAsync($mode::Read)) $stream
 try {
     $d=ReadResult ($decoder::CreateAsync($s)) $decoder
-    if ($env:CITY_RECRUIT_BUBBLE_SCALE -eq '3') {
+    if ($env:CITY_RECRUIT_BUBBLE_SCALE -eq 'left') {
+        # Narrow incoming bubbles are at the left margin. Remove the centered
+        # timestamp and the right hand side before checking the exact greeting.
+        $transform=[Windows.Graphics.Imaging.BitmapTransform,Windows.Graphics.Imaging,ContentType=WindowsRuntime]::new()
+        $bounds=[Windows.Graphics.Imaging.BitmapBounds,Windows.Graphics.Imaging,ContentType=WindowsRuntime]::new()
+        $bounds.Width=[uint32][Math]::Min(240,[int]$d.PixelWidth)
+        $bounds.Height=$d.PixelHeight
+        $transform.Bounds=$bounds
+        $im=ReadResult ($d.GetSoftwareBitmapAsync('Bgra8','Ignore',$transform,'IgnoreExifOrientation','DoNotColorManage')) $bitmap
+    } elseif ($env:CITY_RECRUIT_BUBBLE_SCALE -eq '3') {
         $transform=[Windows.Graphics.Imaging.BitmapTransform,Windows.Graphics.Imaging,ContentType=WindowsRuntime]::new()
         $transform.ScaledWidth=[uint32]($d.PixelWidth * 1.5)
         $transform.ScaledHeight=[uint32]($d.PixelHeight * 1.5)
@@ -3383,7 +3396,7 @@ def _recipient_search_field() -> tuple[int, bytes] | None:
 
 
 def _read_recipient_ocr(images: tuple[bytes, ...], language: str, *, words: bool = False,
-                        enlarge_bubble: bool = False) -> str:
+                        enlarge_bubble: bool = False, left_bubbles: bool = False) -> str:
     """Read the first image that yields non-empty text.
 
     「首个非空即返回」是刻意的安全设计，不要改成「收集全部再择优」：
@@ -3397,7 +3410,7 @@ def _read_recipient_ocr(images: tuple[bytes, ...], language: str, *, words: bool
             file = Path(folder) / "heading.png"
             env = dict(os.environ, CITY_RECRUIT_HEADING_IMAGE=str(file), CITY_RECRUIT_HEADING_LANGUAGE=language,
                        CITY_RECRUIT_HEADING_WORDS="1" if words else "0",
-                       CITY_RECRUIT_BUBBLE_SCALE="3" if enlarge_bubble else "")
+                       CITY_RECRUIT_BUBBLE_SCALE="left" if left_bubbles else "3" if enlarge_bubble else "")
             ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
             for image in images:
                 file.write_bytes(image)
@@ -3839,6 +3852,63 @@ def _unread_preview_row(preview, badges, hwnd, divider):
     return matches[0] if len(matches) == 1 else None
 
 
+def _timed_job_question(store, account, cid, mid):
+    """Recover a repeated question only when its own minute and previous reply are verifiable."""
+    peer = _recipient_other(account, cid)
+    if not peer or _recipient_account(store) != account:
+        return None
+    try:
+        with closing(store._conn("message.db")) as db:
+            rows = db.execute("""SELECT message_id,send_time,CAST(sender_id AS TEXT),content_type,content
+                FROM message_table WHERE conversation_id=? AND content_type IS NOT 1011
+                ORDER BY send_time DESC,message_id DESC LIMIT 2""", (cid,)).fetchall()
+            if len(rows) != 2 or str(rows[0][0]) != str(mid) or [row[2] for row in rows] != [peer, account]:
+                return None
+            if any(row[3] not in (0, 2, 573) for row in rows):
+                return None
+            latest, previous = rows
+            stamp, prior = _to_ts(latest[1]), _to_ts(previous[1])
+            question = _bubble_line(_read_message_text(latest[4], latest[3]))
+            reply = _bubble_line(_read_message_text(previous[4], previous[3]))
+            now = time.time()
+            if (not re.fullmatch(r"[\u4e00-\u9fff]{4,18}", question) or not _JOB_QUESTION.search(question)
+                    or not 600 <= stamp - prior < 7200 or not 3600 <= now - stamp < 86400
+                    or time.localtime(prior)[:3] != time.localtime(now)[:3]
+                    or not 16 <= len(reply) <= 500 or re.search(r"\d{7}", reply)):
+                return None
+            minute = stamp - stamp % 60
+            if db.execute("""SELECT 1 FROM message_table WHERE conversation_id<>?
+                    AND ((send_time>=? AND send_time<?) OR (send_time>=? AND send_time<?)) LIMIT 1""",
+                    (cid, minute, minute + 60, minute * 1000, (minute + 60) * 1000)).fetchone():
+                return None
+            return str(mid), prior, stamp, reply, question, str(previous[0]), "job"
+    except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
+        return None
+
+
+def _visible_timed_question(store, cid, pair, visible):
+    """Require the exact time and question immediately after a unique part of our own reply."""
+    from difflib import SequenceMatcher
+
+    _, _, stamp, reply, question, previous_id, _ = pair
+    clock = time.strftime("%H:%M", time.localtime(stamp)).lstrip("0")
+    lines = [_bubble_line("".join(line.split())).replace("：", ":") for line in visible.splitlines() if line.strip()]
+    if len(lines) < 3 or lines[-2:] != [clock, question] or lines.count(clock) != 1:
+        return False
+    before = "".join(lines[:-2])[-len(reply)-4:]
+    match = SequenceMatcher(None, reply, before, autojunk=False).find_longest_match()
+    piece = reply[match.a:match.a + match.size]
+    if len(re.findall(r"[\u4e00-\u9fff]", piece)) < 16:
+        return False
+    try:
+        with closing(store._conn("message.db")) as db:
+            hits = db.execute("""SELECT conversation_id,message_id FROM message_table
+                WHERE instr(CAST(content AS BLOB),?)>0 LIMIT 2""", (piece.encode(),)).fetchall()
+        return len(hits) == 1 and hits[0][0] == cid and str(hits[0][1]) == previous_id
+    except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
+        return False
+
+
 def _opening_clock_pair(store, account, cid):
     """Bind a read greeting to two clocks or a single unique new-contact event."""
     peer = _recipient_other(account, cid)
@@ -3994,11 +4064,19 @@ def _visible_opening_pair(pair, visible, frame=None, *, selected_row=None):
             return True
         # A tiny greeting can disappear or be misread at both scales. Restrict
         # the independent time proof to this greeting, with no competing clock.
-        if (body(reply) != "你好" or len(lines) != 5 or not selected_row or not selected_row()
-                or not (body(lines[-1]).startswith("你") or body(lines[-1]).endswith("好"))
-                or body(lines[-1]) == "您好"):
-            log("opening_pair_unmatched", scope="send", check="short_bubble")
+        if body(reply) != "你好" or len(lines) != 5 or not selected_row or not selected_row():
+            log("opening_pair_unmatched", scope="send", check="selected_row")
             return False
+        if body(lines[-1]) == "您好":
+            return False
+        if not (body(lines[-1]).startswith("你") or body(lines[-1]).endswith("好")):
+            left = _read_recipient_ocr((frame,), "zh-Hans-CN", left_bubbles=True)
+            fragments = [body(line) for line in left.splitlines() if line.strip()]
+            if (len(fragments) < 2 or fragments[-1] != body(reply) or len(fragments[-2]) < 4
+                    or not body(greeting).startswith(fragments[-2])):
+                log("opening_pair_unmatched", scope="send", check="left_bubbles",
+                    sizes=[len(item) for item in fragments[-3:]])
+                return False
         clocks = [line for line in second if re.fullmatch(r"\d{1,2}:\d{2}", line)]
         if clocks == [first, last]:
             return True
@@ -4423,6 +4501,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     opening_pair = None
 
     def same_anchor():
+        if opening_pair and opening_pair[-1] == "job":
+            return _timed_job_question(store, account, cid, opening_pair[0]) == opening_pair
         if opening_pair:
             return _opening_clock_pair(store, account, cid) == opening_pair
         return _inbound_search_anchor(store, account, cid) == inbound_anchor
@@ -4479,12 +4559,20 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return not heading or _recipient_heading() == heading
 
     def verified_bubble(visible, frame):
+        if opening_pair and opening_pair[-1] == "job":
+            return _visible_timed_question(store, cid, opening_pair, visible)
         if opening_pair:
             return _visible_opening_pair(opening_pair, visible, frame, selected_row=lambda:
                 _selected_opening_row(store, cid, opening_pair, header_frame[0], unread_row))
-        return (_visible_inbound_matches(store, cid, inbound_anchor, visible)
-                or (route == "auto" and capture_recipient and
-                    _registration_visible(store, account, cid, context.get("message_id"), visible)))
+        if _visible_inbound_matches(store, cid, inbound_anchor, visible):
+            return True
+        if (route == "auto" and inbound_anchor and str(context.get("message_id")) == inbound_anchor[0]
+                and len(inbound_anchor[1]) >= 6):
+            enlarged = _read_recipient_ocr((frame,), "zh-Hans-CN", enlarge_bubble=True)
+            if enlarged and _visible_inbound_matches(store, cid, inbound_anchor, enlarged):
+                return True
+        return (route == "auto" and capture_recipient and
+                _registration_visible(store, account, cid, context.get("message_id"), visible))
 
     def list_navigation() -> bool:
         return phase == "search" and unread_row is not None
@@ -4830,6 +4918,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if (not inbound_anchor and route == "opening" and not managed and cursors_before
                 and cursors_before.get(cid, (0, 0, 0))[2] == 0):
             opening_pair = _opening_clock_pair(store, account, cid)
+        if (route == "auto" and not managed and not binding and context.get("message_id")
+                and cid in cursors_before and cursors_before[cid][2] == 0
+                and (not inbound_anchor or inbound_anchor[0] != str(context["message_id"]))):
+            opening_pair = _timed_job_question(store, account, cid, context["message_id"])
+            if opening_pair:
+                inbound_anchor = None
         if ((inbound_anchor or opening_pair) and not _opening_account_matches(store, account)) or (
                 not inbound_anchor and not opening_pair and (cid not in cursors_before or cursors_before[cid][2] <= 0)):
             if evidence is not None:
@@ -6991,7 +7085,8 @@ def _restore_history_search(store, cfg, account, cutoff):
     pair_reason = "零出站已复核，核对添加好友与后续来信的两个时间和内容"
     legacy_read_pair = {"未读已变化，原私聊两个时间和来信均可复核", "按原会话两条来信复核独立时间行和正文",
                         "按原会话独立核对同一帧内两条来信和两个时间"}
-    read_pair_reason = "按原会话两个时间复核同一画面中的问候与放大短句"
+    legacy_read_pair.add("按原会话两个时间复核同一画面中的问候与放大短句")
+    read_pair_reason = "按原会话两个时间复核同一画面的左侧来信和问候"
     history_reason = "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?,?)
@@ -7115,7 +7210,8 @@ def _restore_opening_answer(store, cfg, account, cutoff):
     """Restore a text-only answer after the opening and location have both been verified."""
     if _recipient_binding_enabled or rlog._queue_account != account:
         return False
-    reason = "开场正文和定位卡均已确认，仅恢复原问题的未发答复"
+    previous_reason = "开场正文和定位卡均已确认，仅恢复原问题的未发答复"
+    reason = "开场已确认，按原问题整句或独有时刻和上条回复复核"
     eligible = f"""SELECT selected.*,c.text_id,c.message_id AS card_id,c.trigger_id FROM reply_log selected
         JOIN opening_cards c ON c.conv_id=selected.conv_id
         JOIN reply_plans p ON p.conv_id=selected.conv_id AND p.message_id=selected.message_id
@@ -7123,9 +7219,11 @@ def _restore_opening_answer(store, cfg, account, cutoff):
         AND selected.status='held' AND selected.scene='Agent' AND selected.attempts=0
         AND selected.last_step='recipient-blocked'
         AND ((selected.error=? AND c.trigger_id=selected.message_id) OR
-             (selected.error=? AND c.trigger_id<>selected.message_id AND selected.replied_at<=?
-              AND NOT EXISTS (SELECT 1 FROM reply_recoveries r
-                  WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id)))
+             (c.trigger_id<>selected.message_id AND selected.replied_at<=? AND (
+               (selected.error=? AND NOT EXISTS (SELECT 1 FROM reply_recoveries r
+                   WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id))
+               OR (selected.error=? AND EXISTS (SELECT 1 FROM reply_recoveries r
+                   WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id AND r.reason=?)))))
         AND json_valid(p.response_json) AND json_array_length(p.response_json,'$.parts')=1
         AND json_array_length(p.response_json,'$.medias')=0 AND json_extract(p.response_json,'$.location_card') IS NULL
         AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE} AND NOT {rlog._UNCERTAIN_CONVERSATION_SEND}
@@ -7133,7 +7231,8 @@ def _restore_opening_answer(store, cfg, account, cutoff):
         AND NOT EXISTS (SELECT 1 FROM reply_deliveries WHERE conv_id=p.conv_id AND message_id=p.message_id)
         AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=p.conv_id AND r.message_id=p.message_id
             AND (r.finished_at IS NULL OR r.operator<>'自动补回' OR r.reason=? OR r.outcome IS NOT 'held'))"""
-    params = (account, cutoff, _STUCK_SEARCH, _AMBIGUOUS_RECIPIENT, time.time() - 30, reason)
+    params = (account, cutoff, _STUCK_SEARCH, time.time() - 30, _AMBIGUOUS_RECIPIENT,
+              _STUCK_SEARCH, previous_reason, reason)
     with rlog._welcome_conn() as db:
         rows = db.execute(eligible, params).fetchall()
     for raw in rows:
@@ -7161,8 +7260,11 @@ def _restore_opening_answer(store, cfg, account, cutoff):
             cursor = recipient_locator.cursor_snapshot(store).get(cid)
             if not cursor or cursor[2] != 0:
                 continue
-        if (_inbound_search_anchor(store, account, cid) != (mid, _job_question_clause(question) or question)
-                or not _catchup_still_unanswered(store, account, row, after_opening=same_turn)):
+        if _inbound_search_anchor(store, account, cid) != (mid, _job_question_clause(question) or question):
+            timed = None if same_turn else _timed_job_question(store, account, cid, mid)
+            if not timed or not _visible_opening_candidate(store, cid, read_pair=timed):
+                continue
+        if not _catchup_still_unanswered(store, account, row, after_opening=same_turn):
             continue
         with rlog._welcome_conn() as db:
             db.execute("BEGIN IMMEDIATE")

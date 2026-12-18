@@ -92,6 +92,14 @@ describe("Agent multi-applicant registration", () => {
       } else expect(groupCommands()).toHaveLength(before);
     });
 
+  it("keeps the first applicant when three more split forms arrive in one turn", async () => {
+    primaryArchive(true);
+    const result = await chat("李四\n13900139000\n王五\n13700137000\n赵六\n13600136000", "20", at(20));
+    expect(result.reply.messages[0].content).toContain("4位都能来面试吗");
+    expect(result.archive).toMatchObject(primary);
+    expect(groupCommands()).toHaveLength(0);
+  });
+
   it("retains complete alternating registration lines and rejects loose lists", async () => {
     const result = await chat("张三\n13800138000\n李四\n13900139000\n王五\n13700137000", "20");
     expect(result.reply.messages[0].content).toContain("3位");
