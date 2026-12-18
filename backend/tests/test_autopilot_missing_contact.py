@@ -617,12 +617,18 @@ def test_recent_scan_does_not_infer_a_name_when_exact_owner_cannot_be_proved(cli
 
 
 @pytest.mark.parametrize("change", ["ok", "other-message", "duplicate", "namesake", "other-tip", "wrong-clock",
-                                    "outbound", "wrong-greeting", "later", "too-early", "no-tip"])
+                                    "outbound", "wrong-greeting", "later", "too-early", "no-tip",
+                                    "session-only", "session-conflict"])
 def test_same_minute_opening_requires_unique_contact_event_and_system_tip(client, monkeypatch, change):
     agent, store, _ = client
     start = int(time.mktime((*time.localtime()[:3], 18, 0, 6, 0, 0, -1)))
     monkeypatch.setattr(agent.time, "time", lambda: start + (45 if change == "too-early" else 3900))
     store.names = {PEER: "无极", "rival": "无极" if change == "namesake" else "另一位"}
+    if change.startswith("session-"):
+        store.names.pop(PEER)
+        store.session_rows = [{"id": CID, "name": "无极"}]
+        if change == "session-conflict":
+            store.session_rows.append({"id": f"S:{ACCOUNT}_another", "name": "无极"})
     greeting = "我已经添加了你，现在我们可以开始聊天了。"
     store.add(message(1, start, text=greeting))
     store.add(message(2, start + 10, text="你好"))
@@ -632,7 +638,7 @@ def test_same_minute_opening_requires_unique_contact_event_and_system_tip(client
     if change in ("later", "outbound"):
         store.add(message(3, start + 35, sender=ACCOUNT if change == "outbound" else PEER, text="其他消息"))
     pair = agent._opening_clock_pair(store, ACCOUNT, CID)
-    if change in ("duplicate", "namesake", "outbound", "later", "too-early"):
+    if change in ("duplicate", "namesake", "outbound", "later", "too-early", "session-conflict"):
         assert pair is None
         return
     assert pair and pair[0] == "2"
@@ -645,7 +651,7 @@ def test_same_minute_opening_requires_unique_contact_event_and_system_tip(client
         visible = visible.replace("我已经", "我早已")
     if change == "no-tip":
         visible = visible.replace("你已添加了无极，现在可以开始聊天了。\n", "")
-    assert agent._visible_opening_pair(pair, visible) == (change in ("ok", "other-message"))
+    assert agent._visible_opening_pair(pair, visible) == (change in ("ok", "other-message", "session-only"))
 
 
 @pytest.mark.parametrize("change", ["ok", "already-read", "duplicate-minute", "outbound", "wrong-order", "wrong-time"])
@@ -1890,6 +1896,12 @@ def test_repeated_job_question_uses_its_original_clock_and_outbound(client, monk
         question = "什么流水线"
     assert agent._visible_timed_question(store, CID, key, f"{answer}\n{clock}\n{question}") == (
         case in ("match", "old-duplicate"))
+    if case == "match":
+        monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *args, **kwargs: "17:44")
+        clipped = f"{answer}\n1744\n{question}"
+        assert agent._visible_timed_question(store, CID, key, clipped, b"frame", lambda: True)
+        assert not agent._visible_timed_question(store, CID, key, clipped, b"frame", lambda: False)
+        assert not agent._visible_timed_question(store, CID, key, clipped.replace("1744", "1743"), b"frame", lambda: True)
 
 
 @pytest.mark.parametrize("case", ["short", "long", "shared", "sent", "later", "paused", "unread", "unknown",
@@ -1939,6 +1951,9 @@ def test_read_followup_needs_latest_unique_question_and_confirmed_opening(client
             assert agent._visible_inbound_matches(store, CID, anchor, question.replace("，", "，、") + "？")
             assert not agent._visible_inbound_matches(store, CID, anchor, "他问" + question)
             assert not agent._visible_inbound_matches(store, CID, anchor, question + "\n" + question)
+            assert agent._same_job_clauses(store, CID, anchor, "上文\n" + question.replace("，", "·"))
+            assert not agent._same_job_clauses(store, CID, anchor, question.replace("坐", "睡"))
+            assert not agent._same_job_clauses(store, CID, anchor, question + "\n" + question)
     agent._restore_catchup(store, CFG, ACCOUNT)
     expected = [("3", "catchup-queued")] if case in ("short", "long") else []
     assert [(r["message_id"], r["last_step"]) for r in ledger.pending()] == expected
@@ -2236,6 +2251,31 @@ def test_short_bubble_needs_both_unique_clocks_and_exact_selected_row(client, mo
     def selected():
         return agent._selected_opening_row(store, CID, pair, 1, point)
     assert agent._visible_opening_pair(pair, first, b"same", selected_row=selected) == (change == "selected")
+
+
+def test_greeting_on_same_frame_needs_the_identical_first_character(client):
+    import struct
+    import zlib
+    agent, _, _ = client
+    width, height = 600, 300
+    rows = [bytearray(b"\x00" + b"\xff" * width * 3) for _ in range(height)]
+    def draw(x0, y0, reverse=False):
+        for y in range(24):
+            for x in range(24):
+                if (x == 0 or x == 23 or x == y or y in (3, 7, 20)) != reverse:
+                    rows[y0+y][(x0+x)*3+2] = 0
+    def frame():
+        data = zlib.compress(b"".join(rows))
+        return (b"\x89PNG\r\n\x1a\n" + bytes(8) + struct.pack(">II", width, height)
+                + bytes(9) + struct.pack(">I", len(data)) + b"IDAT" + data)
+    for index in range(7):
+        draw(20 + index*26, 20)
+    draw(20, 200)
+    draw(46, 200)
+    assert agent._same_greeting_glyph(frame())
+    draw(20, 200, reverse=True)
+    assert not agent._same_greeting_glyph(frame())
+    assert not agent._same_greeting_glyph(b"")
 
 
 @pytest.mark.parametrize("case", ["ok", "stale-row", "other-message", "other-clock", "empty", "different-tip"])

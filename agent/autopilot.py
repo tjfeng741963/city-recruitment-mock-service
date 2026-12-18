@@ -3886,25 +3886,77 @@ def _timed_job_question(store, account, cid, mid):
         return None
 
 
-def _visible_timed_question(store, cid, pair, visible):
+def _visible_timed_question(store, cid, pair, visible, frame=None, selected_row=None):
     """Require the exact time and question immediately after a unique part of our own reply."""
     from difflib import SequenceMatcher
 
     _, _, stamp, reply, question, previous_id, _ = pair
     clock = time.strftime("%H:%M", time.localtime(stamp)).lstrip("0")
     lines = [_bubble_line("".join(line.split())).replace("：", ":") for line in visible.splitlines() if line.strip()]
-    if len(lines) < 3 or lines[-2:] != [clock, question] or lines.count(clock) != 1:
+    if len(lines) < 3:
         return False
+    if lines[-2:] != [clock, question] or lines.count(clock) != 1:
+        if not frame or not selected_row or not selected_row():
+            return False
+        # A compact clock is only usable if a second reader recovers the exact
+        # minute on this same frame. A different numeric minute is a veto.
+        clock_text = lines[-2]
+        if re.fullmatch(r"\d{1,2}:?\d{2}", clock_text) and clock_text.replace(":", "") != clock.replace(":", ""):
+            return False
+        enlarged = _read_recipient_ocr((frame,), "zh-Hans-CN", enlarge_bubble=True)
+        other = [_bubble_line("".join(line.split())).replace("：", ":") for line in enlarged.splitlines() if line.strip()]
+        if lines[-1] != question and (not other or other[-1] != question):
+            log("timed_question_unmatched", scope="send", check="question", last_size=len(lines[-1]),
+                enlarged_size=len(other[-1]) if other else 0)
+            return False
+        numbers = _read_recipient_ocr((frame,), "en-US")
+        clocks = ["".join(line.split()) for line in numbers.splitlines()
+                  if re.fullmatch(r"\d{1,2}:\d{2}", "".join(line.split()))]
+        if clocks[-1:] != [clock] or clocks.count(clock) != 1:
+            log("timed_question_unmatched", scope="send", check="clock", clocks=len(clocks))
+            return False
     before = "".join(lines[:-2])[-len(reply)-4:]
     match = SequenceMatcher(None, reply, before, autojunk=False).find_longest_match()
     piece = reply[match.a:match.a + match.size]
     if len(re.findall(r"[\u4e00-\u9fff]", piece)) < 16:
+        log("timed_question_unmatched", scope="send", check="previous", size=len(piece))
         return False
     try:
         with closing(store._conn("message.db")) as db:
             hits = db.execute("""SELECT conversation_id,message_id FROM message_table
                 WHERE instr(CAST(content AS BLOB),?)>0 LIMIT 2""", (piece.encode(),)).fetchall()
         return len(hits) == 1 and hits[0][0] == cid and str(hits[0][1]) == previous_id
+    except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
+        return False
+
+
+def _same_job_clauses(store, cid, anchor, visible):
+    """Check distinct original clauses in order if OCR added map symbols or spaces."""
+    mid, term = anchor
+    try:
+        with closing(store._conn("message.db")) as db:
+            record = db.execute("""SELECT content,content_type,message_id FROM message_table
+                WHERE conversation_id=? AND content_type<>1011
+                ORDER BY send_time DESC,message_id DESC LIMIT 1""", (cid,)).fetchone()
+            if not record or str(record[2]) != mid:
+                return False
+            original = _bubble_line(_read_message_text(record[0], record[1]))
+            if _job_question_clause(original) != term:
+                return False
+            parts = re.split("[，,]", original)
+            if len(parts) < 2 or min(len(parts[0]), len(parts[-1])) < 4:
+                return False
+            lines = [re.sub(r"[^\u4e00-\u9fff]", "", line) for line in visible.splitlines() if line.strip()]
+            text = "".join(parts)
+            if "".join(lines).count(text) != 1 or not any(
+                    "".join(lines[-n:]) == text for n in range(1, min(3, len(lines)) + 1)):
+                log("job_clauses_unmatched", scope="send", first=parts[0] in "".join(lines),
+                    last=parts[-1] in "".join(lines), sizes=[len(line) for line in lines[-3:]])
+                return False
+            hits = db.execute("""SELECT conversation_id,message_id FROM message_table
+                WHERE instr(CAST(content AS BLOB),?)>0 AND instr(CAST(content AS BLOB),?)>0 LIMIT 2""",
+                (parts[0].encode(), parts[-1].encode())).fetchall()
+            return len(hits) == 1 and hits[0][0] == cid and str(hits[0][1]) == mid
     except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
         return False
 
@@ -3942,11 +3994,16 @@ def _opening_clock_pair(store, account, cid):
                 # unique friend event, and require the exact system tip in chat.
                 if reply not in ("你好", "您好") or end <= start:
                     return None
-                name = store.contacts().get(peer, "").strip()
+                name = store.contacts().get(peer, "").strip() or _conversation_peer_name(store, cid)
                 if not re.fullmatch(r"[\u4e00-\u9fff]{2,10}", name):
                     return None
                 names = _recipient_names(store, allow_missing_remarks=True)
-                if not names or names[2].get(_recipient_key(name)) != {peer}:
+                if not names:
+                    return None
+                owners = set(names[2].get(_recipient_key(name), ()))
+                owners.update(owner for alias, owner in _session_aliases(account, store.sessions(limit=-1))
+                              if _recipient_key(alias) == _recipient_key(name))
+                if owners != {peer}:
                     return None
                 rivals = database.execute("""SELECT content,content_type FROM message_table
                     WHERE conversation_id<>? AND content_type IN (0,2,573)
@@ -4001,6 +4058,59 @@ def _selected_opening_row(store, cid, pair, hwnd, point):
         return True
     except (ImportError, OSError, AttributeError, TypeError, ValueError, sqlite3.Error):
         return False
+
+
+def _same_greeting_glyph(frame):
+    """Compare 你 in the standard first message and the two-character bubble on the same frame."""
+    import struct
+    import zlib
+
+    # _chat_transcript uses screenshot.encode_png (one RGB IDAT, zero filters).
+    if not frame or frame[:8] != b"\x89PNG\r\n\x1a\n" or frame[37:41] != b"IDAT":
+        return False
+    width, height = struct.unpack(">II", frame[16:24])
+    if not (520 <= width <= 5000 and 200 <= height <= 5000):
+        return False
+    stride = width * 3 + 1
+    try:
+        raw = zlib.decompress(frame[41:41 + int.from_bytes(frame[33:37], "big")])
+    except zlib.error:
+        return False
+    if len(raw) != height * stride or any(raw[::stride]):
+        return False
+    # Only the first part of the two incoming lines reaches the left margin.
+    # The gray center tips and clocks are lighter than the black message text.
+    bands = []
+    last = -10
+    for y in range(height):
+        start = y * stride + 2
+        ink = [x for x, green in enumerate(raw[start:start + 240 * 3:3]) if green < 110]
+        if not ink:
+            continue
+        if y - last > 4:
+            bands.append([])
+        bands[-1].extend((x, y) for x in ink)
+        last = y
+    if len(bands) != 2:
+        return False
+    first, last = bands
+    x0 = min(x for x, _ in last)
+    span = max(x for x, _ in last) - x0 + 1
+    if not 40 <= span <= 68 or abs(min(x for x, _ in first) - x0) > 3:
+        return False
+    glyph = {(x - x0, y - last[0][1]) for x, y in last if x < x0 + span // 2 - 1}
+    if len(glyph) < 45:
+        return False
+    # The seventh character of 我已经添加了你 must match, including blank pixels.
+    first_ink = set(first)
+    for pitch in range(22, 35, 2):
+        for offset in range(-2, 3):
+            left = x0 + pitch * 6 + offset
+            for top in range(first[0][1] - 2, first[0][1] + 4):
+                reference = {(x - left, y - top) for x, y in first_ink if left <= x < left + span // 2 - 1}
+                if len(glyph & reference) >= .88 * len(glyph | reference):
+                    return True
+    return False
 
 
 def _visible_opening_pair(pair, visible, frame=None, *, selected_row=None):
@@ -4074,9 +4184,11 @@ def _visible_opening_pair(pair, visible, frame=None, *, selected_row=None):
             fragments = [body(line) for line in left.splitlines() if line.strip()]
             if (len(fragments) < 2 or fragments[-1] != body(reply) or len(fragments[-2]) < 4
                     or not body(greeting).startswith(fragments[-2])):
-                log("opening_pair_unmatched", scope="send", check="left_bubbles",
-                    sizes=[len(item) for item in fragments[-3:]])
-                return False
+                if (not greeting.startswith("我已经添加了你") or len(fragments) != 2
+                        or len(fragments[-1]) != 2 or not _same_greeting_glyph(frame)):
+                    log("opening_pair_unmatched", scope="send", check="left_bubbles",
+                        sizes=[len(item) for item in fragments[-3:]])
+                    return False
         clocks = [line for line in second if re.fullmatch(r"\d{1,2}:\d{2}", line)]
         if clocks == [first, last]:
             return True
@@ -4560,7 +4672,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
 
     def verified_bubble(visible, frame):
         if opening_pair and opening_pair[-1] == "job":
-            return _visible_timed_question(store, cid, opening_pair, visible)
+            return _visible_timed_question(store, cid, opening_pair, visible, frame, selected_row=lambda:
+                _selected_opening_row(store, cid, opening_pair, header_frame[0], unread_row))
         if opening_pair:
             return _visible_opening_pair(opening_pair, visible, frame, selected_row=lambda:
                 _selected_opening_row(store, cid, opening_pair, header_frame[0], unread_row))
@@ -4570,6 +4683,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 and len(inbound_anchor[1]) >= 6):
             enlarged = _read_recipient_ocr((frame,), "zh-Hans-CN", enlarge_bubble=True)
             if enlarged and _visible_inbound_matches(store, cid, inbound_anchor, enlarged):
+                return True
+            if _same_job_clauses(store, cid, inbound_anchor, visible) or (
+                    enlarged and _same_job_clauses(store, cid, inbound_anchor, enlarged)):
                 return True
         return (route == "auto" and capture_recipient and
                 _registration_visible(store, account, cid, context.get("message_id"), visible))
@@ -7086,7 +7202,8 @@ def _restore_history_search(store, cfg, account, cutoff):
     legacy_read_pair = {"未读已变化，原私聊两个时间和来信均可复核", "按原会话两条来信复核独立时间行和正文",
                         "按原会话独立核对同一帧内两条来信和两个时间"}
     legacy_read_pair.add("按原会话两个时间复核同一画面中的问候与放大短句")
-    read_pair_reason = "按原会话两个时间复核同一画面的左侧来信和问候"
+    legacy_read_pair.add("按原会话两个时间复核同一画面的左侧来信和问候")
+    read_pair_reason = "核对原会话两个时刻及标准问候中相同的首字"
     history_reason = "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?,?)
@@ -7210,8 +7327,8 @@ def _restore_opening_answer(store, cfg, account, cutoff):
     """Restore a text-only answer after the opening and location have both been verified."""
     if _recipient_binding_enabled or rlog._queue_account != account:
         return False
-    previous_reason = "开场正文和定位卡均已确认，仅恢复原问题的未发答复"
-    reason = "开场已确认，按原问题整句或独有时刻和上条回复复核"
+    previous_reason = "开场已确认，按原问题整句或独有时刻和上条回复复核"
+    reason = "开场已确认，独立核对已选会话时刻和原来信"
     eligible = f"""SELECT selected.*,c.text_id,c.message_id AS card_id,c.trigger_id FROM reply_log selected
         JOIN opening_cards c ON c.conv_id=selected.conv_id
         JOIN reply_plans p ON p.conv_id=selected.conv_id AND p.message_id=selected.message_id
@@ -7223,7 +7340,8 @@ def _restore_opening_answer(store, cfg, account, cutoff):
                (selected.error=? AND NOT EXISTS (SELECT 1 FROM reply_recoveries r
                    WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id))
                OR (selected.error=? AND EXISTS (SELECT 1 FROM reply_recoveries r
-                   WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id AND r.reason=?)))))
+                  WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id
+                    AND r.reason IN (?, '开场正文和定位卡均已确认，仅恢复原问题的未发答复'))))))
         AND json_valid(p.response_json) AND json_array_length(p.response_json,'$.parts')=1
         AND json_array_length(p.response_json,'$.medias')=0 AND json_extract(p.response_json,'$.location_card') IS NULL
         AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE} AND NOT {rlog._UNCERTAIN_CONVERSATION_SEND}
