@@ -3232,36 +3232,37 @@ def _transcript_box(pixels, width, height):
     return left, top, right, base
 
 
-def _chat_transcript(hwnd: int) -> bytes | None:
-    """Read only the chat area between its header and composer, excluding list and profile."""
+def _chat_transcript(hwnd: int, region=None):
+    """Capture the transcript and its bounds. Reuse bounds only for exact pixel comparison."""
     from screenshot import encode_png, grab
 
     try:
         if win.win32gui.GetForegroundWindow() != hwnd:
             return None
-        width, height, pixels = grab(hwnd, method="screen")
-        box = _transcript_box(pixels, width, height)
-        if win.win32gui.GetForegroundWindow() != hwnd:
-            return None
-        # Keep the proof above the toolbar and outside the composer.
-        if box:
+        if region is None:
+            width, height, pixels = grab(hwnd, method="screen")
+            box = _transcript_box(pixels, width, height)
+            if win.win32gui.GetForegroundWindow() != hwnd:
+                return None
+            if not box:
+                log("transcript_box_missing", scope="send", width=width, height=height)
+                return None
             left, bottom, right, _ = box
-            # The final bubble can start 40 px above the composer. Preserve
-            # its text while keeping the toolbar and the draft outside OCR.
             bottom -= 20
-        else:
-            log("transcript_box_missing", scope="send", width=width, height=height)
-            return None
-        top = max(64, int(height * .10))
-        if bottom <= top or right <= left:
+            top = max(64, int(height * .10))
+            region = (hwnd, width, height, left, top, right, bottom)
+        target, width, height, left, top, right, bottom = region
+        if target != hwnd or not (0 <= left < right <= width and 0 <= top < bottom <= height):
             return None
         # Read at double size so the Windows recognizer can see short chat bubbles.
         w, h, enlarged = grab(hwnd, scale=2.0, method="screen")
-        if (w, h) != (width * 2, height * 2) or win.win32gui.GetForegroundWindow() != hwnd:
+        if ((w, h) != (width * 2, height * 2) or len(enlarged) != w * h * 4
+                or win.win32gui.GetForegroundWindow() != hwnd):
             return None
         crop = b"".join(enlarged[(y * w + left * 2) * 4:(y * w + right * 2) * 4]
                         for y in range(top * 2, bottom * 2))
-        return encode_png((right - left) * 2, (bottom - top) * 2, crop)
+        image = encode_png((right - left) * 2, (bottom - top) * 2, crop)
+        return (region, image) if image else None
     except (AttributeError, TypeError, ValueError, OSError):
         return None
 
@@ -3909,7 +3910,7 @@ def _timed_job_question(store, account, cid, mid):
             now = time.time()
             if (not re.fullmatch(r"[\u4e00-\u9fff]{4,18}", question) or not _JOB_QUESTION.search(question)
                     or not 600 <= stamp - prior < 7200 or not 3600 <= now - stamp < 86400
-                    or time.localtime(prior)[:3] != time.localtime(now)[:3]
+                    or time.localtime(prior)[:3] != time.localtime(stamp)[:3]
                     or not 16 <= len(reply) <= 500 or re.search(r"\d{7}", reply)):
                 return None
             minute = stamp - stamp % 60
@@ -3922,13 +3923,27 @@ def _timed_job_question(store, account, cid, mid):
         return None
 
 
+def _dated_chat_lines(visible, stamp):
+    """Accept yesterday only at an explicitly dated target minute."""
+    lines = ["".join(line.split()).replace("：", ":") for line in visible.splitlines() if line.strip()]
+    now = time.time()
+    if time.localtime(stamp)[:3] == time.localtime(now)[:3]:
+        return lines
+    if not 0 <= now - stamp < 86400:
+        return []
+    clock = time.strftime("%H:%M", time.localtime(stamp)).lstrip("0")
+    if not any(line in ("昨天" + clock, "昨天" + clock.replace(":", "")) for line in lines):
+        return []
+    return [re.sub(r"^昨天(?=\d{1,2}:?\d{2}$)", "", line) for line in lines]
+
+
 def _visible_timed_question(store, cid, pair, visible, frame=None, selected_row=None):
     """Require the exact time and question immediately after a unique part of our own reply."""
     from difflib import SequenceMatcher
 
     _, _, stamp, reply, question, previous_id, _ = pair
     clock = time.strftime("%H:%M", time.localtime(stamp)).lstrip("0")
-    lines = [_bubble_line("".join(line.split())).replace("：", ":") for line in visible.splitlines() if line.strip()]
+    lines = [_bubble_line(line) for line in _dated_chat_lines(visible, stamp)]
     if len(lines) < 3:
         return False
     if lines[-2:] != [clock, question] or lines.count(clock) != 1:
@@ -3940,7 +3955,7 @@ def _visible_timed_question(store, cid, pair, visible, frame=None, selected_row=
         if re.fullmatch(r"\d{1,2}:?\d{2}", clock_text) and clock_text.replace(":", "") != clock.replace(":", ""):
             return False
         enlarged = _read_recipient_ocr((frame,), "zh-Hans-CN", enlarge_bubble=True)
-        other = [_bubble_line("".join(line.split())).replace("：", ":") for line in enlarged.splitlines() if line.strip()]
+        other = [_bubble_line(line) for line in _dated_chat_lines(enlarged, stamp)]
         if lines[-1] != question and (not other or other[-1] != question):
             log("timed_question_unmatched", scope="send", check="question", last_size=len(lines[-1]),
                 enlarged_size=len(other[-1]) if other else 0)
@@ -4026,7 +4041,7 @@ def _opening_clock_pair(store, account, cid):
             now = time.time()
             same_minute = start // 60 == end // 60
             if (not start or (end - start < 600 and not same_minute) or not 3600 <= now - end < 86400
-                    or time.localtime(start)[:3] != time.localtime(now)[:3]):
+                    or time.localtime(start)[:3] != time.localtime(end)[:3]):
                 return None
             greeting = _read_message_text(first[4], first[3]).strip()
             reply = _read_message_text(latest[4], latest[3]).strip()
@@ -4051,13 +4066,24 @@ def _opening_clock_pair(store, account, cid):
                 owners = set(names[2].get(_recipient_key(name), ()))
                 owners.update(owner for alias, owner in _session_aliases(account, sessions)
                               if _recipient_key(alias) == _recipient_key(name))
+                namesakes = owners - {peer}
                 if owners != {peer}:
-                    return declined("name_conflict")
-                rivals = database.execute("""SELECT content,content_type FROM message_table
+                    # A name shared with an older contact may only navigate a
+                    # fresh event backed by an independent, unique system record.
+                    events = database.execute("""SELECT conversation_id,send_time FROM message_table
+                        WHERE content_type=1011 AND ((send_time>=? AND send_time<?)
+                        OR (send_time>=? AND send_time<?)) LIMIT 2""",
+                        (minute, minute + 60, minute * 1000, (minute + 60) * 1000)).fetchall()
+                    if (peer not in owners or len(events) != 1 or events[0][0] != cid
+                            or not 0 <= start - _to_ts(events[0][1]) <= 5):
+                        return declined("name_conflict")
+                rivals = database.execute("""SELECT content,content_type,CAST(sender_id AS TEXT) FROM message_table
                     WHERE conversation_id<>? AND content_type IN (0,2,573)
                     AND ((send_time>=? AND send_time<?) OR (send_time>=? AND send_time<?))""",
                     (cid, minute, minute + 60, minute * 1000, (minute + 60) * 1000))
-                for raw, kind in rivals:
+                for raw, kind, sender in rivals:
+                    if sender in namesakes:
+                        return declined("namesake_active")
                     text = _read_message_text(raw, kind).strip()
                     if not text or text.startswith(("我已经添加了你", "我已添加你为好友")):
                         return declined("unreadable_rival" if not text else "another_friend_event")
@@ -4198,14 +4224,13 @@ def _visible_opening_pair(pair, visible, frame=None, *, selected_row=None):
     def body(value):
         return re.sub(r"[，,。.！!？?]", "", compact(value))
 
-    lines = [compact(line) for line in visible.splitlines() if line.strip()]
+    lines = _dated_chat_lines(visible, end)
     if len(pair) == 6:
         clock = time.strftime("%H:%M", time.localtime(start)).lstrip("0")
         tip = f"你已添加了{pair[5]}现在可以开始聊天了"
         if (frame and len(lines) == 4 and lines[0] in (clock, clock.replace(":", ""))
                 and body(lines[2]) == body(greeting) and body(lines[1]) == tip and body(lines[3]) != body(reply)):
-            # A repeated name, changed account or second friend event has already
-            # been excluded by _opening_clock_pair. Require the exact reply too.
+            # Require the original system tip and the exact reply on this frame.
             if _visible_opening_pair(pair, _contrast_transcript(frame)):
                 return True
         if (len(lines) != 4 or lines[0] not in (clock, clock.replace(":", ""))
@@ -4250,7 +4275,7 @@ def _visible_opening_pair(pair, visible, frame=None, *, selected_row=None):
         if len(body(lines[-1])) != len(body(reply)) or lines[-2] != last:
             return False
         enlarged = _read_recipient_ocr((frame,), "zh-Hans-CN", enlarge_bubble=True)
-        second = [compact(line) for line in enlarged.splitlines() if line.strip()]
+        second = _dated_chat_lines(enlarged, end)
         if (len(second) == len(lines) and second[0] in (first, first.replace(":", ""))
                 and second[-2] == last and body(second[-3]) == body(greeting) and body(second[-1]) == body(reply)):
             log("opening_pair_short_bubble_verified", scope="send")
@@ -4285,13 +4310,47 @@ def _visible_opening_pair(pair, visible, frame=None, *, selected_row=None):
     return True
 
 
-def _opening_pair_row(pair, hwnd):
-    from screenshot import grab
+def _opening_pair_row(pair, hwnd, draft=""):
+    """A list preview can locate a row. Only the original chat can prove identity."""
+    from screenshot import encode_png, grab
     width, height, pixels = grab(hwnd, method="screen")
     divider = _chat_pane_left(pixels, width, height)
     if not divider or win.win32gui.GetForegroundWindow() != hwnd:
         return None
-    return _unread_time_row([(False, pair[2], pair[0])], pair[0], [], hwnd, divider)
+    if time.localtime(pair[2])[:3] == time.localtime(time.time())[:3]:
+        point = _unread_time_row([(False, pair[2], pair[0])], pair[0], [], hwnd, divider)
+        if point:
+            return point
+    # Yesterday's rows can all display the same date. A saved draft also
+    # replaces both the original preview and the time when leaving a chat.
+    w, h, enlarged = grab(hwnd, scale=2.0, method="screen")
+    left, right = divider, (divider - 36) * 2
+    if ((w, h) != (2 * width, 2 * height) or not 0 < left < right < w
+            or win.win32gui.GetForegroundWindow() != hwnd):
+        return None
+    column = b"".join(enlarged[(y * w + left) * 4:(y * w + right) * 4] for y in range(h))
+    image = encode_png(right - left, h, column)
+    result = _read_recipient_ocr((image,), "zh-Hans-CN", words=True)
+    if not result or win.win32gui.GetForegroundWindow() != hwnd:
+        return None
+    lines = [("".join(line["text"].split()), int(line["y"]) // 2)
+             for line in json.loads(result)["lines"]]
+    name = pair[5] if len(pair) == 6 else ""
+    prefix = "".join((draft or "").split())[:4]
+    hits = []
+    for text, y in lines:
+        if not 75 <= y < height - 10:
+            continue
+        if name and not any(label == name and 12 <= y - row <= 35 for label, row in lines):
+            continue
+        saved = re.match(r"^[\[【]?草稿[\]】]?(.*)", text)
+        if saved:
+            if len(prefix) != 4 or not saved[1].startswith(prefix):
+                continue
+        elif _bubble_line(text) != _bubble_line(pair[4]):
+            continue
+        hits.append((divider * 2 // 5, y))
+    return hits[0] if len(hits) == 1 else None
 
 
 def _first_unread_direct(store, cid, unread, badges):
@@ -4699,6 +4758,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         raise _RecipientUnverified(stage)
 
     opening_pair = None
+    draft_hint = ""
 
     def same_anchor():
         if opening_pair and opening_pair[-1] == "job":
@@ -4741,14 +4801,20 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 event("recipient_header_changed", stage=phase)
                 return False
         if transcript is not None:
-            current = _chat_transcript(header_frame[0])
+            current = _chat_transcript(header_frame[0], transcript[0])
+            if not current or not same_anchor():
+                event("history_verification_blocked", check="region_or_anchor_changed")
+                return False
             if current != transcript:
-                if phase not in ("chat", "send") or not current or not (inbound_anchor or opening_pair):
+                if phase not in ("chat", "send") or not (inbound_anchor or opening_pair):
                     return False
-                # Clearing an old draft and selecting a new one can both resize the chat.
-                # Prove the same unique inbound again in the new, stable view.
-                visible = _read_recipient_ocr((current,), "zh-Hans-CN")
-                if (not verified_bubble(visible, current)
+                # Never recognize text in an old rectangle after a layout change.
+                # Locate the composer again and prove the new chat from scratch.
+                current = _chat_transcript(header_frame[0])
+                if not current:
+                    return False
+                visible = _read_recipient_ocr((current[1],), "zh-Hans-CN")
+                if (not verified_bubble(visible, current[1])
                         or not same_anchor()
                         or _chat_transcript(header_frame[0]) != current
                         or _chat_header_frame() != header_frame or not _opening_account_matches(store, account)):
@@ -4756,6 +4822,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                     return False
                 transcript = current
                 event("original_inbound_reverified", stage=phase)
+            elif _chat_header_frame() != header_frame or not _opening_account_matches(store, account):
+                return False
         return not heading or _recipient_heading() == heading
 
     def verified_bubble(visible, frame):
@@ -4786,7 +4854,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             return False
         hwnd = search_enter_frame[0]
         if unread_row:
-            point = _opening_pair_row(opening_pair, hwnd) if opening_pair else _unread_row(store, cid, cursors_before, hwnd)
+            point = (_opening_pair_row(opening_pair, hwnd, draft_hint) if opening_pair
+                     else _unread_row(store, cid, cursors_before, hwnd))
             if point != unread_row:
                 raise _RecipientUnverified("ambiguous_search_target")
         else:
@@ -4917,7 +4986,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             search_before = _recipient_search_field() if search_guard and strict_search else None
             if cursor_guard and search_before and not managed and not private_notice:
                 if opening_pair:
-                    unread_row = _opening_pair_row(opening_pair, search_before[0])
+                    unread_row = _opening_pair_row(opening_pair, search_before[0], draft_hint)
                 else:
                     unread_row = _unread_row(store, cid, cursors_before, search_before[0])
             if (opening_pair or search_name == _UNNAMED_CHAT) and not unread_row:
@@ -4989,8 +5058,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                         transcript = _chat_transcript(header_frame[0])
                         if not transcript:
                             break
-                        visible = _read_recipient_ocr((transcript,), "zh-Hans-CN")
-                        matched = verified_bubble(visible, transcript)
+                        visible = _read_recipient_ocr((transcript[1],), "zh-Hans-CN")
+                        matched = verified_bubble(visible, transcript[1])
                         stable_chat = _chat_transcript(header_frame[0]) == transcript
                         current_header = _chat_header_frame()
                         if not current_header or current_header[0] != header_frame[0]:
@@ -5128,6 +5197,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             opening_pair = _timed_job_question(store, account, cid, context["message_id"])
             if opening_pair:
                 inbound_anchor = None
+        if opening_pair:
+            hint = getattr(store, "_recovery_draft_hint", None)
+            draft_hint = hint[2] if hint and hint[:2] == (cid, opening_pair[0]) else body
         if ((inbound_anchor or opening_pair) and not _opening_account_matches(store, account)) or (
                 not inbound_anchor and not opening_pair and (cid not in cursors_before or cursors_before[cid][2] <= 0)):
             if evidence is not None:
@@ -7263,7 +7335,7 @@ def _restore_misrouted_opening(store, cfg, account, cutoff):
     return False
 
 
-def _visible_opening_candidate(store, cid, *, read_pair=None):
+def _visible_opening_candidate(store, cid, *, read_pair=None, draft=""):
     """Observe a changed list before spending a recovery on an exhausted search."""
     now = time.monotonic()
     probes = vars(store).setdefault("_next_unread_observation", {})
@@ -7275,7 +7347,9 @@ def _visible_opening_candidate(store, cid, *, read_pair=None):
         return False
     cursors = recipient_locator.cursor_snapshot(store)
     if read_pair:
-        return bool(cid in cursors and cursors[cid][2] == 0 and _opening_pair_row(read_pair, field[0]))
+        if not draft and read_pair[-1] != "job" and getattr(_brain, "reply_provider", "") == "agent":
+            draft = _first_opening_text(_brain.opening())
+        return bool(cid in cursors and cursors[cid][2] == 0 and _opening_pair_row(read_pair, field[0], draft))
     return bool(cursors.get(cid, (0, 0, 0))[2] > 0 and _unread_row(store, cid, cursors, field[0]))
 
 
@@ -7294,7 +7368,8 @@ def _restore_history_search(store, cfg, account, cutoff):
     legacy_read_pair.add("按原会话两个时间复核同一画面中的问候与放大短句")
     legacy_read_pair.add("按原会话两个时间复核同一画面的左侧来信和问候")
     legacy_read_pair.add("核对原会话两个时刻及标准问候中相同的首字")
-    read_pair_reason = "在选中草稿前后核对同一聊天区的时刻与原文"
+    legacy_read_pair.add("在选中草稿前后核对同一聊天区的时刻与原文")
+    read_pair_reason = "按原始消息与日期校验，固定已核准的聊天范围复核草稿"
     history_reason = "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?,?)
@@ -7437,7 +7512,8 @@ def _restore_opening_answer(store, cfg, account, cutoff):
     if _recipient_binding_enabled or rlog._queue_account != account:
         return False
     previous_reason = "开场已确认，独立核对已选会话时刻和原来信"
-    reason = "保持原聊天边界复核回车前拦截的岗位问题"
+    last_reason = "保持原聊天边界复核回车前拦截的岗位问题"
+    reason = "核对岗位提问与原聊天完整画面，恢复回车前拦截的单条答复"
     eligible = f"""SELECT selected.*,c.text_id,c.message_id AS card_id,c.trigger_id,
                    p.attempted,json_extract(p.response_json,'$.parts[0]') AS draft FROM reply_log selected
         JOIN opening_cards c ON c.conv_id=selected.conv_id
@@ -7456,7 +7532,7 @@ def _restore_opening_answer(store, cfg, account, cutoff):
           OR (p.attempted=1 AND selected.last_step='held' AND selected.error=?
               AND c.trigger_id<>selected.message_id AND selected.replied_at<=?
               AND EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=selected.conv_id
-                  AND r.message_id=selected.message_id AND r.reason=? AND r.outcome_error=selected.error)))
+                  AND r.message_id=selected.message_id AND r.reason IN (?,?) AND r.outcome_error=selected.error)))
         AND json_valid(p.response_json) AND json_array_length(p.response_json,'$.parts')=1
         AND json_array_length(p.response_json,'$.medias')=0 AND json_extract(p.response_json,'$.location_card') IS NULL
         AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE} AND NOT {rlog._UNCERTAIN_CONVERSATION_SEND}
@@ -7465,7 +7541,7 @@ def _restore_opening_answer(store, cfg, account, cutoff):
         AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=p.conv_id AND r.message_id=p.message_id
             AND (r.finished_at IS NULL OR r.operator<>'自动补回' OR r.reason=? OR r.outcome IS NOT 'held'))"""
     params = (account, cutoff, _STUCK_SEARCH, time.time() - 30, _AMBIGUOUS_RECIPIENT,
-              _STUCK_SEARCH, previous_reason, _RECIPIENT_BLOCKED, time.time() - 120, previous_reason, reason)
+              _STUCK_SEARCH, previous_reason, _RECIPIENT_BLOCKED, time.time() - 120, previous_reason, last_reason, reason)
     with rlog._welcome_conn() as db:
         rows = db.execute(eligible, params).fetchall()
     for raw in rows:
@@ -7493,16 +7569,17 @@ def _restore_opening_answer(store, cfg, account, cutoff):
             cursor = recipient_locator.cursor_snapshot(store).get(cid)
             if not cursor or cursor[2] != 0:
                 continue
-        if _inbound_search_anchor(store, account, cid) != (mid, _job_question_clause(question) or question):
+        anchor = _inbound_search_anchor(store, account, cid)
+        if anchor != (mid, _job_question_clause(question) or question):
             timed = None if same_turn else _timed_job_question(store, account, cid, mid)
-            if not timed or not _visible_opening_candidate(store, cid, read_pair=timed):
+            if not timed or not _visible_opening_candidate(store, cid, read_pair=timed, draft=row["draft"]):
                 continue
         if not _catchup_still_unanswered(store, account, row, after_opening=same_turn):
             continue
         if row["attempted"]:
             # Older clients reserved a plan before the final recipient check.
             # Only a pre-Enter veto with no possible matching outbound can resume.
-            if not _timed_job_question(store, account, cid, mid) or not _unsent_text_plan(store, account, row):
+            if not _unsent_text_plan(store, account, row):
                 continue
         with rlog._welcome_conn() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -7517,6 +7594,9 @@ def _restore_opening_answer(store, cfg, account, cutoff):
             db.execute("""INSERT INTO reply_recoveries
                 (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)
                 VALUES (?,?,'自动补回',?,'held',?,?)""", (cid, mid, reason, row["error"], time.time()))
+        # Regenerating the answer may change its first words. Retain only a
+        # short navigation hint for this exact turn, never an address or proof.
+        store._recovery_draft_hint = (cid, mid, "".join((row["draft"] or "").split())[:4])
         log("opening_answer_queued", scope="queue", message_id=mid)
         return True
     return False
