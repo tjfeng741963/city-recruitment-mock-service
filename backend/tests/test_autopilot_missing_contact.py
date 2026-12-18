@@ -1385,6 +1385,28 @@ def test_unread_preview_selects_only_one_current_row(client, monkeypatch, case):
     assert result == ((170, 114) if case in ("short", "milliseconds", "missing-time", "missing-row", "greeting") else None)
 
 
+@pytest.mark.parametrize("case", ["time", "pinned", "missing-private", "same-minute", "wrong-peer", "offscreen"])
+def test_rank_listed_unreads_by_live_messages_with_hidden_notification(client, monkeypatch, case):
+    agent, store, _ = client
+    now = int(time.time()) // 60 * 60
+    other = f"S:{ACCOUNT}_other"
+    store.add(message(1, now - 7200, sender="other" if case == "wrong-peer" else PEER, text="你好"))
+    store.add(message(2, now - (7199 if case == "same-minute" else 3800), cid=other, sender="other", text="你好"))
+    store.session_rows = [{"id": CID, "last_time": 0, "sticked": case == "pinned"},
+                          {"id": other, "last_time": 0}, {"id": "M:notice", "last_time": (now - 5400) * 1000}]
+    cursors = {k: (1, 1, 1) for k in (CID, other, "M:notice", "S:self_account_hidden" if case == "missing-private" else "E:hidden")}
+    screenshot = MagicMock()
+    screenshot.grab.return_value = (1024, 700, bytes(1024 * 700 * 4))
+    monkeypatch.setitem(sys.modules, "screenshot", screenshot)
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    monkeypatch.setattr(agent, "_chat_pane_left", lambda *_: 292)
+    badges = [(110, 140), (110, 204), (110, 268)]
+    monkeypatch.setattr(agent, "_unread_badges", lambda *_: badges[:2] if case == "offscreen" else badges)
+    monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *a, **kw: None)
+    assert agent._unread_row(store, CID, cursors, 1) == {"time": (170, 282), "pinned": (170, 154)}.get(case)
+
+
 @pytest.mark.parametrize("case", ["single", "another-private", "two-badges", "wrong-author", "stale"])
 def test_one_unread_private_greeting_among_system_notifications(client, monkeypatch, case):
     agent, store, _ = client
@@ -1666,6 +1688,49 @@ def test_unread_time_recovery_only_once_after_clock_becomes_visible(client, monk
     ledger.queue_context(ACCOUNT, "after")
     monkeypatch.setattr(agent, "rlog", ledger)
     assert not agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
+
+
+@pytest.mark.parametrize("case", ["dot", "emoji", "takeover", "answered", "read", "new-message"])
+def test_retry_unanswered_unread_by_message_order_only_once(client, monkeypatch, tmp_path, case):
+    agent, store, ledger = client
+    now = int(time.time())
+    row = message(1, now - 4000, text="你好" if case == "dot" else "你好，请问一下这边是什么类型的厂")
+    row["conv_name"] = "." if case == "dot" else "🍊"
+    store.names = {PEER: row["conv_name"]}
+    store.add(row)
+    ledger.queue_context(ACCOUNT, "first")
+    assert ledger.record_incoming(row)
+    monkeypatch.setattr(agent.recipient_locator, "unread_targets", lambda *_: {CID})
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "current")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    reason = agent._AMBIGUOUS_RECIPIENT if case == "dot" else agent._STUCK_SEARCH
+    assert ledger.mark_recipient_blocked("1", CID, reason)
+    assert agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
+    assert ledger.mark_recipient_blocked("1", CID, reason)
+    if case == "dot":
+        monkeypatch.setattr(agent.time, "time", lambda: now + 180)
+        assert agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
+        assert ledger.mark_recipient_blocked("1", CID, reason)
+    if case == "answered":
+        store.add(message(2, now, sender=ACCOUNT, text="招聘信息"))
+    if case == "new-message":
+        store.add(message(2, now, text="改天吧"))
+    if case == "takeover":
+        monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID})
+    if case == "read":
+        monkeypatch.setattr(agent.recipient_locator, "unread_targets", lambda *_: set())
+    monkeypatch.setattr(agent.time, "time", lambda: now + 400)
+    allowed = case in ("dot", "emoji")
+    assert agent._restore_history_search(store, CFG, ACCOUNT, now - 86400) == allowed
+    if allowed:
+        assert ledger.mark_recipient_blocked("1", CID, reason)
+        restarted = load_reply_store(tmp_path / "reply.db")
+        restarted.queue_context(ACCOUNT, "after")
+        monkeypatch.setattr(agent, "rlog", restarted)
+        monkeypatch.setattr(agent.time, "time", lambda: now + 700)
+        assert not agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
 
 
 @pytest.mark.parametrize("change", ["stable", "reply", "new-inbound", "other-peer", "still-unverified"])
