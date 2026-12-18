@@ -51,6 +51,24 @@ describe("Agent multi-applicant registration", () => {
   afterEach(async () => { await app?.close(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
   const details = "张三 13800138000\n李四13900139000";
+  it.each(["今天呢", "明天可以吗", "周一呢", "今天面试吗", "几点呢"])(
+    "preserves both registrations when the message batch includes %s", async question => {
+      invite("明天14:00面试，你能来吗？", 18);
+      const result = await chat(details + "\n" + question, "19", at(19));
+      const row = app.db.prepare("SELECT people_json, accepted_date FROM agent_multi_applicant_drafts WHERE session_key=?").get(cid);
+      expect(JSON.parse(String(row?.people_json ?? "[]"))).toEqual([primary, other]);
+      expect(row?.accepted_date).toBe("");
+      expect(result.reply.messages[0].content).toContain("两位");
+      expect(result.reply.messages[0].content).not.toMatch(/姓名|手机号/);
+      expect(groupCommands()).toHaveLength(0);
+    });
+
+  it("keeps an actual third name ambiguous even when the other two provided details", async () => {
+    const response = await chat(details + "\n王小五", "20");
+    expect(response.reply.messages[0].content).toContain("确认每位");
+    expect(groupCommands()).toHaveLength(0);
+  });
+
   const at = (step: number) => new Date(Date.now() - (60 - step) * 1000).toISOString();
   const invite = (text: string, step: number) => {
     bridge.observeOutbound(code, cid + ":" + step, cid, text, "小张", at(step));
@@ -88,7 +106,14 @@ describe("Agent multi-applicant registration", () => {
     expect(groupCommands()).toHaveLength(0);
   });
 
-  async function missedCompanion() {
+  it.each(["嗯", "嗯嗯", "谢谢", "收到"])("limits the brief answer %s to a delivered joint question", async answer => {
+    await chat(details, "20", at(20));
+    invite("面试安排是明天14:00。两位都能来面试吗？", 21);
+    await chat(answer, "22", at(22));
+    expect(groupCommands()).toHaveLength(answer.startsWith("嗯") ? 2 : 0);
+  });
+
+  async function missedCompanion(split = false) {
     const nextMonday = new Date(Date.now() + 2 * 86_400_000);
     while (nextMonday.toLocaleDateString("en-US", { weekday: "short", timeZone: "Asia/Shanghai" }) !== "Mon") {
       nextMonday.setUTCDate(nextMonday.getUTCDate() + 1);
@@ -108,22 +133,34 @@ describe("Agent multi-applicant registration", () => {
       app.db.prepare("INSERT INTO agent_execution_trace(trace_id,device_code,session_key,position_id,engine,status,delivery_status,delivery_message_id,reply_json) VALUES (?,?,?,?,'agent','succeeded','sent',?,?)")
         .run(id, code, cid, positionId, id, JSON.stringify({ messages: [{ type: "text", content }], ...reply }));
     };
-    recorded(21, "两位的报名资料已收到。请问两位打算哪天几点来面试？");
-    incoming(22, "明天有面试吗");
-    recorded(23, "明天没有面试安排，这边是每周一下午12点-12点半到厂里看车间面试，也就是" + date + "周一。两位能到吗？");
-    incoming(24, "好的");
-    recorded(25, "请告诉我你能到厂的日期和时间。");
-    incoming(26, "就周一啊");
-    recorded(27, "好的，那就定在" + date + "周一中午12点半，能到厂面试吗？");
-    incoming(28, "做到年底能结清工资吗？");
-    recorded(29, "离职当天结清。你是打算做到年底吗？");
-    incoming(30, "对啊");
-    recorded(31, "好的，那" + date + "周一中午12点半到厂看车间面试，能到吗？");
-    incoming(32, "可以");
+    if (split) {
+      app.db.prepare("UPDATE agent_messages SET content=? WHERE device_code=? AND wecom_inbound_id='20'").run(details.split("\n")[0], code);
+      incoming(21, details.split("\n")[1]);
+      recorded(22, "两位的报名资料已收到。请问两位打算哪天几点来面试？");
+      incoming(23, "今天12点");
+      recorded(24, date + " 12:30面试，你能来吗？");
+      incoming(25, "可以");
+      app.db.prepare("UPDATE agent_multi_applicant_drafts SET last_turn_id='25' WHERE session_key=?").run(cid);
+      recorded(31, "两位的报名资料已收到。面试安排是" + date + " 12:30。两位都能来面试吗？");
+      incoming(32, "嗯");
+    } else {
+      recorded(21, "两位的报名资料已收到。请问两位打算哪天几点来面试？");
+      incoming(22, "明天有面试吗");
+      recorded(23, "明天没有面试安排，这边是每周一下午12点-12点半到厂里看车间面试，也就是" + date + "周一。两位能到吗？");
+      incoming(24, "好的");
+      recorded(25, "请告诉我你能到厂的日期和时间。");
+      incoming(26, "就周一啊");
+      recorded(27, "好的，那就定在" + date + "周一中午12点半，能到厂面试吗？");
+      incoming(28, "做到年底能结清工资吗？");
+      recorded(29, "离职当天结清。你是打算做到年底吗？");
+      incoming(30, "对啊");
+      recorded(31, "好的，那" + date + "周一中午12点半到厂看车间面试，能到吗？");
+      incoming(32, "可以");
+    }
     const text = "张三你好，面试安排：" + date + " 12:30";
     bridge.observeOutbound(code, cid + ":33", cid, text, "小张", at(33));
     recorded(34, "[位置]", { appointment_delivery: { turn_id: "32", account_id: account, date, time: "12:30", text } });
-    incoming(35, "OK");
+    incoming(35, split ? "不体检不卡纹身吗" : "OK");
     app.db.prepare("UPDATE agent_archive SET interview_date=?,interview_time='12:30',interview_confirmed=1 WHERE session_key=?").run(date, cid);
     const content = buildArchiveNoticeLine(app.db, { ...primary, positionId, interviewDate: date, interviewTime: "12:30" });
     const customerId = ensureGroupConversation(app.db, code, group, "报名群");
@@ -133,6 +170,34 @@ describe("Agent multi-applicant registration", () => {
     bridge.observeOutbound(code, group + ":41", group, content, "报名群", at(41));
     return incoming;
   }
+
+  it.each(["intact", "withdrawn", "missing", "changed", "singular", "courtesy", "other session", "new phone", "reschedule"])(
+    "recovers a split pair after the draft advances to a later acknowledgement, %s", async condition => {
+      const incoming = await missedCompanion(true);
+      incoming(36, "短期工也是21一小时吗");
+      incoming(37, "长白班吗");
+      incoming(38, "最少干多久");
+      incoming(39, "干一个月也可以随时走吗");
+      incoming(40, "有干活的视频吗");
+      incoming(41, "干活的视频有吗");
+      incoming(42, "没发过来");
+      incoming(43, "吃饭全免费吗");
+      incoming(44, "需要搬东西吗");
+      incoming(45, "视频发一下");
+      if (condition === "withdrawn") incoming(46, "我们不来了");
+      if (condition === "other session") app.db.prepare("DELETE FROM bridge_inbound WHERE event_id=?").run(cid + ":21");
+      if (condition === "new phone") incoming(46, "李四改成13900139001");
+      if (condition === "reschedule") incoming(46, "长白班吗，改期到下周");
+      if (condition === "missing") app.db.prepare("DELETE FROM agent_messages WHERE wecom_inbound_id='20'").run();
+      if (condition === "changed") app.db.prepare("UPDATE agent_messages SET content='李四13900139001' WHERE wecom_inbound_id='21'").run();
+      if (condition === "singular") app.db.prepare("UPDATE agent_messages SET content='你能来吗？' WHERE content LIKE '%两位都能来面试吗？'").run();
+      if (condition === "courtesy") app.db.prepare("UPDATE agent_messages SET content='收到' WHERE wecom_inbound_id='32'").run();
+      const second = new DeviceBridgeStore(app.db).claim(code);
+      if (condition === "intact") {
+        expect(second).toMatchObject({ contact_id: group, content: expect.stringContaining(other.phone) });
+        expect(new DeviceBridgeStore(app.db).claim(code)).toBeNull();
+      } else expect(second).toBeNull();
+    });
 
   it("reconciles a shared range later confirmed at its end, once, after restarting", async () => {
     await missedCompanion();

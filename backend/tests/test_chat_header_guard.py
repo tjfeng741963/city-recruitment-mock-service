@@ -88,6 +88,22 @@ def test_stable_header_frame_still_sends(recipient, monkeypatch):
     agent.core_send.send.assert_called_once()
 
 
+@pytest.mark.parametrize("current, target, allowed", [
+    ((101, "original"), "S:self_one", True),
+    ((101, "other"), "S:self_one", False),
+    (None, "S:self_one", False),
+    ((101, "original"), "S:self_two", False),
+])
+def test_cursor_verified_attachment_uses_original_frame_without_a_prior_heading(
+        recipient, monkeypatch, current, target, allowed):
+    agent, store = recipient
+    monkeypatch.setattr(agent, "_recipient_proof", ("S:self_one", None))
+    monkeypatch.setattr(agent, "_recipient_cursor_frame", (101, "original"))
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: current)
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: (101, "now visible"))
+    assert agent._recipient_unchanged(store, target) is allowed
+
+
 def test_verified_outbound_keeps_the_card_route_open_when_heading_is_unavailable(recipient, monkeypatch):
     agent, store = recipient
     cid = "S:self_one"

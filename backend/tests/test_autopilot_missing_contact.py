@@ -911,6 +911,38 @@ def test_history_fragments_require_unique_adjacent_reply(client, case):
         case in ("merged", "middle", "split-reply", "emoji", "emoji-artifact", "narrow-video", "narrow-emoji"))
 
 
+@pytest.mark.parametrize("case", [
+    "clipped", "reordered", "other-account", "other-sender", "same-inbound", "same-reply",
+    "wrong-anchor", "new-topic", "time-gap", "incomplete", "unrelated-line", "other-turn",
+])
+def test_clipped_search_result_requires_a_unique_preceding_exchange(client, case):
+    agent, store, _ = client
+    question = "周一看车间入职，周二就可以上班是吧"
+    answer = "对的，周一下午到厂里看车间，合适的话当天办理入职、安排吃住，隔天周二就可以直接上岗了，不用体检"
+    term = "需要带行李嘛"
+    store.add(message(1, 100, text=question))
+    store.add(message(2, 130, text=answer, sender=PEER if case == "other-sender" else ACCOUNT))
+    if case == "other-turn":
+        store.add(message(3, 140, text="换个话题"))
+    store.add(message(4, 3000 if case == "time-gap" else 150, text=term))
+    if case in ("same-inbound", "same-reply"):
+        store.add(message(5, 200, cid="R:group", sender="someone",
+                          text=question if case == "same-inbound" else answer))
+    if case == "other-account":
+        store.account = "other"
+    lines = [question[:9], question[9:], answer[:11], answer[11:22], answer[22:34], answer[34:]]
+    if case == "reordered":
+        lines = lines[2:] + lines[:2]
+    if case == "new-topic":
+        lines.append("无关会话的其他内容")
+    if case == "unrelated-line":
+        lines.insert(2, "不相关的消息")
+    if case == "incomplete":
+        lines = lines[:3]
+    anchor = ("4", "有工作视频吗" if case == "wrong-anchor" else term)
+    assert agent._visible_inbound_matches(store, CID, anchor, "\n".join(lines)) is (case == "clipped")
+
+
 @pytest.mark.parametrize("text", ["我是boss上联系的", "BOSS直聘上沟通过的", "我在boss上咨询过"])
 def test_job_source_anchor_must_be_unique_even_across_capitalization(client, text):
     agent, store, _ = client
@@ -1315,6 +1347,30 @@ def test_unread_preview_selects_only_one_current_row(client, monkeypatch, case):
     assert result == ((170, 114) if case in ("short", "milliseconds", "missing-time", "missing-row", "greeting") else None)
 
 
+@pytest.mark.parametrize("case", ["single", "another-private", "two-badges", "wrong-author", "stale"])
+def test_one_unread_private_greeting_among_system_notifications(client, monkeypatch, case):
+    agent, store, _ = client
+    now = int(time.time())
+    stamp = now - (90000 if case == "stale" else 160)
+    store.add(message(1, stamp, text="我已经添加了你，现在我们可以开始聊天了。",
+                      sender="other" if case == "wrong-author" else PEER))
+    store.session_rows = [{"id": CID, "last_time": stamp}, {"id": "E:checkin", "last_time": now}]
+    cursors = {CID: (1, 1, 1), "E:checkin": (1, 1, 1), "M:mail": (1, 1, 1)}
+    if case == "another-private":
+        cursors[f"S:{ACCOUNT}_second"] = (1, 1, 1)
+    screenshot = MagicMock()
+    screenshot.grab.return_value = (810, 640, b"")
+    monkeypatch.setitem(sys.modules, "screenshot", screenshot)
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    monkeypatch.setattr(agent, "_chat_pane_left", lambda *_: 292)
+    badges = [(110, 100), (110, 164)] if case == "two-badges" else [(110, 100)]
+    monkeypatch.setattr(agent, "_unread_badges", lambda *_: badges)
+    monkeypatch.setattr(agent, "_unread_time_row", lambda *_: None)
+    monkeypatch.setattr(agent, "_unread_preview_row", lambda *_: None)
+    assert agent._unread_row(store, CID, cursors, 1) == ((170, 114) if case == "single" else None)
+
+
 def test_only_unique_minute_can_locate_an_unread_badge_in_partial_list(client, monkeypatch):
     agent, _, _ = client
     stamp = int(time.time()) // 60 * 60
@@ -1443,6 +1499,37 @@ def test_retry_verified_chat_once_after_an_unopened_history_result(client, tmp_p
         ledger.queue_context(ACCOUNT, "after")
         monkeypatch.setattr(agent, "rlog", ledger)
         assert not agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
+        assert not ledger.pending()
+
+
+@pytest.mark.parametrize("case", ["untouched", "reply", "newer", "other-request", "no-anchor", "paused"])
+def test_latest_media_request_can_retry_once_after_pre_send_search_failure(client, monkeypatch, case):
+    agent, store, ledger = client
+    now = int(time.time())
+    row = message(3, now - 300, text="工资多少" if case == "other-request" else "视频发一下")
+    row["conv_name"] = "。"
+    store.names = {PEER: "。", "rival": "。"}
+    store.add(message(1, now - 400, text="有干活的视频吗"))
+    store.add(message(2, now - 360, sender=ACCOUNT, text="岗位说明"))
+    store.add(row)
+    ledger.queue_context(ACCOUNT, "before")
+    assert ledger.record_incoming(row)
+    assert ledger.mark_recipient_blocked("3", CID, agent._STUCK_SEARCH)
+    monkeypatch.setattr(agent, "_recipient_search_choice", lambda *args, **kw: ("。", "。", False))
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "current")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID} if case == "paused" else set())
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent, "_flow_store", lambda: {})
+    if case == "no-anchor":
+        monkeypatch.setattr(agent, "_inbound_search_anchor", lambda *_: None)
+    if case in ("reply", "newer"):
+        store.add(message(4, now - 100, sender=ACCOUNT if case == "reply" else PEER, text="收到"))
+    agent._restore_catchup(store, CFG, ACCOUNT)
+    assert bool(ledger.pending()) == (case == "untouched")
+    if case == "untouched":
+        assert ledger.mark_recipient_blocked("3", CID, agent._STUCK_SEARCH)
+        agent._restore_catchup(store, CFG, ACCOUNT)
         assert not ledger.pending()
 
 

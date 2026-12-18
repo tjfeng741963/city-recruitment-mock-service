@@ -1023,7 +1023,7 @@ function prepareInterviewReminders(db:DatabaseSync,device:string,now:number) {
     const existing=db.prepare(`SELECT id,status,reason,device_code,conversation_id FROM recontact_jobs WHERE tenant_id=? AND account_id=? AND contact_id=? AND origin_key=?`)
       .get(target.tenant_id,target.account_id,target.contact_id,origin);
     if(existing) {
-      if(existing.status==='cancelled' && existing.reason==='面试预约或提醒设置已变更'
+      if(existing.status==='cancelled' && (existing.reason==='面试预约或提醒设置已变更' || existing.reason===LOCAL_REPLY_HELD)
         && existing.device_code === device && existing.conversation_id === target.id
         && !db.prepare('SELECT 1 FROM recontact_steps WHERE job_id=? AND command_id IS NOT NULL').get(existing.id!)) {
         db.prepare(`UPDATE recontact_jobs SET status='scheduled',reason='',stop_reason='',reminder_json=?,due_at=?,next_check_at=0,

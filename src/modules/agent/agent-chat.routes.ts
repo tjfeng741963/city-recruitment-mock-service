@@ -436,7 +436,7 @@ function videoTopic(value: string) {
   if (/宿舍|住宿/u.test(value)) return "dorm";
   if (/食堂|饭堂|伙食/u.test(value)) return "canteen";
   if (/面试|interview/i.test(value)) return "interview";
-  if (/车间|工作|岗位|生产|上班|厂区|工厂|实拍|流水线|现场/u.test(value)) return "work";
+  if (/车间|工作|干活|岗位|生产|上班|厂区|工厂|实拍|流水线|现场/u.test(value)) return "work";
   return "";
 }
 
@@ -444,7 +444,7 @@ type ReplyAsset = { name: string; kind: string; position_id: number };
 const environmentTopics = [
   { key: "dorm", label: "宿舍", pattern: /宿舍|住宿/u },
   { key: "canteen", label: "食堂", pattern: /食堂|饭堂|伙食/u },
-  { key: "work", label: "工作现场", pattern: /工作|车间|生产|上班|厂区|工厂|流水线|岗位/u },
+  { key: "work", label: "工作现场", pattern: /工作|干活|车间|生产|上班|厂区|工厂|流水线|岗位/u },
 ] as const;
 const mediaDeclined = /不(?:用|要|必|想)|别发|别给|取消|已收到|看过了|看完了|(?<!没)收到了|(?<!没)收到视频|视频面试|视频通话|视频聊天|监控|带照片|证件照/u;
 const visual = /视频|照片|图片|发图|有图|张图|实拍/u;
@@ -547,7 +547,11 @@ function checkReplyMedia(db: DatabaseSync, positionId: number, facts: Record<str
   const hasImage = attachments.some(item => item.type === "image");
   for (const item of messages) {
     if (item.type !== "text") continue;
-    const content = (item.content || "").split(/(?<=[。！？!?\n])/u).filter(sentence => {
+    const content = (item.content || "").split(/(?<=[。！？!?；;\n])/u).filter(sentence => {
+      if (/(?:刚才|刚刚|已经|之前).{0,6}发(?:过|的|给|了)|刷新(?:一下|看看)/u.test(sentence)) {
+        removedClaim = true;
+        return false;
+      }
       if (plan?.selected.length && /视频|图片|照片|实拍|参考图|张图/u.test(sentence)) return false;
       if (hasVideo && askVideo && /视频/u.test(sentence)
           && (/核实|暂无|没有|暂时没有|发不了|无法发|不方便发/u.test(sentence)

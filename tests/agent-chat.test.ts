@@ -1405,6 +1405,15 @@ describe("agent chat routes", () => {
     if (send) expect(result.reply.messages[0].content).not.toMatch(/核实|面试说明/);
   });
 
+  it("干活的视频按工作现场选取，发送前保留食宿回答并去掉已发断言", async () => {
+    const fixture = recontactFixture("有干活的视频吗 吃饭全免费吗");
+    app.db.prepare("INSERT INTO media_assets(name,kind,storage_path,sha256,position_id,status) VALUES ('raw.mp4','video','raw.mp4',?,?,'enabled')")
+      .run("a".repeat(64), positionId);
+    mockAgentReply({messages:[{type:"text",content:"干活的视频就是刚才发的那条车间视频，你再刷新看看；饭和汤免费续。"}]});
+    const result = (await fixture.chat({ordered_reply:true})).json();
+    expect(result.reply.messages).toEqual([{type:"text",content:"饭和汤免费续。"}, {type:"video",name:"raw.mp4"}]);
+  });
+
   it.each([true, false])("工作视频缺失时移除面试视频承诺，保留其余回答，带附件 %s", async (attached) => {
     const fixture = recontactFixture("有工作视频吗？工资多少？");
     app.db.prepare("INSERT INTO media_assets(name,kind,storage_path,sha256,position_id) VALUES (?,?,?,?,?)")
