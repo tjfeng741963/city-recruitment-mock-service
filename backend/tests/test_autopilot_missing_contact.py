@@ -616,6 +616,38 @@ def test_recent_scan_does_not_infer_a_name_when_exact_owner_cannot_be_proved(cli
     assert ledger.pending() == []
 
 
+@pytest.mark.parametrize("change", ["ok", "other-message", "duplicate", "namesake", "other-tip", "wrong-clock",
+                                    "outbound", "wrong-greeting", "later", "too-early", "no-tip"])
+def test_same_minute_opening_requires_unique_contact_event_and_system_tip(client, monkeypatch, change):
+    agent, store, _ = client
+    start = int(time.mktime((*time.localtime()[:3], 18, 0, 6, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + (45 if change == "too-early" else 3900))
+    store.names = {PEER: "无极", "rival": "无极" if change == "namesake" else "另一位"}
+    greeting = "我已经添加了你，现在我们可以开始聊天了。"
+    store.add(message(1, start, text=greeting))
+    store.add(message(2, start + 10, text="你好"))
+    if change in ("duplicate", "other-message"):
+        store.add(message(3, start + 22, cid=f"S:{ACCOUNT}_rival", sender="rival",
+                          text=greeting if change == "duplicate" else "工资多少"))
+    if change in ("later", "outbound"):
+        store.add(message(3, start + 35, sender=ACCOUNT if change == "outbound" else PEER, text="其他消息"))
+    pair = agent._opening_clock_pair(store, ACCOUNT, CID)
+    if change in ("duplicate", "namesake", "outbound", "later", "too-early"):
+        assert pair is None
+        return
+    assert pair and pair[0] == "2"
+    visible = f"18:00\n你已添加了无极，现在可以开始聊天了。\n{greeting}\n你好"
+    if change == "other-tip":
+        visible = visible.replace("无极", "无极限")
+    if change == "wrong-clock":
+        visible = visible.replace("18:00", "18:01")
+    if change == "wrong-greeting":
+        visible = visible.replace("我已经", "我早已")
+    if change == "no-tip":
+        visible = visible.replace("你已添加了无极，现在可以开始聊天了。\n", "")
+    assert agent._visible_opening_pair(pair, visible) == (change in ("ok", "other-message"))
+
+
 @pytest.mark.parametrize("change", ["ok", "already-read", "duplicate-minute", "outbound", "wrong-order", "wrong-time"])
 def test_new_contact_clock_pair_requires_two_ordered_inbounds(client, monkeypatch, change):
     agent, store, ledger = client
@@ -654,7 +686,8 @@ def test_new_contact_clock_pair_requires_two_ordered_inbounds(client, monkeypatc
     assert not agent._restore_history_search(store, CFG, ACCOUNT, first - 1)
 
 
-@pytest.mark.parametrize("legacy", [None, "未读已变化，原私聊两个时间和来信均可复核", "按原会话两条来信复核独立时间行和正文"])
+@pytest.mark.parametrize("legacy", [None, "未读已变化，原私聊两个时间和来信均可复核",
+                                    "按原会话两条来信复核独立时间行和正文", "按原会话独立核对同一帧内两条来信和两个时间"])
 def test_read_after_failed_unread_navigation_needs_visible_pair_once(client, monkeypatch, tmp_path, legacy):
     agent, store, ledger = client
     start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
@@ -1830,6 +1863,60 @@ def test_question_after_opening_restores_only_the_unsent_answer(client, monkeypa
         assert not ledger.pending()
 
 
+@pytest.mark.parametrize("case", ["short", "long", "shared", "sent", "later", "paused", "unread", "unknown",
+                                  "started", "personal", "partial", "wrong-account"])
+def test_read_followup_needs_latest_unique_question_and_confirmed_opening(client, monkeypatch, case):
+    agent, store, ledger = client
+    store.names = {PEER: "📸"}
+    now = int(time.time())
+    question = "流水线还是？" if case == "short" else "我好像去看过这个厂，都是站着的，有坐着的吗"
+    if case == "personal":
+        question = "我叫张小明，电话是，能安排坐班吗"
+    term = "流水线还是" if case == "short" else "我好像去看过这个厂"
+    store.add(message(1, now - 3000, sender=ACCOUNT, text="岗位介绍"))
+    store.add(message(2, now - 2990, sender=ACCOUNT, kind=6, text="位置"))
+    row = message(3, now - 1200, text=question)
+    row["conv_name"] = "📸"
+    store.add(row)
+    ledger.queue_context(ACCOUNT, "before")
+    assert ledger.record_incoming(row)
+    cards = [] if case == "partial" else [(2, "v1", now - 2990, "sent", CID + ":2")]
+    ledger.record_opening_evidence(CID, CID + ":1", "0", 1, "岗位介绍", cards)
+    ledger.save_reply_plan(CID, "3", "old", {"ok": True, "reply": "答复", "parts": ["答复"], "medias": []})
+    assert ledger.mark_recipient_blocked("3", CID, agent._AMBIGUOUS_RECIPIENT)
+    with ledger._welcome_conn() as db:
+        db.execute("UPDATE reply_log SET scene='Agent'")
+        db.execute("UPDATE reply_plans SET created_at=?,attempted=?", (now - 1100, int(case == "started")))
+        db.execute("UPDATE reply_log SET replied_at=?", (now - 1100,))
+    if case == "shared":
+        store.add(message(4, now - 800, cid=f"S:{ACCOUNT}_other", sender="other", text=term))
+    if case in ("sent", "later"):
+        store.add(message(4, now - 800, sender=ACCOUNT if case == "sent" else PEER, text="新的消息"))
+    if case == "unknown":
+        ledger.mark_unknown("3", CID, "待核验")
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: case != "wrong-account")
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "stable")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID} if case == "paused" else set())
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", lambda *_: {CID: (3, 3, int(case == "unread"))})
+    monkeypatch.setattr(agent, "_flow_store", lambda: {})
+    if case in ("short", "long"):
+        anchor = agent._inbound_search_anchor(store, ACCOUNT, CID)
+        assert anchor == ("3", term)
+        assert agent._visible_inbound_matches(store, CID, anchor, question.replace("，", ","))
+        if case == "long":
+            assert not agent._visible_inbound_matches(store, CID, anchor, term)
+            assert not agent._visible_inbound_matches(store, CID, anchor, question.replace("坐", "睡"))
+    agent._restore_catchup(store, CFG, ACCOUNT)
+    expected = [("3", "catchup-queued")] if case in ("short", "long") else []
+    assert [(r["message_id"], r["last_step"]) for r in ledger.pending()] == expected
+    if expected:
+        assert ledger.mark_recipient_blocked("3", CID, agent._AMBIGUOUS_RECIPIENT)
+        ledger.save_reply_plan(CID, "3", "fresh", {"ok": True, "parts": ["答复"], "medias": []})
+        agent._restore_catchup(store, CFG, ACCOUNT)
+        assert not ledger.pending()
+
+
 @pytest.mark.parametrize("case", ["match", "later", "takeover", "other-question", "negative", "wrong-invite"])
 def test_merged_visit_ack_recovery_requires_matching_chat_history_once(client, monkeypatch, case):
     agent, store, ledger = client
@@ -2046,7 +2133,7 @@ def test_read_namesake_sends_only_after_both_clocks_and_original_messages_match(
     if change == "second-conflict":
         text = text.replace("10:59", "10:58")
 
-    def recognize(frames, language):
+    def recognize(frames, language, **kwargs):
         assert frames == (b"pair",)
         if language == "zh-Hans-CN":
             return text
@@ -2081,6 +2168,66 @@ def test_read_namesake_sends_only_after_both_clocks_and_original_messages_match(
     verified = change in ("ok", "compact-first", "split-reader")
     assert agent.win.tap.call_count == agent.win.hotkey.call_count == int(verified)
     assert result[0] == ("sent" if verified else "blocked")
+
+
+@pytest.mark.parametrize("change", ["selected", "hover", "different-row", "shared-clock", "lost-focus", "wrong-time",
+                                    "different-answer", "missing-clock", "other-greeting"])
+def test_short_bubble_needs_both_unique_clocks_and_exact_selected_row(client, monkeypatch, change):
+    agent, store, _ = client
+    start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
+    greeting = "我已经添加了你，现在我们可以开始聊天了。"
+    pair = ("2", start, start + 3131, greeting, "你好")
+    if change == "shared-clock":
+        store.add(message(3, start + 5, cid=f"S:{ACCOUNT}_another", sender="another", text="新的消息"))
+    shot = MagicMock()
+    monkeypatch.setitem(sys.modules, "screenshot", shot)
+    pixels = bytearray(500 * 240 * 4)
+    if change != "hover":
+        for y in range(100, 131):
+            pixels[y * 2000:(y + 1) * 2000] = bytes((248, 147, 103, 0)) * 500
+    shot.grab.return_value = (500, 240, pixels)
+    monkeypatch.setattr(agent, "_chat_pane_left", lambda *_: 300)
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 2 if change == "lost-focus" else 1
+    point = (120, 180 if change == "different-row" else 115)
+    first = f"10D7\n你已添加了，现在可以开始聊天了。\n{greeting}\n10:59\n你妤"
+    if change == "different-answer":
+        first = first.replace("你妤", "不去")
+    if change == "other-greeting":
+        first = first.replace("你妤", "您好")
+    enlarged = "10:07\n10:59"
+    if change == "wrong-time":
+        enlarged = "10:06\n10:59"
+    if change == "missing-clock":
+        enlarged = "10:59"
+    monkeypatch.setattr(agent, "_read_recipient_ocr", MagicMock(return_value=enlarged))
+    def selected():
+        return agent._selected_opening_row(store, CID, pair, 1, point)
+    assert agent._visible_opening_pair(pair, first, b"same", selected_row=selected) == (change == "selected")
+
+
+@pytest.mark.parametrize("change", ["same", "clock", "bubble", "extra", "other", "no-image"])
+def test_short_bubble_needs_independent_same_frame_proof(client, monkeypatch, change):
+    agent, _, _ = client
+    start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
+    greeting = "我已经添加了你，现在我们可以开始聊天了。"
+    pair = ("2", start, start + 3131, greeting, "你好")
+    first = f"1007\n你已添加了，现在可以开始聊天了。\n{greeting}\n10:59\n你妤"
+    second = first.replace("1007", "10:07").replace("你妤", "你好")
+    if change == "clock":
+        first = first.replace("1007", "1008")
+    if change == "bubble":
+        second = second.replace("你好", "您好")
+    if change == "extra":
+        second += "\n你好"
+    if change == "other":
+        second = second.replace("10:59", "10:58")
+    frame = None if change == "no-image" else b"same-screen"
+    def read(images, language, **kwargs):
+        assert images == (frame,)
+        return second if language == "zh-Hans-CN" else "10:07\n10:59"
+    monkeypatch.setattr(agent, "_read_recipient_ocr", read)
+    assert agent._visible_opening_pair(pair, first, frame) == (change == "same")
 
 
 @pytest.mark.parametrize("text", ["你好", "？", "我已经添加了你，现在我们可以开始聊天了。", "李同学13900000000", "[图片]"])
