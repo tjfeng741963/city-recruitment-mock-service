@@ -413,7 +413,27 @@ export function deliveredAppointmentPrompt(db: DatabaseSync, code: string, sessi
   return Boolean(latest && prompts.some(prompt => normalize(prompt) === latest.content));
 }
 
-export function recentAgentAppointment(db: DatabaseSync, code: string, session: string, turnId: string, prompts: string[], configured = "") {
+function weekdayVisitSlot(prompt: string, day: string, configured: string, draft: AppointmentSlot) {
+  // A bare weekday needs both the pending calendar date and the job's exact weekly interval.
+  const text = normalize(prompt);
+  const date = draft.date;
+  const delta = (Date.parse(date) - Date.parse(day)) / 86400000;
+  if (!(delta > 0 && delta < 7) || dateCandidates(text, day).size || excludesAppointment(text)
+      || otherAttendanceActivity.test(text) || /下周|每周|或者|也可以|二选一|改约|暂定|可能|如果|要是/.test(text)) return;
+  const weekday = "日一二三四五六"[new Date(date).getUTCDay()];
+  const days = [...text.matchAll(/(?:周|星期)([日天一二三四五六])/gu)];
+  const jobDay = /^(?:每)?(?:周|星期)([日天一二三四五六])/u.exec(normalize(configured))?.[1];
+  if (days.length !== 1 || days[0][1].replace("天", "日") !== weekday || jobDay?.replace("天", "日") !== weekday) return;
+  const questions = text.split(/(?<=[?。!;])/u).filter(part => /[?吗么]|能否|是否|能不能/.test(part));
+  if (questions.length !== 1 || !questions[0].includes(days[0][0])
+      || !/(?:能|方便|可以)(?:过来|来|到)[^?。!;]{0,60}(?:看车间|参加面试|面试)吗\?$/u.test(questions[0])) return;
+  const start = rangeStart(questions[0], configured, date);
+  const points = textPoints(text);
+  if (start === undefined || points.length !== 2 || !points.some(point => point.minutes === pointToMinutes(draft.time))) return;
+  return { date, time: clockText(start), configuredRange: true as const };
+}
+
+export function recentAgentAppointment(db: DatabaseSync, code: string, session: string, turnId: string, prompts: string[], configured = "", draft?: AppointmentSlot) {
   if (!prompts.length) return;
   const candidates = new Set(prompts.map(normalize));
   const outbounds = appointmentOutbounds(db, code, session, turnId);
@@ -421,9 +441,10 @@ export function recentAgentAppointment(db: DatabaseSync, code: string, session: 
   const invitations = outbounds.flatMap((row, index) => {
     if (!row.observed || !candidates.has(row.content)) return [];
     const day = localDate(row.millis);
-    const questionSlot = appointmentSlotFromPrompt(row.content, day, configured);
     const outboundId = eventNumber(session, row.eventId);
     const verifiedOrder = inboundId !== undefined && outboundId !== undefined && outboundId < inboundId;
+    const questionSlot = appointmentSlotFromPrompt(row.content, day, configured)
+      ?? (index === 0 && verifiedOrder && draft ? weekdayVisitSlot(row.content, day, configured, draft) : undefined);
     let arrivalSlot: AppointmentSlot | undefined;
     if (!questionSlot && index === 0 && verifiedOrder) {
       const instruction = deliveredArrivalSlot(row.content, day, configured);

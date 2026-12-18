@@ -1821,6 +1821,40 @@ def test_question_after_opening_restores_only_the_unsent_answer(client, monkeypa
         assert not ledger.pending()
 
 
+@pytest.mark.parametrize("case", ["match", "later", "takeover", "other-question", "negative", "wrong-invite"])
+def test_merged_visit_ack_recovery_requires_matching_chat_history_once(client, monkeypatch, case):
+    agent, store, ledger = client
+    now = int(time.time())
+    prompt = "资料收到了。周一下午12点-12点半能到某公司看车间吗？带好身份证。"
+    if case == "other-question":
+        prompt += "工资接受吗？"
+    previous = message(1, now - 800, text="包住么")
+    first = message(3, now - 710, text="好")
+    row = message(4, now - 705, text="去不了" if case == "negative" else "可以")
+    store.add(previous)
+    store.add(message(2, now - 720, sender=ACCOUNT, text="工资接受吗？" if case == "wrong-invite" else prompt))
+    store.add(first)
+    store.add(row)
+    if case == "later":
+        store.add(message(5, now - 60, sender=ACCOUNT, text="确认了"))
+    ledger.queue_context(ACCOUNT, "before")
+    for incoming in (previous, first, row):
+        assert ledger.record_incoming(incoming)
+    with ledger._welcome_conn() as db:
+        db.execute("UPDATE reply_log SET status='sent',scene='Agent',last_step='sent-confirmed',reply_text=? WHERE message_id='1'", (prompt,))
+    ledger.merge_reply_turn(CID, "4", ["3"], "好\n" + row["text"])
+    ledger.mark_skipped("4", CID, "模型判断这条不必回复")
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "stable")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID} if case == "takeover" else set())
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    assert agent._restore_skipped_visit_answer(store, CFG, ACCOUNT, now - 86400) == (case == "match")
+    if case == "match":
+        assert ledger.pending()[0]["dify_turn"] == "好\n可以"
+        ledger.mark_skipped("4", CID, "模型判断这条不必回复")
+        assert not agent._restore_skipped_visit_answer(store, CFG, ACCOUNT, now - 86400)
+
+
 def test_opening_uses_only_unique_greeting_question_in_the_target_chat(client):
     agent, store, _ = client
     incoming = "你好，请问一下这边是什么类型的厂"

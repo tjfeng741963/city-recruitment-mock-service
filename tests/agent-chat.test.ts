@@ -392,6 +392,30 @@ describe("agent chat routes", () => {
     expect(model).not.toHaveBeenCalled();
   });
 
+  it.each(["matched", "wrong day", "other question", "conflict", "declined"])("核对周几到厂看车间的已送达邀约和连续短答 %s", async variant => {
+    const fixture = recontactFixture(variant === "declined" ? "好\n去不了" : "好\n可以");
+    const date = new Date(Date.now() + 2 * 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const weekday = "日一二三四五六"[new Date(date).getUTCDay()];
+    const prompt = "资料收到了，宿舍就在厂里。周" + weekday + "下午12点-12点半能到广州某有限公司（番禺区北路28号、36号）看车间吗？"
+      + (variant === "other question" ? "这个工资可以接受吗？" : "到了厂门口发个信息给我，带好身份证。");
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_time',?) WHERE id=?")
+      .run("周" + weekday + " 下午12点-12点半准时到", positionId);
+    const draftDate = variant === "wrong day" ? new Date(Date.now() + 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }) : date;
+    app.db.prepare("INSERT INTO agent_archive(session_key,position_id,interview_date,interview_time,name,phone) VALUES (?,?,?,?,?,?)")
+      .run(fixture.contact, positionId, draftDate, variant === "conflict" ? "14:30" : "12:30", "张小明", "13800138000");
+    app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)")
+      .run(fixture.contact, positionId, JSON.stringify([{ role: "agent", reply: { messages: [{ type: "text", content: prompt }] } }]));
+    observeRecruitmentText(fixture, prompt);
+    mockAgentReply({ skip: true });
+    const result = (await fixture.chat({ ordered_reply: true, durable_appointment_delivery: true })).json();
+    expect(result.archive.interview_confirmed).toBe(variant === "matched");
+    if (variant === "matched") {
+      expect(result.archive).toMatchObject({ interview_date: date, interview_time: "12:00" });
+      expect(result.reply.skip).toBe(false);
+      expect(JSON.stringify(result.reply.messages)).not.toContain("发一下你的姓名");
+    }
+  });
+
   function registrationWithDeliveredSchedule() {
     const fixture = recontactFixture("张小明，13800138000");
     const date = new Date(Date.now() + 2 * 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
