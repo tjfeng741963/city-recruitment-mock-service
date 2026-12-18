@@ -1427,6 +1427,9 @@ describe("agent chat routes", () => {
   it.each([
     ["住宿的话，能给我安排下铺嘛？\n宿舍发个视频给我看看", ["地铁宿舍.jpg"]],
     ["那宿舍环境呢", ["地铁宿舍.jpg"]],
+    ["工作环境是怎么样的", ["raw.mp4"]],
+    ["车间环境怎么样啊？", ["raw.mp4"]],
+    ["宿舍环境是什么样的？", ["地铁宿舍.jpg"]],
     ["宿舍怎么样\n可以发个视频给我看看吗", ["地铁宿舍.jpg"]],
     ["工作视频不用了，宿舍照片发一张", ["地铁宿舍.jpg"]],
     ["住宿可以安排下铺吗，发个工作视频", ["raw.mp4"]],
@@ -1449,6 +1452,20 @@ describe("agent chat routes", () => {
     if (names.some(name => name.endsWith(".jpg"))) expect(reply.messages[0].content).toContain("参考");
     expect(reply.messages[0].content).not.toMatch(/咱们厂|核实|已发|查收/);
     if (/宿舍.*视频/.test(input)) expect(reply.messages[0].content).toContain("暂无宿舍视频");
+  });
+
+  it("客户问工作环境时保留岗位视频，模型误判为确认面试也不能覆盖本轮问题", async () => {
+    const fixture = recontactFixture("工作环境是怎么样的");
+    addRecruitmentMedia();
+    mockAgentReply({
+      messages: [{ type: "text", content: "面试已确认。" }],
+      interview: { date: "2099-12-21", time: "12:30", confirmed: true },
+    });
+    const { reply } = (await fixture.chat({ ordered_reply: true })).json();
+    expect(reply.messages).toContainEqual({ type: "video", name: "raw.mp4" });
+    expect(reply.messages[0].content).toMatch(/工作|车间/);
+    expect(reply.messages[0].content).not.toMatch(/面试|报名/);
+    expect(reply.interview.confirmed).toBe(false);
   });
 
   it("宿舍有专属视频时优先使用，工作视频独立保留", async () => {

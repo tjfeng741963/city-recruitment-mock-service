@@ -3840,7 +3840,7 @@ def _unread_preview_row(preview, badges, hwnd, divider):
 
 
 def _opening_clock_pair(store, account, cid):
-    """Bind an already-read greeting to two distinct minutes in this account's history."""
+    """Bind a read greeting to two clocks or a single unique new-contact event."""
     peer = _recipient_other(account, cid)
     if not peer or _recipient_account(store) != account:
         return None
@@ -3857,7 +3857,8 @@ def _opening_clock_pair(store, account, cid):
             latest, first = rows
             start, end = _to_ts(first[1]), _to_ts(latest[1])
             now = time.time()
-            if (not start or end - start < 600 or not 3600 <= now - end < 86400
+            same_minute = start // 60 == end // 60
+            if (not start or (end - start < 600 and not same_minute) or not 3600 <= now - end < 86400
                     or time.localtime(start)[:3] != time.localtime(now)[:3]):
                 return None
             greeting = _read_message_text(first[4], first[3]).strip()
@@ -3865,8 +3866,28 @@ def _opening_clock_pair(store, account, cid):
             if (not greeting.startswith(("我已经添加了你", "我已添加你为好友"))
                     or not re.fullmatch(r"[\u4e00-\u9fff]{1,6}[！!。？?]?", reply)):
                 return None
-            # Refuse a visible minute shared with any other chat, even a muted one.
             minute = end - end % 60
+            if same_minute:
+                # A short, common follow-up cannot identify a peer. Bind to the
+                # unique friend event, and require the exact system tip in chat.
+                if reply not in ("你好", "您好") or end <= start:
+                    return None
+                name = store.contacts().get(peer, "").strip()
+                if not re.fullmatch(r"[\u4e00-\u9fff]{2,10}", name):
+                    return None
+                names = _recipient_names(store, allow_missing_remarks=True)
+                if not names or names[2].get(_recipient_key(name)) != {peer}:
+                    return None
+                rivals = database.execute("""SELECT content,content_type FROM message_table
+                    WHERE conversation_id<>? AND content_type IN (0,2,573)
+                    AND ((send_time>=? AND send_time<?) OR (send_time>=? AND send_time<?))""",
+                    (cid, minute, minute + 60, minute * 1000, (minute + 60) * 1000))
+                for raw, kind in rivals:
+                    text = _read_message_text(raw, kind).strip()
+                    if not text or text.startswith(("我已经添加了你", "我已添加你为好友")):
+                        return None
+                return str(latest[0]), start, end, greeting, reply, name
+            # Refuse a visible minute shared with any other chat, even a muted one.
             if database.execute("""SELECT 1 FROM message_table WHERE conversation_id<>?
                     AND ((send_time>=? AND send_time<?) OR (send_time>=? AND send_time<?)) LIMIT 1""",
                     (cid, minute, minute + 60, minute * 1000, (minute + 60) * 1000)).fetchone():
@@ -3915,7 +3936,7 @@ def _selected_opening_row(store, cid, pair, hwnd, point):
 def _visible_opening_pair(pair, visible, frame=None, *, selected_row=None):
     if not pair or not visible:
         return False
-    _, start, end, greeting, reply = pair
+    _, start, end, greeting, reply = pair[:5]
 
     def compact(value):
         return "".join(value.split()).replace("：", ":")
@@ -3924,6 +3945,18 @@ def _visible_opening_pair(pair, visible, frame=None, *, selected_row=None):
         return re.sub(r"[，,。.！!？?]", "", compact(value))
 
     lines = [compact(line) for line in visible.splitlines() if line.strip()]
+    if len(pair) == 6:
+        clock = time.strftime("%H:%M", time.localtime(start)).lstrip("0")
+        tip = f"你已添加了{pair[5]}现在可以开始聊天了"
+        if (len(lines) != 4 or lines[0] not in (clock, clock.replace(":", ""))
+                or body(lines[1]) != tip or body(lines[2]) != body(greeting)
+                or body(lines[3]) != body(reply)):
+            log("opening_pair_unmatched", scope="send", check="same_minute",
+                clock=bool(lines and lines[0] == clock), tip=len(lines) == 4 and body(lines[1]) == tip,
+                greeting=len(lines) == 4 and body(lines[2]) == body(greeting),
+                reply=len(lines) == 4 and body(lines[3]) == body(reply))
+            return False
+        return True
     if len(lines) not in (4, 5):
         return False
     # Only the optional, centered WeCom system tip may precede the greeting.

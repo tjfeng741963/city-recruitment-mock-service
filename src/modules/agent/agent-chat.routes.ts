@@ -448,6 +448,7 @@ const environmentTopics = [
 ] as const;
 const mediaDeclined = /不(?:用|要|必|想)|别发|别给|取消|已收到|看过了|看完了|(?<!没)收到了|(?<!没)收到视频|视频面试|视频通话|视频聊天|监控|带照片|证件照/u;
 const visual = /视频|照片|图片|发图|有图|张图|实拍/u;
+const environmentQuestion = /(?:宿舍|住宿|饭堂|食堂|工作|车间)环境(?:如何|是?怎么样的?|是什么样的?|能看看)?[啊呀吗嘛呢]?$/u;
 const visualRequest = /有|看|发|给|传|提供|没收到|实拍|想要|来[张个]|^(?:那|还有)?(?:宿舍|住宿|饭堂|食堂|工作|车间|岗位|上班|现场|面试)?(?:环境|的)?(?:视频|照片|图片)(?:呢|吗|嘛)?[?？]*$/u;
 
 function environmentMedia(input: string, previous: string, available: ReplyAsset[], positionId: number) {
@@ -463,7 +464,7 @@ function environmentMedia(input: string, previous: string, available: ReplyAsset
       context = "";
       continue;
     }
-    const environment = /(?:宿舍|住宿|饭堂|食堂|工作|车间)环境(?:呢|如何|怎么样|能看看吗|能看看嘛)?$/u.test(clause);
+    const environment = environmentQuestion.test(clause.trim());
     if (videoTopic(clause)) context = clause;
     if (!environment && !(visual.test(clause) && visualRequest.test(clause))) continue;
     const subject = context;
@@ -471,7 +472,8 @@ function environmentMedia(input: string, previous: string, available: ReplyAsset
       if (!pattern.test(subject)) continue;
       const tail = subject === clause ? clause.slice(clause.search(pattern)) : clause;
       const format = tail.match(visual)?.[0] || clause.match(visual)?.[0];
-      requested.set(key, format === "视频" ? "video" : "image");
+      const workVideo = key === "work" && environment && !format;
+      requested.set(key, format === "视频" || workVideo ? "video" : "image");
     }
   }
   if (!requested.size) return;
@@ -1991,7 +1993,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
               ? "好的，你确定能来时告诉我，我再帮你确认面试安排。" : scheduleComplete
                 ? `面试安排是${archive.interview_date} ${archive.interview_time}，你确定能来吗？${contactRequest}` : "你想约哪天几点来面试？";
             replyPayload.skip = false;
-            replyPayload.messages = [{ type: "text", content }];
+            const workQuestion = environmentQuestion.test(input.trim().replace(/[？?。！!]+$/u, ""))
+              && videoTopic(input) === "work";
+            const workVideo = workQuestion && replyPayload.messages.find(message => message.type === "video");
+            replyPayload.messages = workVideo
+              ? [{ type: "text", content: "你可以先看看车间的工作环境，具体岗位以现场为准。" }, workVideo]
+              : [{ type: "text", content }];
           }
         }
         if (directAppointment && !archive.interview_confirmed && signal === "tentative"

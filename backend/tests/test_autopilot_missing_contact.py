@@ -616,6 +616,38 @@ def test_recent_scan_does_not_infer_a_name_when_exact_owner_cannot_be_proved(cli
     assert ledger.pending() == []
 
 
+@pytest.mark.parametrize("change", ["ok", "other-message", "duplicate", "namesake", "other-tip", "wrong-clock",
+                                    "outbound", "wrong-greeting", "later", "too-early", "no-tip"])
+def test_same_minute_opening_requires_unique_contact_event_and_system_tip(client, monkeypatch, change):
+    agent, store, _ = client
+    start = int(time.mktime((*time.localtime()[:3], 18, 0, 6, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + (45 if change == "too-early" else 3900))
+    store.names = {PEER: "无极", "rival": "无极" if change == "namesake" else "另一位"}
+    greeting = "我已经添加了你，现在我们可以开始聊天了。"
+    store.add(message(1, start, text=greeting))
+    store.add(message(2, start + 10, text="你好"))
+    if change in ("duplicate", "other-message"):
+        store.add(message(3, start + 22, cid=f"S:{ACCOUNT}_rival", sender="rival",
+                          text=greeting if change == "duplicate" else "工资多少"))
+    if change in ("later", "outbound"):
+        store.add(message(3, start + 35, sender=ACCOUNT if change == "outbound" else PEER, text="其他消息"))
+    pair = agent._opening_clock_pair(store, ACCOUNT, CID)
+    if change in ("duplicate", "namesake", "outbound", "later", "too-early"):
+        assert pair is None
+        return
+    assert pair and pair[0] == "2"
+    visible = f"18:00\n你已添加了无极，现在可以开始聊天了。\n{greeting}\n你好"
+    if change == "other-tip":
+        visible = visible.replace("无极", "无极限")
+    if change == "wrong-clock":
+        visible = visible.replace("18:00", "18:01")
+    if change == "wrong-greeting":
+        visible = visible.replace("我已经", "我早已")
+    if change == "no-tip":
+        visible = visible.replace("你已添加了无极，现在可以开始聊天了。\n", "")
+    assert agent._visible_opening_pair(pair, visible) == (change in ("ok", "other-message"))
+
+
 @pytest.mark.parametrize("change", ["ok", "already-read", "duplicate-minute", "outbound", "wrong-order", "wrong-time"])
 def test_new_contact_clock_pair_requires_two_ordered_inbounds(client, monkeypatch, change):
     agent, store, ledger = client
