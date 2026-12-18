@@ -7056,11 +7056,65 @@ def _restore_expired_media(store, cfg, account, cutoff):
     return False
 
 
+def _restore_skipped_visit_answer(store, cfg, account, cutoff):
+    """Re-evaluate a skipped merged answer to an observed weekday visit invitation once."""
+    if _recipient_binding_enabled or rlog._queue_account != account:
+        return False
+    eligible = f"""SELECT selected.* FROM reply_log selected
+        WHERE selected.status='skipped' AND selected.last_step='skipped' AND selected.attempts=0
+        AND selected.error='模型判断这条不必回复' AND selected.msg_time>=? AND instr(selected.dify_turn,char(10))>0
+        AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE} AND NOT {rlog._UNCERTAIN_CONVERSATION_SEND}
+        AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides WHERE account_id=? AND conv_id=selected.conv_id AND paused=1)
+        AND NOT EXISTS (SELECT 1 FROM reply_plans WHERE conv_id=selected.conv_id AND message_id=selected.message_id)
+        AND NOT EXISTS (SELECT 1 FROM reply_deliveries WHERE conv_id=selected.conv_id AND message_id=selected.message_id)
+        AND NOT EXISTS (SELECT 1 FROM reply_recoveries WHERE conv_id=selected.conv_id AND message_id=selected.message_id)"""
+    with rlog._welcome_conn() as db:
+        rows = db.execute(eligible, (cutoff, account)).fetchall()
+    for raw in rows:
+        row = dict(raw)
+        cid, mid = row["conv_id"], row["message_id"]
+        answers = row["dify_turn"].splitlines()
+        if (len(answers) != 2 or any(reply not in ("好", "好的", "可以", "行", "能") for reply in answers)
+                or cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions()
+                or is_system_conv(cid, row["conv_name"]) or not match_target(row, cfg["target"])
+                or not _catchup_still_unanswered(store, account, row)):
+            continue
+        recent = [item for item in store.messages(cid, limit=6) if item["type"] != 1011][-3:]
+        if len(recent) != 3:
+            continue
+        prompt, first, last = recent
+        peer = _recipient_other(account, cid)
+        text = prompt["text"]
+        if (str(last["id"]) != mid or str(prompt["sender_id"]) != account
+                or any(str(item["sender_id"]) != peer for item in (first, last))
+                or [first["text"], last["text"]] != answers or not 0 < last["time"] - prompt["time"] <= 600
+                or len(re.findall(r"[?？]", text)) != 1
+                or not re.search(r"(?:周|星期)[日天一二三四五六][^?？。]{1,30}(?:能|方便|可以)(?:过来|来|到)[^?？。]{0,60}(?:看车间|面试)吗[?？]", text)):
+            continue
+        with rlog._welcome_conn() as db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute("""SELECT reply_text FROM reply_log WHERE conv_id=? AND scene='Agent'
+                AND status='sent' AND last_step='sent-confirmed' AND msg_time<? ORDER BY msg_time DESC,id DESC LIMIT 1""",
+                (cid, row["msg_time"])).fetchone()
+            if not previous or previous[0] != text or not db.execute(eligible + " AND selected.id=?",
+                                                                     (cutoff, account, row["id"])).fetchone():
+                continue
+            db.execute("UPDATE reply_log SET status='pending',last_step='catchup-queued',error=NULL WHERE id=?", (row["id"],))
+            db.execute("""INSERT INTO reply_recoveries
+                (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)
+                VALUES (?,?,'自动补回','复核已发到厂邀约后的连续短答','skipped',?,?)""",
+                (cid, mid, row["error"], time.time()))
+        log("visit_answer_queued", scope="queue", message_id=mid)
+        return True
+    return False
+
+
 def _restore_catchup(store, cfg, account):
     cutoff = time.time() - 24 * 3600
     if (_restore_misrouted_opening(store, cfg, account, cutoff)
             or _restore_history_search(store, cfg, account, cutoff)
             or _restore_opening_answer(store, cfg, account, cutoff)
+            or _restore_skipped_visit_answer(store, cfg, account, cutoff)
             or _restore_expired_media(store, cfg, account, cutoff)):
         return
     if _recipient_binding_enabled and not remote_cfg.recipient_binding_account_active(account):

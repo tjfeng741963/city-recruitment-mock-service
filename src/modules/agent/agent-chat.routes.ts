@@ -1586,7 +1586,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       if (reminder) recentPrompts.push(deliveredRecruitment.text);
     }
     const recentInvitation = () => consentEnabled && !sessionReset
-      ? recentAgentAppointment(db, deviceCode, sessionKey, turnId, recentPrompts, interviewHours) : undefined;
+      ? recentAgentAppointment(db, deviceCode, sessionKey, turnId, recentPrompts, interviewHours, draftSlot) : undefined;
     const activeInvitation = recentInvitation();
     const recentCustomerTurns = history.filter(item => item.role === "customer").reverse();
     const previousQuestion = recentCustomerTurns[0]?.text || "";
