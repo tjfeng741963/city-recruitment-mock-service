@@ -854,6 +854,63 @@ def test_paired_history_requires_two_independent_unique_messages(client, case):
     assert matched == (case in ("extra-glyph", "video"))
 
 
+@pytest.mark.parametrize("case", [
+    "merged", "middle", "split-reply", "emoji", "emoji-artifact", "duplicate-question",
+    "same-shape", "other-chat", "group-copy", "fragment-copy", "swapped", "irrelevant",
+    "short-answer", "other-time", "same-clock-other-day", "unexpected-line", "other-window",
+    "narrow-video", "narrow-emoji", "unrelated-suffix", "short-prefix-only",
+])
+def test_history_fragments_require_unique_adjacent_reply(client, case):
+    agent, store, _ = client
+    question = "有工作视频吗"
+    answer = "有的，这是咱们这个岗位的面试说明视频，你先看下车间环境和岗位情况"
+    observed = "有工作褥吗"
+    if case == "middle":
+        observed = "有工怍视频吗"
+    if case in ("emoji", "emoji-artifact", "narrow-emoji"):
+        question = "需要带行李嘛"
+        observed = "需要芾行李嘛" + ("😂" if case == "emoji" else "☻·")
+        answer = "没有硬性要求，看你自己方便，怎么方便怎么来。当天办理入职当天就安排吃住"
+    stamp = int(time.time()) - 60
+    store.add(message(1, stamp - 50, text=question))
+    store.add(message(2, stamp, sender=ACCOUNT, text=answer))
+    store.add(message(3, stamp, sender="second", cid=f"S:{ACCOUNT}_second", text="有工作吗"))
+    if case in ("same-shape", "other-chat", "group-copy", "fragment-copy"):
+        rival = {"same-shape": "有工作图片吗", "other-chat": observed,
+                 "group-copy": answer, "fragment-copy": answer[:18]}[case]
+        store.add(message(4, stamp, sender="second", cid="R:other", text=rival))
+    if case == "swapped":
+        observed = "有工作频视吗"
+    if case == "irrelevant":
+        observed = "有宿舍照片吗"
+    lines = [observed, time.strftime("%H:%M", time.localtime(stamp)), answer[:17], answer[17:]]
+    if case == "narrow-video":
+        lines[2:] = ["有的，这是咱们这个岗位的面试说明视", "频，你先音下车间环墳和岗位情况·这"]
+    if case == "narrow-emoji":
+        lines[2:] = ["没有硬性要求，你目己方便，怎么方", "便怎么来。当天办理入职当天就安排吃"]
+        store.add(message(5, stamp, sender=ACCOUNT, cid="R:other", text="没有硬性要求，周末也可以"))
+    if case == "short-prefix-only":
+        lines[2:] = ["好好好好好好好" + answer[7:]]
+    if case == "unrelated-suffix":
+        lines[0] = "有工作视频吗不用"
+    if case == "split-reply":
+        lines[2] = lines[2].replace("岗位", "岗立")
+    if case == "short-answer":
+        lines[2:] = [answer[:13]]
+    if case == "unexpected-line":
+        lines.insert(2, "刚才另一个人问的")
+    if case == "duplicate-question":
+        lines.insert(0, observed)
+    if case == "other-time":
+        lines[1] = time.strftime("%H:%M", time.localtime(stamp + 300))
+    if case == "same-clock-other-day":
+        lines[1] = "前天" + lines[1]
+    if case == "other-window":
+        store.account = "other"
+    assert agent._visible_inbound_matches(store, CID, ("1", question), "\n".join(lines)) is (
+        case in ("merged", "middle", "split-reply", "emoji", "emoji-artifact", "narrow-video", "narrow-emoji"))
+
+
 @pytest.mark.parametrize("text", ["我是boss上联系的", "BOSS直聘上沟通过的", "我在boss上咨询过"])
 def test_job_source_anchor_must_be_unique_even_across_capitalization(client, text):
     agent, store, _ = client

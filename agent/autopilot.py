@@ -1847,6 +1847,41 @@ def _registration_visible(store, account, cid, mid, visible):
         return False
 
 
+def _history_question_edges(term, line):
+    """Two literal edges around one OCR error, possibly followed by an emoji."""
+    core = re.sub(r"[^\w]{1,2}$", "", line)
+    if len(core) not in (len(term), len(term) - 1):
+        return None
+    if core == term:
+        return term, ""
+    left = os.path.commonprefix([term, core])
+    right = os.path.commonprefix([term[::-1], core[::-1]])[::-1]
+    covered = len(left) + len(right)
+    if not left or not right or covered < max(4, len(term) - 2) or covered >= len(core):
+        return None
+    old = term[len(left):-len(right)]
+    new = core[len(left):-len(right)]
+    if len(old) == 2 and new == old[::-1]:
+        return None
+    return left, right
+
+
+def _unique_history_edges(db, cid, mid, left, right):
+    # Check binary content across private chats, groups and quoted messages.
+    # The OCR engine may collapse two adjacent glyphs into one.
+    rows = db.execute("""SELECT conversation_id,message_id,CAST(content AS BLOB) FROM message_table
+        WHERE instr(CAST(content AS BLOB),?) AND instr(CAST(content AS BLOB),?)""",
+        (left.encode(), right.encode()))
+    pattern = re.compile(re.escape(left) + r".{1,2}" + re.escape(right))
+    seen = False
+    for chat, record, raw in rows:
+        if pattern.search(raw.decode("utf-8", errors="replace")):
+            if chat != cid or record != mid:
+                return False
+            seen = True
+    return seen
+
+
 def _visible_history_pair(store, cid, mid, term, lines):
     """A clipped glyph alone proves nothing. Require two unique records from the same exchange."""
     from difflib import SequenceMatcher
@@ -1857,16 +1892,19 @@ def _visible_history_pair(store, cid, mid, term, lines):
     for index, line in enumerate(lines):
         same_width = len(line) == len(term) and sum(a != b for a, b in zip(term, line)) == 1
         trailing_glyph = len(line) == len(term) + 1 and line.startswith(term)
-        if not (same_width or trailing_glyph):
-            continue
-        block = SequenceMatcher(None, term, line, autojunk=False).find_longest_match()
-        if block.size >= 4:
-            candidates.append((index, term[block.a:block.a + block.size]))
+        if same_width or trailing_glyph:
+            block = SequenceMatcher(None, term, line, autojunk=False).find_longest_match()
+            if block.size >= 4:
+                candidates.append((index, term[block.a:block.a + block.size], None))
+                continue
+        edges = _history_question_edges(term, line)
+        if edges:
+            candidates.append((index, term, edges))
     if len(candidates) != 1:
         log("original_exchange_unmatched", scope="send", check="question", candidates=len(candidates),
             question_chars=len(term))
         return False
-    index, question = candidates[0]
+    index, question, edges = candidates[0]
     account = _recipient_account(store)
     peer = _recipient_other(account, cid)
     if not peer:
@@ -1892,6 +1930,9 @@ def _visible_history_pair(store, cid, mid, term, lines):
             clock = re.fullmatch(r"(?:昨天|前天|今天)?(\d{1,2})[:：](\d{2})", following[0]) if following else None
             if clock:
                 stamp = datetime.fromtimestamp(_to_ts(sent[2]))
+                day = {"今天": 0, "昨天": 1, "前天": 2}.get(clock[0][:2])
+                if edges and day is not None and (datetime.now().date() - stamp.date()).days != day:
+                    return False
                 if (stamp.hour, stamp.minute) != (int(clock[1]), int(clock[2])):
                     log("original_exchange_unmatched", scope="send", check="reply_time")
                     return False
@@ -1901,14 +1942,37 @@ def _visible_history_pair(store, cid, mid, term, lines):
                 log("original_exchange_unmatched", scope="send", check="reply_unavailable")
                 return False
             screen = "".join(following[:2])
-            match = SequenceMatcher(None, answer, screen, autojunk=False).find_longest_match()
+            comparison = SequenceMatcher(None, answer, screen, autojunk=False)
+            match = comparison.find_longest_match()
             fragment = answer[match.a:match.a + match.size]
-            if (match.b >= len(following[0]) or match.a > 12
+            proofs = [(question, incoming[0])]
+            if edges:
+                left, right = edges
+                if right and not _unique_history_edges(db, cid, incoming[0], left, right):
+                    log("original_exchange_unmatched", scope="send", check="question_collision")
+                    return False
+                # A split question needs a stronger answer. A common introductory
+                # phrase can establish order, but only a long unique block proves identity.
+                blocks = [b for b in comparison.get_matching_blocks() if b.size >= 6]
+                if (not blocks or blocks[0].a > 4 or blocks[0].b > 4 or blocks[0].b >= len(following[0])
+                        or abs(blocks[0].a - blocks[0].b) > 2):
+                    log("original_exchange_unmatched", scope="send", check="reply_start")
+                    return False
+                parts = [answer[b.a:b.a + b.size] for b in blocks if abs(b.a - b.b) <= 2]
+                longest = max(parts, key=len)
+                if (len(re.findall(r"[\u4e00-\u9fff]", "".join(parts))) < 16
+                        or len(re.findall(r"[\u4e00-\u9fff]", longest[:16])) < 10 or re.search(r"\d{7}", answer)):
+                    log("original_exchange_unmatched", scope="send", check="reply_coverage")
+                    return False
+                proofs.append((longest[:16], sent[0]))
+            elif (match.b >= len(following[0]) or match.a > 12
                     or len(re.findall(r"[\u4e00-\u9fff]", fragment)) < 10 or re.search(r"\d{7}", fragment)):
                 log("original_exchange_unmatched", scope="send", check="reply_fragment",
                     clock_checked=bool(clock), reply_chars=match.size, starts_on_first=match.b < len(following[0]))
                 return False
-            for piece, expected in ((question, incoming[0]), (fragment, sent[0])):
+            else:
+                proofs.append((fragment, sent[0]))
+            for piece, expected in proofs:
                 hits = db.execute("""SELECT conversation_id,message_id FROM message_table
                     WHERE instr(CAST(content AS BLOB),?)>0 LIMIT 2""", (piece.encode(),)).fetchall()
                 if len(hits) != 1 or tuple(hits[0]) != (cid, expected):
