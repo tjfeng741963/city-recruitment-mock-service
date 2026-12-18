@@ -679,14 +679,18 @@ def test_namesake_yesterday_requires_exact_system_event_and_day(client, monkeypa
     assert agent._visible_opening_pair(pair, text) == (case == "unique")
 
 
-@pytest.mark.parametrize("case", ["draft", "duplicate", "wrong-prefix", "no-draft", "title", "other-title"])
+@pytest.mark.parametrize("case", ["draft", "duplicate", "wrong-prefix", "no-draft", "title", "other-title",
+                                  "with-wechat", "split-draft", "opening-draft", "duplicate-split"])
 def test_preview_only_navigates_one_matching_row(client, monkeypatch, case):
     agent, _, _ = client
     stamp = int(time.mktime((*time.localtime()[:3], 18, 0, 6, 0, 0, -1)))
     monkeypatch.setattr(agent.time, "time", lambda: stamp + 8 * 3600)
     screenshot = MagicMock()
     monkeypatch.setitem(sys.modules, "screenshot", screenshot)
-    screenshot.grab.side_effect = [(800, 600, b""), (1600, 1200, bytes(1600 * 1200 * 4))]
+    frame = bytearray(1600 * 1200 * 4)
+    start = (280 * 1600 + 128 * 2) * 4
+    frame[start:start+7] = b"preview"
+    screenshot.grab.side_effect = [(800, 600, b""), (1600, 1200, frame)]
     monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
     agent.win.win32gui.GetForegroundWindow.return_value = 1
     monkeypatch.setattr(agent, "_chat_pane_left", lambda *_: 300)
@@ -697,10 +701,22 @@ def test_preview_only_navigates_one_matching_row(client, monkeypatch, case):
     if case.endswith("title"):
         pair = ("2", stamp - 5, stamp, "已添加", "你好", "无极")
         lines = [{"text": "无极" if case == "title" else "其他", "y": 240}, {"text": "你好", "y": 280}]
+    if case == "with-wechat":
+        pair = ("2", stamp - 5, stamp, "已添加", "你好", "无极")
+        lines = [{"text": "无极@微信", "y": 240}, {"text": "你好 昨天", "y": 280}]
+    if case in ("split-draft", "duplicate-split"):
+        lines = [{"text": "[草稿]", "x": 10, "y": 280}, {"text": "独立岗位，不…", "x": 74, "y": 282}]
+        if case == "duplicate-split":
+            lines.append({"text": "[草稿]独立岗位", "x": 10, "y": 414})
     monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *a, **kw: agent.json.dumps({"lines": lines}))
     draft = {"wrong-prefix": "其他草稿", "no-draft": ""}.get(case, "独立岗位，可以参观")
-    expected = (120, 140) if case in ("draft", "title") else None
+    if case == "opening-draft":
+        pair = ("2", stamp - 1200, stamp, "已添加", "你好")
+        lines = [{"text": "[草稿][烟花]工厂直发…", "y": 280}]
+        draft = "[烟花]工厂直发"
+    expected = (120, 140) if case in ("draft", "title", "with-wechat", "split-draft", "opening-draft") else None
     assert agent._opening_pair_row(pair, 1, draft) == expected
+    assert b"preview" in screenshot.encode_png.call_args.args[2]
 
 
 @pytest.mark.parametrize("change", ["ok", "already-read", "duplicate-minute", "outbound", "wrong-order", "wrong-time"])
@@ -2031,6 +2047,14 @@ def test_read_followup_needs_latest_unique_question_and_confirmed_opening(client
             assert agent._same_job_clauses(store, CID, anchor, "上文\n" + question.replace("，", "·"))
             assert not agent._same_job_clauses(store, CID, anchor, question.replace("坐", "睡"))
             assert not agent._same_job_clauses(store, CID, anchor, question + "\n" + question)
+            missed = question.replace("好像", "像")
+            assert agent._same_job_clauses(store, CID, anchor, missed)
+            assert not agent._same_job_clauses(store, CID, anchor, missed.replace("站", "坐"))
+            assert not agent._same_job_clauses(store, CID, anchor, question.replace("好像", "可能"))
+            assert not agent._same_job_clauses(store, CID, anchor, missed + "\n" + missed)
+            store.add(message(5, now - 600, cid=f"S:{ACCOUNT}_other", sender="other",
+                              text="他已经去过了，都是站着的，有坐着的吗"))
+            assert not agent._same_job_clauses(store, CID, anchor, missed)
     agent._restore_catchup(store, CFG, ACCOUNT)
     expected = [("3", "catchup-queued")] if case in ("short", "long") else []
     assert [(r["message_id"], r["last_step"]) for r in ledger.pending()] == expected
