@@ -415,12 +415,18 @@ export function deliveredAppointmentPrompt(db: DatabaseSync, code: string, sessi
 
 function weekdayVisitSlot(prompt: string, day: string, configured: string, draft: AppointmentSlot) {
   // A bare weekday needs both the pending calendar date and the job's exact weekly interval.
-  const text = normalize(prompt);
+  const fullText = normalize(prompt);
   const date = draft.date;
   const delta = (Date.parse(date) - Date.parse(day)) / 86400000;
-  if (!(delta > 0 && delta < 7) || dateCandidates(text, day).size || excludesAppointment(text)
-      || otherAttendanceActivity.test(text) || /下周|每周|或者|也可以|二选一|改约|暂定|可能|如果|要是/.test(text)) return;
+  if (!(delta > 0 && delta < 7) || dateCandidates(fullText, day).size || excludesAppointment(fullText)
+      || otherAttendanceActivity.test(fullText) || /下周|或者|也可以|二选一|改约|暂定|可能|如果|要是/.test(fullText)) return;
   const weekday = "日一二三四五六"[new Date(date).getUTCDay()];
+  // An Agent may restate the weekly hours before asking about that same visit.
+  // Strip only a complete, independently verified statement of the job's hours.
+  const recap = /^(?:对,\s*)?面试时间是每周([日天一二三四五六])([\d\s:早上午中下晚点时分半到至–—~-]+)准时到[,。]/u.exec(fullText);
+  if (recap && (recap[1].replace("天", "日") !== weekday || rangeStart(recap[2], configured, date) === undefined)) return;
+  const text = fullText.slice(recap?.[0].length ?? 0);
+  if (text.includes("每周")) return;
   const days = [...text.matchAll(/(?:周|星期)([日天一二三四五六])/gu)];
   const jobDay = /^(?:每)?(?:周|星期)([日天一二三四五六])/u.exec(normalize(configured))?.[1];
   if (days.length !== 1 || days[0][1].replace("天", "日") !== weekday || jobDay?.replace("天", "日") !== weekday) return;

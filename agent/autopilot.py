@@ -3846,6 +3846,15 @@ def _visible_opening_pair(pair, visible):
         return re.sub(r"[\s，,。！!？?]", "", value.replace("：", ":"))
 
     first, last = (time.strftime("%H:%M", time.localtime(t)).lstrip("0") for t in (start, end))
+    # A faint separator may disappear from the first timestamp. Accept its
+    # exact digits only on a dedicated line with the full second clock intact.
+    lines = ["".join(line.split()).replace("：", ":") for line in visible.strip().splitlines() if line.strip()]
+    if lines and lines[0] == first.replace(":", ""):
+        if len(lines) not in (4, 5) or lines[-2] != last:
+            return False
+        if len(lines) == 5 and not lines[1].startswith("你已添加了"):
+            return False
+        return normalize(lines[-3]) == normalize(greeting) and normalize(lines[-1]) == normalize(reply)
     # The system's new-contact tip may appear before the two messages.
     screen = normalize(visible)
     clocks = re.findall(r"(?<!\d)\d{1,2}:\d{2}", screen)
@@ -6830,7 +6839,8 @@ def _restore_history_search(store, cfg, account, cutoff):
     order_reason = "零出站已复核，按原消息时间和在列会话顺序复核未读私聊"
     visible_reason = "原未读行已可定位，重新核对未发送的原私聊"
     pair_reason = "零出站已复核，核对添加好友与后续来信的两个时间和内容"
-    read_pair_reason = "未读已变化，原私聊两个时间和来信均可复核"
+    legacy_read_pair = "未读已变化，原私聊两个时间和来信均可复核"
+    read_pair_reason = "按原会话两条来信复核独立时间行和正文"
     history_reason = "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?,?)
@@ -6896,6 +6906,9 @@ def _restore_history_search(store, cfg, account, cutoff):
             tried = {item[0] for item in db.execute("""SELECT reason FROM reply_recoveries
                 WHERE conv_id=? AND message_id=?""", (cid, row["message_id"]))}
             if read_pair_reason in tried:
+                continue
+            if legacy_read_pair in tried and not (read_pair and row["error"] == _STUCK_SEARCH
+                                                  and time.time() - row["replied_at"] >= 120):
                 continue
             if read_pair:
                 if tried and not visible:
