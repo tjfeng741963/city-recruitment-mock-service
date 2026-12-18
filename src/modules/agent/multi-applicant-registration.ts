@@ -34,7 +34,8 @@ const changedPlans = /改期|改时间|改天|(?:面试|场次|到场|预约时�
 const onlyOne = /(?:只有?|就)(?:我|他|她)(?:自己|一个人?|一人)|(?:只有?|就)(?:来|去|到|报名|参加)一(?:位|人|个)/u;
 const sharedContact = /(?:共用|同用|同一个|一样的|都用).{0,10}(?:手机|电话|号码)|(?:手机|电话|号码).{0,10}(?:共用|同用|一样|通用)/u;
 const rejectedName = /面试|报名|电话|手机|我们|你们|可以|参加|一起|时间|同事|朋友|员工|联系|人员|本人|过来|一下|两位|好的/u;
-const validName = (value: string) => !rejectedName.test(value);
+export const timingFeedback = /^(?:还|好|太|很|有点|有些|比较|这么|那么|有点儿)(?:早|晚|迟)(?:了|呢|啊|吧|呀)?$/u;
+const validName = (value: string) => !rejectedName.test(value) && !timingFeedback.test(value);
 // A scheduling question can be merged into the same turn as two registration lines.
 const scheduleQuestion = /^(?:今[天早晚]|明[天早晚]|后天|(?:周|星期)[一二三四五六日天]|几点|哪天|什么时候)(?:可以|能来|能去|有|有?面试|行)?(?:呢|吗|么|呀|啊)?\??$/u;
 const sameSlot = (a: Slot | undefined, b: Slot | undefined) => Boolean(a && b && a.date === b.date && a.time === b.time);

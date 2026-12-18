@@ -917,6 +917,14 @@ describe("agent chat routes", () => {
     expect(model).not.toHaveBeenCalled();
   });
 
+  it.each(["", "还早", "太早了"])("rejects timing feedback as a candidate name even when extracted as %j", async name => {
+    const fixture = recontactFixture("还早\n太早了\n星期一\n我再找找别的");
+    observeRecruitmentText(fixture, "麻烦发一下你的姓名和手机号，我帮你登记面试。");
+    mockAgentReply({ messages: [{ type: "text", content: "好的" }], capture: { name, phone: "" } });
+    const result = (await fixture.chat()).json();
+    expect(result.archive).toMatchObject({ name: "", phone: "", interview_confirmed: false });
+  });
+
   it("uses the delivered request for details to collect a name and phone in one line without model extraction", async () => {
     const fixture = recontactFixture("张小明13800138000");
     const prompt = "把名字和手机号码发我一下，我帮你先预留名额。";

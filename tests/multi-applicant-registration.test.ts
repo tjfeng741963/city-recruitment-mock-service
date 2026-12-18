@@ -51,7 +51,7 @@ describe("Agent multi-applicant registration", () => {
   afterEach(async () => { await app?.close(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
   const details = "张三 13800138000\n李四13900139000";
-  it.each(["今天呢", "明天可以吗", "周一呢", "今天面试吗", "几点呢"])(
+  it.each(["今天呢", "明天可以吗", "周一呢", "今天面试吗", "几点呢", "还早", "太晚了"])(
     "preserves both registrations when the message batch includes %s", async question => {
       invite("明天14:00面试，你能来吗？", 18);
       const result = await chat(details + "\n" + question, "19", at(19));

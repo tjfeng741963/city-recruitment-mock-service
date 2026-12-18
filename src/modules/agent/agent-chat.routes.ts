@@ -54,7 +54,7 @@ import { openingVersion } from "../../shared/opening-version.js";
 import { parseOpeningLocation } from "../../shared/opening-location.js";
 import { acceptsInterviewRegistration, interviewRegistrationDetails, interviewRegistrationReply, recruitmentAcknowledgement, recruitmentAckReply, requestsRegistrationDetails } from "./recruitment-acknowledgement.js";
 import { recoverAppointmentGroupNotice } from "./appointment-group-recovery.js";
-import { prepareMultiApplicantRegistration, saveMultiApplicantRegistration } from "./multi-applicant-registration.js";
+import { prepareMultiApplicantRegistration, saveMultiApplicantRegistration, timingFeedback } from "./multi-applicant-registration.js";
 
 /**
  * Agent 会话接口 + 调试台的后端（迁移 038 的消费侧）。
@@ -606,7 +606,7 @@ function backfillNameCandidates(text: string, allowBareName: boolean, allowPaire
     const paired = allowPaired ? /^(?<name>[\u4e00-\u9fa5]{2,4})[\s,、:]*1[3-9]\d{9}$/u.exec(line) : null;
     const value = paired?.groups?.name ?? line.replace(/\s+/g, "");
     if (!/^[\u4e00-\u9fa5]{2,4}$/.test(value)) continue;
-    if (BACKFILL_NAME_STOPWORDS.has(value)) continue;
+    if (BACKFILL_NAME_STOPWORDS.has(value) || timingFeedback.test(value)) continue;
     if (appointmentConsentSignal(value) !== "other" || /^(?:本|这|下|上)?(?:周|星期)[一二三四五六日天]$/u.test(value)) continue;
     if (BACKFILL_NAME_REJECT.some((char) => value.includes(char))) continue;
     names.push(value);
@@ -1886,6 +1886,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         replyPayload.capture.name = multi.primary?.name || text(savedContact?.name);
         replyPayload.capture.phone = multi.primary?.phone || text(savedContact?.phone);
       } else {
+        if (timingFeedback.test(replyPayload.capture.name)) replyPayload.capture.name = "";
         replyPayload.capture.name ||= statedName || (savedContact?.name ? "" : contact.name);
         if (!savedContact?.phone) replyPayload.capture.phone ||= contact.phone;
         if (registrationContact) {
