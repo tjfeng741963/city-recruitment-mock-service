@@ -3981,6 +3981,39 @@ def _visible_timed_question(store, cid, pair, visible, frame=None, selected_row=
         return False
 
 
+def _last_incoming_line(frame):
+    """Isolate a final left-aligned text line from a preceding map on the same capture."""
+    decoded = _transcript_rgb(frame)
+    if not decoded:
+        return ""
+    from screenshot import encode_png
+    raw, width, height = decoded
+    stride = width * 3 + 1
+    # The transcript is already doubled. Look for a single line separated
+    # from a previous bubble by a clear gap. Do not scan past a later line.
+    top = bottom = None
+    left = width
+    for row in range(height - 1, max(0, height - 144), -1):
+        offset = row * stride
+        ink = re.search(b"[\x00-\x80]{2,}", raw[offset + 2:offset + stride:3])
+        if ink:
+            if bottom is None:
+                bottom = row
+            top = row
+            left = min(left, ink.start())
+        elif top is not None and top - row >= 12:
+            break
+    if top is None or not 6 <= left <= 48 or not 14 <= bottom - top <= 36:
+        return ""
+    start, end = max(0, top - 10), min(height, bottom + 11)
+    pixels = bytearray(width * (end - start) * 4)
+    for channel in range(3):
+        pixels[2-channel::4] = b"".join(raw[row * stride + 1 + channel:(row+1) * stride:3]
+                                          for row in range(start, end))
+    image = encode_png(width, end - start, bytes(pixels))
+    return _read_recipient_ocr((image,), "zh-Hans-CN")
+
+
 def _same_job_clauses(store, cid, anchor, visible):
     """Check distinct original clauses in order if OCR added map symbols or spaces."""
     mid, term = anchor
@@ -4324,6 +4357,29 @@ def _visible_opening_pair(pair, visible, frame=None, *, selected_row=None):
     return True
 
 
+def _preview_column(column, width, *, name):
+    """Separate the colored WeChat and draft labels from low-contrast preview text."""
+    floor = 132 if name else 141
+    contrast = bytes(max(0, min(255, (level - floor) * 3)) for level in range(256))
+    gray = bytearray(column[1::4].translate(contrast))
+    marker_rows = {}
+    labels = 0
+    for i, (blue, green, red) in enumerate(zip(column[::4], column[1::4], column[2::4])):
+        if red - max(blue, green) > 15:
+            y, x = divmod(i, width)
+            if x < 110:
+                marker_rows.setdefault(y, set()).add(x)
+        elif green - max(blue, red) < 10:
+            continue
+        labels += 1
+        gray[i] = 255
+    if labels < 24:
+        return column, {}
+    pixels = bytearray(len(column))
+    pixels[::4] = pixels[1::4] = pixels[2::4] = gray
+    return bytes(pixels), marker_rows
+
+
 def _opening_pair_row(pair, hwnd, draft=""):
     """A list preview can locate a row. Only the original chat can prove identity."""
     from screenshot import encode_png, grab
@@ -4345,7 +4401,10 @@ def _opening_pair_row(pair, hwnd, draft=""):
             or win.win32gui.GetForegroundWindow() != hwnd):
         return None
     column = b"".join(enlarged[(y * w + left) * 4:(y * w + right) * 4] for y in range(h))
-    image = encode_png(right - left, h, column)
+    width = right - left
+    name = pair[5] if len(pair) == 6 else ""
+    cleaned, marker_rows = _preview_column(column, width, name=name)
+    image = encode_png(width, h, cleaned)
     result = _read_recipient_ocr((image,), "zh-Hans-CN", words=True)
     if not result or win.win32gui.GetForegroundWindow() != hwnd:
         return None
@@ -4353,30 +4412,47 @@ def _opening_pair_row(pair, hwnd, draft=""):
     fragments = sorted(json.loads(result)["lines"], key=lambda line: (line["y"], line.get("x", 0)))
     for fragment in fragments:
         y = int(fragment["y"]) // 2
+        x = int(fragment.get("x", 0))
         value = "".join(fragment["text"].split())
         if lines and y - lines[-1][1] <= 4:
             value = lines[-1][0] + value
-            y = lines.pop()[1]
-        lines.append((value, y))
-    name = pair[5] if len(pair) == 6 else ""
-    prefix = "".join((draft or "").split())[:4]
+            _, y, x = lines.pop()
+        lines.append((value, y, x))
+    draft_text = "".join((draft or "").split())
+    prefix = draft_text[:4]
+    # Emoji codes can be rendered as an icon in the list. Check the four
+    # literal characters immediately after the icon when the code is absent.
+    emoji = re.match(r"^\[[^\]]{1,6}\](.{4})", draft_text)
     hits = []
-    for text, y in lines:
+    drafts = []
+    for text, y, x in lines:
         if not 75 <= y < height - 10:
             continue
-        if name and not any(label.removesuffix("@微信") == name and 12 <= y - row <= 35 for label, row in lines):
+        if name and not any(label.removesuffix("@微信") == name and 12 <= y - row <= 35 for label, row, _ in lines):
             continue
         text = text.removesuffix("昨天")
         saved = re.match(r"^[\[【]?草稿[\]】]?(.*)", text)
-        if saved:
-            if len(prefix) != 4 or not saved[1].startswith(prefix):
-                continue
-        elif _bubble_line(text) != _bubble_line(pair[4]):
-            continue
-        hits.append((divider * 2 // 5, y))
+        point = (divider * 2 // 5, y)
+        if saved and len(prefix) == 4 and saved[1].startswith(prefix):
+            drafts.append(point)
+        elif 52 <= x <= 112 and len(prefix) == 4 and (
+                text.startswith(prefix) or (emoji and 0 <= text.find(emoji[1]) <= 4)):
+            # The red label must span a word immediately before the draft.
+            # A red dot, the avatar, or a nickname containing the prefix cannot qualify.
+            red = set()
+            for row in range(y * 2 - 4, min(h, y * 2 + 30)):
+                red.update(dx for dx in marker_rows.get(row, ()) if dx < x)
+            if len(red) >= 24 and max(red) - min(red) >= 40 and x - max(red) <= 18:
+                drafts.append(point)
+        elif not saved and _bubble_line(text) == _bubble_line(pair[4]):
+            hits.append(point)
+    # A known saved draft replaces the inbound preview. An unrelated "你好"
+    # elsewhere in the list does not compete with a unique draft.
+    if drafts or (len(pair) == 5 and prefix and marker_rows):
+        hits = drafts
     if len(hits) != 1:
         log("history_preview_unmatched", scope="send", message_id=pair[0], hits=len(hits),
-            lines=len(lines), drafts=sum("草稿" in label for label, _ in lines))
+            lines=len(lines), drafts=len(drafts), marker_rows=len(marker_rows), divider=divider)
         return None
     return hits[0]
 
@@ -4870,6 +4946,14 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 return True
             if _same_job_clauses(store, cid, inbound_anchor, visible) or (
                     enlarged and _same_job_clauses(store, cid, inbound_anchor, enlarged)):
+                return True
+            # The map label may be merged into the last message. Require the
+            # entire original multi-clause question on this very same frame.
+            isolated = _last_incoming_line(frame)
+            line = _bubble_line("".join(isolated.split()))
+            if (line and _job_question_clause(line) == inbound_anchor[1]
+                    and _visible_inbound_matches(store, cid, inbound_anchor, isolated)):
+                event("original_inbound_reverified", stage="isolated_question")
                 return True
         return (route == "auto" and capture_recipient and
                 _registration_visible(store, account, cid, context.get("message_id"), visible))
@@ -7542,7 +7626,8 @@ def _restore_opening_answer(store, cfg, account, cutoff):
     previous_reason = "开场已确认，独立核对已选会话时刻和原来信"
     last_reason = "保持原聊天边界复核回车前拦截的岗位问题"
     region_reason = "核对岗位提问与原聊天完整画面，恢复回车前拦截的单条答复"
-    reason = "按原来信的独有分句或完整预览复核单条岗位答复"
+    preview_reason = "按原来信的独有分句或完整预览复核单条岗位答复"
+    reason = "按同帧独立来信和原会话记录复核未发的岗位答复"
     eligible = f"""SELECT selected.*,c.text_id,c.message_id AS card_id,c.trigger_id,
                    p.attempted,json_extract(p.response_json,'$.parts[0]') AS draft FROM reply_log selected
         JOIN opening_cards c ON c.conv_id=selected.conv_id
@@ -7556,7 +7641,7 @@ def _restore_opening_answer(store, cfg, account, cutoff):
                    WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id))
                OR (selected.error=? AND EXISTS (SELECT 1 FROM reply_recoveries r
                   WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id
-                    AND r.reason IN (?, ?, '开场已确认，按原问题整句或独有时刻和上条回复复核',
+                    AND r.reason IN (?, ?, ?, '开场已确认，按原问题整句或独有时刻和上条回复复核',
                                         '开场正文和定位卡均已确认，仅恢复原问题的未发答复')))))))
           OR (p.attempted=1 AND selected.last_step='held' AND selected.error=?
               AND c.trigger_id<>selected.message_id AND selected.replied_at<=?
@@ -7570,7 +7655,7 @@ def _restore_opening_answer(store, cfg, account, cutoff):
         AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=p.conv_id AND r.message_id=p.message_id
             AND (r.finished_at IS NULL OR r.operator<>'自动补回' OR r.reason=? OR r.outcome IS NOT 'held'))"""
     params = (account, cutoff, _STUCK_SEARCH, time.time() - 30, _AMBIGUOUS_RECIPIENT,
-              _STUCK_SEARCH, previous_reason, region_reason, _RECIPIENT_BLOCKED, time.time() - 120,
+              _STUCK_SEARCH, previous_reason, region_reason, preview_reason, _RECIPIENT_BLOCKED, time.time() - 120,
               previous_reason, last_reason, reason)
     with rlog._welcome_conn() as db:
         rows = db.execute(eligible, params).fetchall()
