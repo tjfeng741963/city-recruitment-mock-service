@@ -1690,12 +1690,12 @@ def test_unread_time_recovery_only_once_after_clock_becomes_visible(client, monk
     assert not agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
 
 
-@pytest.mark.parametrize("case", ["dot", "emoji", "takeover", "answered", "read", "new-message"])
+@pytest.mark.parametrize("case", ["dot", "emoji", "takeover", "answered", "read", "new-message", "session-id"])
 def test_retry_unanswered_unread_by_message_order_only_once(client, monkeypatch, tmp_path, case):
     agent, store, ledger = client
     now = int(time.time())
     row = message(1, now - 4000, text="你好" if case == "dot" else "你好，请问一下这边是什么类型的厂")
-    row["conv_name"] = "." if case == "dot" else "🍊"
+    row["conv_name"] = CID if case == "session-id" else "." if case == "dot" else "🍊"
     store.names = {PEER: row["conv_name"]}
     store.add(row)
     ledger.queue_context(ACCOUNT, "first")
@@ -1722,7 +1722,7 @@ def test_retry_unanswered_unread_by_message_order_only_once(client, monkeypatch,
     if case == "read":
         monkeypatch.setattr(agent.recipient_locator, "unread_targets", lambda *_: set())
     monkeypatch.setattr(agent.time, "time", lambda: now + 400)
-    allowed = case in ("dot", "emoji")
+    allowed = case in ("dot", "emoji", "session-id")
     assert agent._restore_history_search(store, CFG, ACCOUNT, now - 86400) == allowed
     if allowed:
         assert ledger.mark_recipient_blocked("1", CID, reason)
@@ -1731,6 +1731,23 @@ def test_retry_unanswered_unread_by_message_order_only_once(client, monkeypatch,
         monkeypatch.setattr(agent, "rlog", restarted)
         monkeypatch.setattr(agent.time, "time", lambda: now + 700)
         assert not agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
+        monkeypatch.setattr(agent, "_recipient_search_field", lambda: (1, b""))
+        monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", lambda *_: {CID: (1, 2, 1)})
+        monkeypatch.setattr(agent, "_unread_row", lambda *_: (170, 150))
+        monkeypatch.setattr(agent.time, "monotonic", lambda: now + 800)
+        assert agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
+        assert restarted.mark_recipient_blocked("1", CID, reason)
+        monkeypatch.setattr(agent.time, "time", lambda: now + 1000)
+        assert not agent._restore_history_search(store, CFG, ACCOUNT, now - 86400)
+
+
+def test_opening_uses_only_unique_greeting_question_in_the_target_chat(client):
+    agent, store, _ = client
+    incoming = "你好，请问一下这边是什么类型的厂"
+    store.add(message(5, int(time.time()), text=incoming))
+    assert agent._inbound_search_anchor(store, ACCOUNT, CID) == ("5", incoming)
+    store.add(message(6, int(time.time()), cid="S:other", text=incoming))
+    assert agent._inbound_search_anchor(store, ACCOUNT, CID) is None
 
 
 @pytest.mark.parametrize("change", ["stable", "reply", "new-inbound", "other-peer", "still-unverified"])

@@ -1751,7 +1751,7 @@ def _inbound_search_anchor(store: Store, account: str, cid: str) -> tuple[str, s
                         or not _short_job_pair(database, cid, peer, mid))):
                     continue
                 source = _JOB_SOURCE.fullmatch(line)
-                if not source and (not re.fullmatch(r"[\u4e00-\u9fff]+(?:[/／、][\u4e00-\u9fff]+)*", line)
+                if not source and (not re.fullmatch(r"(?:[你您]好[，,](?=请问))?[\u4e00-\u9fff]+(?:[/／、][\u4e00-\u9fff]+)*", line)
                         or (not short and len(re.findall(r"[\u4e00-\u9fff]", line)) < 4)
                         or re.search(r"添加|开始聊天|我是|姓名|电话|手机|身份证|住址|微信号", line)):
                     continue
@@ -6785,6 +6785,20 @@ def _restore_misrouted_opening(store, cfg, account, cutoff):
     return False
 
 
+def _visible_unread_candidate(store, cid):
+    """Observe a changed list before spending a recovery on an exhausted search."""
+    now = time.monotonic()
+    probes = vars(store).setdefault("_next_unread_observation", {})
+    if now < probes.get(cid, 0):
+        return False
+    probes[cid] = now + 60
+    field = _recipient_search_field()
+    if not field:
+        return False
+    cursors = recipient_locator.cursor_snapshot(store)
+    return bool(cursors.get(cid, (0, 0, 0))[2] > 0 and _unread_row(store, cid, cursors, field[0]))
+
+
 def _restore_history_search(store, cfg, account, cutoff):
     """Recover a proven unsent opening. Bound transient vetoes across restarts."""
     if _recipient_binding_enabled or rlog._queue_account != account:
@@ -6793,6 +6807,7 @@ def _restore_history_search(store, cfg, account, cutoff):
     clock_reason = "零出站已复核，按未读行的预览时间重新定位原私聊"
     greeting_reason = "零出站已复核，按最新非系统消息和原私聊游标复核新客"
     order_reason = "零出站已复核，按原消息时间和在列会话顺序复核未读私聊"
+    visible_reason = "原未读行已可定位，重新核对未发送的原私聊"
     pair_reason = "零出站已复核，核对添加好友与后续来信的两个时间和内容"
     history_reason = "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
@@ -6836,17 +6851,31 @@ def _restore_history_search(store, cfg, account, cutoff):
         if unread and _JOB_SOURCE.fullmatch(str(row.get("in_text") or "").strip()):
             source_anchor = _inbound_search_anchor(store, account, cid)
         recovery_reason = unread_reason if unread else history_reason
+        alias = row["conv_name"] or ""
+        short_alias = alias in (cid, _UNNAMED_CHAT) or not _opening_recovery_term_safe(_recipient_search_key(alias))
+        delayed = (unread and short_alias and row["error"] in (_AMBIGUOUS_RECIPIENT, _STUCK_SEARCH)
+                   and 3600 <= time.time() - row["msg_time"] < 86400 and time.time() - row["replied_at"] >= 120)
+        # Keep screen reads outside the write transaction. Re-read the ledger
+        # and recheck the live row and all cursors again before sending.
+        visible = False
+        if delayed:
+            with rlog._welcome_conn() as db:
+                previous = {item[0] for item in db.execute("""SELECT reason FROM reply_recoveries
+                    WHERE conv_id=? AND message_id=?""", (cid, row["message_id"]))}
+            if order_reason in previous and visible_reason not in previous:
+                visible = _visible_unread_candidate(store, cid)
         with rlog._welcome_conn() as db:
             db.execute("BEGIN IMMEDIATE")
             tried = {item[0] for item in db.execute("""SELECT reason FROM reply_recoveries
                 WHERE conv_id=? AND message_id=?""", (cid, row["message_id"]))}
-            if order_reason in tried:
+            if visible_reason in tried or (not unread and unread_reason in tried and not pair):
                 continue
-            if (unread and row["error"] in (_AMBIGUOUS_RECIPIENT, _STUCK_SEARCH)
-                    and 3600 <= time.time() - row["msg_time"] < 86400 and time.time() - row["replied_at"] >= 120
-                    and not _opening_recovery_term_safe(_recipient_search_key(row["conv_name"] or ""))
-                    and (tried.intersection((clock_reason, pair_reason, greeting_reason))
-                         or (row["error"] == _STUCK_SEARCH and unread_reason in tried))):
+            if order_reason in tried:
+                if not visible:
+                    continue
+                recovery_reason = visible_reason
+            elif delayed and (tried.intersection((clock_reason, pair_reason, greeting_reason))
+                              or (row["error"] == _STUCK_SEARCH and unread_reason in tried)):
                 recovery_reason = order_reason
             elif pair:
                 if pair_reason in tried:
