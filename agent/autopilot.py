@@ -2038,6 +2038,20 @@ def _visible_history_pair(store, cid, mid, term, lines):
         return False
 
 
+_GREETING_QUESTION = re.compile(r"[你您]好[，,]请问[\u4e00-\u9fff]{4,}")
+
+
+def _unique_question_body(store, cid, mid, term):
+    """Require the complete question after the greeting to identify just this inbound."""
+    try:
+        with closing(store._conn("message.db")) as db:
+            hits = db.execute("""SELECT conversation_id,message_id FROM message_table
+                WHERE instr(CAST(content AS BLOB),?)>0 LIMIT 2""", (term[3:].encode(),)).fetchall()
+        return len(hits) == 1 and tuple(hits[0]) == (cid, int(mid))
+    except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
+        return False
+
+
 def _visible_inbound_matches(store: Store, cid: str, anchor: tuple[str, str], visible: str) -> bool:
     """Match a whole bubble, or two exact list boundaries unique to the same original message."""
     mid, term = anchor
@@ -2051,6 +2065,11 @@ def _visible_inbound_matches(store: Store, cid: str, anchor: tuple[str, str], vi
                         and any(lines[i:i + 2] == pair for i in range(len(lines) - 1)))
         except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
             return False
+    # The OCR engine can switch the width of a greeting comma. Check the
+    # entire question independently of that glyph across all conversations.
+    if _GREETING_QUESTION.fullmatch(term):
+        matches = sum(line.replace("，", ",") == term.replace("，", ",") for line in lines)
+        return matches == 1 and _unique_question_body(store, cid, mid, term)
     if term in lines or (_JOB_SOURCE.fullmatch(term) and any(line.lower() == term.lower() for line in lines)):
         return True
     # Windows OCR sometimes misreads one glyph inside a slash-separated list.
@@ -3734,9 +3753,9 @@ def _unread_time_row(rows, cid, badges, hwnd, divider):
             y = int(line["y"]) // 2
             if not 60 <= y < height // 2 - 32:
                 continue
-            # OCR can lose the small 钟前 suffix. A partial reading also
-            # requires a visible counter in this row and a unique minute.
-            if badges and age >= 60 and value == clock.replace(":", ""):
+            # For a read row, a missing colon is only a navigation hint.
+            # The two original times and messages must still match in chat.
+            if age >= 60 and value == clock.replace(":", "") and (badges or len(rows) == 1):
                 value = clock
             if value not in labels and not (badges and unique_age and age > 0
                                              and re.fullmatch(rf"{age}分[.．'·]?\D{{0,2}}", value)):
@@ -6785,7 +6804,7 @@ def _restore_misrouted_opening(store, cfg, account, cutoff):
     return False
 
 
-def _visible_unread_candidate(store, cid):
+def _visible_opening_candidate(store, cid, *, read_pair=None):
     """Observe a changed list before spending a recovery on an exhausted search."""
     now = time.monotonic()
     probes = vars(store).setdefault("_next_unread_observation", {})
@@ -6796,6 +6815,8 @@ def _visible_unread_candidate(store, cid):
     if not field:
         return False
     cursors = recipient_locator.cursor_snapshot(store)
+    if read_pair:
+        return bool(cid in cursors and cursors[cid][2] == 0 and _opening_pair_row(read_pair, field[0]))
     return bool(cursors.get(cid, (0, 0, 0))[2] > 0 and _unread_row(store, cid, cursors, field[0]))
 
 
@@ -6809,6 +6830,7 @@ def _restore_history_search(store, cfg, account, cutoff):
     order_reason = "零出站已复核，按原消息时间和在列会话顺序复核未读私聊"
     visible_reason = "原未读行已可定位，重新核对未发送的原私聊"
     pair_reason = "零出站已复核，核对添加好友与后续来信的两个时间和内容"
+    read_pair_reason = "未读已变化，原私聊两个时间和来信均可复核"
     history_reason = "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?,?)
@@ -6858,30 +6880,39 @@ def _restore_history_search(store, cfg, account, cutoff):
         # Keep screen reads outside the write transaction. Re-read the ledger
         # and recheck the live row and all cursors again before sending.
         visible = False
-        if delayed:
+        # Older clients recorded pair_reason even when the actual route was
+        # unread navigation. A read conversation requires a different proof.
+        read_pair = pair if not unread else None
+        if delayed or read_pair:
             with rlog._welcome_conn() as db:
                 previous = {item[0] for item in db.execute("""SELECT reason FROM reply_recoveries
                     WHERE conv_id=? AND message_id=?""", (cid, row["message_id"]))}
-            if order_reason in previous and visible_reason not in previous:
-                visible = _visible_unread_candidate(store, cid)
+            if read_pair and previous and read_pair_reason not in previous:
+                visible = _visible_opening_candidate(store, cid, read_pair=read_pair)
+            elif delayed and order_reason in previous and visible_reason not in previous:
+                visible = _visible_opening_candidate(store, cid)
         with rlog._welcome_conn() as db:
             db.execute("BEGIN IMMEDIATE")
             tried = {item[0] for item in db.execute("""SELECT reason FROM reply_recoveries
                 WHERE conv_id=? AND message_id=?""", (cid, row["message_id"]))}
-            if visible_reason in tried or (not unread and unread_reason in tried and not pair):
+            if read_pair_reason in tried:
                 continue
-            if order_reason in tried:
+            if read_pair:
+                if tried and not visible:
+                    continue
+                recovery_reason = read_pair_reason
+            elif visible_reason in tried or (not unread and unread_reason in tried):
+                continue
+            elif order_reason in tried:
                 if not visible:
                     continue
                 recovery_reason = visible_reason
             elif delayed and (tried.intersection((clock_reason, pair_reason, greeting_reason))
                               or (row["error"] == _STUCK_SEARCH and unread_reason in tried)):
                 recovery_reason = order_reason
-            elif pair:
+            elif unread:
                 if pair_reason in tried:
                     continue
-                recovery_reason = pair_reason
-            elif unread:
                 if history_reason in tried:
                     continue
                 if greeting_reason in tried:
@@ -6912,6 +6943,58 @@ def _restore_history_search(store, cfg, account, cutoff):
                 VALUES (?,?,'自动补回',?,'held',?,?)""",
                 (cid, row["message_id"], recovery_reason, row["error"], time.time()))
         log("history_search_queued", scope="queue", conv_id=cid, message_id=row["message_id"])
+        return True
+    return False
+
+
+def _restore_opening_answer(store, cfg, account, cutoff):
+    """Recover a blocked text answer only when both opening receipts belong to this turn."""
+    if _recipient_binding_enabled or rlog._queue_account != account:
+        return False
+    reason = "开场正文和定位卡均已确认，仅恢复原问题的未发答复"
+    eligible = f"""SELECT selected.*,c.text_id,c.message_id AS card_id FROM reply_log selected
+        JOIN opening_cards c ON c.conv_id=selected.conv_id AND c.trigger_id=selected.message_id
+        JOIN reply_plans p ON p.conv_id=selected.conv_id AND p.message_id=selected.message_id
+        WHERE p.account_id=? AND p.attempted=0 AND c.state='sent' AND selected.msg_time>=?
+        AND selected.status='held' AND selected.scene='Agent' AND selected.attempts=0
+        AND selected.last_step='recipient-blocked' AND selected.error=?
+        AND json_valid(p.response_json) AND json_array_length(p.response_json,'$.parts')=1
+        AND json_array_length(p.response_json,'$.medias')=0 AND json_extract(p.response_json,'$.location_card') IS NULL
+        AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE} AND NOT {rlog._UNCERTAIN_CONVERSATION_SEND}
+        AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides WHERE account_id=p.account_id AND conv_id=p.conv_id AND paused=1)
+        AND NOT EXISTS (SELECT 1 FROM reply_deliveries WHERE conv_id=p.conv_id AND message_id=p.message_id)
+        AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=p.conv_id AND r.message_id=p.message_id
+            AND (r.finished_at IS NULL OR r.operator<>'自动补回' OR r.reason=? OR r.outcome IS NOT 'held'))"""
+    params = (account, cutoff, _STUCK_SEARCH, reason)
+    with rlog._welcome_conn() as db:
+        rows = db.execute(eligible, params).fetchall()
+    for raw in rows:
+        row = dict(raw)
+        cid, mid = row["conv_id"], row["message_id"]
+        question = _bubble_line(row["in_text"] or "")
+        if (not _GREETING_QUESTION.fullmatch(question)
+                or cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions()
+                or is_system_conv(cid, row["conv_name"]) or not match_target(row, cfg["target"])
+                or _inbound_search_anchor(store, account, cid) != (mid, question)
+                or not _unique_question_body(store, cid, mid, question)):
+            continue
+        history = _delivery_history(store, account, cid, mid, row["msg_time"])
+        if (not history or [f"{cid}:{entry[0]}" for entry in history[1:]] != [row["text_id"], row["card_id"]]
+                or not _catchup_still_unanswered(store, account, row, after_opening=True)):
+            continue
+        with rlog._welcome_conn() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute(eligible + " AND selected.id=? AND selected.replied_at=?",
+                              (*params, row["id"], row["replied_at"])).fetchone():
+                continue
+            db.execute("DELETE FROM reply_plans WHERE account_id=? AND conv_id=? AND message_id=? AND attempted=0",
+                       (account, cid, mid))
+            db.execute("UPDATE reply_log SET status='pending', last_step='catchup-after-opening',error=NULL WHERE id=?",
+                       (row["id"],))
+            db.execute("""INSERT INTO reply_recoveries
+                (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)
+                VALUES (?,?,'自动补回',?,'held',?,?)""", (cid, mid, reason, row["error"], time.time()))
+        log("opening_answer_queued", scope="queue", message_id=mid)
         return True
     return False
 
@@ -6977,6 +7060,7 @@ def _restore_catchup(store, cfg, account):
     cutoff = time.time() - 24 * 3600
     if (_restore_misrouted_opening(store, cfg, account, cutoff)
             or _restore_history_search(store, cfg, account, cutoff)
+            or _restore_opening_answer(store, cfg, account, cutoff)
             or _restore_expired_media(store, cfg, account, cutoff)):
         return
     if _recipient_binding_enabled and not remote_cfg.recipient_binding_account_active(account):
@@ -7925,7 +8009,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                 store, cid, float(it.get("msg_time") or 0))
                             if reissued:
                                 log("opening_history_from_wecom", scope="flow", message_id=mid)
-                        if reissued:
+                        if reissued and not re.fullmatch(r"[你您]好[！!。]?", str(it.get("in_text") or "").strip()):
                             log(f"[开场] {name} 判定为补发开场（会话此前已有记录），继续回答客户这句",
                                 scope="flow", message_id=mid)
                             if not dry and not rlog.reopen_for_reply(mid, cid, catchup=catchup):
