@@ -630,7 +630,7 @@ export function guessCustomerName(text: string): string {
   // shrink=false 的形（「我是X」）不逐长度回退：
   // 「我是深圳的」整体是「深圳的」，回退成「深圳」就会把地名当人名推到群里。
   const patterns: Array<{ re: RegExp; shrink: boolean }> = [
-    { re: /我叫([一-龥]{2,4})/, shrink: true },
+    { re: /我叫(?!(?:几个|我的|我)?(?:朋友|同学|同事|工友|老乡|他们|她们|别人|亲戚|家人|几个人))([一-龥]{2,4})/, shrink: true },
     { re: /叫我([一-龥]{2,4})/, shrink: true },
     { re: new RegExp(`我是([一-龥]{2,3})(?=[，,。！!？?\\s]|$)`), shrink: false },
     { re: /姓名[：:]\s*([一-龥]{2,4})/, shrink: true },

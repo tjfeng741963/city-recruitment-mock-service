@@ -1888,7 +1888,9 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         replyPayload.capture.name = multi.primary?.name || text(savedContact?.name);
         replyPayload.capture.phone = multi.primary?.phone || text(savedContact?.phone);
       } else {
-        if (timingFeedback.test(replyPayload.capture.name)) replyPayload.capture.name = "";
+        if (timingFeedback.test(replyPayload.capture.name) || /朋友|同事|一起|同学|工友|他们|她们/u.test(replyPayload.capture.name)) {
+          replyPayload.capture.name = "";
+        }
         replyPayload.capture.name ||= statedName || (savedContact?.name ? "" : contact.name);
         if (!savedContact?.phone) replyPayload.capture.phone ||= contact.phone;
         if (registrationContact) {
@@ -1927,7 +1929,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           return !value || (value !== replyPayload.capture.name && value !== replyPayload.capture.phone);
         }).join("\n") || input;
         const previousConfirmed = Boolean(samePositionArchive?.interview_confirmed);
-        const jointlyAccepted = multi?.accepted && !multi.ambiguous && multi.people.length === 2
+        const jointlyAccepted = multi?.accepted && !multi.ambiguous && multi.people.length >= 2
           && multi.people.every(person => Boolean(person.phone)) && multi.primary;
         const consentQuery = jointlyAccepted || (!multi && acceptsRegistration && !confirmedShiftAnswer) ? "我可以来面试" : consentText;
         const signal = appointmentConsentSignal(consentQuery);

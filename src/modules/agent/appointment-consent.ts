@@ -78,9 +78,14 @@ export function isAppointmentConfirmationPrompt(text: string): boolean {
 }
 
 /** Only the attendance question itself can turn a short answer into consent for two. */
-export function asksBothToAttend(text: string): boolean {
+export function asksBothToAttend(text: string, count = 2): boolean {
   const prompt = normalize(text);
   const question = attendanceClause(prompt)?.question.trim();
+  if (count > 2) {
+    return Boolean(question && prompt.endsWith(question) && !prompt.slice(0, -question.length).includes("?")
+      && !/如果|假如|暂定|要是|可能|不是|取消|改期|还是|或者/u.test(prompt)
+      && question === count + "位都能来面试吗?");
+  }
   return Boolean(question && prompt.endsWith(question) && !prompt.slice(0, -question.length).includes("?")
     && !/如果|假如|暂定|要是|可能|不是|取消|改期|还是|或者/u.test(prompt)
     && /(?:两位|两个人|你们俩|你们两个|二位)(?:都|一起|是否|确定|也|可以|方便|准时|能|会|过){1,6}(?:来|到|去|参加)(?:厂里?|场|现场)?(?:面试)?(?:吗|么|不)?\?*$/u.test(question));
