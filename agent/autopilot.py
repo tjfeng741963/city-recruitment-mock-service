@@ -2113,8 +2113,9 @@ def _recipient_search_choice(store: Store, cid: str, names=None, *, allow_sessio
         anchor = _inbound_search_anchor(store, _recipient_account(store), cid)
         if anchor:
             return _UNNAMED_CHAT, anchor[1], False
-        if not search and allow_cursor_hint and cid in recipient_locator.unread_targets(store):
-            # This sentinel can only use a visible unread row. Never paste it into search.
+        if not search and allow_cursor_hint and (cid in recipient_locator.unread_targets(store)
+                or _opening_clock_pair(store, _recipient_account(store), cid)):
+            # The sentinel only navigates a verified list row. Never paste it into search.
             return _UNNAMED_CHAT, _UNNAMED_CHAT, False
     return (primary, search, False) if search else ("", "", False)
 
@@ -3777,6 +3778,95 @@ def _unread_preview_row(preview, badges, hwnd, divider):
     return matches[0] if len(matches) == 1 else None
 
 
+def _opening_clock_pair(store, account, cid):
+    """Bind an already-read greeting to two distinct minutes in this account's history."""
+    peer = _recipient_other(account, cid)
+    if not peer or _recipient_account(store) != account:
+        return None
+    try:
+        database = store._conn("message.db")
+        if database is None:
+            return None
+        with closing(database):
+            rows = database.execute("""SELECT message_id,send_time,CAST(sender_id AS TEXT),content_type,content
+                FROM message_table WHERE conversation_id=? AND content_type IS NOT 1011
+                ORDER BY send_time DESC,message_id DESC LIMIT 3""", (cid,)).fetchall()
+            if len(rows) != 2 or any(row[2] != peer or row[3] not in (0, 2, 573) for row in rows):
+                return None
+            latest, first = rows
+            start, end = _to_ts(first[1]), _to_ts(latest[1])
+            now = time.time()
+            if (not start or end - start < 600 or not 3600 <= now - end < 86400
+                    or time.localtime(start)[:3] != time.localtime(now)[:3]):
+                return None
+            greeting = _read_message_text(first[4], first[3]).strip()
+            reply = _read_message_text(latest[4], latest[3]).strip()
+            if (not greeting.startswith(("我已经添加了你", "我已添加你为好友"))
+                    or not re.fullmatch(r"[\u4e00-\u9fff]{1,6}[！!。？?]?", reply)):
+                return None
+            # Refuse a visible minute shared with any other chat, even a muted one.
+            minute = end - end % 60
+            if database.execute("""SELECT 1 FROM message_table WHERE conversation_id<>?
+                    AND ((send_time>=? AND send_time<?) OR (send_time>=? AND send_time<?)) LIMIT 1""",
+                    (cid, minute, minute + 60, minute * 1000, (minute + 60) * 1000)).fetchone():
+                return None
+            return str(latest[0]), start, end, greeting, reply
+    except (AttributeError, OSError, ValueError, TypeError, sqlite3.Error):
+        return None
+
+
+def _visible_opening_pair(pair, visible):
+    if not pair or not visible:
+        return False
+    _, start, end, greeting, reply = pair
+    def normalize(value):
+        return re.sub(r"[\s，,。！!？?]", "", value.replace("：", ":"))
+
+    first, last = (time.strftime("%H:%M", time.localtime(t)).lstrip("0") for t in (start, end))
+    # The system's new-contact tip may appear before the two messages.
+    screen = normalize(visible)
+    clocks = re.findall(r"(?<!\d)\d{1,2}:\d{2}", screen)
+    if clocks != [first, last]:
+        return False
+    greeting_block, response = screen.split(first, 1)[1].split(last, 1)
+    return normalize(greeting) in greeting_block and response == normalize(reply)
+
+
+def _opening_pair_row(pair, hwnd):
+    from screenshot import grab
+    width, height, pixels = grab(hwnd, method="screen")
+    divider = _chat_pane_left(pixels, width, height)
+    if not divider or win.win32gui.GetForegroundWindow() != hwnd:
+        return None
+    return _unread_time_row([(False, pair[2], pair[0])], pair[0], [], hwnd, divider)
+
+
+def _first_unread_direct(store, cid, unread, badges):
+    """Use the latest private incoming timestamp only to navigate. Recheck cursors after opening."""
+    if not badges or not 64 <= badges[0][1] <= 90:
+        return None
+    account = _recipient_account(store)
+    if {key for key in unread if _recipient_other(account, key)} != {cid}:
+        return None
+    peer = _recipient_other(account, cid)
+    database = store._conn("message.db")
+    if database is None:
+        return None
+    with closing(database) as db:
+        latest = db.execute("""SELECT conversation_id, CAST(sender_id AS TEXT), send_time, content_type, content
+            FROM message_table WHERE content_type IS NOT 1011 ORDER BY send_time DESC, message_id DESC LIMIT 2""").fetchall()
+    if not latest or latest[0][0] != cid or latest[0][1] != peer:
+        return None
+    _, _, stamp, kind, raw = latest[0]
+    if not 0 <= time.time() - _to_ts(stamp) < 3600:
+        return None
+    if len(latest) > 1 and latest[1][0] != cid and _to_ts(stamp) == _to_ts(latest[1][2]):
+        return None
+    if _read_message_text(raw, kind).strip():
+        return badges[0]
+    return None
+
+
 def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | None:
     """A visible list row is a navigation hint. Only the target cursor may authorize sending."""
     unread = {key for key, cursor in cursors.items() if cursor[2] > 0}
@@ -3798,7 +3888,7 @@ def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | 
         else:
             # A live client can report zero for every session's last_message_time.
             # The latest message in this exact private chat still has a send time.
-            recent = store.messages(cid, limit=1)
+            recent = [row for row in store.messages(cid, limit=4) if row.get("type") != 1011][-1:]
             preview = ""
             if recent and str(recent[0].get("sender_id")) == _recipient_other(_recipient_account(store), cid):
                 stamp = _to_ts(recent[0].get("time"))
@@ -3806,7 +3896,9 @@ def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | 
                     rows = [row for row in rows if row[2] != cid]
                     rows.append((False, stamp, cid))
                     preview = str(recent[0].get("text") or "")
-            badge = _unread_time_row(rows, cid, badges, hwnd, divider)
+            badge = _first_unread_direct(store, cid, unread, badges)
+            if not badge:
+                badge = _unread_time_row(rows, cid, badges, hwnd, divider)
             if not badge:
                 badge = _unread_preview_row(preview, badges, hwnd, divider)
             # Notifications can inflate the unread total. The sole avatar is a
@@ -4109,6 +4201,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             and stage == "recipient_picker_before_search_paste" and not search_paste_authorized)
         raise _RecipientUnverified(stage)
 
+    opening_pair = None
+
+    def same_anchor():
+        if opening_pair:
+            return _opening_clock_pair(store, account, cid) == opening_pair
+        return _inbound_search_anchor(store, account, cid) == inbound_anchor
+
     def recipient_still_current() -> bool:
         nonlocal transcript
         # 2026-12-08：标题「认字」整条路线已废弃（见
@@ -4145,13 +4244,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if transcript is not None:
             current = _chat_transcript(header_frame[0])
             if current != transcript:
-                if phase not in ("chat", "send") or not current or not inbound_anchor:
+                if phase not in ("chat", "send") or not current or not (inbound_anchor or opening_pair):
                     return False
                 # Clearing an old draft and selecting a new one can both resize the chat.
                 # Prove the same unique inbound again in the new, stable view.
                 visible = _read_recipient_ocr((current,), "zh-Hans-CN")
                 if (not verified_bubble(visible)
-                        or _inbound_search_anchor(store, account, cid) != inbound_anchor
+                        or not same_anchor()
                         or _chat_transcript(header_frame[0]) != current
                         or _chat_header_frame() != header_frame or not _opening_account_matches(store, account)):
                     event("inbound_recheck_failed")
@@ -4161,6 +4260,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return not heading or _recipient_heading() == heading
 
     def verified_bubble(visible):
+        if opening_pair:
+            return _visible_opening_pair(opening_pair, visible)
         return (_visible_inbound_matches(store, cid, inbound_anchor, visible)
                 or (route == "auto" and capture_recipient and
                     _registration_visible(store, account, cid, context.get("message_id"), visible)))
@@ -4173,7 +4274,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             return False
         hwnd = search_enter_frame[0]
         if unread_row:
-            point = _unread_row(store, cid, cursors_before, hwnd)
+            point = _opening_pair_row(opening_pair, hwnd) if opening_pair else _unread_row(store, cid, cursors_before, hwnd)
             if point != unread_row:
                 raise _RecipientUnverified("ambiguous_search_target")
         else:
@@ -4191,7 +4292,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if not (0 < x < right - left and 0 < y < bottom - top):
             raise _RecipientUnverified("ambiguous_search_target")
         win.click(left + x, top + y)
-        event("recipient_row_selected", source="unread" if unread_row else "history")
+        event("recipient_row_selected", source="clock_pair" if opening_pair else "unread" if unread_row else "history")
         return True
 
     def authorize_enter() -> bool:
@@ -4303,8 +4404,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if step == "步骤0":
             search_before = _recipient_search_field() if search_guard and strict_search else None
             if cursor_guard and search_before and not managed and not private_notice:
-                unread_row = _unread_row(store, cid, cursors_before, search_before[0])
-            if search_name == _UNNAMED_CHAT and not unread_row:
+                if opening_pair:
+                    unread_row = _opening_pair_row(opening_pair, search_before[0])
+                else:
+                    unread_row = _unread_row(store, cid, cursors_before, search_before[0])
+            if (opening_pair or search_name == _UNNAMED_CHAT) and not unread_row:
                 raise _RecipientUnverified("ambiguous_search_target")
         if step == "步骤1":
             phase = "chat"
@@ -4354,7 +4458,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                     if not _only_target_opened(cursors_before, after, cid):
                         event("history_verification_blocked", check="unread_mismatch")
                         raise _RecipientUnverified("ambiguous_search_target")
-                elif inbound_anchor:
+                elif inbound_anchor or opening_pair:
                     if not _opening_account_matches(store, account):
                         event("history_verification_blocked", check="account_changed")
                         raise _RecipientUnverified("ambiguous_search_target")
@@ -4363,7 +4467,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                               target_changed=after.get(cid) != cursors_before.get(cid),
                               snapshot_empty=not after)
                         raise _RecipientUnverified("ambiguous_search_target")
-                    if _inbound_search_anchor(store, account, cid) != inbound_anchor:
+                    if not same_anchor():
                         event("history_verification_blocked", check="anchor_changed")
                         raise _RecipientUnverified("ambiguous_search_target")
                     # The title can finish rendering after the matching bubble. Bind them
@@ -4392,10 +4496,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                     if not transcript:
                         event("history_verification_blocked", check="transcript_unavailable")
                         raise _RecipientUnverified("inbound_not_visible")
-                    if _inbound_search_anchor(store, account, cid) != inbound_anchor:
+                    if not same_anchor():
                         event("history_verification_blocked", check="anchor_changed_after_read")
                         raise _RecipientUnverified("ambiguous_search_target")
-                    event("original_inbound_verified", inbound_id=inbound_anchor[0])
+                    event("original_inbound_verified", inbound_id=(opening_pair or inbound_anchor)[0])
             if guard and retry_missing_heading:
                 # Search already proved which main window was used. Allow its
                 # header to finish rendering without repeating any input.
@@ -4502,8 +4606,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             # cursor can release the send, even if the first match is a namesake.
             search_name = original_search
             inbound_anchor = None
-        if (inbound_anchor and not _opening_account_matches(store, account)) or (
-                not inbound_anchor and (cid not in cursors_before or cursors_before[cid][2] <= 0)):
+        if (not inbound_anchor and route == "opening" and not managed and cursors_before
+                and cursors_before.get(cid, (0, 0, 0))[2] == 0):
+            opening_pair = _opening_clock_pair(store, account, cid)
+        if ((inbound_anchor or opening_pair) and not _opening_account_matches(store, account)) or (
+                not inbound_anchor and not opening_pair and (cid not in cursors_before or cursors_before[cid][2] <= 0)):
             if evidence is not None:
                 evidence.update(unsent=True, ambiguous_search=True)
             event("result", outcome="blocked", reason_code="ambiguous_search_no_unread")
@@ -6641,6 +6748,8 @@ def _restore_history_search(store, cfg, account, cutoff):
         return False
     unread_reason = "零出站已复核，独立核对记录行及清理旧草稿前后的原私聊"
     clock_reason = "零出站已复核，按未读行的预览时间重新定位原私聊"
+    greeting_reason = "零出站已复核，按最新非系统消息和原私聊游标复核新客"
+    pair_reason = "零出站已复核，核对添加好友与后续来信的两个时间和内容"
     history_reason = "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?,?)
@@ -6671,9 +6780,13 @@ def _restore_history_search(store, cfg, account, cutoff):
         if (not _recipient_other(account, cid) or cid in remote_cfg.takeover_sessions()
                 or cid in remote_cfg.abandoned_sessions() or is_system_conv(cid, row["conv_name"])
                 or not match_target(row, cfg["target"]) or not _opening_account_matches(store, account)
-                or (not unread and not _inbound_search_anchor(store, account, cid))
                 or _missing_name_recovery_history(store, account, cid, row) != 0
                 or not _catchup_still_unanswered(store, account, row)):
+            continue
+        pair = _opening_clock_pair(store, account, cid)
+        if pair and pair[0] != str(row["message_id"]):
+            continue
+        if not unread and not pair and not _inbound_search_anchor(store, account, cid):
             continue
         source_anchor = None
         if unread and _JOB_SOURCE.fullmatch(str(row.get("in_text") or "").strip()):
@@ -6681,12 +6794,23 @@ def _restore_history_search(store, cfg, account, cutoff):
         recovery_reason = unread_reason if unread else history_reason
         with rlog._welcome_conn() as db:
             db.execute("BEGIN IMMEDIATE")
-            if unread:
+            if pair:
+                if db.execute("""SELECT 1 FROM reply_recoveries
+                        WHERE conv_id=? AND message_id=? AND reason=?""", (cid, row["message_id"], pair_reason)).fetchone():
+                    continue
+                recovery_reason = pair_reason
+            elif unread:
                 tried = {item[0] for item in db.execute("""SELECT reason FROM reply_recoveries
                     WHERE conv_id=? AND message_id=?""", (cid, row["message_id"]))}
                 if history_reason in tried:
                     continue
-                if (unread_reason in tried and source_anchor and source_anchor[0] == str(row["message_id"])
+                if greeting_reason in tried:
+                    continue
+                if (unread_reason in tried and row["error"] == _STUCK_SEARCH
+                        and str(row.get("in_text") or "").strip()
+                        and time.time() - row["replied_at"] >= 120 and time.time() - row["msg_time"] < 3600):
+                    recovery_reason = greeting_reason
+                elif (unread_reason in tried and source_anchor and source_anchor[0] == str(row["message_id"])
                         and time.time() - row["replied_at"] >= 120):
                     recovery_reason = history_reason
                 elif clock_reason in tried:
@@ -6712,10 +6836,68 @@ def _restore_history_search(store, cfg, account, cutoff):
     return False
 
 
+def _restore_expired_media(store, cfg, account, cutoff):
+    """Replan one proven pre-send failure, including holds from the old TTL check."""
+    if _recipient_binding_enabled or rlog._queue_account != account:
+        return False
+    expired = "Agent 暂停，待人工处理：ValueError: 待发计划的配置、来信或有效期已变化，请核对后处理"
+    reason = "原私聊最新素材请求未发送，按当前配置重新生成"
+    eligible = f"""SELECT selected.* FROM reply_log selected
+        JOIN reply_plans p ON p.conv_id=selected.conv_id AND p.message_id=selected.message_id
+        WHERE p.account_id=? AND p.attempted=0 AND p.created_at<?
+        AND selected.status='held' AND selected.attempts=0 AND selected.msg_time>=?
+        AND ((selected.last_step='recipient-blocked' AND selected.error=?)
+             OR (selected.last_step='held' AND selected.error=? AND EXISTS (
+                 SELECT 1 FROM reply_recoveries r WHERE r.conv_id=p.conv_id AND r.message_id=p.message_id
+                   AND r.previous_error=? AND r.outcome_error=selected.error)))
+        AND json_valid(p.response_json) AND json_extract(p.response_json,'$.medias[0][0]') IN ('image','video','图片','视频')
+        AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE}
+        AND NOT {rlog._UNCERTAIN_CONVERSATION_SEND}
+        AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides WHERE account_id=p.account_id AND conv_id=p.conv_id AND paused=1)
+        AND NOT EXISTS (SELECT 1 FROM welcome_deliveries WHERE conv_id=p.conv_id AND state NOT IN ('sent','cancelled'))
+        AND NOT EXISTS (SELECT 1 FROM reply_deliveries WHERE conv_id=p.conv_id AND message_id=p.message_id)
+        AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=p.conv_id AND r.message_id=p.message_id
+            AND (r.finished_at IS NULL OR r.operator<>? OR r.reason<>? OR r.outcome IS NOT 'held'
+                 OR r.previous_error IS NOT ? OR r.outcome_error IS NOT ?))"""
+    params = (account, time.time() - 600, cutoff, _STUCK_SEARCH, expired, _STUCK_SEARCH,
+              rlog._CATCHUP_OPERATOR, rlog._CATCHUP_AUDIT_REASON, _STUCK_SEARCH, expired)
+    with rlog._welcome_conn() as db:
+        rows = db.execute(eligible + " ORDER BY selected.msg_time DESC", params).fetchall()
+    for raw in rows:
+        row = dict(raw)
+        cid, mid = row["conv_id"], row["message_id"]
+        if (not re.fullmatch(r"(?:视频|图片|照片)发一下[。!！]?", str(row["in_text"]).strip())
+                or not _recipient_other(account, cid) or is_system_conv(cid, row["conv_name"])
+                or cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions()
+                or not match_target(row, cfg["target"]) or not _opening_account_matches(store, account)
+                or not _inbound_search_anchor(store, account, cid)
+                or not _catchup_still_unanswered(store, account, row)):
+            continue
+        flow = _flow_store().get(cid)
+        if flow and flow["phase"] not in ("expired", "followup_sent", "replied"):
+            continue
+        with rlog._welcome_conn() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute(eligible + " AND selected.id=? AND selected.replied_at=?",
+                              (*params, row["id"], row["replied_at"])).fetchone():
+                continue
+            db.execute("DELETE FROM reply_plans WHERE account_id=? AND conv_id=? AND message_id=? AND attempted=0",
+                       (account, cid, mid))
+            db.execute("UPDATE reply_log SET status='pending', last_step='catchup-queued',error=NULL WHERE id=?",
+                       (row["id"],))
+            db.execute("""INSERT INTO reply_recoveries
+                (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)
+                VALUES (?,?,'自动补回',?,'held',?,?)""", (cid, mid, reason, row["error"], time.time()))
+        log("media_replan_queued", scope="queue", conv_id=cid, message_id=mid)
+        return True
+    return False
+
+
 def _restore_catchup(store, cfg, account):
     cutoff = time.time() - 24 * 3600
     if (_restore_misrouted_opening(store, cfg, account, cutoff)
-            or _restore_history_search(store, cfg, account, cutoff)):
+            or _restore_history_search(store, cfg, account, cutoff)
+            or _restore_expired_media(store, cfg, account, cutoff)):
         return
     if _recipient_binding_enabled and not remote_cfg.recipient_binding_account_active(account):
         return
@@ -6944,6 +7126,12 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             newer = None
             try:
                 newer = rlog.newer_pending(cid, mid, float(it.get("msg_time") or 0))
+                # The synthetic add-contact event can follow its actual greeting
+                # in the same scan. It must not supersede the customer's text.
+                if (newer and not newer.get("in_text") and it.get("in_text")
+                        and any(other["message_id"] == newer.get("message_id") and other.get("in_type") == 1011
+                                and other["msg_time"] == it["msg_time"] for other in batch)):
+                    newer = None
             except Exception as exc:  # noqa: BLE001 查库失败不拦发送
                 log("merge_check_failed", level="warning", scope="queue",
                     message_id=mid, exception_type=type(exc).__name__)
