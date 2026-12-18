@@ -87,6 +87,36 @@ describe('day-before confirmed interview reminders', () => {
     else expect(result?.content).toContain('提醒你明天');
     expect(db.prepare('SELECT COUNT(*) n FROM recontact_jobs').get()?.n).toBe(1);
   });
+  it.each(['confirmed','same-turn','unconfirmed','other-recipient','no-outbound','paused','newer-request'])(
+    'checks an older uncertain reply against the latest private delivery before restoring a reminder (%s)', scenario => {
+      claim();
+      db.prepare("UPDATE recontact_jobs SET status='cancelled',reason='该客户本轮已暂停或待核对'").run();
+      db.prepare("UPDATE recontact_steps SET status='cancelled'").run();
+      db.prepare("UPDATE agent_messages SET wecom_inbound_id='41' WHERE customer_id=?").run(customer);
+      const incoming = (id:string,content:string,delta:number) => {
+        db.prepare(`INSERT INTO agent_messages(device_code,customer_id,direction,content,status,created_at,wecom_inbound_id)
+          VALUES(?,?,'inbound',?,'received',?,?)`).run(code,customer,content,new Date(now-delta).toISOString(),id);
+      };
+      incoming('43','视频发一下',120000);
+      if (scenario === 'newer-request') incoming('45','还有疑问',1000);
+      if (scenario !== 'no-outbound') {
+        db.prepare(`INSERT INTO agent_messages(device_code,customer_id,direction,content,status,created_at)
+          VALUES(?,?,'outbound','给你发工作视频','sent',?)`).run(code,customer,new Date(now-60000).toISOString());
+      }
+      db.prepare(`INSERT INTO agent_execution_trace(trace_id,session_key,device_code,position_id,engine,status,
+        request_text,delivery_status,delivery_message_id,created_at,delivery_at)
+        VALUES('video',?,?,99,'agent','succeeded',?,?,?,?,?)`).run(contact,code,'好的\n视频发一下',
+          scenario === 'unconfirmed' ? 'unknown' : 'sent', (scenario === 'other-recipient' ? 'S:account_other' : contact)+':44',
+          new Date(now-90000).toISOString(),new Date(now-50000).toISOString());
+      const item = {conv_id:contact,message_id:scenario === 'same-turn' ? '43' : '41',
+        state:scenario === 'paused' ? 'paused' : 'unknown'};
+      db.prepare(`INSERT INTO client_reply_queue(device_code,account_id,epoch,sequence,observed_at,received_at,total,executable,items_json)
+        VALUES(?,'account','epoch',1,?,?,1,0,?)`).run(code,now,now,JSON.stringify([item]));
+      const command = due();
+      if (scenario === 'confirmed') expect(command?.content).toContain('提醒你明天');
+      else expect(command).toBeNull();
+      expect(db.prepare('SELECT COUNT(*) n FROM recontact_jobs').get()?.n).toBe(1);
+    });
   it('restores a cancelled plan after re-enabling when it has never issued a command',()=>{
     claim();
     db.prepare('UPDATE interview_reminder_rules SET enabled=0').run();claim();

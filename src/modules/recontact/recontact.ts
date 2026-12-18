@@ -208,6 +208,32 @@ function latestRecontactInbound(db: DatabaseSync, device: string, customer: numb
 
 const LOCAL_REPLY_HELD = "该客户本轮已暂停或待核对";
 
+// The queue can expose an older uncertain attachment after the current turn
+// finishes. A confirmed booking may keep its reminder only with a newer,
+// fully delivered turn in this exact private chat. Never replay the old turn.
+function answeredAfterUnknown(db:DatabaseSync, device:string, customer:number, contact:string,
+  position:number, inbound:number, pending:string) {
+  if (!/^\d+$/.test(pending)) return false;
+  return Boolean(db.prepare(`SELECT 1 FROM agent_messages i
+    JOIN agent_messages old ON old.device_code=i.device_code AND old.customer_id=i.customer_id
+      AND old.tenant_id=i.tenant_id AND old.direction='inbound' AND old.wecom_inbound_id=?
+    JOIN agent_execution_trace t ON t.rowid=(SELECT rowid FROM agent_execution_trace
+      WHERE device_code=i.device_code AND session_key=? ORDER BY created_at DESC,rowid DESC LIMIT 1)
+    WHERE i.id=? AND i.device_code=? AND i.customer_id=? AND i.status='received' AND i.direction='inbound'
+      AND i.wecom_inbound_id IS NOT NULL AND i.wecom_inbound_id<>old.wecom_inbound_id
+      AND julianday(old.created_at)<julianday(i.created_at)
+      AND t.position_id=? AND t.engine='agent' AND t.status='succeeded' AND t.delivery_status='sent'
+      AND substr(t.delivery_message_id,1,length(t.session_key)+1)=t.session_key||':'
+      AND length(t.delivery_message_id)>length(t.session_key)+1
+      AND substr(t.delivery_message_id,length(t.session_key)+2) NOT GLOB '*[^0-9]*'
+      AND i.content<>'' AND (t.request_text=i.content OR substr(t.request_text,-length(i.content)-1)=char(10)||i.content)
+      AND julianday(t.created_at)>=julianday(i.created_at)
+      AND EXISTS (SELECT 1 FROM agent_messages o WHERE o.device_code=i.device_code AND o.customer_id=i.customer_id
+        AND o.tenant_id=i.tenant_id AND o.direction='outbound' AND o.status='sent'
+        AND julianday(o.created_at) BETWEEN julianday(t.created_at) AND julianday(t.delivery_at))`)
+    .get(pending,contact,inbound,device,customer,position));
+}
+
 export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Date.now(), source: Job["source"] = "auto", allowTentative=false, includeConfirmed=false): RecontactTarget | undefined {
   const row = db.prepare(`SELECT c.*, d.data_json, d.status AS device_status, b.account_id,
       m.contact_id, b.tenant_id AS device_tenant
@@ -243,8 +269,9 @@ export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Da
   const latestText = latest?.content.trim() ?? "";
   const queue=db.prepare("SELECT items_json FROM client_reply_queue WHERE device_code=? AND account_id=? AND received_at>=? AND observed_at>=?")
     .get(device_code,account_id,now-60_000,now-90_000);
-  const localState=queue && (JSON.parse(String(queue.items_json)) as Array<{conv_id:string;state:string}>)
-    .find(item=>item.conv_id===contact_id)?.state;
+  const local=queue && (JSON.parse(String(queue.items_json)) as Array<{conv_id:string;state:string;message_id:string}>)
+    .find(item=>item.conv_id===contact_id);
+  const localState=local?.state;
   const low = lowIntent.test(latestText);
   const tentative = appointmentConsentSignal(latestText) === "tentative";
   const intent = optOut ? "do_not_contact" : low || invitation?.stage === "declined" ? "low" : "unclassified";
@@ -269,7 +296,9 @@ export function recontactTarget(db: DatabaseSync, id: number, days = 0, now = Da
   else if (!recontactDeviceStatus(db,device_code,now).enabled) reason = "此账号的复聊未启用";
   else if (source === "auto" && accountPaused(db,device_code)) reason = "账号 AI 已暂停";
   else if (days > 0 && !(now - stamp(last_contact_at) >= days * DAY)) reason = "最近联系时间未达到筛选条件";
-  else if (localState === "paused" || localState === "held" || localState === "unknown") reason = LOCAL_REPLY_HELD;
+  else if (localState === "paused" || localState === "held") reason = LOCAL_REPLY_HELD;
+  else if (local?.state === "unknown" && !(includeConfirmed && allowTentative && provider === "agent" &&
+    answeredAfterUnknown(db,device_code,customer_id,contact_id,position_id,latest.id,local.message_id))) reason = LOCAL_REPLY_HELD;
   else if (localState === "sending" || localState === "waiting") reason = WAITING_ON_REPLY;
   return {id:conversationId,customer_id,nickname,position_id,device_code,tenant_id,account_id,contact_id:contact_id ?? "",
     provider,mode_generation,baseline_inbound_id:latest?.id ?? 0,inbound_at:latest ? stamp(latest.created_at) : 0,last_contact_at,reason,

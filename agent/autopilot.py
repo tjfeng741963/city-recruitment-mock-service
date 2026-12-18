@@ -3707,8 +3707,11 @@ def _unread_time_row(rows, cid, badges, hwnd, divider):
     if sum(value // 60 == stamp // 60 for value in timestamps.values()) != 1:
         return None
     width, height, pixels = grab(hwnd, scale=2.0, method="screen")
+    age = int((now - stamp) // 60)
+    # A fixed HH:MM label occupies only the right edge. The wider relative-time
+    # crop can join the last characters of the preview to the clock.
     right = divider * 2
-    left = right - 148
+    left = right - (104 if age >= 60 else 148)
     if left <= 0 or right >= width or win.win32gui.GetForegroundWindow() != hwnd:
         return None
     column = b"".join(pixels[(y * width + left) * 4:(y * width + right) * 4] for y in range(height))
@@ -3716,7 +3719,6 @@ def _unread_time_row(rows, cid, badges, hwnd, divider):
     # Darken its strokes without including the conversation title in the crop.
     contrast = bytes(max(0, min(255, (value - 155) * 3)) for value in range(256))
     image = encode_png(right - left, height, column.translate(contrast))
-    age = int((now - stamp) // 60)
     clock = time.strftime("%H:%M", time.localtime(stamp)).lstrip("0")
     labels = {clock}
     unique_age = age < 60 and sum(int((now - value) // 60) == age for value in timestamps.values()) == 1
@@ -3734,6 +3736,8 @@ def _unread_time_row(rows, cid, badges, hwnd, divider):
                 continue
             # OCR can lose the small 钟前 suffix. A partial reading also
             # requires a visible counter in this row and a unique minute.
+            if badges and age >= 60 and value == clock.replace(":", ""):
+                value = clock
             if value not in labels and not (badges and unique_age and age > 0
                                              and re.fullmatch(rf"{age}分[.．'·]?\D{{0,2}}", value)):
                 continue
@@ -3867,6 +3871,37 @@ def _first_unread_direct(store, cid, unread, badges):
     return None
 
 
+def _listed_unread_badge(store, cid, unread, rows, badges):
+    """Rank visible sessions by local message time when a system cursor is unlisted."""
+    listed = {key for _, _, key in rows}
+    if (cid not in listed or len(rows) != len(badges) or len(listed) != len(rows)
+            or any(not is_system_conv(key) for key in unread - listed)):
+        return None
+    peer = _recipient_other(_recipient_account(store), cid)
+    if not peer:
+        return None
+    order = []
+    for pinned, stamp, key in rows:
+        if not stamp or key == cid:
+            messages = store.messages(key, limit=4)
+            last = next((m for m in reversed(messages) if m.get("type") != 1011), None)
+            if not last or (key == cid and str(last.get("sender_id")) != peer):
+                return None
+            if key == cid and listed != unread:
+                # A generic friend event alone cannot disambiguate a partial list.
+                text = str(last.get("text") or "").strip()
+                if not text or text.startswith(("我已经添加了你", "我已添加你为好友")):
+                    return None
+            stamp = _to_ts(last.get("time"))
+        if not stamp or (key == cid and not 0 <= time.time() - stamp < 86400):
+            return None
+        order.append((pinned, stamp // 60, key))
+    if len({row[:2] for row in order}) != len(order):
+        return None
+    order.sort(reverse=True)
+    return badges[[key for _, _, key in order].index(cid)]
+
+
 def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | None:
     """A visible list row is a navigation hint. Only the target cursor may authorize sending."""
     unread = {key for key, cursor in cursors.items() if cursor[2] > 0}
@@ -3886,6 +3921,11 @@ def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | 
             rows.sort(reverse=True)
             x, y = badges[[row[2] for row in rows].index(cid)]
         else:
+            badge = _listed_unread_badge(store, cid, unread, rows, badges)
+            if badge:
+                x, y = badge
+                log("unread_message_order", scope="send", listed=len(rows), unread=len(unread))
+                return x + (divider - x) // 3, y + 14
             # A live client can report zero for every session's last_message_time.
             # The latest message in this exact private chat still has a send time.
             recent = [row for row in store.messages(cid, limit=4) if row.get("type") != 1011][-1:]
@@ -3909,6 +3949,9 @@ def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | 
             if not badge:
                 stamp = next((value for _, value, key in rows if key == cid), 0)
                 log("unread_row_ambiguous", scope="send", badges=len(badges), rows=len(rows), unread=len(unread),
+                    missing_times=sum(not t for _, t, _ in rows),
+                    missing_private=sum(bool(_recipient_other(_recipient_account(store), k))
+                                        for k in unread - {key for _, _, key in rows}),
                     listed=bool(stamp), age_seconds=int(time.time() - stamp) if stamp else None,
                     same_minute=sum(value // 60 == stamp // 60 for _, value, _ in rows))
                 return None
@@ -6749,6 +6792,7 @@ def _restore_history_search(store, cfg, account, cutoff):
     unread_reason = "零出站已复核，独立核对记录行及清理旧草稿前后的原私聊"
     clock_reason = "零出站已复核，按未读行的预览时间重新定位原私聊"
     greeting_reason = "零出站已复核，按最新非系统消息和原私聊游标复核新客"
+    order_reason = "零出站已复核，按原消息时间和在列会话顺序复核未读私聊"
     pair_reason = "零出站已复核，核对添加好友与后续来信的两个时间和内容"
     history_reason = "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
@@ -6794,14 +6838,21 @@ def _restore_history_search(store, cfg, account, cutoff):
         recovery_reason = unread_reason if unread else history_reason
         with rlog._welcome_conn() as db:
             db.execute("BEGIN IMMEDIATE")
-            if pair:
-                if db.execute("""SELECT 1 FROM reply_recoveries
-                        WHERE conv_id=? AND message_id=? AND reason=?""", (cid, row["message_id"], pair_reason)).fetchone():
+            tried = {item[0] for item in db.execute("""SELECT reason FROM reply_recoveries
+                WHERE conv_id=? AND message_id=?""", (cid, row["message_id"]))}
+            if order_reason in tried:
+                continue
+            if (unread and row["error"] in (_AMBIGUOUS_RECIPIENT, _STUCK_SEARCH)
+                    and 3600 <= time.time() - row["msg_time"] < 86400 and time.time() - row["replied_at"] >= 120
+                    and not _opening_recovery_term_safe(_recipient_search_key(row["conv_name"] or ""))
+                    and (tried.intersection((clock_reason, pair_reason, greeting_reason))
+                         or (row["error"] == _STUCK_SEARCH and unread_reason in tried))):
+                recovery_reason = order_reason
+            elif pair:
+                if pair_reason in tried:
                     continue
                 recovery_reason = pair_reason
             elif unread:
-                tried = {item[0] for item in db.execute("""SELECT reason FROM reply_recoveries
-                    WHERE conv_id=? AND message_id=?""", (cid, row["message_id"]))}
                 if history_reason in tried:
                     continue
                 if greeting_reason in tried:
