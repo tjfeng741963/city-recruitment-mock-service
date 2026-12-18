@@ -4007,9 +4007,10 @@ def _last_incoming_line(frame):
         return ""
     start, end = max(0, top - 10), min(height, bottom + 11)
     pixels = bytearray(width * (end - start) * 4)
-    for channel in range(3):
-        pixels[2-channel::4] = b"".join(raw[row * stride + 1 + channel:(row+1) * stride:3]
-                                          for row in range(start, end))
+    # ClearType shifts the three color planes horizontally. Keep one plane
+    # intact instead of merging neighboring strokes on this narrow line.
+    gray = b"".join(raw[row * stride + 3:(row + 1) * stride:3] for row in range(start, end))
+    pixels[::4] = pixels[1::4] = pixels[2::4] = gray
     image = encode_png(width, end - start, bytes(pixels))
     return _read_recipient_ocr((image,), "zh-Hans-CN")
 
@@ -4359,22 +4360,28 @@ def _visible_opening_pair(pair, visible, frame=None, *, selected_row=None):
 
 def _preview_column(column, width, *, name):
     """Separate the colored WeChat and draft labels from low-contrast preview text."""
-    floor = 132 if name else 141
+    floor = 148 if name else 135
     contrast = bytes(max(0, min(255, (level - floor) * 3)) for level in range(256))
     gray = bytearray(column[1::4].translate(contrast))
     marker_rows = {}
     labels = 0
     for i, (blue, green, red) in enumerate(zip(column[::4], column[1::4], column[2::4])):
-        if red - max(blue, green) > 15:
+        # Gray ClearType stems have red edges too. A real draft label has
+        # saturated ink across a full word at the start of a preview.
+        if red > 215 and red - max(blue, green) > 55:
             y, x = divmod(i, width)
             if x < 110:
                 marker_rows.setdefault(y, set()).add(x)
-        elif green - max(blue, red) < 10:
+        elif green - max(blue, red) < 24:
             continue
         labels += 1
         gray[i] = 255
     if labels < 24:
         return column, {}
+    for y, ink in marker_rows.items():
+        if len(ink) >= 8:
+            start = y * width
+            gray[start:start + max(ink) + 1] = b"\xff" * (max(ink) + 1)
     pixels = bytearray(len(column))
     pixels[::4] = pixels[1::4] = pixels[2::4] = gray
     return bytes(pixels), marker_rows
@@ -4393,16 +4400,31 @@ def _opening_pair_row(pair, hwnd, draft=""):
             return point
     # Yesterday's rows can all display the same date. A saved draft also
     # replaces both the original preview and the time when leaving a chat.
-    w, h, enlarged = grab(hwnd, scale=2.0, method="screen")
     # The preview begins just after the avatar, well before the middle of
     # the sidebar. Preserve the draft marker and leave out the date column.
     left, right = min(120, divider * 2 // 5) * 2, (divider - 36) * 2
-    if ((w, h) != (2 * width, 2 * height) or not 0 < left < right < w
-            or win.win32gui.GetForegroundWindow() != hwnd):
-        return None
-    column = b"".join(enlarged[(y * w + left) * 4:(y * w + right) * 4] for y in range(h))
-    width = right - left
     name = pair[5] if len(pair) == 6 else ""
+    w, h = width * 2, height * 2
+    if not 0 < left < right < w:
+        return None
+    if name and len(pixels) == width * height * 4:
+        # Preserve the thin strokes of two-character greetings. StretchBlt's
+        # halftone interpolation makes the two glyphs run together.
+        rows = []
+        for y in range(height):
+            start = (y * width + left // 2) * 4
+            row = pixels[start:start + (right - left) * 2]
+            doubled = b"".join(row[i:i+4] * 2 for i in range(0, len(row), 4))
+            rows.append(doubled * 2)
+        column = b"".join(rows)
+    else:
+        w, h, enlarged = grab(hwnd, scale=2.0, method="screen")
+        if (w, h) != (2 * width, 2 * height):
+            return None
+        column = b"".join(enlarged[(y * w + left) * 4:(y * w + right) * 4] for y in range(h))
+    if win.win32gui.GetForegroundWindow() != hwnd:
+        return None
+    width = right - left
     cleaned, marker_rows = _preview_column(column, width, name=name)
     image = encode_png(width, h, cleaned)
     result = _read_recipient_ocr((image,), "zh-Hans-CN", words=True)
@@ -7627,7 +7649,8 @@ def _restore_opening_answer(store, cfg, account, cutoff):
     last_reason = "保持原聊天边界复核回车前拦截的岗位问题"
     region_reason = "核对岗位提问与原聊天完整画面，恢复回车前拦截的单条答复"
     preview_reason = "按原来信的独有分句或完整预览复核单条岗位答复"
-    reason = "按同帧独立来信和原会话记录复核未发的岗位答复"
+    isolated_reason = "按同帧独立来信和原会话记录复核未发的岗位答复"
+    reason = "按原会话末行完整文字复核未发的岗位答复"
     eligible = f"""SELECT selected.*,c.text_id,c.message_id AS card_id,c.trigger_id,
                    p.attempted,json_extract(p.response_json,'$.parts[0]') AS draft FROM reply_log selected
         JOIN opening_cards c ON c.conv_id=selected.conv_id
@@ -7641,7 +7664,7 @@ def _restore_opening_answer(store, cfg, account, cutoff):
                    WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id))
                OR (selected.error=? AND EXISTS (SELECT 1 FROM reply_recoveries r
                   WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id
-                    AND r.reason IN (?, ?, ?, '开场已确认，按原问题整句或独有时刻和上条回复复核',
+                    AND r.reason IN (?, ?, ?, ?, '开场已确认，按原问题整句或独有时刻和上条回复复核',
                                         '开场正文和定位卡均已确认，仅恢复原问题的未发答复')))))))
           OR (p.attempted=1 AND selected.last_step='held' AND selected.error=?
               AND c.trigger_id<>selected.message_id AND selected.replied_at<=?
@@ -7655,7 +7678,8 @@ def _restore_opening_answer(store, cfg, account, cutoff):
         AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=p.conv_id AND r.message_id=p.message_id
             AND (r.finished_at IS NULL OR r.operator<>'自动补回' OR r.reason=? OR r.outcome IS NOT 'held'))"""
     params = (account, cutoff, _STUCK_SEARCH, time.time() - 30, _AMBIGUOUS_RECIPIENT,
-              _STUCK_SEARCH, previous_reason, region_reason, preview_reason, _RECIPIENT_BLOCKED, time.time() - 120,
+              _STUCK_SEARCH, previous_reason, region_reason, preview_reason, isolated_reason,
+              _RECIPIENT_BLOCKED, time.time() - 120,
               previous_reason, last_reason, reason)
     with rlog._welcome_conn() as db:
         rows = db.execute(eligible, params).fetchall()
