@@ -719,6 +719,80 @@ def test_preview_only_navigates_one_matching_row(client, monkeypatch, case):
     assert b"preview" in screenshot.encode_png.call_args.args[2]
 
 
+@pytest.mark.parametrize("case", ["opening", "emoji", "garbled", "reply", "duplicate", "badge", "different",
+                                  "title", "same-name"])
+def test_colored_labels_do_not_identify_a_chat(client, monkeypatch, case):
+    agent, _, _ = client
+    stamp = int(time.time()) - 86400
+    frame = bytearray(b"\xf7\xf3\xf0\x00" * (1600 * 1200))
+    def paint(x, y, length, color):
+        for row in range(y, y+18):
+            start = (row * 1600 + x) * 4
+            frame[start:start+length*4] = color * length
+    for y in (280, 406):
+        paint(256, y, 12 if case == "badge" else 60, b"\x60\x60\xde\x00")
+        paint(322, y, 76, b"\x99\x99\x99\x00")
+    paint(312, 500, 68, b"\x50\xaa\x42\x00")
+    screenshot = MagicMock()
+    monkeypatch.setitem(sys.modules, "screenshot", screenshot)
+    screenshot.grab.side_effect = [(800, 600, b""), (1600, 1200, frame)]
+    screenshot.encode_png.side_effect = lambda w, h, data: data
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    monkeypatch.setattr(agent, "_chat_pane_left", lambda *_: 300)
+    def recognize(images, *a, **kw):
+        width = 288
+        image = images[0]
+        marker = (280 * width + 16) * 4
+        if image[marker] != 255:
+            return agent.json.dumps({"lines": [{"text": "[亘楦]独育岗0", "y": 406}]})
+        assert image[(280 * width + 82) * 4] < 90
+        lines = [{"text": "独立岗位" if case == "duplicate" else "[烟花]工厂直发", "x": 82, "y": 280},
+                 {"text": "独立岗位，不…", "x": 82, "y": 406},
+                 {"text": "无极", "x": 16, "y": 500}, {"text": "你好", "x": 16, "y": 540}]
+        if case == "garbled":
+            lines[0]["text"] = "。诩工厂"
+        if case == "emoji":
+            lines[0]["text"] = "[烟诩工厂直发"
+        if case == "same-name":
+            lines.extend([{"text": "无极", "x": 16, "y": 620}, {"text": "你好", "x": 16, "y": 660}])
+        return agent.json.dumps({"lines": lines})
+    monkeypatch.setattr(agent, "_read_recipient_ocr", recognize)
+    pair = ("2", stamp-1200, stamp, "前一条", "流水线还是", "1", "job")
+    draft = "其他岗位" if case == "different" else "独立岗位，可以先看"
+    if case in ("opening", "garbled", "emoji"):
+        pair = ("2", stamp-1200, stamp, "已添加", "你好")
+        draft = "[烟花]工厂直发"
+    if case in ("title", "same-name"):
+        pair = ("2", stamp-3, stamp, "已添加", "你好", "无极")
+        draft = ""
+    expected = {"reply": (120, 203), "opening": (120, 140), "emoji": (120, 140), "title": (120, 270)}
+    assert agent._opening_pair_row(pair, 1, draft) == expected.get(case)
+
+
+def test_job_bubble_excludes_map_and_only_reads_final_incoming_line(client, monkeypatch):
+    agent, _, _ = client
+    screenshot = MagicMock()
+    monkeypatch.setitem(sys.modules, "screenshot", screenshot)
+    screenshot.encode_png.side_effect = lambda w, h, data: data
+    width, height = 840, 300
+    rows = [bytearray(b"\0" + b"\xf5\xf7\xfa" * width) for _ in range(height)]
+    def draw(x, y, length, shade):
+        for row in rows[y:y+22]:
+            row[1+x*3:1+(x+length)*3] = bytes([shade]) * length * 3
+    draw(270, 104, 530, 85)
+    draw(20, 234, 540, 32)
+    monkeypatch.setattr(agent, "_transcript_rgb", lambda _: (b"".join(rows), width, height))
+    def recognize(images, *a, **kw):
+        assert b"\x55\x55\x55" not in images[0]
+        assert b"\x20\x20\x20" in images[0]
+        return "收到原文"
+    monkeypatch.setattr(agent, "_read_recipient_ocr", recognize)
+    assert agent._last_incoming_line(b"immutable") == "收到原文"
+    draw(580, 276, 200, 32)
+    assert not agent._last_incoming_line(b"immutable")
+
+
 @pytest.mark.parametrize("change", ["ok", "already-read", "duplicate-minute", "outbound", "wrong-order", "wrong-time"])
 def test_new_contact_clock_pair_requires_two_ordered_inbounds(client, monkeypatch, change):
     agent, store, ledger = client
@@ -2065,7 +2139,7 @@ def test_read_followup_needs_latest_unique_question_and_confirmed_opening(client
         assert not ledger.pending()
 
 
-@pytest.mark.parametrize("change", ["veto", "unique-long", "unknown", "newer", "sent", "other-chat",
+@pytest.mark.parametrize("change", ["veto", "unique-long", "map", "unknown", "newer", "sent", "other-chat",
                                     "other-error", "paused", "unrecognized-recovery"])
 def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypatch, change):
     agent, store, ledger = client
@@ -2075,7 +2149,7 @@ def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypa
     store.add(message(1, now - 6600, sender=ACCOUNT, text="招聘正文"))
     store.add(message(2, now - 6590, sender=ACCOUNT, kind=6, text="位置"))
     store.add(message(3, now - 6100, sender=ACCOUNT, text="进厂可以先看车间和宿舍，具体工作安排会根据意愿确定"))
-    question = "我好像去看过这个厂，都是站着的，有坐着的吗" if change == "unique-long" else "流水线还是？"
+    question = "我好像去看过这个厂，都是站着的，有坐着的吗" if change in ("unique-long", "map") else "流水线还是？"
     row = message(4, now - 4500, text=question)
     store.add(row)
     draft = "独立岗位，可以到厂看车间"
@@ -2090,10 +2164,16 @@ def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypa
     if change == "unrecognized-recovery":
         reason = "其他原因"
     error = "无法确定" if change == "other-error" else agent._RECIPIENT_BLOCKED
+    if change == "map":
+        reason = "按原来信的独有分句或完整预览复核单条岗位答复"
+        error = agent._STUCK_SEARCH
     with ledger._welcome_conn() as db:
         db.execute("UPDATE reply_plans SET attempted=1")
         db.execute("""UPDATE reply_log SET status='held',scene='Agent',last_step='held',
                     error=?,replied_at=?""", (error, now - 600))
+        if change == "map":
+            db.execute("UPDATE reply_plans SET attempted=0")
+            db.execute("UPDATE reply_log SET last_step='recipient-blocked'")
         db.execute("""INSERT INTO reply_recoveries (conv_id,message_id,operator,reason,previous_status,
                     previous_error,requested_at,finished_at,outcome,outcome_error)
                     VALUES (?,'4','自动补回',?,'held',?,?,?,'held',?)""",
@@ -2109,7 +2189,7 @@ def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypa
     monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
     monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", lambda *_: {CID: (4, 4, 0)})
     monkeypatch.setattr(agent, "_visible_opening_candidate", lambda *a, **kw: True)
-    assert agent._restore_opening_answer(store, CFG, ACCOUNT, now - 86400) == (change in ("veto", "unique-long"))
+    assert agent._restore_opening_answer(store, CFG, ACCOUNT, now - 86400) == (change in ("veto", "unique-long", "map"))
     assert not agent._restore_opening_answer(store, CFG, ACCOUNT, now - 86400)
 
 
