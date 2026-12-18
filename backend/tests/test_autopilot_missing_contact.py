@@ -616,6 +616,44 @@ def test_recent_scan_does_not_infer_a_name_when_exact_owner_cannot_be_proved(cli
     assert ledger.pending() == []
 
 
+@pytest.mark.parametrize("change", ["ok", "already-read", "duplicate-minute", "outbound", "wrong-order", "wrong-time"])
+def test_new_contact_clock_pair_requires_two_ordered_inbounds(client, monkeypatch, change):
+    agent, store, ledger = client
+    day = time.localtime()
+    first = int(time.mktime((*day[:3], 10, 7, 5, 0, 0, -1)))
+    last = first + 3131
+    monkeypatch.setattr(agent.time, "time", lambda: last + 3800)
+    store.add(message(1, first, text="我已经添加了你，现在我们可以开始聊天了。"))
+    row = message(2, last, text="你好")
+    row["conv_name"] = "."
+    store.add(row)
+    if change == "duplicate-minute":
+        store.add(message(3, last + 8, cid=f"S:{ACCOUNT}_rival", sender="rival", text="你好"))
+    if change == "outbound":
+        store.add(message(4, last + 15, sender=ACCOUNT, text="岗位介绍"))
+    pair = agent._opening_clock_pair(store, ACCOUNT, CID)
+    if change in ("duplicate-minute", "outbound"):
+        assert pair is None
+        return
+    visible = "10:07\n我已经添加了你，现在我们可以开始聊天了。\n10:59\n你好"
+    if change == "wrong-order":
+        visible = "10:07\n你好\n10:59\n我已经添加了你，现在我们可以开始聊天了。"
+    if change == "wrong-time":
+        visible = visible.replace("10:59", "10:58")
+    assert agent._visible_opening_pair(pair, visible) == (change in ("ok", "already-read"))
+    ledger.queue_context(ACCOUNT, "test")
+    assert ledger.record_incoming(row)
+    assert ledger.mark_recipient_blocked("2", CID, agent._AMBIGUOUS_RECIPIENT)
+    monkeypatch.setattr(agent.recipient_locator, "unread_targets", lambda *_: set() if change == "already-read" else {CID})
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "stable")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    assert agent._restore_history_search(store, CFG, ACCOUNT, first - 1)
+    assert ledger.mark_recipient_blocked("2", CID, agent._AMBIGUOUS_RECIPIENT)
+    assert not agent._restore_history_search(store, CFG, ACCOUNT, first - 1)
+
+
 def test_unread_scan_resolves_name_when_session_row_has_no_name(client):
     agent, store, ledger = client
     stamp = int(time.time())
@@ -1371,6 +1409,32 @@ def test_one_unread_private_greeting_among_system_notifications(client, monkeypa
     assert agent._unread_row(store, CID, cursors, 1) == ((170, 114) if case == "single" else None)
 
 
+@pytest.mark.parametrize("case", ["ok", "another", "outbound", "old", "no-row", "followup"])
+def test_direct_unread_greeting_uses_message_time_when_newer_event_is_system(client, monkeypatch, case):
+    agent, store, _ = client
+    now = int(time.time())
+    store.session_rows = [{"id": CID, "last_time": 0}, {"id": "E:checkin", "last_time": 0}]
+    store.add(message(1, now - 5000 if case == "old" else now - 100, text="我已经添加了你，现在我们可以开始聊天了。"))
+    store.add(message(2, now - 100, sender="sys", text="", kind=1011))
+    if case == "followup":
+        store.add(message(3, now - 60, text="你好，请问一下这边是什么类型的厂"))
+    if case == "outbound":
+        store.add(message(3, now - 99, sender=ACCOUNT, text="已经发送"))
+    cursors = {CID: (1, 2, 1), "E:checkin": (1, 2, 3), "M:mail": (1, 2, 3)}
+    if case == "another":
+        cursors[f"S:{ACCOUNT}_another"] = (1, 2, 1)
+    shot = MagicMock()
+    shot.grab.return_value = (810, 640, b"")
+    monkeypatch.setitem(sys.modules, "screenshot", shot)
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    monkeypatch.setattr(agent, "_chat_pane_left", lambda *_: 292)
+    monkeypatch.setattr(agent, "_unread_badges", lambda *_: [] if case == "no-row" else [(110, 78), (110, 204)])
+    monkeypatch.setattr(agent, "_unread_time_row", lambda *_: None)
+    monkeypatch.setattr(agent, "_unread_preview_row", lambda *_: None)
+    assert agent._unread_row(store, CID, cursors, 1) == ((170, 92) if case in ("ok", "followup") else None)
+
+
 def test_only_unique_minute_can_locate_an_unread_badge_in_partial_list(client, monkeypatch):
     agent, _, _ = client
     stamp = int(time.time()) // 60 * 60
@@ -1533,6 +1597,49 @@ def test_latest_media_request_can_retry_once_after_pre_send_search_failure(clien
         assert not ledger.pending()
 
 
+@pytest.mark.parametrize("case", ["expired", "legacy", "attempted", "newer", "answered", "paused", "unknown", "not-media"])
+def test_expired_media_catchup_never_replays_a_started_plan(client, monkeypatch, case):
+    agent, store, ledger = client
+    now = int(time.time())
+    row = message(3, now - 3600, text="视频发一下")
+    row["conv_name"] = "。"
+    store.names = {PEER: "。", "rival": "。"}
+    store.add(message(1, now - 4100, text="有干活的视频吗"))
+    store.add(message(2, now - 3900, sender=ACCOUNT, text="岗位说明"))
+    store.add(row)
+    ledger.queue_context(ACCOUNT, "before")
+    assert ledger.record_incoming(row)
+    response = {"ok": True, "reply": "旧说明", "medias": [] if case == "not-media" else [["video", "clip.mp4"]]}
+    ledger.save_reply_plan(CID, "3", "old", response)
+    assert ledger.mark_recipient_blocked("3", CID, agent._STUCK_SEARCH)
+    with ledger._welcome_conn() as db:
+        db.execute("UPDATE reply_plans SET created_at=?,attempted=?", (now - 3500, int(case == "attempted")))
+    if case != "expired":
+        if case != "attempted":
+            assert ledger.queue_catchup(ACCOUNT, CID, "3", now - 86400)
+        ledger.mark_held("3", CID, "Agent 暂停，待人工处理：ValueError: 待发计划的配置、来信或有效期已变化，请核对后处理")
+    if case in ("answered", "newer"):
+        store.add(message(4, now - 100, sender=ACCOUNT if case == "answered" else PEER, text="已处理"))
+    if case == "unknown":
+        ledger.mark_unknown("3", CID, "落点未知")
+    monkeypatch.setattr(agent, "_recipient_search_choice", lambda *args, **kw: ("。", "。", False))
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "stable")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID} if case == "paused" else set())
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent, "_flow_store", lambda: {})
+    agent._restore_catchup(store, CFG, ACCOUNT)
+    assert bool(ledger.pending()) == (case in ("expired", "legacy"))
+    if ledger.pending():
+        assert ledger.load_reply_plan(CID, "3", "current") is None
+        assert ledger.mark_recipient_blocked("3", CID, agent._STUCK_SEARCH)
+        agent._restore_catchup(store, CFG, ACCOUNT)
+        assert not ledger.pending()
+    else:
+        with ledger._welcome_conn() as db:
+            assert db.execute("SELECT count(*) FROM reply_plans").fetchone()[0] == 1
+
+
 @pytest.mark.parametrize("text", ["我已经添加了你，现在我们可以开始聊天了。", "我是boss上联系的"])
 def test_unread_time_recovery_only_once_after_clock_becomes_visible(client, monkeypatch, tmp_path, text):
     agent, store, ledger = client
@@ -1687,6 +1794,58 @@ def test_select_second_unread_row_and_verify_same_name_greeting(client, monkeypa
     verified = change in ("target", "delayed")
     assert agent.win.tap.call_count == agent.win.hotkey.call_count == int(verified)
     assert result[0] == ("sent" if verified else "blocked")
+
+
+@pytest.mark.parametrize("change", ["ok", "different-time", "other-chat-opened", "row-moved", "new-message", "no-row"])
+def test_read_namesake_sends_only_after_both_clocks_and_original_messages_match(client, monkeypatch, change):
+    agent, store, _ = client
+    start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + 7300)
+    store.names = {PEER: ".", "rival": "."}
+    store.add(message(1, start, text="我已经添加了你，现在我们可以开始聊天了。"))
+    store.add(message(2, start + 3131, text="你好"))
+    initial = {CID: (1, 3, 0), "other": (1, 4, 1)}
+    current = dict(initial)
+    if change == "other-chat-opened":
+        current["other"] = (1, 5, 0)
+    monkeypatch.setattr(agent, "_fresh_cursors", MagicMock(side_effect=[initial, current]))
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "unchanged"))
+    monkeypatch.setattr(agent, "_recipient_search_field", lambda: (1, b"search"))
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    monkeypatch.setattr(agent, "_chat_transcript", lambda *_: b"pair")
+    text = "10:07\n我已经添加了你，现在我们可以开始聊天了。\n10:59\n你好"
+    if change == "different-time":
+        text = text.replace("10:59", "10:58")
+    monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *_: text)
+    point = None if change == "no-row" else (132, 351)
+    monkeypatch.setattr(agent, "_opening_pair_row", MagicMock(side_effect=[point, None if change == "row-moved" else point]))
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    agent.win.win32gui.GetWindowRect.return_value = (0, 0, 810, 620)
+    for method in ("tap", "hotkey", "click"):
+        monkeypatch.setattr(agent.win, method, MagicMock(), raising=False)
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"4": "岗位介绍"}]))
+
+    def sender(*args, log, **kwargs):
+        log("步骤0 前台就位")
+        for key in ("f", "a", "v"):
+            agent.win.hotkey("ctrl", key)
+        agent.win.tap("enter")
+        if change == "new-message":
+            store.add(message(3, start + 7200, text="等一下"))
+        log("步骤1 已打开会话")
+        agent.win.hotkey("ctrl", "v")
+        log("步骤3 验证")
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": CID}
+
+    agent.core_send.send.side_effect = sender
+    result = agent._send_text(store, ".", CID, "岗位介绍", route="opening", log_fn=MagicMock())
+    assert agent.win.click.call_count == int(change not in ("no-row", "row-moved"))
+    assert agent.win.tap.call_count == agent.win.hotkey.call_count == int(change == "ok")
+    assert result[0] == ("sent" if change == "ok" else "blocked")
 
 
 @pytest.mark.parametrize("text", ["你好", "？", "我已经添加了你，现在我们可以开始聊天了。", "李同学13900000000", "[图片]"])
