@@ -654,7 +654,7 @@ def test_new_contact_clock_pair_requires_two_ordered_inbounds(client, monkeypatc
     assert not agent._restore_history_search(store, CFG, ACCOUNT, first - 1)
 
 
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("legacy", [None, "未读已变化，原私聊两个时间和来信均可复核", "按原会话两条来信复核独立时间行和正文"])
 def test_read_after_failed_unread_navigation_needs_visible_pair_once(client, monkeypatch, tmp_path, legacy):
     agent, store, ledger = client
     start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
@@ -685,8 +685,8 @@ def test_read_after_failed_unread_navigation_needs_visible_pair_once(client, mon
     if legacy:
         assert ledger.mark_recipient_blocked("2", CID, agent._STUCK_SEARCH)
         with ledger._welcome_conn() as db:
-            db.execute("""UPDATE reply_recoveries SET reason='未读已变化，原私聊两个时间和来信均可复核'
-                          WHERE id=(SELECT max(id) FROM reply_recoveries)""")
+            db.execute("""UPDATE reply_recoveries SET reason=?
+                          WHERE id=(SELECT max(id) FROM reply_recoveries)""", (legacy,))
         monkeypatch.setattr(agent.time, "time", lambda: start + 8400)
         monkeypatch.setattr(agent.time, "monotonic", lambda: start + 8400)
         assert agent._restore_history_search(store, CFG, ACCOUNT, start - 1)
@@ -2004,6 +2004,7 @@ def test_select_second_unread_row_and_verify_same_name_greeting(client, monkeypa
 @pytest.mark.parametrize("change", [
     "ok", "different-time", "other-chat-opened", "row-moved", "new-message", "no-row",
     "compact-first", "compact-conflict", "compact-both", "numeric-message", "different-reply",
+    "split-reader", "second-conflict", "ambiguous-digits", "extra-clock", "wrong-greeting",
 ])
 def test_read_namesake_sends_only_after_both_clocks_and_original_messages_match(client, monkeypatch, change):
     agent, store, _ = client
@@ -2036,7 +2037,22 @@ def test_read_namesake_sends_only_after_both_clocks_and_original_messages_match(
         text = text.replace("你好", "您好")
     if change == "different-time":
         text = text.replace("10:59", "10:58")
-    monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *_: text)
+    if change in ("split-reader", "second-conflict", "ambiguous-digits", "extra-clock", "wrong-greeting"):
+        text = text.replace("10:07", "1O07\n你已添加了，现在可以开始聊天了。")
+    if change == "wrong-greeting":
+        text = text.replace("我已经", "我已经又")
+    if change == "ambiguous-digits":
+        text = text.replace("1O07", "1O08")
+    if change == "second-conflict":
+        text = text.replace("10:59", "10:58")
+
+    def recognize(frames, language):
+        assert frames == (b"pair",)
+        if language == "zh-Hans-CN":
+            return text
+        return "10:07\n...\n10:59\n..." + ("\n11:14" if change == "extra-clock" else "")
+
+    monkeypatch.setattr(agent, "_read_recipient_ocr", recognize)
     point = None if change == "no-row" else (132, 351)
     monkeypatch.setattr(agent, "_opening_pair_row", MagicMock(side_effect=[point, None if change == "row-moved" else point]))
     monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
@@ -2062,7 +2078,7 @@ def test_read_namesake_sends_only_after_both_clocks_and_original_messages_match(
     agent.core_send.send.side_effect = sender
     result = agent._send_text(store, ".", CID, "岗位介绍", route="opening", log_fn=MagicMock())
     assert agent.win.click.call_count == int(change not in ("no-row", "row-moved"))
-    verified = change in ("ok", "compact-first")
+    verified = change in ("ok", "compact-first", "split-reader")
     assert agent.win.tap.call_count == agent.win.hotkey.call_count == int(verified)
     assert result[0] == ("sent" if verified else "blocked")
 

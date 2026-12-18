@@ -3838,30 +3838,49 @@ def _opening_clock_pair(store, account, cid):
         return None
 
 
-def _visible_opening_pair(pair, visible):
+def _visible_opening_pair(pair, visible, frame=None):
     if not pair or not visible:
         return False
     _, start, end, greeting, reply = pair
-    def normalize(value):
-        return re.sub(r"[\s，,。！!？?]", "", value.replace("：", ":"))
+
+    def compact(value):
+        return "".join(value.split()).replace("：", ":")
+
+    def body(value):
+        return re.sub(r"[，,。.！!？?]", "", compact(value))
+
+    lines = [compact(line) for line in visible.splitlines() if line.strip()]
+    if len(lines) not in (4, 5):
+        return False
+    # Only the optional, centered WeCom system tip may precede the greeting.
+    if len(lines) == 5 and ("添加" not in lines[1] or "聊天" not in lines[1]):
+        log("opening_pair_unmatched", scope="send", check="contact_tip")
+        return False
+    if body(lines[-3]) != body(greeting) or body(lines[-1]) != body(reply):
+        log("opening_pair_unmatched", scope="send", check="bubbles",
+            greeting_match=body(lines[-3]) == body(greeting), reply_match=body(lines[-1]) == body(reply))
+        return False
 
     first, last = (time.strftime("%H:%M", time.localtime(t)).lstrip("0") for t in (start, end))
-    # A faint separator may disappear from the first timestamp. Accept its
-    # exact digits only on a dedicated line with the full second clock intact.
-    lines = ["".join(line.split()).replace("：", ":") for line in visible.strip().splitlines() if line.strip()]
-    if lines and lines[0] == first.replace(":", ""):
-        if len(lines) not in (4, 5) or lines[-2] != last:
-            return False
-        if len(lines) == 5 and not lines[1].startswith("你已添加了"):
-            return False
-        return normalize(lines[-3]) == normalize(greeting) and normalize(lines[-1]) == normalize(reply)
-    # The system's new-contact tip may appear before the two messages.
-    screen = normalize(visible)
-    clocks = re.findall(r"(?<!\d)\d{1,2}:\d{2}", screen)
-    if clocks != [first, last]:
+    if lines[-2] == last and lines[0] in (first, first.replace(":", "")):
+        return True
+    # Never override a conflicting digit. A partial clock must be independently
+    # read in full, in order, from the very same immutable transcript image.
+    if not frame or (lines[-2] != last and lines[0] != first):
+        log("opening_pair_unmatched", scope="send", check="clocks")
         return False
-    greeting_block, response = screen.split(first, 1)[1].split(last, 1)
-    return normalize(greeting) in greeting_block and response == normalize(reply)
+    value, expected = (lines[0], first) if lines[-2] == last else (lines[-2], last)
+    digits = re.sub(r"[:.·]", "", value)
+    if (len(digits) != len(expected) - 1 or sum(c.isdigit() for c in digits) < len(digits) - 1
+            or any(c.isdigit() and c != d for c, d in zip(digits, expected.replace(":", "")))):
+        log("opening_pair_unmatched", scope="send", check="clock_conflict", first_clock=value == lines[0])
+        return False
+    numbers = _read_recipient_ocr((frame,), "en-US")
+    clocks = [compact(line) for line in numbers.splitlines() if re.fullmatch(r"\d{1,2}:\d{2}", compact(line))]
+    if clocks != [first, last]:
+        log("opening_pair_unmatched", scope="send", check="clock_crosscheck", clocks=len(clocks))
+        return False
+    return True
 
 
 def _opening_pair_row(pair, hwnd):
@@ -4320,7 +4339,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 # Clearing an old draft and selecting a new one can both resize the chat.
                 # Prove the same unique inbound again in the new, stable view.
                 visible = _read_recipient_ocr((current,), "zh-Hans-CN")
-                if (not verified_bubble(visible)
+                if (not verified_bubble(visible, current)
                         or not same_anchor()
                         or _chat_transcript(header_frame[0]) != current
                         or _chat_header_frame() != header_frame or not _opening_account_matches(store, account)):
@@ -4330,9 +4349,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 event("original_inbound_reverified", stage=phase)
         return not heading or _recipient_heading() == heading
 
-    def verified_bubble(visible):
+    def verified_bubble(visible, frame):
         if opening_pair:
-            return _visible_opening_pair(opening_pair, visible)
+            return _visible_opening_pair(opening_pair, visible, frame)
         return (_visible_inbound_matches(store, cid, inbound_anchor, visible)
                 or (route == "auto" and capture_recipient and
                     _registration_visible(store, account, cid, context.get("message_id"), visible)))
@@ -4549,6 +4568,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                         if not transcript:
                             break
                         visible = _read_recipient_ocr((transcript,), "zh-Hans-CN")
+                        matched = verified_bubble(visible, transcript)
                         stable_chat = _chat_transcript(header_frame[0]) == transcript
                         current_header = _chat_header_frame()
                         if not current_header or current_header[0] != header_frame[0]:
@@ -4557,7 +4577,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                             event("history_view_changed", title_changed=current_header != header_frame)
                             header_frame = current_header
                             continue
-                        if verified_bubble(visible):
+                        if matched:
                             break
                         event("inbound_unmatched", line_sizes=[len("".join(line.split()))
                               for line in visible.splitlines()[:12]])
@@ -6839,8 +6859,8 @@ def _restore_history_search(store, cfg, account, cutoff):
     order_reason = "零出站已复核，按原消息时间和在列会话顺序复核未读私聊"
     visible_reason = "原未读行已可定位，重新核对未发送的原私聊"
     pair_reason = "零出站已复核，核对添加好友与后续来信的两个时间和内容"
-    legacy_read_pair = "未读已变化，原私聊两个时间和来信均可复核"
-    read_pair_reason = "按原会话两条来信复核独立时间行和正文"
+    legacy_read_pair = {"未读已变化，原私聊两个时间和来信均可复核", "按原会话两条来信复核独立时间行和正文"}
+    read_pair_reason = "按原会话独立核对同一帧内两条来信和两个时间"
     history_reason = "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?,?)
@@ -6907,8 +6927,8 @@ def _restore_history_search(store, cfg, account, cutoff):
                 WHERE conv_id=? AND message_id=?""", (cid, row["message_id"]))}
             if read_pair_reason in tried:
                 continue
-            if legacy_read_pair in tried and not (read_pair and row["error"] == _STUCK_SEARCH
-                                                  and time.time() - row["replied_at"] >= 120):
+            if legacy_read_pair.intersection(tried) and not (read_pair and row["error"] == _STUCK_SEARCH
+                                                              and time.time() - row["replied_at"] >= 120):
                 continue
             if read_pair:
                 if tried and not visible:
