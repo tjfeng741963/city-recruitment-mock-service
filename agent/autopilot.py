@@ -3999,8 +3999,22 @@ def _same_job_clauses(store, cid, anchor, visible):
                 return False
             lines = [re.sub(r"[^\u4e00-\u9fff]", "", line) for line in visible.splitlines() if line.strip()]
             text = "".join(parts)
-            if "".join(lines).count(text) != 1 or not any(
-                    "".join(lines[-n:]) == text for n in range(1, min(3, len(lines)) + 1)):
+            screen = "".join(lines)
+            endings = ["".join(lines[-n:]) for n in range(1, min(3, len(lines)) + 1)]
+            if text not in endings or screen.count(text) != 1:
+                # The highlighted search term may lose one glyph. Require two
+                # further intact clauses, independently unique in the message
+                # history. Never accept a substitution or a different suffix.
+                suffix = "".join(parts[1:])
+                if (len(parts) >= 3 and term == parts[0] and len(term) >= 8 and len(suffix) >= 10
+                        and screen.count(suffix) == 1 and any(
+                            text[:i] + text[i+1:] in endings for i in range(len(term)))):
+                    matches = db.execute("""SELECT conversation_id,message_id FROM message_table
+                        WHERE instr(CAST(content AS BLOB),?)>0 AND instr(CAST(content AS BLOB),?)>0 LIMIT 2""",
+                        (parts[1].encode(), parts[-1].encode())).fetchall()
+                    if len(matches) == 1 and matches[0][0] == cid and str(matches[0][1]) == mid:
+                        log("job_clauses_confirmed", scope="send", check="unique_suffix")
+                        return True
                 log("job_clauses_unmatched", scope="send", first=parts[0] in "".join(lines),
                     last=parts[-1] in "".join(lines), sizes=[len(line) for line in lines[-3:]])
                 return False
@@ -4324,7 +4338,9 @@ def _opening_pair_row(pair, hwnd, draft=""):
     # Yesterday's rows can all display the same date. A saved draft also
     # replaces both the original preview and the time when leaving a chat.
     w, h, enlarged = grab(hwnd, scale=2.0, method="screen")
-    left, right = divider, (divider - 36) * 2
+    # The preview begins just after the avatar, well before the middle of
+    # the sidebar. Preserve the draft marker and leave out the date column.
+    left, right = min(120, divider * 2 // 5) * 2, (divider - 36) * 2
     if ((w, h) != (2 * width, 2 * height) or not 0 < left < right < w
             or win.win32gui.GetForegroundWindow() != hwnd):
         return None
@@ -4333,16 +4349,24 @@ def _opening_pair_row(pair, hwnd, draft=""):
     result = _read_recipient_ocr((image,), "zh-Hans-CN", words=True)
     if not result or win.win32gui.GetForegroundWindow() != hwnd:
         return None
-    lines = [("".join(line["text"].split()), int(line["y"]) // 2)
-             for line in json.loads(result)["lines"]]
+    lines = []
+    fragments = sorted(json.loads(result)["lines"], key=lambda line: (line["y"], line.get("x", 0)))
+    for fragment in fragments:
+        y = int(fragment["y"]) // 2
+        value = "".join(fragment["text"].split())
+        if lines and y - lines[-1][1] <= 4:
+            value = lines[-1][0] + value
+            y = lines.pop()[1]
+        lines.append((value, y))
     name = pair[5] if len(pair) == 6 else ""
     prefix = "".join((draft or "").split())[:4]
     hits = []
     for text, y in lines:
         if not 75 <= y < height - 10:
             continue
-        if name and not any(label == name and 12 <= y - row <= 35 for label, row in lines):
+        if name and not any(label.removesuffix("@微信") == name and 12 <= y - row <= 35 for label, row in lines):
             continue
+        text = text.removesuffix("昨天")
         saved = re.match(r"^[\[【]?草稿[\]】]?(.*)", text)
         if saved:
             if len(prefix) != 4 or not saved[1].startswith(prefix):
@@ -4350,7 +4374,11 @@ def _opening_pair_row(pair, hwnd, draft=""):
         elif _bubble_line(text) != _bubble_line(pair[4]):
             continue
         hits.append((divider * 2 // 5, y))
-    return hits[0] if len(hits) == 1 else None
+    if len(hits) != 1:
+        log("history_preview_unmatched", scope="send", message_id=pair[0], hits=len(hits),
+            lines=len(lines), drafts=sum("草稿" in label for label, _ in lines))
+        return None
+    return hits[0]
 
 
 def _first_unread_direct(store, cid, unread, badges):
@@ -7513,7 +7541,8 @@ def _restore_opening_answer(store, cfg, account, cutoff):
         return False
     previous_reason = "开场已确认，独立核对已选会话时刻和原来信"
     last_reason = "保持原聊天边界复核回车前拦截的岗位问题"
-    reason = "核对岗位提问与原聊天完整画面，恢复回车前拦截的单条答复"
+    region_reason = "核对岗位提问与原聊天完整画面，恢复回车前拦截的单条答复"
+    reason = "按原来信的独有分句或完整预览复核单条岗位答复"
     eligible = f"""SELECT selected.*,c.text_id,c.message_id AS card_id,c.trigger_id,
                    p.attempted,json_extract(p.response_json,'$.parts[0]') AS draft FROM reply_log selected
         JOIN opening_cards c ON c.conv_id=selected.conv_id
@@ -7527,7 +7556,7 @@ def _restore_opening_answer(store, cfg, account, cutoff):
                    WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id))
                OR (selected.error=? AND EXISTS (SELECT 1 FROM reply_recoveries r
                   WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id
-                    AND r.reason IN (?, '开场已确认，按原问题整句或独有时刻和上条回复复核',
+                    AND r.reason IN (?, ?, '开场已确认，按原问题整句或独有时刻和上条回复复核',
                                         '开场正文和定位卡均已确认，仅恢复原问题的未发答复')))))))
           OR (p.attempted=1 AND selected.last_step='held' AND selected.error=?
               AND c.trigger_id<>selected.message_id AND selected.replied_at<=?
@@ -7541,7 +7570,8 @@ def _restore_opening_answer(store, cfg, account, cutoff):
         AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=p.conv_id AND r.message_id=p.message_id
             AND (r.finished_at IS NULL OR r.operator<>'自动补回' OR r.reason=? OR r.outcome IS NOT 'held'))"""
     params = (account, cutoff, _STUCK_SEARCH, time.time() - 30, _AMBIGUOUS_RECIPIENT,
-              _STUCK_SEARCH, previous_reason, _RECIPIENT_BLOCKED, time.time() - 120, previous_reason, last_reason, reason)
+              _STUCK_SEARCH, previous_reason, region_reason, _RECIPIENT_BLOCKED, time.time() - 120,
+              previous_reason, last_reason, reason)
     with rlog._welcome_conn() as db:
         rows = db.execute(eligible, params).fetchall()
     for raw in rows:
