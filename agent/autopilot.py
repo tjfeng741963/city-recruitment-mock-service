@@ -1882,6 +1882,56 @@ def _unique_history_edges(db, cid, mid, left, right):
     return seen
 
 
+def _preceding_exchange_visible(store, cid, mid, term, lines):
+    """History search can leave the matched bubble below the composer on a narrow screen."""
+    from difflib import SequenceMatcher
+
+    account = _recipient_account(store)
+    peer = _recipient_other(account, cid)
+    if not peer or not lines:
+        return False
+    try:
+        with closing(store._conn("message.db")) as db:
+            rows = db.execute("""SELECT message_id,CAST(sender_id AS TEXT),send_time,content_type,content
+                FROM message_table WHERE conversation_id=? AND content_type<>1011
+                AND (send_time,message_id) <= (SELECT send_time,message_id FROM message_table
+                    WHERE conversation_id=? AND message_id=?)
+                ORDER BY send_time DESC,message_id DESC LIMIT 3""", (cid, cid, mid)).fetchall()
+            if len(rows) != 3 or [row[1] for row in rows] != [peer, account, peer]:
+                return False
+            anchor, reply, question = rows
+            if (str(anchor[0]) != mid or anchor[2] - question[2] > 600
+                    or any(row[3] not in (0, 2, 573) for row in rows)
+                    or _bubble_line(_read_message_text(anchor[4], anchor[3])) != term):
+                return False
+            screen = "".join(lines[-16:])
+            # Require a continuous suffix ending in the actual response. Check both
+            # records for collisions including group chats, before using their order.
+            for row, minimum in ((reply, 16), (question, 10)):
+                source = _bubble_line(_read_message_text(row[4], row[3]))
+                if not minimum <= len(source) <= 160 or re.search(r"\d{7}", source):
+                    return False
+                tail = screen[-len(source) - 2:]
+                match = SequenceMatcher(None, source, tail, autojunk=False).find_longest_match()
+                piece = source[match.a:match.a + match.size]
+                if len(re.findall(r"[\u4e00-\u9fff]", piece)) < minimum:
+                    return False
+                hits = db.execute("""SELECT conversation_id,message_id FROM message_table
+                    WHERE instr(CAST(content AS BLOB),?)>0 LIMIT 2""", (piece.encode(),)).fetchall()
+                if len(hits) != 1 or tuple(hits[0]) != (cid, row[0]):
+                    return False
+                start = len(screen) - len(tail) + match.b - match.a
+                if start < 0 or abs(len(screen) - start - len(source)) > 2:
+                    return False
+                if SequenceMatcher(None, source, screen[start:], autojunk=False).ratio() < 0.90:
+                    return False
+                screen = screen[:start]
+            log("original_exchange_verified", scope="send", check="preceding_exchange")
+            return True
+    except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
+        return False
+
+
 def _visible_history_pair(store, cid, mid, term, lines):
     """A clipped glyph alone proves nothing. Require two unique records from the same exchange."""
     from difflib import SequenceMatcher
@@ -1900,6 +1950,8 @@ def _visible_history_pair(store, cid, mid, term, lines):
         edges = _history_question_edges(term, line)
         if edges:
             candidates.append((index, term, edges))
+    if not candidates and _preceding_exchange_visible(store, cid, mid, term, lines):
+        return True
     if len(candidates) != 1:
         log("original_exchange_unmatched", scope="send", check="question", candidates=len(candidates),
             question_chars=len(term))
@@ -3546,6 +3598,10 @@ def _recipient_unchanged(store: Store, cid: str) -> bool:
         return False
     if not proof:
         return not _recipient_guard_enabled(cid) or not _recipient_ocr_enabled
+    # Cursor verification can prove the original chat without capturing a
+    # heading. A later readable heading cannot be compared with a missing one.
+    if _recipient_cursor_frame and proof[1] is None:
+        return proof[0] == cid
     current = _recipient_heading()
     return proof[0] == cid and (current is None or current == proof[1])
 
@@ -3753,6 +3809,11 @@ def _unread_row(store, cid: str, cursors: dict, hwnd: int) -> tuple[int, int] | 
             badge = _unread_time_row(rows, cid, badges, hwnd, divider)
             if not badge:
                 badge = _unread_preview_row(preview, badges, hwnd, divider)
+            # Notifications can inflate the unread total. The sole avatar is a
+            # navigation hint only. _only_target_opened still checks all cursors.
+            if (not badge and len(badges) == 1 and preview.startswith(("我已经添加了你", "我已添加你为好友"))
+                    and {key for key in unread if not is_system_conv(key)} == {cid}):
+                badge = badges[0]
             if not badge:
                 stamp = next((value for _, value, key in rows if key == cid), 0)
                 log("unread_row_ambiguous", scope="send", badges=len(badges), rows=len(rows), unread=len(unread),
@@ -6672,7 +6733,12 @@ def _restore_catchup(store, cfg, account):
         else:
             name, search, _ = _recipient_search_choice(store, cid, allow_session=not _recipient_binding_enabled)
         original = row["conv_name"]
-        if (not name or _same_ambiguous_search(store, account, _recipient_other(account, cid), row, name, search)
+        # A new request for an attachment can follow older, partial deliveries.
+        # Only the latest unattempted turn is eligible for the one-shot catch-up.
+        media_retry = (row["error"] == _STUCK_SEARCH and not binding
+                       and re.fullmatch(r"(?:视频|图片|照片)发一下[。!！]?", str(row["in_text"]).strip())
+                       and _inbound_search_anchor(store, account, cid))
+        if (not name or (not media_retry and _same_ambiguous_search(store, account, _recipient_other(account, cid), row, name, search))
                 or is_system_conv(cid, name) or is_system_conv(cid, original)
                 or not match_target({"conv_id": cid, "conv_name": name}, cfg["target"])
                 or not search or _misrouted_search_held(account, cid, search)

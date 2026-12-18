@@ -10,8 +10,7 @@ import { deviceReplyProvider } from "../dify/dify-reply.js";
 import { replyModePending } from "../dify/reply-mode-transition.js";
 import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, asksBothToAttend, isUnrelatedAppointmentQuestion } from "./appointment-consent.js";
 import { allowedPoints, pointToMinutes } from "./interview-time-guard.js";
-import { saveMultiApplicantRegistration, submittedPair, type MultiApplicantScope } from "./multi-applicant-registration.js";
-import { recruitmentAcknowledgement } from "./recruitment-acknowledgement.js";
+import { attendanceReply, saveMultiApplicantRegistration, submittedPair, type MultiApplicantScope } from "./multi-applicant-registration.js";
 import { appointmentSettings, privateAppointmentNotice, renderTemplate } from "./appointment-dispatch.js";
 import { buildArchiveNoticeLine, groupNoticeAlreadyQueued, markGroupNoticeQueued } from "./archive-notify.js";
 import { oldCustomerPolicy } from "./old-customers.js";
@@ -26,21 +25,46 @@ function groupAlreadyContainsRegistration(db: DatabaseSync, group: string, phone
       AND instr(replace(replace(m.content,' ',''),'-',''),?)>0 LIMIT 1`).get(group,since,phone));
 }
 
+/** last_turn_id can advance past the submission when we ask both people to confirm. */
+function submittedForm(db: DatabaseSync, scope: MultiApplicantScope, customer: number, through: number) {
+  const rows = db.prepare(`SELECT id,content,direction,created_at FROM agent_messages
+    WHERE device_code=? AND customer_id=? AND id<=? AND julianday(created_at)>=julianday('now','-1 day')
+    ORDER BY id DESC LIMIT 30`).all(scope.code, customer, through);
+  const index = rows.findIndex(row => row.direction === "inbound" && /\d{11}/u.test(String(row.content).normalize("NFKC")));
+  if (index < 0) return;
+  const last = rows[index], previous = rows[index + 1];
+  if (previous?.direction === "inbound" && /\d{11}/u.test(String(previous.content).normalize("NFKC"))) {
+    const gap = Date.parse(String(last.created_at)) - Date.parse(String(previous.created_at));
+    if (!(gap >= 0 && gap <= 120_000)) return;
+    return { start: previous, end: last, content: previous.content + "\n" + last.content };
+  }
+  return { start: last, end: last, content: String(last.content) };
+}
+
+function jobQuestion(text: string) {
+  if (isUnrelatedAppointmentQuestion(text)) return true;
+  if (/^(?:没收到|没发过来|没看到|(?:工作|车间|宿舍)?(?:视频|照片|图片)发一下)[。!！]?$/u.test(text)) return true;
+  if (/面试|报名|预约|时间|到场|到厂|明天|后天|不能|不去|不来|不想|不过去|不参加|不行|不了|算了|别|如果|要是|再说|考虑|再看|确定|再定/u.test(text)) return false;
+  return /体检|纹身|白班|夜班|两班倒|短期工|长期工|小时工|[干做]多久|[干做].{1,4}个月|搬东西|搬重物|视频|照片|吃饭|餐费/u.test(text)
+    && /吗|么|呢|多久|多少|[?？]/u.test(text);
+}
+
 /** Replay only observed turns between the original two-person form and the delivered appointment. */
 function jointAcceptance(db: DatabaseSync, scope: MultiApplicantScope, customer: number, start: number,
-  date: string, time: string, hours: string) {
-  const messages = db.prepare(`SELECT m.content,m.direction,m.status,m.wecom_inbound_id,m.source_event_id,
+  formEnd: number, date: string, time: string, hours: string) {
+  const messages = db.prepare(`SELECT m.id,m.content,m.direction,m.status,m.wecom_inbound_id,m.source_event_id,i.event_id inbound,
       date(m.created_at,'+8 hours') day, o.event_id,
       json_extract(t.reply_json,'$.messages[0].content') delivered,
       CASE WHEN json_type(t.reply_json,'$.appointment_delivery')='object'
         THEN json_extract(t.reply_json,'$.appointment_delivery') END plan
     FROM agent_messages m
+    LEFT JOIN bridge_inbound i ON i.device_code=m.device_code AND i.event_id=?||':'||m.wecom_inbound_id
     LEFT JOIN bridge_outbound o ON o.device_code=m.device_code AND o.contact_id=? AND o.source_event_id=m.source_event_id
     LEFT JOIN agent_execution_trace t ON t.device_code=m.device_code AND t.session_key=o.contact_id
       AND t.position_id=? AND t.engine='agent' AND t.status='succeeded' AND t.delivery_status='sent'
       AND t.delivery_message_id=o.event_id AND json_valid(t.reply_json)
     WHERE m.device_code=? AND m.customer_id=? AND m.id>=? ORDER BY m.id LIMIT 61`)
-    .all(scope.session, scope.position, scope.code, customer, start);
+    .all(scope.session, scope.session, scope.position, scope.code, customer, start);
   if (messages.length > 60) return;
   const weekday = "日一二三四五六"[new Date(date + "T00:00:00Z").getUTCDay()];
   let joint = false;
@@ -65,29 +89,31 @@ function jointAcceptance(db: DatabaseSync, scope: MultiApplicantScope, customer:
       }
       continue;
     }
-    if (row.status !== "received" || !String(row.source_event_id).startsWith("bridge-inbound:")) return;
-    if (!index) continue;
-    const affirmative = recruitmentAcknowledgement(text) === "affirmative";
+    if (!row.inbound || row.status !== "received" || !String(row.source_event_id).startsWith("bridge-inbound:")) return;
+    if (Number(row.id) <= formEnd) continue;
+    if (/\d{11}|改期|改到|改成|改约|改时间|推迟|提前|换人|换到|只有|就我|只来一|一个人|一人|电话|号码/u.test(text.normalize("NFKC"))
+        || ["decline", "tentative"].includes(appointmentConsentSignal(text))) return;
+    const prompt = previous.direction === "outbound" && previous.content === previous.delivered ? String(previous.content) : "";
+    const affirmative = attendanceReply(text, prompt) === "affirmative";
     const repeatsDay = /^(?:就|就是)?(?:周|星期)([日一二三四五六天])(?:啊|呀|吧)?[。！!]?$/u.exec(text.trim());
-    if (joint && !affirmative && !isUnrelatedAppointmentQuestion(text) && !/^对[啊呀]$/u.test(text.trim())
+    if (joint && !affirmative && !jobQuestion(text) && !/^对[啊呀]$/u.test(text.trim())
         && repeatsDay?.[1].replace("天", "日") !== weekday) return;
     if (delivered) continue;
-    if (!affirmative || previous.direction !== "outbound" || previous.content !== previous.delivered) continue;
-    const prompt = String(previous.content);
+    if (!affirmative || !prompt || (!joint && !asksBothToAttend(prompt))) continue;
     const slot = appointmentSlotFromPrompt(prompt, String(previous.day), hours);
     if (!slot) continue;
     const exact = slot.date === date && slot.time === time;
     const inRange = slot.configuredRange && slot.date === date && allowedPoints(hours).includes(pointToMinutes(time) ?? -1);
     if (!exact && !inRange) return;
-    if (asksBothToAttend(prompt)) joint = true;
-    if (joint && exact) confirmedTurn = id;
+    joint = true;
+    if (exact) confirmedTurn = id;
   }
   if (delivered) return confirmedTurn;
 }
 
 function recoverMissingCompanionNotices(db: DatabaseSync, code: string, account: string) {
   const rows = db.prepare(`SELECT a.session_key,a.position_id,a.name,a.phone,a.city,a.interview_date,a.interview_time,
-      a.interview_address,p.data_json,c.customer_id,m.id,m.content,m.created_at,b.contact_id,b.content notice
+      a.interview_address,p.data_json,c.customer_id,m.id,b.contact_id,b.content notice
     FROM agent_multi_applicant_drafts d
     JOIN agent_archive a USING(session_key,position_id)
     JOIN service_positions p ON p.id=a.position_id AND p.status='enabled'
@@ -113,16 +139,19 @@ function recoverMissingCompanionNotices(db: DatabaseSync, code: string, account:
         || !(appointmentTime(date, time) > Date.now()) || oldCustomerPolicy(db, code, session) === "paused") continue;
     const scope = { code, account, session, position };
     const primary = { name: String(row.name), phone: String(row.phone) };
-    const pair = submittedPair(db, scope, String(row.content), primary);
+    const form = submittedForm(db, scope, Number(row.customer_id), Number(row.id));
+    if (!form) continue;
+    const pair = submittedPair(db, scope, form.content, primary);
     const address = String(row.interview_address || "");
     if (!pair || row.notice !== buildArchiveNoticeLine(db, { ...primary, positionId: position,
       interviewDate: date, interviewTime: time, interviewAddress: address })) continue;
-    if (groupAlreadyContainsRegistration(db, group.conv_id, pair.other.phone, String(row.created_at))
+    if (groupAlreadyContainsRegistration(db, group.conv_id, pair.other.phone, String(form.start.created_at))
         || db.prepare(`SELECT 1 FROM bridge_commands WHERE contact_id=? AND created_at>=?
           AND instr(replace(replace(content,' ',''),'-',''),?)>0 LIMIT 1`)
-          .get(group.conv_id, Date.parse(String(row.created_at)), pair.other.phone)) continue;
+          .get(group.conv_id, Date.parse(String(form.start.created_at)), pair.other.phone)) continue;
     const facts = normalizePositionFacts(JSON.parse(String(row.data_json)));
-    const turn = jointAcceptance(db, scope, Number(row.customer_id), Number(row.id), date, time, String(facts.interview_time || ""));
+    const turn = jointAcceptance(db, scope, Number(row.customer_id), Number(form.start.id), Number(form.end.id),
+      date, time, String(facts.interview_time || ""));
     if (!turn) continue;
     saveMultiApplicantRegistration(db, scope, turn, { people: pair.people, primary, accepted: { date, time }, message: "" },
       { ...primary, city: String(row.city || ""), interview_confirmed: true, interview_date: date, interview_time: time }, address);

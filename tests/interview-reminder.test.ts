@@ -78,6 +78,15 @@ describe('day-before confirmed interview reminders', () => {
     expect(due()?.content).toContain('提醒你明天');
     expect(db.prepare('SELECT status FROM recontact_jobs ORDER BY id').all()).toEqual([{status:'cancelled'},{status:'sending'}]);
   });
+  it.each(['该客户本轮已暂停或待核对', '人工取消'])('restores a never-issued reminder only for a cleared local hold (%s)', reason => {
+    claim();
+    db.prepare("UPDATE recontact_jobs SET status='cancelled',reason=? WHERE stage='interview_reminder'").run(reason);
+    db.prepare("UPDATE recontact_steps SET status='cancelled',reason=?").run(reason);
+    const result = due();
+    if (reason === '人工取消') expect(result).toBeNull();
+    else expect(result?.content).toContain('提醒你明天');
+    expect(db.prepare('SELECT COUNT(*) n FROM recontact_jobs').get()?.n).toBe(1);
+  });
   it('restores a cancelled plan after re-enabling when it has never issued a command',()=>{
     claim();
     db.prepare('UPDATE interview_reminder_rules SET enabled=0').run();claim();
