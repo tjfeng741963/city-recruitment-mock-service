@@ -4251,18 +4251,9 @@ def _transcript_rgb(frame):
     return raw, width, height
 
 
-def _dated_transcript(frame, pair, original):
-    """Read time labels and message lines separately from one immutable frame."""
-    returning = pair[-1] == "job" and bool(pair[-2])
-    if _history_day(pair[2]) != (0 if returning else 1) or not original:
-        return ""
-    decoded = _transcript_rgb(frame)
-    if not decoded:
-        return ""
-    raw, width, height = decoded
+def _transcript_bands(raw, width, height):
+    """Separate visible text lines at the whitespace between their baselines."""
     stride = width * 3 + 1
-    # Separate lines at the empty space between baselines. Require a left
-    # incoming bubble after a centered clock, never a clock typed in a bubble.
     bands = []
     for y in range(height):
         row = raw[y * stride + 2:(y + 1) * stride:3]
@@ -4275,6 +4266,19 @@ def _dated_transcript(frame, pair, original):
         else:
             first, top, last, _ = bands[-1]
             bands[-1] = [min(first, left), top, max(last, right), y]
+    return bands
+
+
+def _dated_transcript(frame, pair, original):
+    """Read time labels and message lines separately from one immutable frame."""
+    returning = pair[-1] == "job" and bool(pair[-2])
+    if _history_day(pair[2]) != (0 if returning else 1) or not original:
+        return ""
+    decoded = _transcript_rgb(frame)
+    if not decoded:
+        return ""
+    raw, width, height = decoded
+    bands = _transcript_bands(raw, width, height)
     job = pair[-1] == "job"
     if returning:
         # Older maps and contact cards above the previous answer do not
@@ -4577,8 +4581,9 @@ def _opening_pair_row(pair, hwnd, draft=""):
     if not divider or win.win32gui.GetForegroundWindow() != hwnd:
         return None
     timed_post = pair[-1] == "timed-posted"
-    posted = timed_post or pair[-1] == "posted"
-    if timed_post and _history_day(pair[2]) != 0:
+    dated_post = pair[-1] == "dated-posted"
+    posted = timed_post or dated_post or pair[-1] == "posted"
+    if (timed_post and _history_day(pair[2]) != 0) or (dated_post and _history_day(pair[2]) != 1):
         return None
     if not posted and time.localtime(pair[2])[:3] == time.localtime(time.time())[:3]:
         point = _unread_time_row([(False, pair[2], pair[0])], pair[0], [], hwnd, divider)
@@ -4649,7 +4654,18 @@ def _opening_pair_row(pair, hwnd, draft=""):
             # A recent outgoing preview only locates a possible row. Never
             # open an unsent draft, or choose between identical previews.
             draft_marker = any(len(marker_rows.get(dy, ())) >= 8 for dy in range(y * 2 - 4, y * 2 + 30))
-            if not saved and not draft_marker and 0 <= text.find(pair[4][:3]) <= 5:
+            if saved or draft_marker:
+                continue
+            if dated_post:
+                # Yesterday has no list clock. A follow-up can start with the
+                # same words but lack the opening's leading emoji marker.
+                prefix = re.sub(r"^\[[^\]]{1,6}\]", "", pair[3])[:6]
+                marker = re.match(r"^\[([^\]]{1,6})\]", pair[3])
+                if marker and not text.startswith(("[" + marker[1][0], "【" + marker[1][0])):
+                    continue
+                if not 0 <= text.find(prefix) <= (8 if marker else 0):
+                    continue
+            if 0 <= text.find(pair[4][:3]) <= 5:
                 hits.append(point)
             continue
         if saved and len(prefix) == 4 and saved[1].startswith(prefix):
@@ -4998,9 +5014,13 @@ def _posted_opening(store, account, cid, text_id, expected):
             if not 0 <= time.time() - stamp <= VERIFIED_OPENING_CARD_MAX_AGE:
                 _opening_gap_blocked(store, mid, "outbound_age")
                 return None
-            # A stale copy in another chat must never release the send by
-            # text alone. Only a fixed, same-day HH:MM can separate copies.
-            pair = str(last[0]), stamp, stamp, body, prefix, text_id, "posted"
+            # Yesterday's sidebar has no HH:MM. Require an explicit dated
+            # timestamp immediately above the opening in the original chat.
+            day = _history_day(stamp)
+            if day is None:
+                return None
+            kind = "dated-posted" if day == 1 else "posted"
+            pair = str(last[0]), stamp, stamp, body, prefix, text_id, kind
             rivals = db.execute("""SELECT send_time,content FROM message_table m WHERE conversation_id<>?
                 AND content_type IN (0,2,573) AND (instr(CAST(content AS BLOB),?)>0 OR instr(CAST(content AS BLOB),?)>0)
                 AND (send_time>=? OR NOT EXISTS (
@@ -5016,17 +5036,18 @@ def _posted_opening(store, account, cid, text_id, expected):
                     continue
                 rival_stamp = _to_ts(raw_stamp)
                 if (not rival_stamp or rival_stamp > time.time() or rival_stamp // 60 == stamp // 60
-                        or _history_day(stamp) != 0 or time.time() - stamp < 3600):
+                        or time.time() - stamp < 3600):
                     _opening_gap_blocked(store, mid, "competing_text")
                     return None
-                pair = (*pair[:-1], "timed-posted")
+                if day == 0:
+                    pair = (*pair[:-1], "timed-posted")
             return pair
     except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
         _opening_gap_blocked(store, mid, "outbound_query")
         return None
 
 
-def _visible_posted_opening(pair, visible):
+def _visible_posted_opening(pair, visible, *, missing=0):
     """The chat must end with a substantial, ordered suffix of the confirmed outbound."""
     from difflib import SequenceMatcher
 
@@ -5034,9 +5055,71 @@ def _visible_posted_opening(pair, visible):
         return re.sub(r"[^\u4e00-\u9fff0-9]", "", value)[-110:]
 
     expected, current = compact(pair[3]), compact(visible)
-    if len(expected) < 65 or not current.endswith(expected[-8:]):
+    if missing:
+        expected = expected[:-missing]
+    # A partial read can request another pass, never authorize a card.
+    required = 8 - missing
+    if len(expected) < 65 or not current.endswith(expected[-required:]):
         return False
     return SequenceMatcher(None, expected, current, autojunk=False).ratio() >= .8
+
+
+def _reread_posted_suffix(pair, decoded):
+    """Recover a dropped final line from the same blue outgoing bubble."""
+    from screenshot import encode_png
+    raw, width, height = decoded
+    stride = width * 3 + 1
+    # The blue channel gives the most contrast on the outgoing background.
+    # Retain some green for the thin ClearType strokes of adjacent glyphs.
+    gray = bytes((7 * blue + 3 * green) // 10 for y in range(0, len(raw), stride)
+                 for green, blue in zip(raw[y+2:y+stride:3], raw[y+3:y+stride:3]))
+    pixels = bytearray(len(gray) * 4)
+    pixels[::4] = pixels[1::4] = pixels[2::4] = gray
+    for padding in (0, 6):
+        image = encode_png(width, height + padding, b"\xff" * (padding * width * 4) + pixels)
+        reread = _read_recipient_ocr((image,), "zh-Hans-CN")
+        if _visible_posted_opening(pair, reread):
+            return True
+    return False
+
+
+def _verify_posted_transcript(pair, visible, frame):
+    complete = _visible_posted_opening(pair, visible)
+    dated = pair[-1] == "dated-posted"
+    if complete and not dated:
+        return True
+    # Only a truncated suffix qualifies for a reread. A following message
+    # or a different ending must not be discarded by the alternate reader.
+    if not complete and not any(_visible_posted_opening(pair, visible, missing=n) for n in range(1, 5)):
+        return False
+    decoded = _transcript_rgb(frame)
+    if not decoded:
+        return False
+    if dated:
+        if _history_day(pair[2]) != 1:
+            return False
+        clock = time.strftime("%H:%M", time.localtime(pair[2])).lstrip("0")
+        labels = ["".join(s.split()).replace("：", ":") for s in visible.splitlines()]
+        if any(re.fullmatch(r"(?:昨天)?\d{1,2}:?\d{2}", s)
+               and s.removeprefix("昨天").replace(":", "") != clock.replace(":", "") for s in labels):
+            return False
+        raw, width, height = decoded
+        bands = _transcript_bands(raw, width, height)
+        # Require one centered clock, directly followed by the aligned,
+        # right-side body. A typed time or a new incoming bubble is a veto.
+        clocks = [i for i, (x, _, end, _) in enumerate(bands)
+                  if abs(x + end - width) <= 60 and 70 <= end - x <= 160]
+        if len(clocks) != 1:
+            return False
+        lines = bands[clocks[0]:]
+        if (len(lines) < 4 or lines[1][0] < 60 or not 20 <= lines[1][1] - lines[0][3] <= 90
+                or any(abs(line[0] - lines[1][0]) > 24 for line in lines[2:])):
+            return False
+        header = _dated_line_ocr(raw, width, height, lines[:2], False)
+        parts = ["".join(s.split()).replace("：", ":") for s in header.splitlines() if s.strip()]
+        if len(parts) != 2 or parts[0] != "昨天" + clock or not 0 <= parts[1].find(pair[4]) <= 8:
+            return False
+    return complete or _reread_posted_suffix(pair, decoded)
 
 
 def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
@@ -5268,8 +5351,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
 
     def verified_bubble(visible, frame):
         if posted_opening:
-            return (_visible_posted_opening(posted_opening, visible)
-                    and _active_preview_row(header_frame[0], unread_row))
+            if not _active_preview_row(header_frame[0], unread_row):
+                event("history_verification_blocked", check="posted_row")
+                return False
+            if not _verify_posted_transcript(posted_opening, visible, frame):
+                event("history_verification_blocked", check="posted_transcript")
+                return False
+            return True
         if opening_pair:
             job = opening_pair[-1] == "job"
 
@@ -6486,6 +6574,35 @@ def _report_opening_followups(store: Store, account: str) -> None:
         log(f"    [开场复聊] 回执待核对：{exc}")
 
 
+def _delayed_card_anchor(store, account, row, opening):
+    """Only a never-attempted card after an exact, latest opening can outlive the normal retry window."""
+    cid, text_id = row["conv_id"], row["text_id"]
+    if (row["state"] not in ("ready", "held") or row["attempts"] or row["message_id"]
+            or not row["trigger_id"] or _recipient_binding_enabled or rlog._queue_account != account
+            or not 0 <= time.time() - row["created_at"] <= VERIFIED_OPENING_CARD_MAX_AGE
+            or not _recipient_other(account, cid) or not _opening_account_matches(store, account)
+            or row["version"] != opening.get("version") or len(opening.get("items", [])) != 2
+            or opening["items"][1].get("kind") != "location" or opening["items"][1].get("seq") != row["seq"]
+            or cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions()):
+        return None
+    expected = _first_opening_text(opening)
+    with rlog._welcome_conn() as db:
+        trigger = db.execute("""SELECT msg_time FROM reply_log l WHERE conv_id=? AND message_id=?
+            AND status='held' AND scene='开场' AND last_step='recipient-blocked' AND attempts=0
+            AND NOT EXISTS (SELECT 1 FROM reply_log n WHERE n.conv_id=l.conv_id
+                            AND (n.msg_time,n.id)>(l.msg_time,l.id))
+            AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides o WHERE o.account_id=?
+                            AND o.conv_id=l.conv_id AND o.paused=1)
+            AND EXISTS (SELECT 1 FROM reply_log receipt WHERE receipt.conv_id=l.conv_id
+                        AND receipt.message_id=? AND receipt.status='sent'
+                        AND receipt.last_step='sent-confirmed' AND receipt.reply_text=?)""",
+            (cid, row["trigger_id"], account, f"opening:{opening['items'][0]['seq']}:{text_id}", expected)).fetchone()
+    if not trigger:
+        return None
+    posted = _posted_opening(store, account, cid, text_id, expected)
+    return posted if posted and trigger[0] <= posted[2] else None
+
+
 def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
     global _last_reply_at
     if not _brain or getattr(_brain, "reply_provider", "") != "agent":
@@ -6504,12 +6621,16 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
         item = next((i for i in opening.get("items", ()) if i.get("seq") == seq and i.get("kind") == "location"), None)
         card = _location_value(item.get("location")) if item else None
         hold_reason = ""
+        delayed = row["created_at"] < time.time() - RECOVERY_REPLY_MAX_AGE
+        posted = None
         if not peer:
             hold_reason = "企微登录账号已变化"
-        elif row["created_at"] < time.time() - RECOVERY_REPLY_MAX_AGE:
-            hold_reason = "超过位置卡恢复时限"
         elif opening.get("version") != version or not card:
             hold_reason = "岗位位置卡配置已变化"
+        elif delayed:
+            posted = _delayed_card_anchor(store, account, row, opening)
+            if not posted:
+                hold_reason = "超过位置卡恢复时限"
         if row["state"] == "unknown":
             if hold_reason:
                 rlog.reconcile_opening_card(cid, seq, version, "held", hold_reason, text_id=row["text_id"])
@@ -6568,14 +6689,13 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
         binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
         name = _resolve_recipient(store, cid, binding)[0] if binding else _recipient_term_for_send(store, cid)
         search = _recipient_search_term(store, peer, name, preserve=bool(binding))
-        posted = None
         if not _recipient_binding_enabled and row["text_id"] and _first_opening_text(opening):
             candidate, hint, _ = _recipient_search_choice(store, cid, allow_cursor_hint=True)
-            if hint and _search_needs_cursor(store, account, peer, hint):
+            if delayed or (hint and _search_needs_cursor(store, account, peer, hint)):
                 posted = _posted_opening(store, account, cid, row["text_id"], _first_opening_text(opening))
-                if posted:
+                if posted and hint:
                     name, search = candidate, hint
-                elif not search:
+                elif delayed or not search:
                     rlog.defer_opening_card(cid, seq, version, hold=False, detail="等待独有的招聘正文出站记录")
                     continue
         if not search and not binding and name:
@@ -7197,11 +7317,61 @@ def _reconcile_unconfirmed_openings(store: Store, cfg: dict, account: str, greet
                                    float(cfg["cooldown"]), attempt=True, reply_id=reply_id)
 
 
+def _settle_confirmed_opening_greetings(account):
+    """Retire only a blocked greeting covered by both receipts, including after restart."""
+    with rlog._welcome_conn() as db:
+        rows = db.execute("""SELECT c.conv_id,c.trigger_id,l.msg_time FROM opening_cards c
+            JOIN reply_log l ON l.conv_id=c.conv_id AND l.message_id=c.trigger_id
+            JOIN reply_log body ON body.conv_id=c.conv_id AND body.message_id='opening:1:'||c.text_id
+            WHERE c.state='sent' AND c.seq=2 AND c.created_at>=? AND c.message_id<>c.text_id
+              AND instr(c.message_id,c.conv_id||':')=1 AND instr(c.text_id,c.conv_id||':')=1
+              AND body.status='sent' AND body.last_step='sent-confirmed' AND body.scene='开场'
+              AND l.status='held' AND l.last_step='recipient-blocked' AND l.attempts=0 AND l.scene='开场'
+              AND l.in_text IN ('你好','您好','我已经添加了你，现在我们可以开始聊天了。')
+              AND l.msg_time<=c.created_at""", (time.time() - VERIFIED_OPENING_CARD_MAX_AGE,)).fetchall()
+        for cid, mid, stamp in rows:
+            if not _recipient_other(account, cid):
+                continue
+            db.execute("""UPDATE reply_log SET status='skipped',last_step='skipped',error=?,replied_at=?
+                WHERE conv_id=? AND status='held' AND last_step='recipient-blocked' AND scene='开场' AND attempts=0
+                  AND ((message_id=? AND msg_time=? AND in_text IN ('你好','您好'))
+                       OR (in_text='我已经添加了你，现在我们可以开始聊天了。' AND msg_time BETWEEN ? AND ?))""",
+                ("原会话招聘正文和位置卡均已确认，等客户下一条", time.time(), cid, mid, stamp, stamp - 86400, stamp))
+
+
+def _reconcile_timed_out_cards(store, account, cfg):
+    """Recheck old one-hour timeouts on the idle audit, without resetting attempt counters."""
+    with rlog._welcome_conn() as db:
+        rows = db.execute("""SELECT * FROM opening_cards WHERE state='held' AND attempts=0
+            AND error='超过位置卡恢复时限' AND message_id='' AND trigger_id<>'' AND retry_at<=?
+            AND created_at>=?""", (time.time(), time.time() - VERIFIED_OPENING_CARD_MAX_AGE)).fetchall()
+    if not rows:
+        return
+    opening = _brain.opening()
+    if not _first_opening_text(opening) or opening.get("pending") or opening.get("blocked"):
+        return
+    for row in rows:
+        if not _delayed_card_anchor(store, account, row, opening):
+            continue
+        cid = row["conv_id"]
+        name, hint, _ = _recipient_search_choice(store, cid, allow_cursor_hint=True)
+        if (not hint or not _search_needs_cursor(store, account, _recipient_other(account, cid), hint)
+                or is_system_conv(cid, name) or not match_target({"conv_id": cid, "conv_name": name}, cfg["target"])):
+            continue
+        with rlog._welcome_conn() as db:
+            db.execute("""UPDATE opening_cards SET state='ready',retry_at=?,error=''
+                WHERE conv_id=? AND seq=? AND version=? AND text_id=? AND trigger_id=?
+                AND state='held' AND error='超过位置卡恢复时限' AND attempts=0 AND message_id=''""",
+                (time.time(), cid, row["seq"], row["version"], row["text_id"], row["trigger_id"]))
+
+
 def _reconcile_opening_gaps(store, cfg, account, greeted):
     """Rebuild a missing card task from an exact, still-current opening in the private outbox."""
     if (not _brain or getattr(_brain, "reply_provider", "") != "agent" or rlog._queue_account != account
             or not _opening_account_matches(store, account)):
         return
+    _settle_confirmed_opening_greetings(account)
+    _reconcile_timed_out_cards(store, account, cfg)
     cutoff = time.time() - RECOVERY_REPLY_MAX_AGE
     with rlog._welcome_conn() as db:
         candidates = db.execute("""SELECT l.conv_id,l.message_id,l.conv_name,l.msg_time FROM reply_log l
