@@ -3889,6 +3889,15 @@ def _unread_preview_row(preview, badges, hwnd, divider):
     return matches[0] if len(matches) == 1 else None
 
 
+def _history_day(stamp):
+    """Only today and yesterday have unambiguous, supported WeCom time labels."""
+    now = time.time()
+    if not stamp or stamp > now:
+        return None
+    days = (datetime.fromtimestamp(now).date() - datetime.fromtimestamp(stamp).date()).days
+    return days if days in (0, 1) else None
+
+
 def _timed_job_question(store, account, cid, mid):
     """Recover a repeated question only when its own minute and previous reply are verifiable."""
     peer = _recipient_other(account, cid)
@@ -3898,27 +3907,42 @@ def _timed_job_question(store, account, cid, mid):
         with closing(store._conn("message.db")) as db:
             rows = db.execute("""SELECT message_id,send_time,CAST(sender_id AS TEXT),content_type,content
                 FROM message_table WHERE conversation_id=? AND content_type IS NOT 1011
-                ORDER BY send_time DESC,message_id DESC LIMIT 2""", (cid,)).fetchall()
-            if len(rows) != 2 or str(rows[0][0]) != str(mid) or [row[2] for row in rows] != [peer, account]:
+                ORDER BY send_time DESC,message_id DESC LIMIT 3""", (cid,)).fetchall()
+            if len(rows) < 2 or str(rows[0][0]) != str(mid) or rows[0][2] != peer:
                 return None
-            if any(row[3] not in (0, 2, 573) for row in rows):
+            latest, previous = rows[:2]
+            if latest[3] not in (0, 2, 573) or previous[3] not in (0, 2, 573):
                 return None
-            latest, previous = rows
-            stamp, prior = _to_ts(latest[1]), _to_ts(previous[1])
             question = _bubble_line(_read_message_text(latest[4], latest[3]))
+            acknowledgment = ""
+            if question in ("你好", "您好") and previous[2] == peer and len(rows) == 3:
+                # A returning contact may have acknowledged the previous answer.
+                # Require that exact exchange in addition to the new minute.
+                acknowledgment = _bubble_line(_read_message_text(previous[4], previous[3]))
+                previous = rows[2]
+                if (acknowledgment not in ("好", "好的", "收到", "可以")
+                        or not 0 <= _to_ts(rows[1][1]) - _to_ts(previous[1]) <= 300):
+                    return None
+            if previous[2] != account or previous[3] not in (0, 2, 573):
+                return None
+            stamp, prior = _to_ts(latest[1]), _to_ts(previous[1])
             reply = _bubble_line(_read_message_text(previous[4], previous[3]))
             now = time.time()
-            if (not re.fullmatch(r"[\u4e00-\u9fff]{4,18}", question) or not _JOB_QUESTION.search(question)
-                    or not 600 <= stamp - prior < 7200 or not 3600 <= now - stamp < 86400
-                    or time.localtime(prior)[:3] != time.localtime(stamp)[:3]
+            if (not prior or now - stamp < 3600 or _history_day(stamp) is None
                     or not 16 <= len(reply) <= 500 or re.search(r"\d{7}", reply)):
+                return None
+            if acknowledgment:
+                if _history_day(stamp) != 0 or not 600 <= stamp - prior < 7 * 86400:
+                    return None
+            elif (not re.fullmatch(r"[\u4e00-\u9fff]{4,18}", question) or not _JOB_QUESTION.search(question)
+                    or not 600 <= stamp - prior < 7200 or time.localtime(prior)[:3] != time.localtime(stamp)[:3]):
                 return None
             minute = stamp - stamp % 60
             if db.execute("""SELECT 1 FROM message_table WHERE conversation_id<>?
                     AND ((send_time>=? AND send_time<?) OR (send_time>=? AND send_time<?)) LIMIT 1""",
                     (cid, minute, minute + 60, minute * 1000, (minute + 60) * 1000)).fetchone():
                 return None
-            return str(mid), prior, stamp, reply, question, str(previous[0]), "job"
+            return str(mid), prior, stamp, reply, question, str(previous[0]), acknowledgment, "job"
     except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
         return None
 
@@ -3926,10 +3950,10 @@ def _timed_job_question(store, account, cid, mid):
 def _dated_chat_lines(visible, stamp):
     """Accept yesterday only at an explicitly dated target minute."""
     lines = ["".join(line.split()).replace("：", ":") for line in visible.splitlines() if line.strip()]
-    now = time.time()
-    if time.localtime(stamp)[:3] == time.localtime(now)[:3]:
+    day = _history_day(stamp)
+    if day == 0:
         return lines
-    if not 0 <= now - stamp < 86400:
+    if day != 1:
         return []
     clock = time.strftime("%H:%M", time.localtime(stamp)).lstrip("0")
     if not any(line in ("昨天" + clock, "昨天" + clock.replace(":", "")) for line in lines):
@@ -3941,12 +3965,15 @@ def _visible_timed_question(store, cid, pair, visible, frame=None, selected_row=
     """Require the exact time and question immediately after a unique part of our own reply."""
     from difflib import SequenceMatcher
 
-    _, _, stamp, reply, question, previous_id, _ = pair
+    _, _, stamp, reply, question, previous_id, acknowledgment, _ = pair
     clock = time.strftime("%H:%M", time.localtime(stamp)).lstrip("0")
     lines = [_bubble_line(line) for line in _dated_chat_lines(visible, stamp)]
     if len(lines) < 3:
         return False
-    if lines[-2:] != [clock, question] or lines.count(clock) != 1:
+    if acknowledgment:
+        if lines[-3:] != [acknowledgment, clock, question] or lines.count(clock) != 1:
+            return False
+    elif lines[-2:] != [clock, question] or lines.count(clock) != 1:
         if not frame or not selected_row or not selected_row():
             return False
         # A compact clock is only usable if a second reader recovers the exact
@@ -3966,7 +3993,7 @@ def _visible_timed_question(store, cid, pair, visible, frame=None, selected_row=
         if clocks[-1:] != [clock] or clocks.count(clock) != 1:
             log("timed_question_unmatched", scope="send", check="clock", clocks=len(clocks))
             return False
-    before = "".join(lines[:-2])[-len(reply)-4:]
+    before = "".join(lines[:-3] if acknowledgment else lines[:-2])[-len(reply)-4:]
     match = SequenceMatcher(None, reply, before, autojunk=False).find_longest_match()
     piece = reply[match.a:match.a + match.size]
     if len(re.findall(r"[\u4e00-\u9fff]", piece)) < 16:
@@ -4088,7 +4115,7 @@ def _opening_clock_pair(store, account, cid):
             start, end = _to_ts(first[1]), _to_ts(latest[1])
             now = time.time()
             same_minute = start // 60 == end // 60
-            if (not start or (end - start < 600 and not same_minute) or not 3600 <= now - end < 86400
+            if (not start or (end - start < 600 and not same_minute) or now - end < 3600 or _history_day(end) is None
                     or time.localtime(start)[:3] != time.localtime(end)[:3]):
                 return None
             greeting = _read_message_text(first[4], first[3]).strip()
@@ -4151,7 +4178,6 @@ def _selected_opening_row(store, cid, pair, hwnd, point):
     if not point or not hwnd:
         return False
     try:
-        from screenshot import grab
         with closing(store._conn("message.db")) as db:
             for stamp in pair[1:3]:
                 minute = stamp - stamp % 60
@@ -4159,6 +4185,14 @@ def _selected_opening_row(store, cid, pair, hwnd, point):
                         AND ((send_time>=? AND send_time<?) OR (send_time>=? AND send_time<?)) LIMIT 1""",
                         (cid, minute, minute + 60, minute * 1000, (minute + 60) * 1000)).fetchone():
                     return False
+        return _active_preview_row(hwnd, point)
+    except (AttributeError, TypeError, ValueError, sqlite3.Error):
+        return False
+
+
+def _active_preview_row(hwnd, point):
+    try:
+        from screenshot import grab
         width, height, pixels = grab(hwnd, method="screen")
         divider = _chat_pane_left(pixels, width, height)
         x, y = point
@@ -4201,6 +4235,127 @@ def _transcript_rgb(frame):
     if len(raw) != height * stride or any(raw[::stride]):
         return None
     return raw, width, height
+
+
+def _dated_transcript(frame, pair, original):
+    """Read time labels and message lines separately from one immutable frame."""
+    returning = pair[-1] == "job" and bool(pair[-2])
+    if _history_day(pair[2]) != (0 if returning else 1) or not original:
+        return ""
+    decoded = _transcript_rgb(frame)
+    if not decoded:
+        return ""
+    raw, width, height = decoded
+    stride = width * 3 + 1
+    # Separate lines at the empty space between baselines. Require a left
+    # incoming bubble after a centered clock, never a clock typed in a bubble.
+    bands = []
+    for y in range(height):
+        row = raw[y * stride + 2:(y + 1) * stride:3]
+        ink = re.search(b"[\x00-\xcf]{2}", row)
+        if not ink:
+            continue
+        left, right = ink.start(), width - re.search(b"[\x00-\xcf]{2}", row[::-1]).start()
+        if not bands or y - bands[-1][3] > 4:
+            bands.append([left, y, right, y])
+        else:
+            first, top, last, _ = bands[-1]
+            bands[-1] = [min(first, left), top, max(last, right), y]
+    job = pair[-1] == "job"
+    if returning:
+        # Older maps and contact cards above the previous answer do not
+        # belong to this exchange. Never discard a later line.
+        bands = bands[-5:]
+        if len(bands) != 5 or not 6 <= bands[-3][0] <= 48:
+            return ""
+    if not 3 <= len(bands) <= 24 or (not job and len(bands) not in (4, 5)):
+        return ""
+    clocks = {-2: pair[2]} if job else {-len(bands): pair[1]}
+    if len(pair) == 5:
+        clocks[-2] = pair[2]
+    if not 6 <= bands[-1][0] <= 48:
+        return ""
+    for idx in clocks:
+        x, _, end, _ = bands[idx]
+        if abs(x + end - width) > 60 or not (40 if returning else 70) <= end - x <= (68 if returning else 160):
+            return ""
+    # An explicit conflicting day or numeric minute in the first reading is
+    # a veto. Do not translate lookalike characters into the expected digits.
+    labels = ["".join(line.split()).replace("：", ":") for line in original.splitlines() if line.strip()]
+    if len(labels) < 2:
+        return ""
+    last = _bubble_line(labels[-1])
+    if last in ("你好", "您好") and last != _bubble_line(pair[4]):
+        return ""
+    if job and not returning and last != pair[4] and re.fullmatch(r"[\u4e00-\u9fff]+", last):
+        return ""
+    if len(pair) == 6:
+        tip = re.fullmatch(r"你已添加了(.+?)[，,]?现在可以开始聊天了[。.:！!]?", labels[1])
+        if tip and tip[1] != pair[5]:
+            return ""
+    for idx, stamp in clocks.items():
+        # The last tiny bubble may be absent from the first reading.
+        label = labels[0] if idx == -len(bands) else labels[-2]
+        if idx == -2 and re.fullmatch(r"\D*\d{1,2}[:℃]?\d{1,2}", labels[-1]):
+            label = labels[-1]
+        expected = time.strftime("%H:%M", time.localtime(stamp)).lstrip("0")
+        numeric = re.search(r"(?<!\d)(\d{1,2}):?(\d{2})$", label)
+        if re.search(r"前天|今天|星期|周[一二三四五六日]|月.*日", label) or (returning and "昨天" in label):
+            return ""
+        if numeric and ":".join(numeric.groups()) != expected:
+            return ""
+    text = _dated_line_ocr(raw, width, height, bands, returning)
+    lines = ["".join(line.split()).replace("：", ":") for line in text.splitlines() if line.strip()]
+    if len(lines) != len(bands):
+        return ""
+    for idx, stamp in clocks.items():
+        expected = time.strftime("%H:%M", time.localtime(stamp)).lstrip("0")
+        if lines[idx] != ("" if returning else "昨天") + expected:
+            return ""
+    return text
+
+
+def _dated_line_ocr(raw, width, height, bands, returning):
+    # A single color plane avoids subpixel fringes. Double the clock strokes
+    # without interpolation and keep very short greetings at a smaller scale.
+    from screenshot import encode_png
+    stride = width * 3 + 1
+    rows = []
+    for left, top, right, bottom in bands:
+        clock = abs(left + right - width) < 60 and right - left <= 160
+        short = right - left < 80 and not clock
+        channel = 2 if short or (clock and not returning) else 1
+        if clock:
+            center = (left + right) // 2
+            left, right = center - 80, center + 80
+        else:
+            left, right = max(0, left - 10), min(width, right + 10)
+        if bottom - top > 34:
+            return ""
+        lines = []
+        for y in range(max(0, top - 16), min(height, bottom + 17)):
+            offset = y * stride + channel
+            line = raw[offset + left * 3:offset + right * 3:3]
+            if short:
+                line = bytes(line[i * 2 // 3] for i in range(len(line) * 3 // 2))
+            else:
+                doubled = bytearray(len(line) * 2)
+                doubled[::2] = doubled[1::2] = line
+                line = bytes(doubled)
+            lines.append(line)
+        rows.append([lines[i * 2 // 3] for i in range(len(lines) * 3 // 2)] if short
+                    else [line for line in lines for _ in range(2)])
+    w, h = max(len(lines[0]) for lines in rows) + 100, len(rows) * 116
+    if w > 4000:
+        return ""
+    gray = bytearray(b"\xff" * (w * h))
+    for index, lines in enumerate(rows):
+        for y, line in enumerate(lines):
+            pos = (index * 116 + 12 + y) * w + 32
+            gray[pos:pos + len(line)] = line
+    pixels = bytearray(len(gray) * 4)
+    pixels[::4] = pixels[1::4] = pixels[2::4] = gray
+    return _read_recipient_ocr((encode_png(w, h, bytes(pixels)),), "zh-Hans-CN")
 
 
 def _contrast_transcript(frame):
@@ -4394,7 +4549,8 @@ def _opening_pair_row(pair, hwnd, draft=""):
     divider = _chat_pane_left(pixels, width, height)
     if not divider or win.win32gui.GetForegroundWindow() != hwnd:
         return None
-    if time.localtime(pair[2])[:3] == time.localtime(time.time())[:3]:
+    posted = pair[-1] == "posted"
+    if not posted and time.localtime(pair[2])[:3] == time.localtime(time.time())[:3]:
         point = _unread_time_row([(False, pair[2], pair[0])], pair[0], [], hwnd, divider)
         if point:
             return point
@@ -4455,6 +4611,13 @@ def _opening_pair_row(pair, hwnd, draft=""):
         text = text.removesuffix("昨天")
         saved = re.match(r"^[\[【]?草稿[\]】]?(.*)", text)
         point = (divider * 2 // 5, y)
+        if posted:
+            # A recent outgoing preview only locates a possible row. Never
+            # open an unsent draft, or choose between identical previews.
+            draft_marker = any(len(marker_rows.get(dy, ())) >= 8 for dy in range(y * 2 - 4, y * 2 + 30))
+            if not saved and not draft_marker and 0 <= text.find(pair[4][:3]) <= 5:
+                hits.append(point)
+            continue
         if saved and len(prefix) == 4 and saved[1].startswith(prefix):
             drafts.append(point)
         elif 52 <= x <= 112 and len(prefix) == 4 and (
@@ -4736,12 +4899,63 @@ def _history_row(hwnd: int, term: str, *, recheck=True) -> tuple[int, int] | Non
         return None
 
 
+def _posted_opening(store, account, cid, text_id, expected):
+    """Require the exact opening as this chat's latest message and the only recent copy."""
+    if not text_id.startswith(cid + ":") or not _recipient_other(account, cid) or _recipient_account(store) != account:
+        return None
+    body = _normalize_outbound_text(expected)
+    prefix = re.sub(r"^\[[^\]]{1,6}\]", "", body)[:4]
+    if len(body) < 80 or not re.fullmatch(r"[\u4e00-\u9fff]{4}", prefix):
+        return None
+    try:
+        with closing(store._conn("message.db")) as db:
+            last = db.execute("""SELECT message_id,send_time,CAST(sender_id AS TEXT),content_type,content
+                FROM message_table WHERE conversation_id=? ORDER BY send_time DESC,message_id DESC LIMIT 1""",
+                              (cid,)).fetchone()
+            if (not last or text_id != f"{cid}:{last[0]}" or last[2] != account or last[3] not in (0, 2, 573)
+                    or _opening_outbound_text(last[4]) != body):
+                return None
+            stamp = _to_ts(last[1])
+            if not 0 <= time.time() - stamp <= RECOVERY_REPLY_MAX_AGE:
+                return None
+            # Short follow-ups can quote the first words of the opening.
+            # Reject any competing body that could pass the same tail check,
+            # including older copies that are still the last message in a chat.
+            pair = str(last[0]), stamp, stamp, body, prefix, text_id, "posted"
+            rivals = db.execute("""SELECT content FROM message_table m WHERE conversation_id<>?
+                AND content_type IN (0,2,573) AND (instr(CAST(content AS BLOB),?)>0 OR instr(CAST(content AS BLOB),?)>0)
+                AND (send_time>=? OR NOT EXISTS (
+                    SELECT 1 FROM message_table n WHERE n.conversation_id=m.conversation_id
+                    AND (n.send_time,n.message_id)>(m.send_time,m.message_id)))""",
+                (cid, prefix[:3].encode(), body[-6:].encode(), stamp - RECOVERY_REPLY_MAX_AGE))
+            for (raw,) in rivals:
+                text = _opening_outbound_text(raw) or _pb_text(raw)
+                if not text or _visible_posted_opening(pair, text):
+                    return None
+            return pair
+    except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
+        return None
+
+
+def _visible_posted_opening(pair, visible):
+    """The chat must end with a substantial, ordered suffix of the confirmed outbound."""
+    from difflib import SequenceMatcher
+
+    def compact(value):
+        return re.sub(r"[^\u4e00-\u9fff0-9]", "", value)[-110:]
+
+    expected, current = compact(pair[3]), compact(visible)
+    if len(expected) < 65 or not current.endswith(expected[-8:]):
+        return False
+    return SequenceMatcher(None, expected, current, autojunk=False).ratio() >= .8
+
+
 def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                log_fn, readback_before: dict[str, str] | None = None,
                require_recipient: bool = False, authorize=None, authorize_before_paste=None, open_only: bool = False,
                capture_recipient: bool = False, prepare_draft: bool = False, evidence=None, dispatch_guard=None,
                retry_missing_heading: bool = False, recovery_term: str = "", recovery_dispatch: bool = False,
-               **context: object) -> tuple[str, str, str]:
+               posted_opening=None, **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
     global _recipient_proof, _recipient_cursor_frame
     _recipient_cursor_frame = None
@@ -4805,7 +5019,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     if recovery_term and name != recovery_term:
         return "blocked", _RECIPIENT_BLOCKED, ""
     original_search = search_name
+    timed_recovery = (_timed_job_question(store, account, cid, context["message_id"])
+                      if recovery_dispatch and route == "auto" and use_native_search and not managed
+                      and not binding and context.get("message_id") else None)
     cursor_guard = use_native_search and (
+        timed_recovery is not None or posted_opening is not None or
         name == _UNNAMED_CHAT or _search_needs_cursor(store, account, peer, search_name)
         or (search_name not in name and _search_needs_cursor(store, account, peer, name))
     )
@@ -4887,6 +5105,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     draft_hint = ""
 
     def same_anchor():
+        if posted_opening:
+            return _posted_opening(store, account, cid, posted_opening[5], posted_opening[3]) == posted_opening
         if opening_pair and opening_pair[-1] == "job":
             return _timed_job_question(store, account, cid, opening_pair[0]) == opening_pair
         if opening_pair:
@@ -4953,12 +5173,30 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return not heading or _recipient_heading() == heading
 
     def verified_bubble(visible, frame):
-        if opening_pair and opening_pair[-1] == "job":
-            return _visible_timed_question(store, cid, opening_pair, visible, frame, selected_row=lambda:
-                _selected_opening_row(store, cid, opening_pair, header_frame[0], unread_row))
+        if posted_opening:
+            return (_visible_posted_opening(posted_opening, visible)
+                    and _active_preview_row(header_frame[0], unread_row))
         if opening_pair:
-            return _visible_opening_pair(opening_pair, visible, frame, selected_row=lambda:
-                _selected_opening_row(store, cid, opening_pair, header_frame[0], unread_row))
+            job = opening_pair[-1] == "job"
+
+            def matches(text, **options):
+                if job:
+                    return _visible_timed_question(store, cid, opening_pair, text, **options)
+                return _visible_opening_pair(opening_pair, text, **options)
+
+            if _history_day(opening_pair[2]) == 1:
+                if matches(visible):
+                    return True
+            elif not (job and opening_pair[-2]):
+                return matches(visible, frame=frame, selected_row=lambda:
+                               _selected_opening_row(store, cid, opening_pair, header_frame[0], unread_row))
+            # The second reading must independently prove all lines, including
+            # the date. Never combine a clock and bubble from different reads.
+            reread = _dated_transcript(frame, opening_pair, visible)
+            if not reread:
+                event("history_verification_blocked", check="dated_transcript")
+                return False
+            return matches(reread)
         if _visible_inbound_matches(store, cid, inbound_anchor, visible):
             return True
         if (route == "auto" and inbound_anchor and str(context.get("message_id")) == inbound_anchor[0]
@@ -5314,6 +5552,12 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return "blocked", _RECIPIENT_BLOCKED, ""
     if cursor_guard:
         cursors_before = _fresh_cursors(store, account)
+        if posted_opening:
+            if (route != "opening_card_recovery" or not open_only or managed or not same_anchor()
+                    or cid not in cursors_before or cursors_before[cid][2] != 0):
+                return "blocked", _RECIPIENT_BLOCKED, ""
+            opening_pair = posted_opening
+            inbound_anchor = None
         if (inbound_anchor and cursors_before.get(cid, (0, 0, 0))[2] > 0
                 and name != _UNNAMED_CHAT and _recipient_search_key(original_search)
                 and not _picker_search_held(account, cid, original_search)
@@ -5327,8 +5571,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             opening_pair = _opening_clock_pair(store, account, cid)
         if (route == "auto" and not managed and not binding and context.get("message_id")
                 and cid in cursors_before and cursors_before[cid][2] == 0
-                and (not inbound_anchor or inbound_anchor[0] != str(context["message_id"]))):
-            opening_pair = _timed_job_question(store, account, cid, context["message_id"])
+                and (not inbound_anchor or inbound_anchor[0] != str(context["message_id"])
+                     or (timed_recovery and timed_recovery[-2]))):
+            opening_pair = timed_recovery or _timed_job_question(store, account, cid, context["message_id"])
             if opening_pair:
                 inbound_anchor = None
         if opening_pair:
@@ -5948,7 +6193,7 @@ def _opening_account_matches(store: Store, account: str) -> bool:
 
 
 def _opening_card_guard(store: Store, cid: str, account: str, source: tuple, version: str, seq: int,
-                        confirmed_frame=None):
+                        confirmed_frame=None, posted=None):
     proof = _recipient_proof
     bound = _recipient_binding_enabled
     binding = deepcopy(remote_cfg.recipient_bindings(account).get(cid)) if bound else None
@@ -5961,6 +6206,7 @@ def _opening_card_guard(store: Store, cid: str, account: str, source: tuple, ver
             same_session = bool(proof and proof[0] == cid and proof == _recipient_proof)
         return bool(same_session
                     and _opening_account_matches(store, account) and _reply_source_identity() == source
+                    and (not posted or _posted_opening(store, account, cid, posted[5], posted[3]) == posted)
                     and _recipient_binding_enabled == bound
                     and (not bound or (remote_cfg.recipient_binding_account_active(account)
                                        and remote_cfg.recipient_bindings(account).get(cid) == binding))
@@ -6218,6 +6464,16 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
         binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
         name = _resolve_recipient(store, cid, binding)[0] if binding else _recipient_term_for_send(store, cid)
         search = _recipient_search_term(store, peer, name, preserve=bool(binding))
+        posted = None
+        if not _recipient_binding_enabled and row["text_id"] and _first_opening_text(opening):
+            candidate, hint, _ = _recipient_search_choice(store, cid, allow_cursor_hint=True)
+            if hint and _search_needs_cursor(store, account, peer, hint):
+                posted = _posted_opening(store, account, cid, row["text_id"], _first_opening_text(opening))
+                if posted:
+                    name, search = candidate, hint
+                elif not search:
+                    rlog.defer_opening_card(cid, seq, version, hold=False, detail="等待独有的招聘正文出站记录")
+                    continue
         if not search and not binding and name:
             _, search, _ = _recipient_search_choice(store, cid, allow_cursor_hint=True)
         if (not match_target({"conv_id": cid, "conv_name": name}, cfg["target"])
@@ -6238,15 +6494,16 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
         if wait > 0:
             return
         _last_reply_at = time.time()
+        options = {"posted_opening": posted} if posted else {}
         opened, detail, _ = _send_text(store, name, cid, "", route="opening_card_recovery", log_fn=log,
                                       open_only=True, recovery_term=name,
-                                      authorize=lambda: _opening_account_matches(store, account))
+                                      authorize=lambda: _opening_account_matches(store, account), **options)
         if opened != "ready":
             rlog.defer_opening_card(cid, seq, version, hold=False, detail=detail)
-            return
+            continue
 
         _attempt_opening_card(store, cid, seq, version, row["text_id"], card,
-                              *_opening_card_guard(store, cid, account, source, version, seq))
+                              *_opening_card_guard(store, cid, account, source, version, seq, posted=posted))
         return
 
 
@@ -6843,13 +7100,14 @@ def _reconcile_opening_gaps(store, cfg, account, greeted):
     cutoff = time.time() - RECOVERY_REPLY_MAX_AGE
     with rlog._welcome_conn() as db:
         candidates = db.execute("""SELECT l.conv_id,l.message_id,l.conv_name,l.msg_time FROM reply_log l
-            WHERE l.msg_time>=? AND l.conv_id LIKE 'S:%'
+            WHERE (l.msg_time>=? OR (l.msg_time>=? AND l.status='held' AND l.scene='开场'
+              AND l.last_step='recipient-blocked' AND l.attempts=0)) AND l.conv_id LIKE 'S:%'
               AND NOT EXISTS (SELECT 1 FROM opening_cards o WHERE o.conv_id=l.conv_id)
               AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides o WHERE o.account_id=?
                               AND o.conv_id=l.conv_id AND o.paused=1)
               AND NOT EXISTS (SELECT 1 FROM reply_log newer WHERE newer.conv_id=l.conv_id
                               AND (newer.msg_time,newer.id)>(l.msg_time,l.id))
-            ORDER BY l.msg_time DESC""", (cutoff, account)).fetchall()
+            ORDER BY l.msg_time DESC""", (cutoff, time.time() - 48 * 3600, account)).fetchall()
     if not candidates:
         return
     opening = _brain.opening()
@@ -6867,7 +7125,8 @@ def _reconcile_opening_gaps(store, cfg, account, greeted):
         if not history or len(history) >= 500:
             continue
         matches = _opening_text_match(history, expected)
-        if len(matches) != 1 or matches[0][0] != str(history[0][0]) or matches[0][1] < row["msg_time"]:
+        if (len(matches) != 1 or matches[0][0] != str(history[0][0])
+                or not max(row["msg_time"], cutoff) <= _to_ts(matches[0][1]) <= time.time()):
             continue
         try:
             with closing(store._conn("message.db")) as db:
@@ -7503,7 +7762,8 @@ def _restore_history_search(store, cfg, account, cutoff):
     legacy_read_pair.add("按原会话两个时间复核同一画面的左侧来信和问候")
     legacy_read_pair.add("核对原会话两个时刻及标准问候中相同的首字")
     legacy_read_pair.add("在选中草稿前后核对同一聊天区的时刻与原文")
-    read_pair_reason = "按原始消息与日期校验，固定已核准的聊天范围复核草稿"
+    legacy_read_pair.add("按原始消息与日期校验，固定已核准的聊天范围复核草稿")
+    read_pair_reason = "按原会话逐行核对日期、来信及已选聊天范围"
     history_reason = "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?,?)
@@ -7522,7 +7782,8 @@ def _restore_history_search(store, cfg, account, cutoff):
             CASE WHEN selected.error=? AND selected.replied_at<=? THEN 2 ELSE 1 END"""
     # Only allow a delayed, second identity check for a transient pre-send veto.
     # A stuck search or ambiguous result still requires new evidence.
-    params = (cutoff, _AMBIGUOUS_RECIPIENT, _STUCK_SEARCH, _RECIPIENT_BLOCKED, account,
+    day_start = datetime.fromtimestamp(cutoff).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    params = (day_start, _AMBIGUOUS_RECIPIENT, _STUCK_SEARCH, _RECIPIENT_BLOCKED, account,
               history_reason, _RECIPIENT_BLOCKED, time.time() - 120)
     with rlog._welcome_conn() as db:
         rows = db.execute(f"SELECT * FROM reply_log selected WHERE {eligible} ORDER BY msg_time DESC", params).fetchall()
@@ -7538,6 +7799,8 @@ def _restore_history_search(store, cfg, account, cutoff):
                 or not _catchup_still_unanswered(store, account, row)):
             continue
         pair = _opening_clock_pair(store, account, cid)
+        if row["msg_time"] < cutoff and (unread or not pair or _history_day(pair[2]) != 1):
+            continue
         if pair and pair[0] != str(row["message_id"]):
             continue
         if not unread and not pair and not _inbound_search_anchor(store, account, cid):
@@ -7574,7 +7837,7 @@ def _restore_history_search(store, cfg, account, cutoff):
                                                               and time.time() - row["replied_at"] >= 120):
                 continue
             if read_pair:
-                if (tried or len(read_pair) == 6) and not visible:
+                if (tried or len(read_pair) == 6 or row["msg_time"] < cutoff) and not visible:
                     continue
                 recovery_reason = read_pair_reason
             elif visible_reason in tried or (not unread and unread_reason in tried):
@@ -7650,8 +7913,11 @@ def _restore_opening_answer(store, cfg, account, cutoff):
     region_reason = "核对岗位提问与原聊天完整画面，恢复回车前拦截的单条答复"
     preview_reason = "按原来信的独有分句或完整预览复核单条岗位答复"
     isolated_reason = "按同帧独立来信和原会话记录复核未发的岗位答复"
-    reason = "按原会话末行完整文字复核未发的岗位答复"
+    line_reason = "按原会话末行完整文字复核未发的岗位答复"
+    reason = "逐行核对日期、上条独有答复和最新来信"
     eligible = f"""SELECT selected.*,c.text_id,c.message_id AS card_id,c.trigger_id,
+                   EXISTS(SELECT 1 FROM reply_recoveries r WHERE r.conv_id=selected.conv_id
+                          AND r.message_id=selected.message_id AND r.reason=?) AS retried_line,
                    p.attempted,json_extract(p.response_json,'$.parts[0]') AS draft FROM reply_log selected
         JOIN opening_cards c ON c.conv_id=selected.conv_id
         JOIN reply_plans p ON p.conv_id=selected.conv_id AND p.message_id=selected.message_id
@@ -7664,8 +7930,13 @@ def _restore_opening_answer(store, cfg, account, cutoff):
                    WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id))
                OR (selected.error=? AND EXISTS (SELECT 1 FROM reply_recoveries r
                   WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id
-                    AND r.reason IN (?, ?, ?, ?, '开场已确认，按原问题整句或独有时刻和上条回复复核',
+                    AND r.reason IN (?, ?, ?, ?, ?, '开场已确认，按原问题整句或独有时刻和上条回复复核',
                                         '开场正文和定位卡均已确认，仅恢复原问题的未发答复')))))))
+          OR (selected.in_text IN ('你好','您好') AND c.trigger_id<>selected.message_id
+              AND selected.replied_at<=? AND NOT EXISTS (SELECT 1 FROM reply_recoveries r
+                  WHERE r.conv_id=selected.conv_id AND r.message_id=selected.message_id)
+              AND ((p.attempted=1 AND selected.last_step='held' AND selected.error=?)
+                OR (p.attempted=0 AND selected.last_step='recipient-blocked' AND selected.error=?)))
           OR (p.attempted=1 AND selected.last_step='held' AND selected.error=?
               AND c.trigger_id<>selected.message_id AND selected.replied_at<=?
               AND EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=selected.conv_id
@@ -7677,8 +7948,10 @@ def _restore_opening_answer(store, cfg, account, cutoff):
         AND NOT EXISTS (SELECT 1 FROM reply_deliveries WHERE conv_id=p.conv_id AND message_id=p.message_id)
         AND NOT EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=p.conv_id AND r.message_id=p.message_id
             AND (r.finished_at IS NULL OR r.operator<>'自动补回' OR r.reason=? OR r.outcome IS NOT 'held'))"""
-    params = (account, cutoff, _STUCK_SEARCH, time.time() - 30, _AMBIGUOUS_RECIPIENT,
-              _STUCK_SEARCH, previous_reason, region_reason, preview_reason, isolated_reason,
+    day_start = datetime.fromtimestamp(cutoff).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    params = (line_reason, account, day_start, _STUCK_SEARCH, time.time() - 30, _AMBIGUOUS_RECIPIENT,
+              _STUCK_SEARCH, previous_reason, region_reason, preview_reason, isolated_reason, line_reason,
+              time.time() - 120, _RECIPIENT_BLOCKED, _STUCK_SEARCH,
               _RECIPIENT_BLOCKED, time.time() - 120,
               previous_reason, last_reason, reason)
     with rlog._welcome_conn() as db:
@@ -7691,6 +7964,10 @@ def _restore_opening_answer(store, cfg, account, cutoff):
                 or is_system_conv(cid, row["conv_name"]) or not match_target(row, cfg["target"])):
             continue
         same_turn = row["trigger_id"] == mid
+        returning = not same_turn and question in ("你好", "您好")
+        dated = row["msg_time"] < cutoff or row["retried_line"]
+        if dated and (same_turn or _history_day(row["msg_time"]) != 1):
+            continue
         if same_turn:
             if not _GREETING_QUESTION.fullmatch(question) or not _unique_question_body(store, cid, mid, question):
                 continue
@@ -7701,21 +7978,21 @@ def _restore_opening_answer(store, cfg, account, cutoff):
             # A failed unread transition may have opened the intended chat. Only
             # switch to history navigation after it is read and there is an
             # independent, unique incoming question. Never repeat a name lookup.
-            if (not row["text_id"] or not row["card_id"] or len(question) < 4
+            if (not row["text_id"] or not row["card_id"]
                     or not _opening_account_matches(store, account)
-                    or not _JOB_QUESTION.search(question)):
+                    or (not returning and (len(question) < 4 or not _JOB_QUESTION.search(question)))):
                 continue
             cursor = recipient_locator.cursor_snapshot(store).get(cid)
             if not cursor or cursor[2] != 0:
                 continue
         anchor = _inbound_search_anchor(store, account, cid)
-        if anchor != (mid, _job_question_clause(question) or question):
+        if returning or dated or anchor != (mid, _job_question_clause(question) or question):
             timed = None if same_turn else _timed_job_question(store, account, cid, mid)
             if not timed or not _visible_opening_candidate(store, cid, read_pair=timed, draft=row["draft"]):
                 continue
         if not _catchup_still_unanswered(store, account, row, after_opening=same_turn):
             continue
-        if row["attempted"]:
+        if row["attempted"] or dated or returning:
             # Older clients reserved a plan before the final recipient check.
             # Only a pre-Enter veto with no possible matching outbound can resume.
             if not _unsent_text_plan(store, account, row):

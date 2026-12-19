@@ -680,7 +680,8 @@ def test_namesake_yesterday_requires_exact_system_event_and_day(client, monkeypa
 
 
 @pytest.mark.parametrize("case", ["draft", "duplicate", "wrong-prefix", "no-draft", "title", "other-title",
-                                  "with-wechat", "split-draft", "opening-draft", "duplicate-split"])
+                                  "with-wechat", "split-draft", "opening-draft", "duplicate-split",
+                                  "posted", "posted-draft", "posted-twice"])
 def test_preview_only_navigates_one_matching_row(client, monkeypatch, case):
     agent, _, _ = client
     stamp = int(time.mktime((*time.localtime()[:3], 18, 0, 6, 0, 0, -1)))
@@ -714,7 +715,14 @@ def test_preview_only_navigates_one_matching_row(client, monkeypatch, case):
         pair = ("2", stamp - 1200, stamp, "已添加", "你好")
         lines = [{"text": "[草稿][烟花]工厂直发…", "y": 280}]
         draft = "[烟花]工厂直发"
-    expected = (120, 140) if case in ("draft", "title", "with-wechat", "split-draft", "opening-draft") else None
+    if case.startswith("posted"):
+        pair = ("2", stamp, stamp, "原始正文", "工厂直发", CID + ":2", "posted")
+        lines = [{"text": "[烟花]工厂直发…", "y": 280}]
+        if case == "posted-draft":
+            lines[0]["text"] = "[草稿]" + lines[0]["text"]
+        if case == "posted-twice":
+            lines.append({"text": "工厂直发…", "y": 406})
+    expected = (120, 140) if case in ("draft", "title", "with-wechat", "split-draft", "opening-draft", "posted") else None
     assert agent._opening_pair_row(pair, 1, draft) == expected
     assert b"preview" in screenshot.encode_png.call_args.args[2]
 
@@ -849,8 +857,48 @@ def test_new_contact_clock_pair_requires_two_ordered_inbounds(client, monkeypatc
     assert not agent._restore_history_search(store, CFG, ACCOUNT, first - 1)
 
 
+@pytest.mark.parametrize("change", ["match", "wrong-day", "wrong-minute", "different-inbound", "wrong-side",
+                                    "extra-line", "incomplete", "undated", "two-days-old"])
+def test_dated_reread_requires_complete_exchange_from_same_frame(client, monkeypatch, change):
+    agent, _, _ = client
+    start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + (48 if change == "two-days-old" else 32) * 3600)
+    greeting = "我已经添加了你，现在我们可以开始聊天了。"
+    pair = ("2", start, start + 3131, greeting, "你好")
+    original = f"头」10℃7\n{greeting}\n头」10：59\n亻自"
+    if change == "wrong-day":
+        original = original.replace("头」", "前天")
+    if change == "wrong-minute":
+        original = original.replace("10：59", "10：58")
+    if change == "different-inbound":
+        original = original.replace("亻自", "您好")
+    width, height = 600, 360
+    stride = 3 * width + 1
+    pixels = bytearray(b"\xff" * (stride * height))
+    spans = [(245, 355), (22, 430), (245, 355), (500, 550) if change == "wrong-side" else (22, 72)]
+    if change == "extra-line":
+        spans.append((22, 100))
+    for i, (left, right) in enumerate(spans):
+        for y in range(25 + i * 64, 45 + i * 64):
+            offset = y * stride + 1
+            pixels[offset + left * 3:offset + right * 3] = bytes(3 * (right - left))
+    monkeypatch.setattr(agent, "_transcript_rgb", lambda frame: (pixels, width, height) if frame == b"one" else None)
+    screenshot = MagicMock()
+    monkeypatch.setitem(sys.modules, "screenshot", screenshot)
+    second = f"昨天 10:07\n{greeting}\n昨天 10:59\n你好"
+    if change == "incomplete":
+        second = second.rsplit("\n", 1)[0]
+    if change == "undated":
+        second = second.replace("昨天", "")
+    monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *_: second)
+    assert not agent._visible_opening_pair(pair, original)
+    reread = agent._dated_transcript(b"one", pair, original)
+    assert agent._visible_opening_pair(pair, reread) == (change == "match")
+
+
 @pytest.mark.parametrize("legacy", [None, "未读已变化，原私聊两个时间和来信均可复核",
-                                    "按原会话两条来信复核独立时间行和正文", "按原会话独立核对同一帧内两条来信和两个时间"])
+                                    "按原会话两条来信复核独立时间行和正文", "按原会话独立核对同一帧内两条来信和两个时间",
+                                    "按原始消息与日期校验，固定已核准的聊天范围复核草稿"])
 def test_read_after_failed_unread_navigation_needs_visible_pair_once(client, monkeypatch, tmp_path, legacy):
     agent, store, ledger = client
     start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
@@ -883,9 +931,10 @@ def test_read_after_failed_unread_navigation_needs_visible_pair_once(client, mon
         with ledger._welcome_conn() as db:
             db.execute("""UPDATE reply_recoveries SET reason=?
                           WHERE id=(SELECT max(id) FROM reply_recoveries)""", (legacy,))
-        monkeypatch.setattr(agent.time, "time", lambda: start + 8400)
+        elapsed = 32 * 3600 if legacy.startswith("按原始消息") else 8400
+        monkeypatch.setattr(agent.time, "time", lambda: start + elapsed)
         monkeypatch.setattr(agent.time, "monotonic", lambda: start + 8400)
-        assert agent._restore_history_search(store, CFG, ACCOUNT, start - 1)
+        assert agent._restore_history_search(store, CFG, ACCOUNT, start + elapsed - 86400)
     assert ledger.mark_recipient_blocked("2", CID, agent._AMBIGUOUS_RECIPIENT)
     restarted = load_reply_store(tmp_path / "reply.db")
     restarted.queue_context(ACCOUNT, "after")
@@ -1033,7 +1082,8 @@ def test_find_original_turn_from_account_and_unique_inbound(client, name):
     assert agent._inbound_search_anchor(store, ACCOUNT, CID) is None
 
 
-@pytest.mark.parametrize("case", ["gap", "card", "older", "intervening", "takeover", "other-account", "duplicate", "paused"])
+@pytest.mark.parametrize("case", ["gap", "card", "older", "intervening", "takeover", "other-account", "duplicate",
+                                  "paused", "delayed-text", "delayed-card", "delayed-expired", "delayed-unknown"])
 def test_rescan_opening_gap_once_from_the_original_outbox(client, monkeypatch, case):
     agent, store, ledger = client
     stamp = int(time.time()) - (4000 if case == "older" else 80)
@@ -1041,7 +1091,18 @@ def test_rescan_opening_gap_once_from_the_original_outbox(client, monkeypatch, c
     row = message(1, stamp, text="做暑假工")
     store.add(row)
     ledger.record_incoming(row)
-    store.add(message(2, stamp+5, sender=ACCOUNT, text="岗位招聘正文"))
+    posted = stamp + 5
+    if case.startswith("delayed"):
+        with ledger._welcome_conn() as db:
+            db.execute("""UPDATE reply_log SET status='held',scene='开场',last_step='recipient-blocked',
+                          msg_time=msg_time-90000""")
+        if case == "delayed-unknown":
+            ledger.mark_unknown("1", CID, "回执暂未确认")
+        if case == "delayed-expired":
+            posted -= 4000
+        if case == "delayed-card":
+            store.add(message(3, posted + 3, sender=ACCOUNT, kind=48, text="已有位置"))
+    store.add(message(2, posted, sender=ACCOUNT, text="岗位招聘正文"))
     if case in ("intervening", "duplicate", "card"):
         store.add(message(3, stamp+10, kind=48 if case == "card" else 2,
                           sender=PEER if case == "intervening" else ACCOUNT,
@@ -1060,8 +1121,66 @@ def test_rescan_opening_gap_once_from_the_original_outbox(client, monkeypatch, c
     for _ in range(2):
         agent._reconcile_opening_gaps(store, {**CFG, "cooldown":2}, ACCOUNT, set())
     cards = ledger.pending_opening_cards(time.time()+30)
-    assert [card["text_id"] for card in cards] == ([CID + ":2"] if case == "gap" else [])
-    assert agent._brain.log_receipt.call_count == int(case == "gap")
+    missing = case in ("gap", "delayed-text")
+    assert [card["text_id"] for card in cards] == ([CID + ":2"] if missing else [])
+    assert agent._brain.log_receipt.call_count == int(missing)
+
+
+@pytest.mark.parametrize("case", ["match", "outdated", "inbound", "newer", "wrong-id", "other-account",
+                                  "competing", "older-competitor", "different-body", "switched", "wrong-row"])
+def test_location_resume_for_read_punctuation_requires_unique_latest_outbound(client, monkeypatch, case):
+    agent, store, _ = client
+    store.names = {PEER: ".", "other": "."}
+    stamp = int(time.time()) - (3800 if case == "outdated" else 180)
+    body = ("[烟花]工厂直发工资，入职可先到现场参观工作环境和宿舍。"
+            "主要是负责包装和组装，安排岗位前可以看一下具体工作内容，有问题随时问我。"
+            "面试请带好身份证原件，到达工厂正门后给我打电话，我会出来接你一起进厂。")
+    store.add(message(1, stamp - 90000, text="你好"))
+    store.add(message(2, stamp, sender=PEER if case == "inbound" else ACCOUNT, text=body))
+    store.add(message(8, stamp - 600, sender=ACCOUNT, cid=f"S:{ACCOUNT}_third",
+                      text="工厂直发工资，目前有意向参加面试吗？"))
+    if case in ("competing", "older-competitor"):
+        store.add(message(3, stamp - (8000 if case == "older-competitor" else 5),
+                          cid=f"S:{ACCOUNT}_other", sender=ACCOUNT, text=body))
+    if case == "newer":
+        store.add(message(4, stamp + 2, text="不用了"))
+    pair = agent._posted_opening(store, "other" if case == "other-account" else ACCOUNT, CID,
+                                 CID + (":9" if case == "wrong-id" else ":2"),
+                                 body + "改动" if case == "different-body" else body)
+    if case not in ("match", "switched", "wrong-row"):
+        assert pair is None
+        return
+    assert pair
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "same"))
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "_fresh_cursors", lambda *_: {CID: (1, 2, 0)})
+    monkeypatch.setattr(agent, "_recipient_search_field", lambda: (1, b"search"))
+    monkeypatch.setattr(agent, "_opening_pair_row", lambda *args: (120, 140))
+    monkeypatch.setattr(agent, "_active_preview_row", lambda *_: case != "wrong-row")
+    monkeypatch.setattr(agent, "_chat_transcript", lambda *_: ("region", b"screen"))
+    monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *_: body if case != "switched" else body + "\n另一条来信")
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    agent.win.win32gui.GetWindowRect.return_value = (10, 20, 810, 620)
+    for attr in ("click", "tap", "hotkey"):
+        monkeypatch.setattr(agent.win, attr, MagicMock(), raising=False)
+
+    def open_chat(_store, term, content, *, expect_id, verify_db, dry, log):
+        assert dry and expect_id == CID
+        log("步骤0 前台就位")
+        agent.win.hotkey("ctrl", "v")
+        agent.win.tap("enter")
+        log("步骤1 打开私聊")
+        return {"ok": True}
+
+    agent.core_send.send.side_effect = open_chat
+    status, _, _ = agent._send_text(store, ".", CID, "", route="opening_card_recovery", log_fn=MagicMock(),
+                                     open_only=True, recovery_term=".", posted_opening=pair)
+    assert status == ("ready" if case == "match" else "blocked")
+    agent.win.click.assert_called_once_with(130, 160)
+    agent.win.tap.assert_not_called()
 
 
 @pytest.mark.parametrize("nickname", ["张先生", " ", "🐾", "1a b", ".", "9"])
@@ -2157,12 +2276,75 @@ def test_read_followup_needs_latest_unique_question_and_confirmed_opening(client
         assert not ledger.pending()
 
 
-@pytest.mark.parametrize("change", ["veto", "unique-long", "map", "isolated", "unknown", "newer", "sent", "other-chat",
+@pytest.mark.parametrize("case", ["match", "minute-conflict", "same-answer", "changed-ack", "wrong-clock",
+                                  "newer", "old", "unknown", "takeover", "sent", "no-candidate"])
+def test_read_returning_greeting_requires_its_own_acknowledged_answer(client, monkeypatch, tmp_path, case):
+    agent, store, ledger = client
+    stamp = int(time.mktime((*time.localtime()[:3], 12, 8, 24, 0, 0, -1)))
+    now = stamp + 6 * 3600
+    monkeypatch.setattr(agent.time, "time", lambda: now)
+    store.names = {PEER: "兴"}
+    prior = stamp - (8 if case == "old" else 2) * 86400
+    answer = "过来面试的时候请带好身份证原件，到正大门再联系我。"
+    draft = "你好，请问还有什么想了解的？"
+    store.add(message(1, prior - 60, sender=ACCOUNT, text="招聘正文"))
+    store.add(message(2, prior - 55, sender=ACCOUNT, kind=6, text="位置"))
+    store.add(message(3, prior, sender=ACCOUNT, text=answer))
+    store.add(message(4, prior + 120, text="不了" if case == "changed-ack" else "好的"))
+    row = message(5, stamp, text="你好")
+    store.add(row)
+    if case in ("minute-conflict", "same-answer"):
+        store.add(message(6, stamp if case == "minute-conflict" else prior - 1,
+                          sender=ACCOUNT, cid=f"S:{ACCOUNT}_other", text=answer))
+    if case in ("newer", "sent"):
+        store.add(message(7, stamp + 300, sender=ACCOUNT if case == "sent" else PEER, text=draft))
+    pair = agent._timed_job_question(store, ACCOUNT, CID, "5")
+    if case in ("newer", "sent", "minute-conflict", "old", "changed-ack"):
+        assert pair is None
+    else:
+        assert pair
+        clock = "12:09" if case == "wrong-clock" else "12:08"
+        assert agent._visible_timed_question(store, CID, pair, f"{answer}\n好的\n{clock}\n你好") == (
+            case not in ("same-answer", "wrong-clock"))
+        assert not agent._visible_timed_question(store, CID, pair, f"{answer}\n收到\n12:08\n你好")
+        if case in ("same-answer", "wrong-clock"):
+            return
+    ledger.queue_context(ACCOUNT, "before")
+    assert ledger.record_incoming(row)
+    ledger.record_opening_evidence(CID, CID + ":1", "0", 1, "招聘正文",
+                                   [(2, "v1", prior - 55, "sent", CID + ":2")])
+    ledger.save_reply_plan(CID, "5", "old", {"ok": True, "parts": [draft], "medias": []})
+    with ledger._welcome_conn() as db:
+        db.execute("UPDATE reply_plans SET attempted=1")
+        db.execute("""UPDATE reply_log SET status='held',scene='Agent',last_step='held',
+                    error=?,replied_at=?""", (agent._RECIPIENT_BLOCKED, stamp + 40))
+    if case == "unknown":
+        ledger.mark_unknown("5", CID, "回执不明")
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "stable")
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID} if case == "takeover" else set())
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", lambda *_: {CID: (5, 5, 0)})
+    monkeypatch.setattr(agent, "_visible_opening_candidate", lambda *a, **kw: case != "no-candidate")
+    assert agent._restore_opening_answer(store, CFG, ACCOUNT, now - 86400) == (case == "match")
+    if case == "match":
+        assert ledger.mark_recipient_blocked("5", CID, agent._STUCK_SEARCH)
+        ledger.save_reply_plan(CID, "5", "new", {"ok": True, "parts": [draft], "medias": []})
+        restarted = load_reply_store(tmp_path / "reply.db")
+        restarted.queue_context(ACCOUNT, "after")
+        monkeypatch.setattr(agent, "rlog", restarted)
+        monkeypatch.setattr(agent.time, "time", lambda: now + 600)
+        assert not agent._restore_opening_answer(store, CFG, ACCOUNT, now - 86400)
+
+
+@pytest.mark.parametrize("change", ["veto", "unique-long", "map", "isolated", "yesterday", "today-retry",
+                                    "unknown", "newer", "sent", "other-chat",
                                     "other-error", "paused", "unrecognized-recovery"])
 def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypatch, change):
     agent, store, ledger = client
     now = int(time.mktime((*time.localtime()[:3], 21, 0, 0, 0, 0, -1)))
-    monkeypatch.setattr(agent.time, "time", lambda: now)
+    elapsed = 86400 if change == "yesterday" else 0
+    monkeypatch.setattr(agent.time, "time", lambda: now + elapsed)
     store.names = {PEER: "ⅩⅢ."}
     store.add(message(1, now - 6600, sender=ACCOUNT, text="招聘正文"))
     store.add(message(2, now - 6590, sender=ACCOUNT, kind=6, text="位置"))
@@ -2183,16 +2365,18 @@ def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypa
     if change == "unrecognized-recovery":
         reason = "其他原因"
     error = "无法确定" if change == "other-error" else agent._RECIPIENT_BLOCKED
-    if change in ("map", "isolated"):
+    if change in ("map", "isolated", "yesterday", "today-retry"):
         reason = "按原来信的独有分句或完整预览复核单条岗位答复"
         if change == "isolated":
             reason = "按同帧独立来信和原会话记录复核未发的岗位答复"
+        if change in ("yesterday", "today-retry"):
+            reason = "按原会话末行完整文字复核未发的岗位答复"
         error = agent._STUCK_SEARCH
     with ledger._welcome_conn() as db:
         db.execute("UPDATE reply_plans SET attempted=1")
         db.execute("""UPDATE reply_log SET status='held',scene='Agent',last_step='held',
                     error=?,replied_at=?""", (error, now - 600))
-        if change in ("map", "isolated"):
+        if error == agent._STUCK_SEARCH:
             db.execute("UPDATE reply_plans SET attempted=0")
             db.execute("UPDATE reply_log SET last_step='recipient-blocked'")
         db.execute("""INSERT INTO reply_recoveries (conv_id,message_id,operator,reason,previous_status,
@@ -2210,8 +2394,9 @@ def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypa
     monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
     monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", lambda *_: {CID: (4, 4, 0)})
     monkeypatch.setattr(agent, "_visible_opening_candidate", lambda *a, **kw: True)
-    assert agent._restore_opening_answer(store, CFG, ACCOUNT, now - 86400) == (change == "veto" or long_question)
-    assert not agent._restore_opening_answer(store, CFG, ACCOUNT, now - 86400)
+    cutoff = now + elapsed - 86400
+    assert agent._restore_opening_answer(store, CFG, ACCOUNT, cutoff) == (change in ("veto", "yesterday") or long_question)
+    assert not agent._restore_opening_answer(store, CFG, ACCOUNT, cutoff)
 
 
 @pytest.mark.parametrize("case", ["match", "later", "takeover", "other-question", "negative", "wrong-invite"])
@@ -2472,6 +2657,7 @@ def test_read_namesake_sends_only_after_both_clocks_and_original_messages_match(
 def test_short_bubble_needs_both_unique_clocks_and_exact_selected_row(client, monkeypatch, change):
     agent, store, _ = client
     start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + 7200)
     greeting = "我已经添加了你，现在我们可以开始聊天了。"
     pair = ("2", start, start + 3131, greeting, "你好")
     if change == "shared-clock":
@@ -2507,6 +2693,7 @@ def test_short_bubble_needs_both_unique_clocks_and_exact_selected_row(client, mo
 def test_gray_tip_recheck_uses_the_original_frame_and_requires_the_complete_event(client, monkeypatch, case):
     agent, _, _ = client
     start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + 7200)
     greeting = "我已经添加了你，现在我们可以开始聊天了。"
     pair = ("2", start, start + 3131, greeting, "你好")
     first = f"1007\n你已添功了，现在可以开始聊夫了。\n{greeting}\n10:59\n你好"
@@ -2550,6 +2737,7 @@ def test_greeting_on_same_frame_needs_the_identical_first_character(client):
 def test_clipped_hello_requires_same_image_incoming_bubbles_and_two_clocks(client, monkeypatch, case):
     agent, _, _ = client
     start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + 7200)
     greeting = "我已经添加了你，现在我们可以开始聊天了。"
     pair = ("2", start, start + 3131, greeting, "你好")
     first = f"1007\n你已添加了，现在可以开始聊天了。\n{greeting}\n10:59\n仿奸"
@@ -2570,6 +2758,7 @@ def test_clipped_hello_requires_same_image_incoming_bubbles_and_two_clocks(clien
 def test_short_bubble_needs_independent_same_frame_proof(client, monkeypatch, change):
     agent, _, _ = client
     start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + 7200)
     greeting = "我已经添加了你，现在我们可以开始聊天了。"
     pair = ("2", start, start + 3131, greeting, "你好")
     first = f"1007\n你已添加了，现在可以开始聊天了。\n{greeting}\n10:59\n你妤"
