@@ -1277,6 +1277,69 @@ def test_rescan_opening_gap_once_from_the_original_outbox(client, monkeypatch, c
         audit.assert_called_once_with("opening_gap_blocked", scope="send", message_id="2", check="outbound_changed")
 
 
+@pytest.mark.parametrize("case", ["expired", "ready", "question", "attempted", "unknown", "newer", "wrong-version",
+                                  "other-account", "duplicate", "older", "takeover", "paused", "disabled",
+                                  "manual-hold", "already-sent", "no-receipt", "other-trigger", "new-card"])
+def test_timed_out_card_resumes_only_after_confirmed_opening_without_resending_text(client, monkeypatch, case):
+    agent, store, ledger = client
+    store.names = {PEER: ".", "other": "."}
+    ledger.queue_context(ACCOUNT, "worker")
+    stamp = int(time.mktime((*time.localtime()[:3], 18, 33, 8, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: stamp + (86401 if case == "older" else 36000))
+    body = "[烟花]工厂直发工资，欢迎到现场参观车间和宿舍。" * 6
+    greeting = "我已经添加了你，现在我们可以开始聊天了。"
+    for row in (message(1, stamp - 4000, text=greeting),
+                message(2, stamp - 3900, text="上班时间是几点" if case == "question" else "你好")):
+        store.add(row)
+        ledger.record_incoming(row)
+    store.add(message(3, stamp, sender=ACCOUNT, text=body))
+    store.add(message(4, stamp + (1 if case == "duplicate" else 900), cid=f"S:{ACCOUNT}_other",
+                      sender=ACCOUNT, text=body))
+    if case == "newer":
+        store.add(message(5, stamp + 5, text="不用了"))
+    if case == "new-card":
+        store.add(message(5, stamp + 5, sender=ACCOUNT, kind=48, text="正门"))
+    version = "a" * 64
+    ledger.record_opening_evidence(CID, CID + ":3", "9" if case == "other-trigger" else "2", 1, body,
+                                   [(2, version, stamp, "held", "")])
+    state = {"unknown": "unknown", "already-sent": "sent", "ready": "ready"}.get(case, "held")
+    with ledger._welcome_conn() as db:
+        db.execute("UPDATE reply_log SET scene='开场',status='held',last_step='recipient-blocked' WHERE message_id IN ('1','2')")
+        db.execute("UPDATE opening_cards SET created_at=?,state=?,error=?,attempts=?",
+                   (stamp + 10, state, "人工暂停" if case == "manual-hold" else "超过位置卡恢复时限", int(case == "attempted")))
+        if case == "no-receipt":
+            db.execute("UPDATE reply_log SET status='unknown' WHERE message_id LIKE 'opening:%'")
+        if case == "paused":
+            db.execute("INSERT INTO reply_queue_overrides(account_id,conv_id,paused,version) VALUES (?,?,1,'v')", (ACCOUNT, CID))
+    monkeypatch.setattr(agent, "_brain", MagicMock(reply_provider="agent"))
+    agent._brain.opening.return_value = {"ok": True, "version": "b" if case == "wrong-version" else version, "items": [
+        {"seq": 1, "kind": "text", "content": body},
+        {"seq": 2, "kind": "location", "location": {"name": "正门", "address": "面试点", "lng": 113.2, "lat": 23.8}}]}
+    agent._brain.opening_card_permission.return_value = "hold" if case == "disabled" else "allow"
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: case != "other-account")
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", False)
+    monkeypatch.setattr(agent, "_last_reply_at", 0)
+    monkeypatch.setattr(agent, "desktop_send_ready", lambda *_: (True, ""))
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID} if case == "takeover" else set())
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent, "_send_text", MagicMock(return_value=("ready", "", "")))
+    monkeypatch.setattr(agent, "_send_opening_card", MagicMock(return_value=("sent", "已确认", CID + ":6")))
+    for _ in range(2):
+        agent._reconcile_opening_gaps(store, CFG, ACCOUNT, set())
+        agent._resume_opening_cards(store, CFG, ACCOUNT)
+    sent = case in ("expired", "ready", "question")
+    assert agent._send_text.call_count == agent._send_opening_card.call_count == int(sent)
+    if sent:
+        args, kwargs = agent._send_text.call_args
+        assert args[2:] == (CID, "") and kwargs["open_only"]
+        assert kwargs["posted_opening"][-1] == "dated-posted"
+    with ledger._welcome_conn() as db:
+        outcomes = [r[0] for r in db.execute("SELECT status FROM reply_log WHERE message_id IN ('1','2') ORDER BY id")]
+        if sent:
+            assert tuple(db.execute("SELECT state,attempts,message_id FROM opening_cards").fetchone()) == ("sent", 1, CID + ":6")
+        assert outcomes == (["skipped", "skipped"] if sent and case != "question" else ["held", "held"])
+
+
 def test_numeric_opening_sender_matches_only_the_signed_in_account(client):
     agent, store, _ = client
     store.account = "12345"
@@ -1320,11 +1383,11 @@ def test_location_resume_for_read_punctuation_requires_unique_latest_outbound(cl
     pair = agent._posted_opening(store, "other" if case == "other-account" else ACCOUNT, CID,
                                  CID + (":9" if case == "wrong-id" else ":2"),
                                  body + "改动" if case == "different-body" else body)
-    if case not in ("match", "switched", "wrong-row", "delayed-copy"):
+    if case not in ("match", "switched", "wrong-row", "delayed-copy", "yesterday"):
         assert pair is None
         return
     assert pair
-    assert pair[-1] == ("timed-posted" if timed else "posted")
+    assert pair[-1] == ("dated-posted" if case == "yesterday" else "timed-posted" if timed else "posted")
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
     monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "same"))
@@ -1355,6 +1418,80 @@ def test_location_resume_for_read_punctuation_requires_unique_latest_outbound(cl
     assert status == ("ready" if case in ("match", "delayed-copy") else "blocked")
     agent.win.click.assert_called_once_with(130, 160)
     agent.win.tap.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["ok", "wrong-minute", "today", "ambiguous", "off-center", "not-outgoing",
+                                  "wrong-start", "later-bubble", "lost-final-word", "other-body", "wrong-clock"])
+def test_dated_posted_card_requires_original_clock_and_complete_bubble(client, monkeypatch, case):
+    agent, _, _ = client
+    stamp = int(time.mktime((*time.localtime()[:3], 18, 33, 8, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: stamp + 36000)
+    body = "[烟花]工厂直发工资，欢迎咨询\n" + "可以先到工厂看一下环境和宿舍，交通方便。" * 5 + "找我看车间+办理入职"
+    pair = ("2", stamp, stamp, body, "工厂直发", CID + ":2", "dated-posted")
+    raw = b"pixels"
+    monkeypatch.setattr(agent, "_transcript_rgb", lambda frame: (raw, 1200, 840) if frame == b"same" else None)
+    bands = [[548, 30, 652, 51], [178, 110, 938, 137], [178, 154, 1174, 182], [178, 198, 314, 226]]
+    if case == "off-center":
+        bands[0] = [16, 30, 120, 51]
+    if case == "not-outgoing":
+        bands[-1][0] = 18
+    if case == "ambiguous":
+        bands.append([548, 271, 652, 292])
+    monkeypatch.setattr(agent, "_transcript_bands", lambda *args: bands)
+    label = {"wrong-minute": "昨天18:34", "today": "18:33"}.get(case, "昨天18：33")
+    start = "其他岗位，入职说明" if case == "wrong-start" else "烟花工厂直发工资"
+    reader = MagicMock(return_value=label + "\n" + start)
+    monkeypatch.setattr(agent, "_dated_line_ocr", reader)
+    first = body[:-3]
+    if case == "wrong-clock":
+        first = "昨天18:35\n" + first
+    if case == "later-bubble":
+        first += "\n暂时不去"
+    if case == "other-body":
+        first = "另一家企业的介绍" * 17 + first[-16:]
+    retry = MagicMock(return_value=case != "lost-final-word")
+    monkeypatch.setattr(agent, "_reread_posted_suffix", retry)
+    assert agent._verify_posted_transcript(pair, first, b"same") == (case == "ok")
+    if case in ("later-bubble", "other-body", "wrong-clock"):
+        retry.assert_not_called()
+    if case == "ok":
+        assert reader.call_args.args[3] == bands[:2]
+        retry.assert_called_once_with(pair, (raw, 1200, 840))
+
+
+@pytest.mark.parametrize("case", ["complete", "partial", "changed", "added"])
+def test_posted_suffix_rechecks_the_entire_same_frame(client, monkeypatch, case):
+    agent, _, _ = client
+    body = "工厂直发工资，工资按时到账，欢迎先到厂门口看工作环境。" * 5 + "找我看车间+办理入职"
+    pair = ("2", 0, 0, body, "工厂直发", CID + ":2", "posted")
+    decoded = ((b"\0" + b"\xc9\xe7\xff" * 640) * 240, 640, 240)
+    shot = MagicMock()
+    monkeypatch.setitem(sys.modules, "screenshot", shot)
+    second = {"partial": body[:-1], "changed": "另一个岗位" * 30 + body[-12:], "added": body + "暂时不去"}.get(case, body)
+    monkeypatch.setattr(agent, "_read_recipient_ocr", MagicMock(return_value=second))
+    assert agent._reread_posted_suffix(pair, decoded) == (case == "complete")
+    assert shot.encode_png.call_args_list[0].args[:2] == (640, 240)
+    assert agent._read_recipient_ocr.call_count <= 2
+
+
+@pytest.mark.parametrize("case", ["one", "twins", "short", "draft", "wrong-day"])
+def test_dated_posted_preview_separates_a_short_followup(client, monkeypatch, case):
+    agent, _, _ = client
+    stamp = int(time.mktime((*time.localtime()[:3], 18, 33, 8, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: stamp + (7200 if case == "wrong-day" else 36000))
+    shot = MagicMock()
+    monkeypatch.setitem(sys.modules, "screenshot", shot)
+    shot.grab.side_effect = [(800, 400, b""), (1600, 800, bytes(1600 * 800 * 4))]
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    monkeypatch.setattr(agent, "_chat_pane_left", lambda *_: 300)
+    label = {"short": "工厂直发", "draft": "[草稿][烟花]工厂直发工资"}.get(case, "[烟工厂直发工资．")
+    lines = [{"text": label, "y": 406}, {"text": "工厂直发工资亲自面试", "y": 532}]
+    if case == "twins":
+        lines.append({"text": "[烟花]工厂直发工资", "y": 280})
+    monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *a, **kw: agent.json.dumps({"lines": lines}))
+    pair = ("2", stamp, stamp, "[烟花]工厂直发工资，欢迎咨询", "工厂直发", CID + ":2", "dated-posted")
+    assert agent._opening_pair_row(pair, 1) == ((120, 203) if case == "one" else None)
 
 
 @pytest.mark.parametrize("nickname", ["张先生", " ", "🐾", "1a b", ".", "9"])
