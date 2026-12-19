@@ -681,7 +681,7 @@ def test_namesake_yesterday_requires_exact_system_event_and_day(client, monkeypa
 
 @pytest.mark.parametrize("case", ["draft", "duplicate", "wrong-prefix", "no-draft", "title", "other-title",
                                   "with-wechat", "split-draft", "opening-draft", "duplicate-split",
-                                  "posted", "posted-draft", "posted-twice"])
+                                  "posted", "posted-draft", "posted-twice", "posted-clock", "posted-unrelated-clock"])
 def test_preview_only_navigates_one_matching_row(client, monkeypatch, case):
     agent, _, _ = client
     stamp = int(time.mktime((*time.localtime()[:3], 18, 0, 6, 0, 0, -1)))
@@ -720,9 +720,15 @@ def test_preview_only_navigates_one_matching_row(client, monkeypatch, case):
         lines = [{"text": "[烟花]工厂直发…", "y": 280}]
         if case == "posted-draft":
             lines[0]["text"] = "[草稿]" + lines[0]["text"]
-        if case == "posted-twice":
+        if case in ("posted-twice", "posted-clock", "posted-unrelated-clock"):
             lines.append({"text": "工厂直发…", "y": 406})
+        if case.endswith("-clock"):
+            monkeypatch.setattr(agent.time, "time", lambda: stamp + 5400)
+            clock = (120, 182 if case == "posted-clock" else 245)
+            monkeypatch.setattr(agent, "_unread_time_row", lambda *args: clock)
     expected = (120, 140) if case in ("draft", "title", "with-wechat", "split-draft", "opening-draft", "posted") else None
+    if case == "posted-clock":
+        expected = (120, 203)
     assert agent._opening_pair_row(pair, 1, draft) == expected
     assert b"preview" in screenshot.encode_png.call_args.args[2]
 
@@ -1083,26 +1089,34 @@ def test_find_original_turn_from_account_and_unique_inbound(client, name):
 
 
 @pytest.mark.parametrize("case", ["gap", "card", "older", "intervening", "takeover", "other-account", "duplicate",
-                                  "paused", "delayed-text", "delayed-card", "delayed-expired", "delayed-unknown"])
+                                  "paused", "delayed-text", "delayed-card", "delayed-expired", "delayed-unknown",
+                                  "delayed-long", "delayed-rival", "delayed-newer", "delayed-too-old"])
 def test_rescan_opening_gap_once_from_the_original_outbox(client, monkeypatch, case):
     agent, store, ledger = client
     stamp = int(time.time()) - (4000 if case == "older" else 80)
     ledger.queue_context(ACCOUNT, "worker")
-    row = message(1, stamp, text="做暑假工")
+    row = message(1, stamp - 90000 if case.startswith("delayed") else stamp, text="做暑假工")
     store.add(row)
     ledger.record_incoming(row)
     posted = stamp + 5
+    body = "岗位招聘正文"
     if case.startswith("delayed"):
         with ledger._welcome_conn() as db:
-            db.execute("""UPDATE reply_log SET status='held',scene='开场',last_step='recipient-blocked',
-                          msg_time=msg_time-90000""")
+            db.execute("""UPDATE reply_log SET status='held',scene='开场',last_step='recipient-blocked'""")
         if case == "delayed-unknown":
             ledger.mark_unknown("1", CID, "回执暂未确认")
         if case == "delayed-expired":
             posted -= 4000
+        if case in ("delayed-long", "delayed-rival", "delayed-newer", "delayed-too-old"):
+            body = "工厂直发工资，欢迎到现场参观车间和宿舍。" * 6
+            posted -= 15000 if case == "delayed-too-old" else 5400
+            if case == "delayed-rival":
+                store.add(message(3, posted + 2, sender=ACCOUNT, cid=f"S:{ACCOUNT}_other", text=body))
+            if case == "delayed-newer":
+                store.add(message(3, posted + 2, text="谢谢"))
         if case == "delayed-card":
             store.add(message(3, posted + 3, sender=ACCOUNT, kind=48, text="已有位置"))
-    store.add(message(2, posted, sender=ACCOUNT, text="岗位招聘正文"))
+    store.add(message(2, posted, sender=ACCOUNT, text=body))
     if case in ("intervening", "duplicate", "card"):
         store.add(message(3, stamp+10, kind=48 if case == "card" else 2,
                           sender=PEER if case == "intervening" else ACCOUNT,
@@ -1116,12 +1130,12 @@ def test_rescan_opening_gap_once_from_the_original_outbox(client, monkeypatch, c
     monkeypatch.setattr(agent, "_save_greeted", MagicMock())
     monkeypatch.setattr(agent, "_brain", MagicMock(reply_provider="agent"))
     agent._brain.opening.return_value = {"ok":True, "version":"v", "items":[
-        {"seq":1, "kind":"text", "content":"岗位招聘正文"},
+        {"seq":1, "kind":"text", "content":body},
         {"seq":2, "kind":"location", "location":{"name":"正门","address":"面试点","lng":113.2,"lat":23.8}}]}
     for _ in range(2):
         agent._reconcile_opening_gaps(store, {**CFG, "cooldown":2}, ACCOUNT, set())
     cards = ledger.pending_opening_cards(time.time()+30)
-    missing = case in ("gap", "delayed-text")
+    missing = case in ("gap", "delayed-text", "delayed-long")
     assert [card["text_id"] for card in cards] == ([CID + ":2"] if missing else [])
     assert agent._brain.log_receipt.call_count == int(missing)
 
@@ -1131,7 +1145,7 @@ def test_rescan_opening_gap_once_from_the_original_outbox(client, monkeypatch, c
 def test_location_resume_for_read_punctuation_requires_unique_latest_outbound(client, monkeypatch, case):
     agent, store, _ = client
     store.names = {PEER: ".", "other": "."}
-    stamp = int(time.time()) - (3800 if case == "outdated" else 180)
+    stamp = int(time.time()) - (4 * 3600 + 1 if case == "outdated" else 180)
     body = ("[烟花]工厂直发工资，入职可先到现场参观工作环境和宿舍。"
             "主要是负责包装和组装，安排岗位前可以看一下具体工作内容，有问题随时问我。"
             "面试请带好身份证原件，到达工厂正门后给我打电话，我会出来接你一起进厂。")

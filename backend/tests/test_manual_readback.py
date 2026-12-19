@@ -218,6 +218,45 @@ def test_automatic_sends_also_require_unique_new_target_row(database, route, new
     assert bool(message_id) is (new_rows == 1)
 
 
+@pytest.mark.parametrize("case", ["delayed", "competing", "wrong-chat", "old-id", "different-body", "account-changed"])
+def test_auto_missing_receipt_checks_fresh_outbox_without_resending(database, case, monkeypatch):
+    agent = load_autopilot()
+    cid = COMMAND["contact_id"]
+    database.insert(101)
+    monkeypatch.setattr(agent.time, "time", lambda: 102.25)
+    monkeypatch.setattr(agent.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(agent, "_recipient_guard_enabled", lambda _: False)
+
+    def sender(*args, log, **kwargs):
+        log("步骤3 输入框校验通过")
+        agent.win.tap("enter")
+        log("步骤4 已回车发送")
+        return {"ok": True, "conversation_id": ""}
+
+    def refresh(store):
+        with closing(sqlite3.connect(database.path)) as con, con:
+            if case != "wrong-chat":
+                text = "other body" if case == "different-body" else COMMAND["content"]
+                con.execute("INSERT OR IGNORE INTO message_table VALUES (?,?,?,102,2,?)",
+                            (99 if case == "old-id" else 102, cid, ACCOUNT_ID, text))
+            if case in ("competing", "wrong-chat"):
+                con.execute("INSERT OR IGNORE INTO message_table VALUES (103,?,?,102,2,?)",
+                            (f"S:{ACCOUNT_ID}_other", ACCOUNT_ID, COMMAND["content"]))
+        if case == "account-changed":
+            monkeypatch.setattr(store, "self_id", lambda: "another-account")
+
+    monkeypatch.setattr(agent, "refresh_store", refresh)
+    agent.core_send.send.side_effect = sender
+    status, detail, receipt = agent._send_text(database.store, COMMAND["nickname"], cid, COMMAND["content"],
+                                               route="auto", log_fn=MagicMock())
+    if case == "delayed":
+        assert (status, receipt) == ("sent", f"{cid}:102")
+    else:
+        assert (status, receipt) == ("unknown", "")
+        assert agent._is_target_miss(detail)
+    agent.core_send.send.assert_called_once()
+
+
 @pytest.mark.parametrize("case", ["same-chat", "competing-chat", "wrong-chat"])
 @pytest.mark.parametrize("route", ["opening", "manual_attachment"])
 @pytest.mark.parametrize("core_matched", [False, True])

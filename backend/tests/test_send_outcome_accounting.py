@@ -782,6 +782,18 @@ def test_send_events_link_foreground_samples_without_message_content(agent, monk
     assert fields[-1]["outcome"] == "unknown"
     assert fields[-1]["reason_code"] == "target_conversation_missing"
     assert "hidden-test-body" not in lines and "hidden-test-hint" not in lines
+    assert _status_of(agent.rlog) == "unknown"
+    assert agent._consecutive_send_failures == 0
+    assert agent.rlog.pending(include_failed=True) == []
+
+    agent.rlog.record_incoming({
+        "id": 11, "conv_id": "S:second", "conv_name": "Second",
+        "text": "shift?", "type": 2, "time": 110,
+    })
+    agent.core_send.send.side_effect = None
+    agent.core_send.send.return_value = {"ok": True, "conversation_id": "S:second"}
+    assert agent.drain(MagicMock(), CFG)["sent"] == 1
+    assert [call.kwargs["expect_id"] for call in agent.core_send.send.call_args_list] == ["S:customer", "S:second"]
 
 
 def test_approved_recovery_requeues_only_selected_unknown_record(tmp_path):

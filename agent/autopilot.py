@@ -228,7 +228,13 @@ _consecutive_send_failures = 0
 # login_required 去推登录二维码——业务整体停摆，比个别会话发错更严重。
 # 现在这类只把该会话 hold 住，不影响全局发送能力。
 _POST_SUBMIT_UNVERIFIED = "已执行发送，但发送结果未确认，请核对实际落点"
-_TARGET_MISS_HINTS = ("回读发现消息落到其他会话", "未回读到目标会话中唯一的新消息", _POST_SUBMIT_UNVERIFIED)
+_TARGET_RECEIPT_MISSING = "已执行发送，企微库未确认目标会话，请核对实际落点"
+_AMBIGUOUS_OUTBOUND = "同一发送时段有多条新增出站，需核对实际落点"
+_DUPLICATE_OUTBOUND = "同一发送时段有多个会话出现相同正文，需核对实际落点"
+_TARGET_MISS_HINTS = (
+    "回读发现消息落到其他会话", "未回读到目标会话中唯一的新消息",
+    _POST_SUBMIT_UNVERIFIED, _TARGET_RECEIPT_MISSING, _AMBIGUOUS_OUTBOUND, _DUPLICATE_OUTBOUND,
+)
 
 
 def _is_target_miss(detail: str) -> bool:
@@ -259,6 +265,7 @@ GREET_STATE = ROOT / ".greeted.json"
 GREET_STATE_LIMIT = 2000                     # 只留最近 N 个会话，文件不会无限长
 REPORT_INTERVAL = 30.0                       # 心跳/上报间隔（按时间戳判断，不 sleep）
 RECOVERY_REPLY_MAX_AGE = 3600
+VERIFIED_OPENING_CARD_MAX_AGE = 4 * 3600
 APPOINTMENT_RECOVERY_MAX_AGE = 2 * 3600
 OPENING_RESTART_CARD_EVIDENCE_SECONDS = 90
 _MAX_WECOM_SECONDS_TIMESTAMP = 32_503_680_000
@@ -4635,6 +4642,12 @@ def _opening_pair_row(pair, hwnd, draft=""):
     # elsewhere in the list does not compete with a unique draft.
     if drafts or (len(pair) == 5 and prefix and marker_rows):
         hits = drafts
+    # Short follow-ups and full openings can share a preview. The outbox
+    # minute selects a candidate only; the full chat still has to match.
+    if posted and len(hits) > 1 and time.localtime(pair[2])[:3] == time.localtime(time.time())[:3]:
+        clock = _unread_time_row([(False, pair[2], pair[0])], pair[0], [], hwnd, divider)
+        if clock:
+            hits = [point for point in hits if 12 <= point[1] - clock[1] <= 35]
     if len(hits) != 1:
         log("history_preview_unmatched", scope="send", message_id=pair[0], hits=len(hits),
             lines=len(lines), drafts=len(drafts), marker_rows=len(marker_rows), divider=divider)
@@ -4916,7 +4929,7 @@ def _posted_opening(store, account, cid, text_id, expected):
                     or _opening_outbound_text(last[4]) != body):
                 return None
             stamp = _to_ts(last[1])
-            if not 0 <= time.time() - stamp <= RECOVERY_REPLY_MAX_AGE:
+            if not 0 <= time.time() - stamp <= VERIFIED_OPENING_CARD_MAX_AGE:
                 return None
             # Short follow-ups can quote the first words of the opening.
             # Reject any competing body that could pass the same tail check,
@@ -5672,7 +5685,14 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             reason = "window_hidden"
     elif (full_readback and core_step >= 4) or (not target_match and route != "manual"):
         status, reason = "unknown", "target_conversation_missing"
-        detail = "已执行发送，企微库未确认目标会话，请核对实际落点"
+        detail = _TARGET_RECEIPT_MISSING if core_step >= 4 else "未确认发送步骤和目标会话，请核对实际落点"
+        # A late plain-text receipt needs the same cross-chat check as an opening.
+        # Only trust rows newer than the pre-Enter watermark in this dispatch window.
+        delayed_auto = (route == "auto" and core_step >= 4 and not observed_cid
+                        and dispatch_after is not None and message_watermark is not None)
+        if delayed_auto:
+            full_readback = True
+            sent_after = dispatch_after
         # Step 4 is emitted after the existing sender presses Enter, including
         # on accounts where the optional recipient hook is disabled.
         dispatched = send_enter_dispatched or (full_readback and core_step >= 4)
@@ -5703,10 +5723,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 if full_readback and any(":" in mid for mid in candidates):
                     reason = "wrong_conversation" if len(candidates) == 1 else "target_message_ambiguous"
                     detail = ("回读发现消息落到其他会话，请核对实际落点" if len(candidates) == 1
-                              else "同一发送时段有多个会话出现相同正文，需核对实际落点")
+                              else _DUPLICATE_OUTBOUND)
                     break
                 if len(new_outbound) == 1 and len(candidates) == 1:
-                    status, reason = "sent", "fragmented_target_message_confirmed"
+                    if delayed_auto and (not candidates[0].isdecimal() or int(candidates[0]) <= message_watermark):
+                        break
+                    status = "sent"
+                    reason = "target_message_confirmed" if delayed_auto else "fragmented_target_message_confirmed"
                     detail = "已发送并回读确认"
                     message_id = f"{cid}:{candidates[0]}"
                     target_match = True
@@ -5714,7 +5737,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 if len(new_outbound) > 1:
                     reason = "target_message_ambiguous"
                     if full_readback:
-                        detail = "同一发送时段有多条新增出站，需核对实际落点"
+                        detail = _AMBIGUOUS_OUTBOUND
                     break
     else:
         after = (_outbound_snapshot(store, cid, include_type_zero=True)
@@ -7025,7 +7048,8 @@ def _opening_card_entries(opening: dict, index: int, cooldown: float,
 
 
 def _record_historical_opening(cid: str, greeted: set[str], opening: dict, history, match: tuple,
-                               trigger_id: str, cooldown: float, *, attempt=False, reply_id="") -> bool:
+                               trigger_id: str, cooldown: float, *, attempt=False, reply_id="",
+                               card_max_age=RECOVERY_REPLY_MAX_AGE) -> bool:
     mid, stamp = match
     text_id = f"{cid}:{mid}"
     item = opening["items"][0]
@@ -7033,7 +7057,7 @@ def _record_historical_opening(cid: str, greeted: set[str], opening: dict, histo
     oldest = min((timestamp, int(message_id)) for message_id, timestamp in (prior or [match]))
     after_opening = [row for row in history if (row[1], int(row[0])) > oldest]
     cards = _opening_card_entries(opening, 0, cooldown, history=after_opening, cid=cid,
-                                  allow_missing=time.time() - stamp <= RECOVERY_REPLY_MAX_AGE and len(history) < 500)
+                                  allow_missing=time.time() - stamp <= card_max_age and len(history) < 500)
     if not rlog.record_opening_evidence(cid, text_id, trigger_id, int(item["seq"]), item["content"], cards,
                                         resolve_attempt=attempt, reply_id=reply_id):
         return False
@@ -7126,8 +7150,16 @@ def _reconcile_opening_gaps(store, cfg, account, greeted):
             continue
         matches = _opening_text_match(history, expected)
         if (len(matches) != 1 or matches[0][0] != str(history[0][0])
-                or not max(row["msg_time"], cutoff) <= _to_ts(matches[0][1]) <= time.time()):
+                or not row["msg_time"] <= _to_ts(matches[0][1]) <= time.time()):
             continue
+        card_max_age = RECOVERY_REPLY_MAX_AGE
+        if _to_ts(matches[0][1]) < cutoff:
+            # Only a recipient-blocked, never-attempted opening can enter
+            # this branch through the older inbound predicate above.
+            text_id = f"{cid}:{matches[0][0]}"
+            if not _posted_opening(store, account, cid, text_id, expected):
+                continue
+            card_max_age = VERIFIED_OPENING_CARD_MAX_AGE
         try:
             with closing(store._conn("message.db")) as db:
                 latest = db.execute("""SELECT message_id FROM message_table WHERE conversation_id=?
@@ -7138,7 +7170,8 @@ def _reconcile_opening_gaps(store, cfg, account, greeted):
             continue
         if not _opening_account_matches(store, account):
             return
-        _record_historical_opening(cid, greeted, opening, history, matches[0], row["message_id"], float(cfg["cooldown"]))
+        _record_historical_opening(cid, greeted, opening, history, matches[0], row["message_id"],
+                                   float(cfg["cooldown"]), card_max_age=card_max_age)
 
 
 def _opening_needed(cid: str, greeted: set[str]) -> bool:
