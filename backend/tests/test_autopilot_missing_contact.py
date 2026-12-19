@@ -724,13 +724,43 @@ def test_preview_only_navigates_one_matching_row(client, monkeypatch, case):
             lines.append({"text": "工厂直发…", "y": 406})
         if case.endswith("-clock"):
             monkeypatch.setattr(agent.time, "time", lambda: stamp + 5400)
-            clock = (120, 182 if case == "posted-clock" else 245)
-            monkeypatch.setattr(agent, "_unread_time_row", lambda *args: clock)
+            clock = 182 if case == "posted-clock" else 245
+            replies = iter([{"lines": lines}, {"lines": [{"text": "18:00", "y": clock * 2}]}])
+            monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *a, **kw: agent.json.dumps(next(replies)))
     expected = (120, 140) if case in ("draft", "title", "with-wechat", "split-draft", "opening-draft", "posted") else None
     if case == "posted-clock":
         expected = (120, 203)
     assert agent._opening_pair_row(pair, 1, draft) == expected
-    assert b"preview" in screenshot.encode_png.call_args.args[2]
+    assert b"preview" in screenshot.encode_png.call_args_list[0].args[2]
+
+
+@pytest.mark.parametrize("case", ["one-intersection", "same-clock-and-text", "clock-only", "draft"])
+def test_posted_preview_intersects_duplicate_clocks_on_one_frame(client, monkeypatch, case):
+    agent, _, _ = client
+    stamp = int(time.mktime((*time.localtime()[:3], 18, 33, 8, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: stamp + 7200)
+    screenshot = MagicMock()
+    monkeypatch.setitem(sys.modules, "screenshot", screenshot)
+    screenshot.grab.side_effect = [(800, 600, b""), (1600, 1200, bytes(1600 * 1200 * 4))]
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    monkeypatch.setattr(agent, "_chat_pane_left", lambda *_: 300)
+    previews = [{"text": "开通了联系人", "y": 280}, {"text": "[烟花]工厂直发", "y": 406},
+                {"text": "工厂直发工资", "y": 532}]
+    clocks = [{"text": "18:33", "y": 238}, {"text": "18:33", "y": 364}, {"text": "18:01", "y": 490}]
+    if case == "same-clock-and-text":
+        previews[0]["text"] = "工厂直发"
+    if case == "clock-only":
+        clocks[1]["text"] = "18:32"
+    if case == "draft":
+        previews[1]["text"] = "[草稿]工厂直发"
+        previews[0]["text"] = "工厂直发"
+        clocks[0]["text"] = "18:32"
+    replies = iter([{"lines": previews}, {"lines": clocks}])
+    monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *a, **kw: agent.json.dumps(next(replies)))
+    pair = ("2", stamp, stamp, "原始正文", "工厂直发", CID + ":2", "posted")
+    assert agent._opening_pair_row(pair, 1) == ((120, 203) if case == "one-intersection" else None)
+    assert screenshot.grab.call_count == 2
 
 
 @pytest.mark.parametrize("case", ["aligned", "other", "moved", "duplicate", "draft", "lost-foreground"])
@@ -1167,12 +1197,31 @@ def test_rescan_opening_gap_once_from_the_original_outbox(client, monkeypatch, c
     agent._brain.opening.return_value = {"ok":True, "version":"v", "items":[
         {"seq":1, "kind":"text", "content":body},
         {"seq":2, "kind":"location", "location":{"name":"正门","address":"面试点","lng":113.2,"lat":23.8}}]}
+    audit = MagicMock()
+    monkeypatch.setattr(agent, "log", audit)
     for _ in range(2):
         agent._reconcile_opening_gaps(store, {**CFG, "cooldown":2}, ACCOUNT, set())
     cards = ledger.pending_opening_cards(time.time()+30)
     missing = case in ("gap", "delayed-text", "delayed-long")
     assert [card["text_id"] for card in cards] == ([CID + ":2"] if missing else [])
     assert agent._brain.log_receipt.call_count == int(missing)
+    if case == "delayed-rival":
+        audit.assert_called_once_with("opening_gap_blocked", scope="send", message_id="2", check="competing_text")
+    if case == "delayed-newer":
+        audit.assert_called_once_with("opening_gap_blocked", scope="send", message_id="2", check="outbound_changed")
+
+
+def test_numeric_opening_sender_matches_only_the_signed_in_account(client):
+    agent, store, _ = client
+    store.account = "12345"
+    cid = "S:12345_67890"
+    stamp = int(time.time()) - 100
+    store.add(message(1, stamp, cid=cid, sender=12345, text="已发招聘正文"))
+    store.add(message(2, stamp + 1, cid=cid, sender=67890, kind=6, text="对方的位置"))
+    store.add(message(3, stamp + 2, cid=cid, sender=12345, kind=6, text="正门"))
+    history = agent._opening_history(store, store.account, cid)
+    assert [row[0] for row in history] == [3, 1]
+    assert agent._location_outbound(store, cid, cid + ":1") == {"3": "正门"}
 
 
 @pytest.mark.parametrize("case", ["match", "outdated", "inbound", "newer", "wrong-id", "other-account",
