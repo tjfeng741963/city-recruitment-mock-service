@@ -4593,16 +4593,20 @@ def _opening_pair_row(pair, hwnd, draft=""):
     result = _read_recipient_ocr((image,), "zh-Hans-CN", words=True)
     if not result or win.win32gui.GetForegroundWindow() != hwnd:
         return None
-    lines = []
-    fragments = sorted(json.loads(result)["lines"], key=lambda line: (line["y"], line.get("x", 0)))
-    for fragment in fragments:
-        y = int(fragment["y"]) // 2
-        x = int(fragment.get("x", 0))
-        value = "".join(fragment["text"].split())
-        if lines and y - lines[-1][1] <= 4:
-            value = lines[-1][0] + value
-            _, y, x = lines.pop()
-        lines.append((value, y, x))
+    def preview_lines(raw, padding=0):
+        lines = []
+        fragments = sorted(json.loads(raw)["lines"], key=lambda line: (line["y"], line.get("x", 0)))
+        for fragment in fragments:
+            y = (int(fragment["y"]) - padding) // 2
+            x = int(fragment.get("x", 0))
+            value = "".join(fragment["text"].split())
+            if lines and y - lines[-1][1] <= 4:
+                value = lines[-1][0] + value
+                _, y, x = lines.pop()
+            lines.append((value, y, x))
+        return lines
+
+    lines = preview_lines(result)
     draft_text = "".join((draft or "").split())
     prefix = draft_text[:4]
     # Emoji codes can be rendered as an icon in the list. Check the four
@@ -4642,6 +4646,34 @@ def _opening_pair_row(pair, hwnd, draft=""):
     # elsewhere in the list does not compete with a unique draft.
     if drafts or (len(pair) == 5 and prefix and marker_rows):
         hits = drafts
+    if name and not hits:
+        # Windows OCR sometimes splits a two-character greeting into radicals
+        # depending on its vertical position. Re-read the identical pixels,
+        # requiring both the original title and the exact greeting on one row.
+        titles = [y for label, y, _ in lines if label.removesuffix("@微信") == name]
+        if len(titles) != 1:
+            return None
+        title = titles[0]
+        if any(len(marker_rows.get(y, ())) >= 8 for y in range(2 * title + 18, 2 * title + 90)):
+            return None
+        for padding in (2, 6, 4):
+            padded = b"\xff" * (padding * width * 4) + cleaned
+            image = encode_png(width, h + padding, padded)
+            raw = _read_recipient_ocr((image,), "zh-Hans-CN", words=True)
+            if win.win32gui.GetForegroundWindow() != hwnd:
+                return None
+            if not raw:
+                continue
+            reread = preview_lines(raw, padding)
+            labels = [y for label, y, _ in reread if label.removesuffix("@微信") == name]
+            if len(labels) > 1 or labels and abs(labels[0] - title) > 4:
+                return None
+            if labels:
+                hits = [(divider * 2 // 5, y) for text, y, _ in reread
+                        if 75 <= y < height - 10 and 12 <= y - title <= 35
+                        and _bubble_line(text.removesuffix("昨天")) == _bubble_line(pair[4])]
+                if hits:
+                    break
     # Short follow-ups and full openings can share a preview. The outbox
     # minute selects a candidate only; the full chat still has to match.
     if posted and len(hits) > 1 and time.localtime(pair[2])[:3] == time.localtime(time.time())[:3]:
@@ -8108,6 +8140,46 @@ def _restore_expired_media(store, cfg, account, cutoff):
     return False
 
 
+def _restore_generation_failure(store, cfg, account, cutoff):
+    """Retry a transient model failure once, only before any delivery was attempted."""
+    if not account or account != rlog._queue_account or _reply_source_identity()[0] != "agent":
+        return False
+    eligible = f"""SELECT selected.* FROM reply_log selected
+        WHERE selected.status='held' AND selected.last_step='held' AND selected.attempts=0
+        AND selected.msg_time>=? AND selected.replied_at<=?
+        AND selected.error GLOB 'Agent 暂停，待人工处理：ValueError: 模型返回 HTTP 50[234]：*'
+        AND {rlog._HAS_INBOUND_TEXT.format(row="selected")}
+        AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE} AND NOT {rlog._UNCERTAIN_CONVERSATION_SEND}
+        AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides WHERE account_id=? AND conv_id=selected.conv_id AND paused=1)
+        AND NOT EXISTS (SELECT 1 FROM reply_plans WHERE conv_id=selected.conv_id AND message_id=selected.message_id)
+        AND NOT EXISTS (SELECT 1 FROM reply_deliveries WHERE conv_id=selected.conv_id AND message_id=selected.message_id)
+        AND NOT EXISTS (SELECT 1 FROM reply_recoveries WHERE conv_id=selected.conv_id AND message_id=selected.message_id)
+        AND NOT EXISTS (SELECT 1 FROM welcome_deliveries WHERE conv_id=selected.conv_id AND state NOT IN ('sent','cancelled'))"""
+    params = (cutoff, time.time() - 60, account)
+    with rlog._welcome_conn() as db:
+        rows = db.execute(eligible + " ORDER BY selected.msg_time DESC", params).fetchall()
+    for raw in rows:
+        row = dict(raw)
+        cid, mid = row["conv_id"], row["message_id"]
+        if (cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions()
+                or is_system_conv(cid, row["conv_name"]) or not match_target(row, cfg["target"])
+                or not _opening_account_matches(store, account) or not _catchup_still_unanswered(store, account, row)):
+            continue
+        with rlog._welcome_conn() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute(eligible + " AND selected.id=? AND selected.replied_at=?",
+                              (*params, row["id"], row["replied_at"])).fetchone():
+                continue
+            db.execute("UPDATE reply_log SET status='pending',last_step='catchup-queued',error=NULL WHERE id=?", (row["id"],))
+            db.execute("""INSERT INTO reply_recoveries
+                (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)
+                VALUES (?,?,'自动补回','模型暂时不可用，复核原来信后重新生成一次','held',?,?)""",
+                       (cid, mid, row["error"], time.time()))
+        log("generation_retry_queued", scope="queue", message_id=mid)
+        return True
+    return False
+
+
 def _restore_skipped_visit_answer(store, cfg, account, cutoff):
     """Re-evaluate a skipped merged answer to an observed weekday visit invitation once."""
     if _recipient_binding_enabled or rlog._queue_account != account:
@@ -8164,6 +8236,7 @@ def _restore_skipped_visit_answer(store, cfg, account, cutoff):
 def _restore_catchup(store, cfg, account):
     cutoff = time.time() - 24 * 3600
     if (_restore_misrouted_opening(store, cfg, account, cutoff)
+            or _restore_generation_failure(store, cfg, account, cutoff)
             or _restore_history_search(store, cfg, account, cutoff)
             or _restore_opening_answer(store, cfg, account, cutoff)
             or _restore_skipped_visit_answer(store, cfg, account, cutoff)
