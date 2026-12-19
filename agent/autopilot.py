@@ -265,7 +265,7 @@ GREET_STATE = ROOT / ".greeted.json"
 GREET_STATE_LIMIT = 2000                     # 只留最近 N 个会话，文件不会无限长
 REPORT_INTERVAL = 30.0                       # 心跳/上报间隔（按时间戳判断，不 sleep）
 RECOVERY_REPLY_MAX_AGE = 3600
-VERIFIED_OPENING_CARD_MAX_AGE = 4 * 3600
+VERIFIED_OPENING_CARD_MAX_AGE = 24 * 3600
 APPOINTMENT_RECOVERY_MAX_AGE = 2 * 3600
 OPENING_RESTART_CARD_EVIDENCE_SECONDS = 90
 _MAX_WECOM_SECONDS_TIMESTAMP = 32_503_680_000
@@ -1736,7 +1736,8 @@ def _short_job_pair(db, cid, peer, mid):
     return None
 
 
-_JOB_QUESTION = re.compile(r"岗位|车间|坐着|站着|坐班|站班|上班|工资|工价|宿舍|工作|流水线")
+_JOB_QUESTION = re.compile(r"岗位|工种|车间|坐着|站着|坐班|站班|上班|工资|工价|宿舍|工作|流水线")
+_GENERATION_RETRY_REASON = "模型暂时不可用，复核原来信后重新生成一次"
 
 
 def _job_question_clause(line):
@@ -3857,9 +3858,9 @@ def _unread_time_row(rows, cid, badges, hwnd, divider, *, frame=None, previews=N
                 continue
             # Some clients place time on line two, below the avatar counter.
             if previews is not None:
-                # One minute may belong to multiple rows. Only use the preview
-                # directly under this clock in the same captured frame.
-                matches.extend(point for point in previews if 12 <= point[1] - y <= 35)
+                # The clock sits beside either the preview or the name above it.
+                matches.extend(point for point in previews
+                               if abs(point[1] - y) <= 4 or 12 <= point[1] - y <= 35)
             elif badges:
                 matches.extend((x, center) for x, center in badges if -10 <= y - center <= 38)
             else:
@@ -4284,7 +4285,15 @@ def _dated_transcript(frame, pair, original):
     clocks = {-2: pair[2]} if job else {-len(bands): pair[1]}
     if len(pair) == 5:
         clocks[-2] = pair[2]
-    if not 6 <= bands[-1][0] <= 48:
+    if len(pair) == 6:
+        # A narrow composer crop can leave just three pixels to the left.
+        # Require two aligned incoming lines under a centered system tip.
+        left = bands[-1][0]
+        if (len(bands) != 4 or not 3 <= left <= 48 or bands[-2][0] < 3
+                or abs(bands[-2][0] - left) > 4 or abs(bands[1][0] + bands[1][2] - width) > 60):
+            log("dated_read_blocked", scope="send", check="contact_layout", lines=len(bands))
+            return ""
+    elif not 6 <= bands[-1][0] <= 48:
         return ""
     for idx in clocks:
         x, _, end, _ = bands[idx]
@@ -4318,10 +4327,12 @@ def _dated_transcript(frame, pair, original):
     text = _dated_line_ocr(raw, width, height, bands, returning)
     lines = ["".join(line.split()).replace("：", ":") for line in text.splitlines() if line.strip()]
     if len(lines) != len(bands):
+        log("dated_read_blocked", scope="send", check="line_count", lines=len(lines), expected=len(bands))
         return ""
     for idx, stamp in clocks.items():
         expected = time.strftime("%H:%M", time.localtime(stamp)).lstrip("0")
         if lines[idx] != ("" if returning else "昨天") + expected:
+            log("dated_read_blocked", scope="send", check="clock")
             return ""
     return text
 
@@ -4335,6 +4346,7 @@ def _dated_line_ocr(raw, width, height, bands, returning):
     for left, top, right, bottom in bands:
         clock = abs(left + right - width) < 60 and right - left <= 160
         short = right - left < 80 and not clock
+        padding = max(0, 10 - left)
         channel = 2 if short or (clock and not returning) else 1
         if clock:
             center = (left + right) // 2
@@ -4347,6 +4359,8 @@ def _dated_line_ocr(raw, width, height, bands, returning):
         for y in range(max(0, top - 16), min(height, bottom + 17)):
             offset = y * stride + channel
             line = raw[offset + left * 3:offset + right * 3:3]
+            if padding:
+                line = b"\xff" * padding + line
             if short:
                 line = bytes(line[i * 2 // 3] for i in range(len(line) * 3 // 2))
             else:
@@ -5082,9 +5096,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     if recovery_term and name != recovery_term:
         return "blocked", _RECIPIENT_BLOCKED, ""
     original_search = search_name
-    timed_recovery = (_timed_job_question(store, account, cid, context["message_id"])
-                      if recovery_dispatch and route == "auto" and use_native_search and not managed
-                      and not binding and context.get("message_id") else None)
+    recovery_mid = (context.get("message_id") if recovery_dispatch and route == "auto"
+                    and use_native_search and not managed and not binding else None)
+    timed_recovery = _timed_job_question(store, account, cid, recovery_mid) if recovery_mid else None
     cursor_guard = use_native_search and (
         timed_recovery is not None or posted_opening is not None or
         name == _UNNAMED_CHAT or _search_needs_cursor(store, account, peer, search_name)
@@ -5093,8 +5107,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     inbound_anchor = None
     transcript = None
     if use_native_search and not binding and not private_notice and not managed and (
-            cursor_guard or name == _UNNAMED_CHAT):
+            cursor_guard or recovery_mid):
         inbound_anchor = _inbound_search_anchor(store, account, cid)
+        # A searchable alias can still have a changing title. Prefer the
+        # account-unique question only for this exact recovery turn.
+        if not cursor_guard and inbound_anchor and (
+                inbound_anchor[0] != str(recovery_mid) or not _JOB_QUESTION.search(inbound_anchor[1])):
+            inbound_anchor = None
         if inbound_anchor:
             cursor_guard = True
             search_name = inbound_anchor[1]
@@ -7853,6 +7872,7 @@ def _restore_history_search(store, cfg, account, cutoff):
     legacy_read_pair.add("在选中草稿前后核对同一聊天区的时刻与原文")
     legacy_read_pair.add("按原始消息与日期校验，固定已核准的聊天范围复核草稿")
     read_pair_reason = "按原会话逐行核对日期、来信及已选聊天范围"
+    aligned_reason = "核对跨日原好友事件、居中时间和同一分钟的两条左侧来信"
     history_reason = "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信"
     eligible = f"""selected.status='held' AND selected.last_step='recipient-blocked'
         AND selected.attempts=0 AND selected.msg_time>=? AND selected.error IN (?,?,?)
@@ -7908,11 +7928,14 @@ def _restore_history_search(store, cfg, account, cutoff):
         # Older clients recorded pair_reason even when the actual route was
         # unread navigation. A read conversation requires a different proof.
         read_pair = pair if not unread else None
+        aligned_retry = (read_pair and len(read_pair) == 6 and _history_day(read_pair[2]) == 1
+                         and row["error"] == _STUCK_SEARCH and time.time() - row["replied_at"] >= 120)
         if delayed or read_pair:
             with rlog._welcome_conn() as db:
                 previous = {item[0] for item in db.execute("""SELECT reason FROM reply_recoveries
                     WHERE conv_id=? AND message_id=?""", (cid, row["message_id"]))}
-            if read_pair and read_pair_reason not in previous:
+            if (read_pair and aligned_reason not in previous
+                    and (read_pair_reason not in previous or aligned_retry)):
                 visible = _visible_opening_candidate(store, cid, read_pair=read_pair)
             elif delayed and order_reason in previous and visible_reason not in previous:
                 visible = _visible_opening_candidate(store, cid)
@@ -7920,7 +7943,7 @@ def _restore_history_search(store, cfg, account, cutoff):
             db.execute("BEGIN IMMEDIATE")
             tried = {item[0] for item in db.execute("""SELECT reason FROM reply_recoveries
                 WHERE conv_id=? AND message_id=?""", (cid, row["message_id"]))}
-            if read_pair_reason in tried:
+            if aligned_reason in tried or (read_pair_reason in tried and not aligned_retry):
                 continue
             if legacy_read_pair.intersection(tried) and not (read_pair and row["error"] == _STUCK_SEARCH
                                                               and time.time() - row["replied_at"] >= 120):
@@ -7928,7 +7951,7 @@ def _restore_history_search(store, cfg, account, cutoff):
             if read_pair:
                 if (tried or len(read_pair) == 6 or row["msg_time"] < cutoff) and not visible:
                     continue
-                recovery_reason = read_pair_reason
+                recovery_reason = aligned_reason if aligned_retry else read_pair_reason
             elif visible_reason in tried or (not unread and unread_reason in tried):
                 continue
             elif order_reason in tried:
@@ -8029,7 +8052,7 @@ def _restore_opening_answer(store, cfg, account, cutoff):
           OR (p.attempted=1 AND selected.last_step='held' AND selected.error=?
               AND c.trigger_id<>selected.message_id AND selected.replied_at<=?
               AND EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=selected.conv_id
-                  AND r.message_id=selected.message_id AND r.reason IN (?,?) AND r.outcome_error=selected.error)))
+                  AND r.message_id=selected.message_id AND r.reason IN (?,?,?) AND r.outcome_error=selected.error)))
         AND json_valid(p.response_json) AND json_array_length(p.response_json,'$.parts')=1
         AND json_array_length(p.response_json,'$.medias')=0 AND json_extract(p.response_json,'$.location_card') IS NULL
         AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE} AND NOT {rlog._UNCERTAIN_CONVERSATION_SEND}
@@ -8042,7 +8065,7 @@ def _restore_opening_answer(store, cfg, account, cutoff):
               _STUCK_SEARCH, previous_reason, region_reason, preview_reason, isolated_reason, line_reason,
               time.time() - 120, _RECIPIENT_BLOCKED, _STUCK_SEARCH,
               _RECIPIENT_BLOCKED, time.time() - 120,
-              previous_reason, last_reason, reason)
+              previous_reason, last_reason, _GENERATION_RETRY_REASON, reason)
     with rlog._welcome_conn() as db:
         rows = db.execute(eligible, params).fetchall()
     for raw in rows:
@@ -8197,8 +8220,8 @@ def _restore_generation_failure(store, cfg, account, cutoff):
             db.execute("UPDATE reply_log SET status='pending',last_step='catchup-queued',error=NULL WHERE id=?", (row["id"],))
             db.execute("""INSERT INTO reply_recoveries
                 (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)
-                VALUES (?,?,'自动补回','模型暂时不可用，复核原来信后重新生成一次','held',?,?)""",
-                       (cid, mid, row["error"], time.time()))
+                VALUES (?,?,'自动补回',?,'held',?,?)""",
+                       (cid, mid, _GENERATION_RETRY_REASON, row["error"], time.time()))
         log("generation_retry_queued", scope="queue", message_id=mid)
         return True
     return False
