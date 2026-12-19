@@ -3810,7 +3810,7 @@ def _unread_badges(width: int, height: int, pixels: bytes, divider: int) -> list
     return badges
 
 
-def _unread_time_row(rows, cid, badges, hwnd, divider, *, frame=None, previews=None):
+def _unread_time_row(rows, cid, badges, hwnd, divider, *, frame=None, previews=None, exact_clock=False):
     """Locate a visible row when other unread chats are muted or outside the viewport."""
     from screenshot import encode_png, grab
 
@@ -3851,6 +3851,8 @@ def _unread_time_row(rows, cid, badges, hwnd, divider, *, frame=None, previews=N
                 continue
             # For a read row, a missing colon is only a navigation hint.
             # The two original times and messages must still match in chat.
+            if exact_clock and value != clock:
+                continue
             if age >= 60 and value == clock.replace(":", "") and (badges or len(rows) == 1):
                 value = clock
             if value not in labels and not (badges and unique_age and age > 0
@@ -4574,7 +4576,10 @@ def _opening_pair_row(pair, hwnd, draft=""):
     divider = _chat_pane_left(pixels, width, height)
     if not divider or win.win32gui.GetForegroundWindow() != hwnd:
         return None
-    posted = pair[-1] == "posted"
+    timed_post = pair[-1] == "timed-posted"
+    posted = timed_post or pair[-1] == "posted"
+    if timed_post and _history_day(pair[2]) != 0:
+        return None
     if not posted and time.localtime(pair[2])[:3] == time.localtime(time.time())[:3]:
         point = _unread_time_row([(False, pair[2], pair[0])], pair[0], [], hwnd, divider)
         if point:
@@ -4694,9 +4699,9 @@ def _opening_pair_row(pair, hwnd, draft=""):
                     break
     # Short follow-ups and full openings can share a preview. The outbox
     # minute selects a candidate only; the full chat still has to match.
-    if posted and len(hits) > 1 and time.localtime(pair[2])[:3] == time.localtime(time.time())[:3]:
+    if posted and hits and (timed_post or len(hits) > 1) and _history_day(pair[2]) == 0:
         point = _unread_time_row([(False, pair[2], pair[0])], pair[0], [], hwnd, divider,
-                                 frame=(w, h, enlarged), previews=hits)
+                                 frame=(w, h, enlarged), previews=hits, exact_clock=timed_post)
         hits = [point] if point else []
     if len(hits) != 1:
         log("history_preview_unmatched", scope="send", message_id=pair[0], hits=len(hits),
@@ -4971,7 +4976,7 @@ def _opening_gap_blocked(store, message_id, check):
 
 
 def _posted_opening(store, account, cid, text_id, expected):
-    """Require the exact opening as this chat's latest message and the only recent copy."""
+    """Bind to the latest exact opening. Shared text also needs a unique, visible clock."""
     if not text_id.startswith(cid + ":") or not _recipient_other(account, cid) or _recipient_account(store) != account:
         return None
     mid = text_id.rsplit(":", 1)[-1]
@@ -4993,21 +4998,28 @@ def _posted_opening(store, account, cid, text_id, expected):
             if not 0 <= time.time() - stamp <= VERIFIED_OPENING_CARD_MAX_AGE:
                 _opening_gap_blocked(store, mid, "outbound_age")
                 return None
-            # Short follow-ups can quote the first words of the opening.
-            # Reject any competing body that could pass the same tail check,
-            # including older copies that are still the last message in a chat.
+            # A stale copy in another chat must never release the send by
+            # text alone. Only a fixed, same-day HH:MM can separate copies.
             pair = str(last[0]), stamp, stamp, body, prefix, text_id, "posted"
-            rivals = db.execute("""SELECT content FROM message_table m WHERE conversation_id<>?
+            rivals = db.execute("""SELECT send_time,content FROM message_table m WHERE conversation_id<>?
                 AND content_type IN (0,2,573) AND (instr(CAST(content AS BLOB),?)>0 OR instr(CAST(content AS BLOB),?)>0)
                 AND (send_time>=? OR NOT EXISTS (
                     SELECT 1 FROM message_table n WHERE n.conversation_id=m.conversation_id
                     AND (n.send_time,n.message_id)>(m.send_time,m.message_id)))""",
                 (cid, prefix[:3].encode(), body[-6:].encode(), stamp - RECOVERY_REPLY_MAX_AGE))
-            for (raw,) in rivals:
+            for raw_stamp, raw in rivals:
                 text = _opening_outbound_text(raw) or _pb_text(raw)
-                if not text or _visible_posted_opening(pair, text):
-                    _opening_gap_blocked(store, mid, "competing_text" if text else "unreadable_competitor")
+                if not text:
+                    _opening_gap_blocked(store, mid, "unreadable_competitor")
                     return None
+                if not _visible_posted_opening(pair, text):
+                    continue
+                rival_stamp = _to_ts(raw_stamp)
+                if (not rival_stamp or rival_stamp > time.time() or rival_stamp // 60 == stamp // 60
+                        or _history_day(stamp) != 0 or time.time() - stamp < 3600):
+                    _opening_gap_blocked(store, mid, "competing_text")
+                    return None
+                pair = (*pair[:-1], "timed-posted")
             return pair
     except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
         _opening_gap_blocked(store, mid, "outbound_query")
