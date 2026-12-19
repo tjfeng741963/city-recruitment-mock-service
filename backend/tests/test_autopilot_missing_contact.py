@@ -735,7 +735,8 @@ def test_preview_only_navigates_one_matching_row(client, monkeypatch, case):
 
 
 @pytest.mark.parametrize("case", ["one-intersection", "same-clock-and-text", "clock-only", "draft",
-                                  "inline", "inline-twins", "between-lines"])
+                                  "inline", "inline-twins", "between-lines", "older-copy", "no-minute",
+                                  "relative", "missing-colon", "same-minute-twins", "wrong-day"])
 def test_posted_preview_intersects_duplicate_clocks_on_one_frame(client, monkeypatch, case):
     agent, _, _ = client
     stamp = int(time.mktime((*time.localtime()[:3], 18, 33, 8, 0, 0, -1)))
@@ -762,12 +763,22 @@ def test_posted_preview_intersects_duplicate_clocks_on_one_frame(client, monkeyp
         previews[1]["text"] = "[草稿]工厂直发"
         previews[0]["text"] = "工厂直发"
         clocks[0]["text"] = "18:32"
+    timed = case in ("older-copy", "no-minute", "relative", "missing-colon", "same-minute-twins", "wrong-day")
+    if timed:
+        previews = [previews[1]]
+        if case == "same-minute-twins":
+            previews.append({"text": "工厂直发", "y": 280})
+        if case == "wrong-day":
+            monkeypatch.setattr(agent.time, "time", lambda: stamp + 36000)
+        clocks[1]["text"] = {"no-minute": "18:32", "relative": "刚刚", "missing-colon": "1833"}.get(case, "18:33")
     replies = iter([{"lines": previews}, {"lines": clocks}])
     monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *a, **kw: agent.json.dumps(next(replies)))
     pair = ("2", stamp, stamp, "原始正文", "工厂直发", CID + ":2", "posted")
-    expected = (120, 203) if case in ("one-intersection", "inline") else None
+    if timed:
+        pair = (*pair[:-1], "timed-posted")
+    expected = (120, 203) if case in ("one-intersection", "inline", "older-copy") else None
     assert agent._opening_pair_row(pair, 1) == expected
-    assert screenshot.grab.call_count == 2
+    assert screenshot.grab.call_count == (1 if case == "wrong-day" else 2)
 
 
 @pytest.mark.parametrize("case", ["aligned", "other", "moved", "duplicate", "draft", "lost-foreground"])
@@ -1231,7 +1242,7 @@ def test_rescan_opening_gap_once_from_the_original_outbox(client, monkeypatch, c
             body = "工厂直发工资，欢迎到现场参观车间和宿舍。" * 6
             posted -= 86401 if case == "delayed-too-old" else 15000
             if case == "delayed-rival":
-                store.add(message(3, posted + 2, sender=ACCOUNT, cid=f"S:{ACCOUNT}_other", text=body))
+                store.add(message(3, posted, sender=ACCOUNT, cid=f"S:{ACCOUNT}_other", text=body))
             if case == "delayed-newer":
                 store.add(message(3, posted + 2, text="谢谢"))
         if case == "delayed-card":
@@ -1280,11 +1291,17 @@ def test_numeric_opening_sender_matches_only_the_signed_in_account(client):
 
 
 @pytest.mark.parametrize("case", ["match", "outdated", "inbound", "newer", "wrong-id", "other-account",
-                                  "competing", "older-competitor", "different-body", "switched", "wrong-row"])
+                                  "competing", "older-competitor", "different-body", "switched", "wrong-row",
+                                  "delayed-copy", "same-minute", "unknown-time", "yesterday", "too-recent"])
 def test_location_resume_for_read_punctuation_requires_unique_latest_outbound(client, monkeypatch, case):
     agent, store, _ = client
     store.names = {PEER: ".", "other": "."}
     stamp = int(time.time()) - (24 * 3600 + 1 if case == "outdated" else 180)
+    timed = case in ("delayed-copy", "same-minute", "unknown-time", "yesterday", "too-recent")
+    if timed:
+        stamp = int(time.mktime((*time.localtime()[:3], 18, 33, 8, 0, 0, -1)))
+        delay = {"too-recent": 180, "yesterday": 36000}.get(case, 4 * 3600)
+        monkeypatch.setattr(agent.time, "time", lambda: stamp + delay)
     body = ("[烟花]工厂直发工资，入职可先到现场参观工作环境和宿舍。"
             "主要是负责包装和组装，安排岗位前可以看一下具体工作内容，有问题随时问我。"
             "面试请带好身份证原件，到达工厂正门后给我打电话，我会出来接你一起进厂。")
@@ -1295,15 +1312,19 @@ def test_location_resume_for_read_punctuation_requires_unique_latest_outbound(cl
     if case in ("competing", "older-competitor"):
         store.add(message(3, stamp - (8000 if case == "older-competitor" else 5),
                           cid=f"S:{ACCOUNT}_other", sender=ACCOUNT, text=body))
+    if timed:
+        rival_time = {"same-minute": stamp + 15, "unknown-time": 0}.get(case, stamp - 8000)
+        store.add(message(3, rival_time, cid=f"S:{ACCOUNT}_other", sender=ACCOUNT, text=body))
     if case == "newer":
         store.add(message(4, stamp + 2, text="不用了"))
     pair = agent._posted_opening(store, "other" if case == "other-account" else ACCOUNT, CID,
                                  CID + (":9" if case == "wrong-id" else ":2"),
                                  body + "改动" if case == "different-body" else body)
-    if case not in ("match", "switched", "wrong-row"):
+    if case not in ("match", "switched", "wrong-row", "delayed-copy"):
         assert pair is None
         return
     assert pair
+    assert pair[-1] == ("timed-posted" if timed else "posted")
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
     monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
     monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "same"))
@@ -1331,7 +1352,7 @@ def test_location_resume_for_read_punctuation_requires_unique_latest_outbound(cl
     agent.core_send.send.side_effect = open_chat
     status, _, _ = agent._send_text(store, ".", CID, "", route="opening_card_recovery", log_fn=MagicMock(),
                                      open_only=True, recovery_term=".", posted_opening=pair)
-    assert status == ("ready" if case == "match" else "blocked")
+    assert status == ("ready" if case in ("match", "delayed-copy") else "blocked")
     agent.win.click.assert_called_once_with(130, 160)
     agent.win.tap.assert_not_called()
 
