@@ -734,7 +734,8 @@ def test_preview_only_navigates_one_matching_row(client, monkeypatch, case):
     assert b"preview" in screenshot.encode_png.call_args_list[0].args[2]
 
 
-@pytest.mark.parametrize("case", ["one-intersection", "same-clock-and-text", "clock-only", "draft"])
+@pytest.mark.parametrize("case", ["one-intersection", "same-clock-and-text", "clock-only", "draft",
+                                  "inline", "inline-twins", "between-lines"])
 def test_posted_preview_intersects_duplicate_clocks_on_one_frame(client, monkeypatch, case):
     agent, _, _ = client
     stamp = int(time.mktime((*time.localtime()[:3], 18, 33, 8, 0, 0, -1)))
@@ -748,7 +749,12 @@ def test_posted_preview_intersects_duplicate_clocks_on_one_frame(client, monkeyp
     previews = [{"text": "开通了联系人", "y": 280}, {"text": "[烟花]工厂直发", "y": 406},
                 {"text": "工厂直发工资", "y": 532}]
     clocks = [{"text": "18:33", "y": 238}, {"text": "18:33", "y": 364}, {"text": "18:01", "y": 490}]
-    if case == "same-clock-and-text":
+    if case.startswith("inline"):
+        for label in clocks:
+            label["y"] += 46
+    if case == "between-lines":
+        clocks[1]["y"] = 390
+    if case in ("same-clock-and-text", "inline-twins"):
         previews[0]["text"] = "工厂直发"
     if case == "clock-only":
         clocks[1]["text"] = "18:32"
@@ -759,7 +765,8 @@ def test_posted_preview_intersects_duplicate_clocks_on_one_frame(client, monkeyp
     replies = iter([{"lines": previews}, {"lines": clocks}])
     monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *a, **kw: agent.json.dumps(next(replies)))
     pair = ("2", stamp, stamp, "原始正文", "工厂直发", CID + ":2", "posted")
-    assert agent._opening_pair_row(pair, 1) == ((120, 203) if case == "one-intersection" else None)
+    expected = (120, 203) if case in ("one-intersection", "inline") else None
+    assert agent._opening_pair_row(pair, 1) == expected
     assert screenshot.grab.call_count == 2
 
 
@@ -967,13 +974,57 @@ def test_dated_reread_requires_complete_exchange_from_same_frame(client, monkeyp
     assert agent._visible_opening_pair(pair, reread) == (change == "match")
 
 
+@pytest.mark.parametrize("change", ["aligned", "cut", "misaligned", "other-name", "other-time", "other-day",
+                                    "reply-conflict", "missing-reply", "wrong-reread"])
+def test_same_minute_reread_keeps_both_left_bubbles_and_dated_tip(client, monkeypatch, change):
+    agent, _, _ = client
+    stamp = int(time.mktime((*time.localtime()[:3], 18, 0, 6, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: stamp + 26 * 3600)
+    greeting = "我已经添加了你，现在我们可以开始聊天了。"
+    pair = ("2", stamp, stamp + 10, greeting, "你好", "无极")
+    tip = "你已添加了无极，现在可以开始聊天了。"
+    first = f"头」18℃0\n{tip}\n{greeting}\n亻自"
+    second = f"昨天 18:00\n{tip}\n{greeting}\n你好"
+    if change == "other-name":
+        first = first.replace("无极", "无极限")
+    if change == "other-time":
+        first = first.replace("头」18℃0", "昨天18:01")
+    if change == "other-day":
+        first = first.replace("头」", "前天")
+    if change == "reply-conflict":
+        first = first.replace("亻自", "您好")
+    if change == "missing-reply":
+        second = second.rsplit("\n", 1)[0]
+    if change == "wrong-reread":
+        second = second.replace("无极", "另一人")
+    width, height = 850, 320
+    stride = width * 3 + 1
+    pixels = bytearray(b"\xff" * (height * stride))
+    left = 0 if change == "cut" else 3
+    spans = [(370, 480), (226, 608), (20 if change == "misaligned" else left, 509), (left, 57)]
+    for index, (x, end) in enumerate(spans):
+        for y in range(18 + index * 72, 40 + index * 72):
+            offset = y * stride + 1
+            pixels[offset + x * 3:offset + end * 3] = bytes(3 * (end - x))
+    monkeypatch.setattr(agent, "_transcript_rgb", lambda _: (pixels, width, height))
+    monkeypatch.setitem(sys.modules, "screenshot", MagicMock())
+    monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *_: second)
+    reread = agent._dated_transcript(b"one", pair, first)
+    assert agent._visible_opening_pair(pair, reread) == (change == "aligned")
+
+
 @pytest.mark.parametrize("legacy", [None, "未读已变化，原私聊两个时间和来信均可复核",
                                     "按原会话两条来信复核独立时间行和正文", "按原会话独立核对同一帧内两条来信和两个时间",
-                                    "按原始消息与日期校验，固定已核准的聊天范围复核草稿"])
+                                    "按原始消息与日期校验，固定已核准的聊天范围复核草稿",
+                                    "按原会话逐行核对日期、来信及已选聊天范围"])
 def test_read_after_failed_unread_navigation_needs_visible_pair_once(client, monkeypatch, tmp_path, legacy):
     agent, store, ledger = client
     start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
-    row = message(2, start + 3131, text="你好")
+    same_minute = legacy == "按原会话逐行核对日期、来信及已选聊天范围"
+    if same_minute:
+        store.names = {PEER: "无极", "rival": "无极"}
+        store.add(message(0, start - 1, kind=1011, text="系统提示"))
+    row = message(2, start + (10 if same_minute else 3131), text="你好")
     row["conv_name"] = CID
     store.add(message(1, start, text="我已经添加了你，现在我们可以开始聊天了。"))
     store.add(row)
@@ -1002,15 +1053,19 @@ def test_read_after_failed_unread_navigation_needs_visible_pair_once(client, mon
         with ledger._welcome_conn() as db:
             db.execute("""UPDATE reply_recoveries SET reason=?
                           WHERE id=(SELECT max(id) FROM reply_recoveries)""", (legacy,))
-        elapsed = 32 * 3600 if legacy.startswith("按原始消息") else 8400
+        if same_minute:
+            assert not agent._restore_history_search(store, CFG, ACCOUNT, start - 1)
+        elapsed = 32 * 3600 if same_minute or legacy.startswith("按原始消息") else 8400
         monkeypatch.setattr(agent.time, "time", lambda: start + elapsed)
         monkeypatch.setattr(agent.time, "monotonic", lambda: start + 8400)
         assert agent._restore_history_search(store, CFG, ACCOUNT, start + elapsed - 86400)
-    assert ledger.mark_recipient_blocked("2", CID, agent._AMBIGUOUS_RECIPIENT)
+    assert ledger.mark_recipient_blocked("2", CID, agent._STUCK_SEARCH if same_minute else agent._AMBIGUOUS_RECIPIENT)
     restarted = load_reply_store(tmp_path / "reply.db")
     restarted.queue_context(ACCOUNT, "after")
     monkeypatch.setattr(agent, "rlog", restarted)
-    monkeypatch.setattr(agent.time, "monotonic", lambda: start + 8400)
+    if same_minute:
+        monkeypatch.setattr(agent.time, "time", lambda: start + 33 * 3600)
+    monkeypatch.setattr(agent.time, "monotonic", lambda: start + 9000)
     assert not agent._restore_history_search(store, CFG, ACCOUNT, start - 1)
 
 
@@ -1174,7 +1229,7 @@ def test_rescan_opening_gap_once_from_the_original_outbox(client, monkeypatch, c
             posted -= 4000
         if case in ("delayed-long", "delayed-rival", "delayed-newer", "delayed-too-old"):
             body = "工厂直发工资，欢迎到现场参观车间和宿舍。" * 6
-            posted -= 15000 if case == "delayed-too-old" else 5400
+            posted -= 86401 if case == "delayed-too-old" else 15000
             if case == "delayed-rival":
                 store.add(message(3, posted + 2, sender=ACCOUNT, cid=f"S:{ACCOUNT}_other", text=body))
             if case == "delayed-newer":
@@ -1229,7 +1284,7 @@ def test_numeric_opening_sender_matches_only_the_signed_in_account(client):
 def test_location_resume_for_read_punctuation_requires_unique_latest_outbound(client, monkeypatch, case):
     agent, store, _ = client
     store.names = {PEER: ".", "other": "."}
-    stamp = int(time.time()) - (4 * 3600 + 1 if case == "outdated" else 180)
+    stamp = int(time.time()) - (24 * 3600 + 1 if case == "outdated" else 180)
     body = ("[烟花]工厂直发工资，入职可先到现场参观工作环境和宿舍。"
             "主要是负责包装和组装，安排岗位前可以看一下具体工作内容，有问题随时问我。"
             "面试请带好身份证原件，到达工厂正门后给我打电话，我会出来接你一起进厂。")
@@ -1517,7 +1572,7 @@ def test_shared_display_name_uses_the_original_peers_own_alternative(client):
 @pytest.mark.parametrize("change", ["none", "wrong-chat", "switched", "account", "stuck", "no-match",
                                     "expanded-composer", "switched-after-paste", "cleared-draft", "caret",
                                     "late-title", "title-keeps-changing", "new-window", "title-after-proof",
-                                    "registration", "registration-switched", "header-loading",
+                                    "registration", "registration-switched", "header-loading", "job-recovery",
                                     "no-header", "switched-window", "cursor-conflict"])
 def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch, name, change):
     agent, store, _ = client
@@ -1526,6 +1581,12 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
     store.add(message(2, 101, text="什么岗位"))
     store.add(message(3, 102, sender="rival", cid=f"S:{ACCOUNT}_rival", text="什么岗位"))
     registration = change.startswith("registration")
+    job_recovery = change == "job-recovery"
+    if job_recovery:
+        store.names = {PEER: name}
+        with closing(store._conn("user.db")) as conn, conn:
+            conn.execute("INSERT INTO external_user_relation_v3 VALUES (?,?,?)", (PEER, "招聘咨询客户", ""))
+        store.add(message(4, 103, text="想问下是啥工种呢？"))
     if registration:
         store.add(message(4, 103, text="张小明13800138000"))
     monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
@@ -1563,7 +1624,7 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
             return "另一位\n什么岗位"
         if registration:
             return "手机号码\n张 小 明 13800138000"
-        return "做 寒 假 工\n什么岗位"
+        return "好的\n想问下是啥工种呢？" if job_recovery else "做 寒 假 工\n什么岗位"
 
     monkeypatch.setattr(agent, "_read_recipient_ocr", recognize)
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"4": "岗位介绍"}]))
@@ -1572,7 +1633,7 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
 
     def sender(_store, term, body, *, expect_id, verify_db, log):
         nonlocal visible, title
-        assert term == "做寒假工" and expect_id == CID
+        assert term == ("想问下是啥工种呢" if job_recovery else "做寒假工") and expect_id == CID
         log("步骤0 前台就位")
         agent.win.hotkey("ctrl", "v")
         agent.win.tap("enter")
@@ -1596,13 +1657,15 @@ def test_read_chat_needs_its_unique_inbound_in_the_open_chat(client, monkeypatch
 
     agent.core_send.send.side_effect = sender
     evidence = {}
-    result = agent._send_text(store, name, CID, "岗位介绍", route="auto" if registration else "opening",
+    result = agent._send_text(store, name, CID, "岗位介绍", route="auto" if registration or job_recovery else "opening",
+                              recovery_dispatch=job_recovery,
                               capture_recipient=registration, message_id="4", log_fn=MagicMock(), evidence=evidence)
     if change == "no-match":
         agent.win.click.assert_not_called()
     else:
         agent.win.click.assert_called_once_with(162, 150)
-    if change in ("none", "expanded-composer", "cleared-draft", "caret", "late-title", "registration", "header-loading"):
+    if change in ("none", "expanded-composer", "cleared-draft", "caret", "late-title", "registration", "header-loading",
+                  "job-recovery"):
         assert result[0] == "sent"
         agent.win.tap.assert_called_once_with("enter")
     else:
@@ -2436,6 +2499,7 @@ def test_read_returning_greeting_requires_its_own_acknowledged_answer(client, mo
 
 
 @pytest.mark.parametrize("change", ["veto", "unique-long", "map", "isolated", "yesterday", "today-retry",
+                                    "gateway", "gateway-sent", "gateway-unrelated",
                                     "unknown", "newer", "sent", "other-chat",
                                     "other-error", "paused", "unrecognized-recovery"])
 def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypatch, change):
@@ -2449,6 +2513,9 @@ def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypa
     store.add(message(3, now - 6100, sender=ACCOUNT, text="进厂可以先看车间和宿舍，具体工作安排会根据意愿确定"))
     long_question = change in ("unique-long", "map", "isolated")
     question = "我好像去看过这个厂，都是站着的，有坐着的吗" if long_question else "流水线还是？"
+    if change.startswith("gateway"):
+        store.add(message(0, now - 4525, text="好的"))
+        question = "想问下是啥工种呢？" if change != "gateway-unrelated" else "想再问你一下呢"
     row = message(4, now - 4500, text=question)
     store.add(row)
     draft = "独立岗位，可以到厂看车间"
@@ -2462,6 +2529,8 @@ def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypa
         reason = "保持原聊天边界复核回车前拦截的岗位问题"
     if change == "unrecognized-recovery":
         reason = "其他原因"
+    if change.startswith("gateway"):
+        reason = "模型暂时不可用，复核原来信后重新生成一次"
     error = "无法确定" if change == "other-error" else agent._RECIPIENT_BLOCKED
     if change in ("map", "isolated", "yesterday", "today-retry"):
         reason = "按原来信的独有分句或完整预览复核单条岗位答复"
@@ -2483,7 +2552,7 @@ def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypa
                    (CID, reason, agent._STUCK_SEARCH, now - 650, now - 600, error))
     if change == "unknown":
         ledger.mark_unknown("4", CID, "未知回执")
-    if change in ("newer", "sent", "other-chat"):
+    if change in ("newer", "sent", "other-chat", "gateway-sent"):
         store.add(message(5, now - 300, sender=PEER if change == "newer" else ACCOUNT,
                           cid=f"S:{ACCOUNT}_other" if change == "other-chat" else CID, text=draft))
     monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
@@ -2493,7 +2562,8 @@ def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypa
     monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", lambda *_: {CID: (4, 4, 0)})
     monkeypatch.setattr(agent, "_visible_opening_candidate", lambda *a, **kw: True)
     cutoff = now + elapsed - 86400
-    assert agent._restore_opening_answer(store, CFG, ACCOUNT, cutoff) == (change in ("veto", "yesterday") or long_question)
+    expected = change in ("veto", "yesterday", "gateway") or long_question
+    assert agent._restore_opening_answer(store, CFG, ACCOUNT, cutoff) == expected
     assert not agent._restore_opening_answer(store, CFG, ACCOUNT, cutoff)
 
 
