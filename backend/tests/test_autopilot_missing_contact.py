@@ -733,6 +733,41 @@ def test_preview_only_navigates_one_matching_row(client, monkeypatch, case):
     assert b"preview" in screenshot.encode_png.call_args.args[2]
 
 
+@pytest.mark.parametrize("case", ["aligned", "other", "moved", "duplicate", "draft", "lost-foreground"])
+def test_named_greeting_requires_exact_same_frame_line_on_second_read(client, monkeypatch, case):
+    agent, _, _ = client
+    stamp = int(time.time()) - 84000
+    screenshot = MagicMock()
+    monkeypatch.setitem(sys.modules, "screenshot", screenshot)
+    screenshot.grab.return_value = (800, 600, bytes(800 * 600 * 4))
+    screenshot.encode_png.side_effect = lambda w, h, pixels: pixels
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    monkeypatch.setattr(agent, "_chat_pane_left", lambda *_: 300)
+    marker = {280: set(range(12))} if case == "draft" else {}
+    monkeypatch.setattr(agent, "_preview_column", lambda data, *_a, **_kw: (data, marker))
+    reads = []
+
+    def recognize(images, *args, **kwargs):
+        reads.append(images[0])
+        labels = [{"text": "无极", "y": 240}, {"text": "亻 总 壬", "y": 280}]
+        if len(reads) > 1:
+            assert reads[0] != images[0]
+            if case == "lost-foreground":
+                agent.win.win32gui.GetForegroundWindow.return_value = 2
+            top = 374 if case == "moved" else 242
+            labels = [{"text": "他人" if case == "other" else "无极", "y": top},
+                      {"text": "你好", "y": top + 40}]
+            if case == "duplicate":
+                labels.extend([{"text": "无极", "y": 400}, {"text": "你好", "y": 440}])
+        return agent.json.dumps({"lines": labels})
+
+    monkeypatch.setattr(agent, "_read_recipient_ocr", recognize)
+    pair = ("2", stamp - 4, stamp, "已添加", "你好", "无极")
+    assert agent._opening_pair_row(pair, 1) == ((120, 140) if case == "aligned" else None)
+    screenshot.grab.assert_called_once()
+
+
 @pytest.mark.parametrize("case", ["opening", "emoji", "garbled", "reply", "duplicate", "badge", "different",
                                   "title", "same-name"])
 def test_colored_labels_do_not_identify_a_chat(client, monkeypatch, case):
@@ -2411,6 +2446,52 @@ def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypa
     cutoff = now + elapsed - 86400
     assert agent._restore_opening_answer(store, CFG, ACCOUNT, cutoff) == (change in ("veto", "yesterday") or long_question)
     assert not agent._restore_opening_answer(store, CFG, ACCOUNT, cutoff)
+
+
+@pytest.mark.parametrize("case", [
+    "gateway", "overload", "timeout", "auth", "too-soon", "other-account", "newer", "answered",
+    "takeover", "paused", "attempted", "unknown", "plan", "stale", "wrong-source",
+])
+def test_recover_model_gateway_once_before_any_send(client, monkeypatch, case):
+    agent, store, ledger = client
+    now = int(time.time())
+    ledger.queue_context(ACCOUNT, "first")
+    stamp = now - (90000 if case == "stale" else 4600)
+    first, latest = message(1, stamp - 20, text="好的"), message(2, stamp, text="想问下是啥工种呢？")
+    for row in (first, latest):
+        store.add(row)
+        ledger.record_incoming(row)
+    ledger.merge_reply_turn(CID, "2", ["1"], "好的\n想问下是啥工种呢？")
+    code = {"auth": 401, "overload": 503, "timeout": 504}.get(case, 502)
+    error = f"Agent 暂停，待人工处理：ValueError: 模型返回 HTTP {code}：<!DOCTYPE html>"
+    ledger.mark_held("2", CID, error)
+    if case == "plan":
+        ledger.save_reply_plan(CID, "2", "previous", {"ok": True, "reply": "old"})
+    if case == "unknown":
+        ledger.mark_unknown("2", CID, error)
+    if case in ("newer", "answered"):
+        store.add(message(3, stamp + 10, sender=PEER if case == "newer" else ACCOUNT, text="更新"))
+    with ledger._welcome_conn() as db:
+        if case != "too-soon":
+            db.execute("UPDATE reply_log SET replied_at=? WHERE message_id='2'", (now-70,))
+        if case == "attempted":
+            db.execute("UPDATE reply_log SET attempts=1 WHERE message_id='2'")
+        if case == "paused":
+            db.execute("INSERT INTO reply_queue_overrides(account_id,conv_id,paused,version) VALUES (?,?,1,'v')",
+                       (ACCOUNT, CID))
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: case != "other-account")
+    monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("other" if case == "wrong-source" else "agent", "v"))
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID} if case == "takeover" else set())
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    ok = case in ("gateway", "overload", "timeout")
+    assert agent._restore_generation_failure(store, CFG, ACCOUNT, now - 86400) == ok
+    if ok:
+        assert ledger.pending()[0]["dify_turn"] == "好的\n想问下是啥工种呢？"
+        ledger.mark_held("2", CID, error)
+        ledger.queue_context(ACCOUNT, "after-restart")
+        with ledger._welcome_conn() as db:
+            db.execute("UPDATE reply_log SET replied_at=? WHERE message_id='2'", (now-70,))
+        assert not agent._restore_generation_failure(store, CFG, ACCOUNT, now - 86400)
 
 
 @pytest.mark.parametrize("case", ["match", "later", "takeover", "other-question", "negative", "wrong-invite"])
