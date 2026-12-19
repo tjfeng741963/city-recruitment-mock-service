@@ -2657,6 +2657,7 @@ def test_read_namesake_sends_only_after_both_clocks_and_original_messages_match(
 def test_short_bubble_needs_both_unique_clocks_and_exact_selected_row(client, monkeypatch, change):
     agent, store, _ = client
     start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + 7200)
     greeting = "我已经添加了你，现在我们可以开始聊天了。"
     pair = ("2", start, start + 3131, greeting, "你好")
     if change == "shared-clock":
@@ -2692,6 +2693,7 @@ def test_short_bubble_needs_both_unique_clocks_and_exact_selected_row(client, mo
 def test_gray_tip_recheck_uses_the_original_frame_and_requires_the_complete_event(client, monkeypatch, case):
     agent, _, _ = client
     start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + 7200)
     greeting = "我已经添加了你，现在我们可以开始聊天了。"
     pair = ("2", start, start + 3131, greeting, "你好")
     first = f"1007\n你已添功了，现在可以开始聊夫了。\n{greeting}\n10:59\n你好"
@@ -2735,6 +2737,7 @@ def test_greeting_on_same_frame_needs_the_identical_first_character(client):
 def test_clipped_hello_requires_same_image_incoming_bubbles_and_two_clocks(client, monkeypatch, case):
     agent, _, _ = client
     start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + 7200)
     greeting = "我已经添加了你，现在我们可以开始聊天了。"
     pair = ("2", start, start + 3131, greeting, "你好")
     first = f"1007\n你已添加了，现在可以开始聊天了。\n{greeting}\n10:59\n仿奸"
@@ -2755,6 +2758,7 @@ def test_clipped_hello_requires_same_image_incoming_bubbles_and_two_clocks(clien
 def test_short_bubble_needs_independent_same_frame_proof(client, monkeypatch, change):
     agent, _, _ = client
     start = int(time.mktime((*time.localtime()[:3], 10, 7, 5, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + 7200)
     greeting = "我已经添加了你，现在我们可以开始聊天了。"
     pair = ("2", start, start + 3131, greeting, "你好")
     first = f"1007\n你已添加了，现在可以开始聊天了。\n{greeting}\n10:59\n你妤"
