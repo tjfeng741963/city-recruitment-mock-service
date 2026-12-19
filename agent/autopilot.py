@@ -3809,7 +3809,7 @@ def _unread_badges(width: int, height: int, pixels: bytes, divider: int) -> list
     return badges
 
 
-def _unread_time_row(rows, cid, badges, hwnd, divider):
+def _unread_time_row(rows, cid, badges, hwnd, divider, *, frame=None, previews=None):
     """Locate a visible row when other unread chats are muted or outside the viewport."""
     from screenshot import encode_png, grab
 
@@ -3820,7 +3820,7 @@ def _unread_time_row(rows, cid, badges, hwnd, divider):
         return None
     if sum(value // 60 == stamp // 60 for value in timestamps.values()) != 1:
         return None
-    width, height, pixels = grab(hwnd, scale=2.0, method="screen")
+    width, height, pixels = frame or grab(hwnd, scale=2.0, method="screen")
     age = int((now - stamp) // 60)
     # A fixed HH:MM label occupies only the right edge. The wider relative-time
     # crop can join the last characters of the preview to the clock.
@@ -3856,7 +3856,11 @@ def _unread_time_row(rows, cid, badges, hwnd, divider):
                                              and re.fullmatch(rf"{age}分[.．'·]?\D{{0,2}}", value)):
                 continue
             # Some clients place time on line two, below the avatar counter.
-            if badges:
+            if previews is not None:
+                # One minute may belong to multiple rows. Only use the preview
+                # directly under this clock in the same captured frame.
+                matches.extend(point for point in previews if 12 <= point[1] - y <= 35)
+            elif badges:
                 matches.extend((x, center) for x, center in badges if -10 <= y - center <= 38)
             else:
                 matches.append((divider * 2 // 5, y))
@@ -4677,9 +4681,9 @@ def _opening_pair_row(pair, hwnd, draft=""):
     # Short follow-ups and full openings can share a preview. The outbox
     # minute selects a candidate only; the full chat still has to match.
     if posted and len(hits) > 1 and time.localtime(pair[2])[:3] == time.localtime(time.time())[:3]:
-        clock = _unread_time_row([(False, pair[2], pair[0])], pair[0], [], hwnd, divider)
-        if clock:
-            hits = [point for point in hits if 12 <= point[1] - clock[1] <= 35]
+        point = _unread_time_row([(False, pair[2], pair[0])], pair[0], [], hwnd, divider,
+                                 frame=(w, h, enlarged), previews=hits)
+        hits = [point] if point else []
     if len(hits) != 1:
         log("history_preview_unmatched", scope="send", message_id=pair[0], hits=len(hits),
             lines=len(lines), drafts=len(drafts), marker_rows=len(marker_rows), divider=divider)
@@ -4944,13 +4948,23 @@ def _history_row(hwnd: int, term: str, *, recheck=True) -> tuple[int, int] | Non
         return None
 
 
+def _opening_gap_blocked(store, message_id, check):
+    """Record only transitions, without the contact, message body or search term."""
+    checks = vars(store).setdefault("_opening_gap_checks", {})
+    if checks.get(message_id) != check:
+        checks[message_id] = check
+        log("opening_gap_blocked", scope="send", message_id=message_id, check=check)
+
+
 def _posted_opening(store, account, cid, text_id, expected):
     """Require the exact opening as this chat's latest message and the only recent copy."""
     if not text_id.startswith(cid + ":") or not _recipient_other(account, cid) or _recipient_account(store) != account:
         return None
+    mid = text_id.rsplit(":", 1)[-1]
     body = _normalize_outbound_text(expected)
     prefix = re.sub(r"^\[[^\]]{1,6}\]", "", body)[:4]
     if len(body) < 80 or not re.fullmatch(r"[\u4e00-\u9fff]{4}", prefix):
+        _opening_gap_blocked(store, mid, "opening_format")
         return None
     try:
         with closing(store._conn("message.db")) as db:
@@ -4959,9 +4973,11 @@ def _posted_opening(store, account, cid, text_id, expected):
                               (cid,)).fetchone()
             if (not last or text_id != f"{cid}:{last[0]}" or last[2] != account or last[3] not in (0, 2, 573)
                     or _opening_outbound_text(last[4]) != body):
+                _opening_gap_blocked(store, mid, "outbound_changed")
                 return None
             stamp = _to_ts(last[1])
             if not 0 <= time.time() - stamp <= VERIFIED_OPENING_CARD_MAX_AGE:
+                _opening_gap_blocked(store, mid, "outbound_age")
                 return None
             # Short follow-ups can quote the first words of the opening.
             # Reject any competing body that could pass the same tail check,
@@ -4976,9 +4992,11 @@ def _posted_opening(store, account, cid, text_id, expected):
             for (raw,) in rivals:
                 text = _opening_outbound_text(raw) or _pb_text(raw)
                 if not text or _visible_posted_opening(pair, text):
+                    _opening_gap_blocked(store, mid, "competing_text" if text else "unreadable_competitor")
                     return None
             return pair
     except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
+        _opening_gap_blocked(store, mid, "outbound_query")
         return None
 
 
@@ -6167,7 +6185,7 @@ def _location_outbound(store: Store, cid: str, text_id: str, *,
             return None
         with closing(con):
             if not text_id:
-                rows = con.execute("""SELECT message_id,content FROM message_table WHERE conversation_id=? AND sender_id=?
+                rows = con.execute("""SELECT message_id,content FROM message_table WHERE conversation_id=? AND CAST(sender_id AS TEXT)=?
                     AND content_type IN (6,48) ORDER BY send_time DESC,message_id DESC LIMIT 100""", (cid, account)).fetchall()
                 return {str(mid): body for mid, body in rows}
             stamp_sql = "send_time"
@@ -6176,7 +6194,7 @@ def _location_outbound(store: Store, cid: str, text_id: str, *,
                 stamp_sql = f"""CASE WHEN typeof(send_time) NOT IN ('real','integer') OR send_time<=0 THEN NULL
                                      WHEN send_time>{_MAX_WECOM_SECONDS_TIMESTAMP} THEN send_time
                                      ELSE send_time*1000 END"""
-            text = con.execute(f"""SELECT {stamp_sql},message_id FROM message_table WHERE conversation_id=? AND sender_id=?
+            text = con.execute(f"""SELECT {stamp_sql},message_id FROM message_table WHERE conversation_id=? AND CAST(sender_id AS TEXT)=?
                  AND message_id=? AND content_type IN (0,2,573)""", (cid, account, text_id[len(prefix):])).fetchone()
             if text is None or (seconds_after_text is not None and not isinstance(text[0], (int, float))):
                 return None
@@ -6185,7 +6203,7 @@ def _location_outbound(store: Store, cid: str, text_id: str, *,
             if seconds_after_text is not None:
                 limit_by_time = f" AND ({stamp_sql})<=?"
                 args += (text[0] + seconds_after_text * 1000,)
-            rows = con.execute(f"""SELECT message_id,content FROM message_table WHERE conversation_id=? AND sender_id=?
+            rows = con.execute(f"""SELECT message_id,content FROM message_table WHERE conversation_id=? AND CAST(sender_id AS TEXT)=?
                 AND content_type IN (6,48) AND (({stamp_sql}),message_id)>(?,?){limit_by_time}
                 ORDER BY ({stamp_sql}) DESC,message_id DESC LIMIT 101""", args).fetchall()
             if len(rows) > 100:
@@ -7040,7 +7058,7 @@ def _opening_history(store: Store, account: str, cid: str, *, since: float = 0):
         with closing(conn):
             return conn.execute(
                 """SELECT message_id,send_time,content_type,content FROM message_table
-                   WHERE conversation_id=? AND sender_id=? AND send_time>=? AND content_type<>1011
+                   WHERE conversation_id=? AND CAST(sender_id AS TEXT)=? AND send_time>=? AND content_type<>1011
                    ORDER BY send_time DESC,message_id DESC LIMIT 500""", (cid, account, since)).fetchall()
     except (OSError, sqlite3.Error):
         return None
@@ -7170,19 +7188,24 @@ def _reconcile_opening_gaps(store, cfg, account, greeted):
     expected = _first_opening_text(opening)
     if (not expected or not opening.get("version") or len(opening["items"]) != 2
             or opening["items"][1].get("kind") != "location" or not _location_value(opening["items"][1].get("location"))):
+        _opening_gap_blocked(store, "config", "opening_config")
         return
     excluded = set(remote_cfg.takeover_sessions()).union(remote_cfg.abandoned_sessions())
     for row in candidates:
         cid = row["conv_id"]
         if (cid in excluded or not _recipient_other(account, cid) or is_system_conv(cid, row["conv_name"])
                 or not match_target(dict(row), cfg["target"])):
+            _opening_gap_blocked(store, row["message_id"], "excluded")
             continue
         history = _opening_history(store, account, cid)
         if not history or len(history) >= 500:
+            reason = "no_outbound" if history == [] else "history_incomplete"
+            _opening_gap_blocked(store, row["message_id"], reason)
             continue
         matches = _opening_text_match(history, expected)
         if (len(matches) != 1 or matches[0][0] != str(history[0][0])
                 or not row["msg_time"] <= _to_ts(matches[0][1]) <= time.time()):
+            _opening_gap_blocked(store, row["message_id"], "history_conflict" if matches else "body_mismatch")
             continue
         card_max_age = RECOVERY_REPLY_MAX_AGE
         if _to_ts(matches[0][1]) < cutoff:
@@ -7199,6 +7222,7 @@ def _reconcile_opening_gaps(store, cfg, account, greeted):
         except (OSError, sqlite3.Error, AttributeError):
             continue
         if not latest or str(latest[0]) != matches[0][0]:
+            _opening_gap_blocked(store, row["message_id"], "newer_message")
             continue
         if not _opening_account_matches(store, account):
             return
