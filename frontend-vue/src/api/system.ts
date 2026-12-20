@@ -233,17 +233,31 @@ export interface ImportResult {
 
 export type SettingsPayload = GlobalSettings & Record<string, unknown>
 
-export interface AgentModelSettings {
+export type ModelSlot = 0 | 1 | 2
+
+export interface AgentModelChannel {
+  slot: ModelSlot
   base_url: string
   model: string
-  source: 'settings' | 'environment'
+  source: 'settings' | 'environment' | 'none'
   key_configured: boolean
   revision: number
   updated_at: string | null
+}
+
+export interface AgentModelSettings extends AgentModelChannel {
+  channels: AgentModelChannel[]
+  last_call: {
+    at: string
+    status: string
+    message_count: number
+    delivery_status: string
+    attempts: { slot: ModelSlot; revision: number; code: string; count: number; http_status?: number }[]
+  } | null
   settings_https_url?: string
 }
 
-type ModelCredentials = { base_url: string; api_key?: string }
+type ModelCredentials = { slot: ModelSlot; base_url: string; api_key?: string }
 type ModelDraft = ModelCredentials & { model: string; revision: number }
 const agentModelPath = '/api/v1/settings/agent/model'
 
@@ -260,6 +274,8 @@ export const settingsApi = {
     http.post<{ test_id: string; latency_ms: number }>(agentModelPath + '/test', payload, { timeout: 25000 }),
   saveAgentModel: (payload: ModelDraft & { test_id: string }) =>
     http.put<AgentModelSettings>(agentModelPath, payload),
+  removeAgentBackup: (slot: ModelSlot, revision: number) =>
+    http.put<AgentModelSettings>(agentModelPath, { slot, revision, disable: true }),
   sync: () => http.post<SyncResult>('/api/v1/settings/sync', {}),
 
   /** 数据初始化模板（xlsx blob） */

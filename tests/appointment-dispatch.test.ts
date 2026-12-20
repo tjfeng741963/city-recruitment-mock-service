@@ -475,7 +475,8 @@ describe("confirmed appointment remark then group notice", () => {
     vi.stubGlobal("fetch",model);
     const result=await chat(query);
     expect(result.statusCode,result.body).toBe(200);
-    expect(model).toHaveBeenCalledTimes(outcome==="other-question"?2:1);
+    const calls: Record<string, number> = { "provider-error": 3, "other-question": 2 };
+    expect(model).toHaveBeenCalledTimes(calls[outcome] ?? 1);
     if(outcome==="other-question") expect(result.json(),result.body).toMatchObject({ok:true,reply:{messages:[{type:"text",content:"可以先了解岗位要求。"}]}});
     expect(Boolean(app.db.prepare("SELECT 1 FROM agent_archive WHERE interview_confirmed=1").get())).toBe(outcome==="accept");
     expect(app.db.prepare("SELECT COUNT(*) n FROM appointment_dispatch").get()).toMatchObject({n:outcome==="accept"?1:0});

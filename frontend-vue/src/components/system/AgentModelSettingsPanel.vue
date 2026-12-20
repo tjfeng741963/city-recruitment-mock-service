@@ -1,14 +1,20 @@
 <template>
-  <section v-loading="busy === 'load'" aria-labelledby="agent-model-heading">
+  <section v-loading="busy === 'load'" aria-labelledby="agent-model-heading" class="model-panel">
     <h3 id="agent-model-heading">系统 Agent 大模型</h3>
-    <p v-if="active" class="active-model">
-      当前模型 <strong>{{ active.model }}</strong>
-      <el-tag size="small" effect="plain">{{ active.source === 'settings' ? '网页配置' : '服务器配置' }}</el-tag>
-      <span v-if="!active.key_configured">尚未配置 Key</span>
+    <p class="model-hint">每次从主渠道开始。遇到 502 等临时故障最多重试 2 次，余额不足或密钥失效时直接切换。</p>
+    <div class="channels" role="group" aria-label="模型渠道">
+      <button v-for="item in settings?.channels" :key="item.slot" type="button"
+        :aria-pressed="slot === item.slot" :disabled="!!busy" @click="selectChannel(item.slot)">
+        <span>{{ names[item.slot] }}</span>
+        <small :title="item.model">{{ item.key_configured ? item.model : '未配置' }}</small>
+      </button>
+    </div>
+    <p v-if="active?.key_configured" class="model-hint">
+      {{ names[slot] }} · {{ active.source === 'settings' ? '网页配置' : '服务器配置' }} · 已配置 Key
     </p>
     <el-alert v-if="!secure" type="warning" :closable="false" show-icon
       title="请通过 HTTPS 打开设置，再填写 API Key。">
-      <el-link v-if="active?.settings_https_url" :href="active.settings_https_url" type="primary">
+      <el-link v-if="settings?.settings_https_url" :href="settings.settings_https_url" type="primary">
         打开 HTTPS 设置
       </el-link>
     </el-alert>
@@ -36,25 +42,63 @@
       <div class="model-actions">
         <el-button :disabled="!canConnect || !model.trim()" :loading="busy === 'test'" @click="test">测试模型</el-button>
         <el-button type="primary" :disabled="!testId" :loading="busy === 'save'" @click="save">保存并启用</el-button>
+        <el-button v-if="slot !== 0 && active?.key_configured" type="danger" link
+          :loading="busy === 'remove'" @click="removeBackup">移除备用渠道</el-button>
       </div>
     </el-form>
     <el-alert v-if="notice" class="model-notice" :title="notice.text" :type="notice.type" :closable="false" show-icon />
+    <div v-if="settings" class="last-call">
+      <strong>最近一次客户端模型调用</strong>
+      <template v-if="lastCall">
+        <time :datetime="lastCall.at">{{ new Date(lastCall.at).toLocaleString('zh-CN', { hour12: false }) }}</time>
+        <div class="call-route">
+          <template v-for="(attempt, index) in lastCall.attempts" :key="attempt.slot">
+            <span v-if="index" aria-hidden="true">→</span>
+            <span :class="attempt.code === 'ok' ? 'responded' : 'failed'">
+              {{ names[attempt.slot] }}{{ attempt.revision !== settings.channels[attempt.slot]?.revision ? '（旧配置）' : '' }}
+              {{ attempt.count }} 次 · {{ attempt.http_status ? 'HTTP ' + attempt.http_status : outcomes[attempt.code] || '调用失败' }}
+            </span>
+          </template>
+        </div>
+        <span>{{ generation }} · {{ delivery[lastCall.delivery_status] || '暂无客户端回执' }}</span>
+      </template>
+      <span v-else>暂无调用记录</span>
+    </div>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { apiErrorMessage, settingsApi, type AgentModelSettings } from '../../api/system'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { ElMessageBox } from 'element-plus'
+import { apiErrorMessage, settingsApi, type AgentModelSettings, type ModelSlot } from '../../api/system'
 
 const secure = window.location.protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
-const active = ref<AgentModelSettings>()
+const names = ['主渠道', '备用 1', '备用 2']
+const slot = ref<ModelSlot>(0)
+const settings = ref<AgentModelSettings>()
+const active = computed(() => settings.value?.channels[slot.value])
+const lastCall = computed(() => settings.value?.last_call)
+const outcomes: Record<string, string> = {
+  ok: '已响应', provider_timeout: '超时', provider_unavailable: '连接失败', settings_secret: 'Key 读取失败',
+  provider_response: '响应异常', provider_reasoning: '返回思考内容', empty_completion: '空响应',
+}
+const delivery: Record<string, string> = {
+  sent: '客户端已上报发送', failed: '客户端发送失败', skipped: '客户端已跳过', unknown: '客户端发送结果未知',
+}
+const generation = computed(() => {
+  const call = lastCall.value
+  if (!call || call.status !== 'succeeded') return '回复生成失败'
+  if (!call.message_count) return '本轮无回复内容'
+  return call.attempts.some(item => item.code === 'ok') ? '已生成回复' : '已按岗位配置生成回复'
+})
 const baseUrl = ref('')
 const apiKey = ref('')
 const model = ref('')
 const models = ref<string[]>([])
 const manual = ref(false)
 const testId = ref('')
-const busy = ref<'load' | 'discover' | 'test' | 'save'>()
+let proofTimer: number | undefined
+const busy = ref<'load' | 'discover' | 'test' | 'save' | 'remove'>()
 const notice = ref<{ text: string; type: 'success' | 'error' | 'info' }>()
 const reuseKey = computed(() => !!active.value?.key_configured &&
   baseUrl.value.trim().replace(/\/+$/, '') === active.value.base_url.replace(/\/+$/, ''))
@@ -69,14 +113,28 @@ watch([baseUrl, apiKey, model], () => {
   notice.value = undefined
 }, { flush: 'sync' })
 
-function populate(data: AgentModelSettings) {
-  active.value = data
-  baseUrl.value = data.base_url
+function populate(data: AgentModelSettings, selected = slot.value) {
+  settings.value = data
+  slot.value = selected
+  baseUrl.value = data.channels[selected].base_url
   apiKey.value = ''
-  model.value = data.model
+  model.value = data.channels[selected].model
   models.value = []
   manual.value = false
   testId.value = ''
+  notice.value = undefined
+}
+
+async function selectChannel(next: ModelSlot) {
+  if (busy.value || next === slot.value || !settings.value || !active.value) return
+  if (apiKey.value || baseUrl.value !== active.value.base_url || model.value !== active.value.model) {
+    try {
+      await ElMessageBox.confirm('切换渠道会清空当前未保存的修改。', '切换渠道', {
+        confirmButtonText: '放弃修改并切换', cancelButtonText: '继续编辑',
+      })
+    } catch { return }
+  }
+  populate(settings.value, next)
 }
 
 async function run(action: NonNullable<typeof busy.value>, work: () => Promise<void>, fallback: string) {
@@ -96,7 +154,7 @@ function load() {
 }
 
 function credentials() {
-  return { base_url: baseUrl.value.trim(), api_key: apiKey.value.trim() || undefined }
+  return { slot: slot.value, base_url: baseUrl.value.trim(), api_key: apiKey.value.trim() || undefined }
 }
 
 function draft() {
@@ -118,9 +176,16 @@ function discover() {
 function test() {
   return run('test', async () => {
     testId.value = ''
+    const started = Date.now()
     const { data } = await settingsApi.testAgentModel(draft())
     testId.value = data.test_id
-    notice.value = { type: 'success', text: `测试通过，用时 ${data.latency_ms} 毫秒。可保存并启用。` }
+    notice.value = { type: 'success', text: `${names[slot.value]} 测试通过，用时 ${data.latency_ms} 毫秒。请在 5 分钟内保存。` }
+    window.clearTimeout(proofTimer)
+    proofTimer = window.setTimeout(() => {
+      if (testId.value !== data.test_id) return
+      testId.value = ''
+      notice.value = { type: 'info', text: '测试结果已过期，请重新测试。' }
+    }, 300000 - (Date.now() - started))
   }, '模型测试失败')
 }
 
@@ -128,23 +193,58 @@ function save() {
   return run('save', async () => {
     const { data } = await settingsApi.saveAgentModel({ ...draft(), test_id: testId.value })
     populate(data)
-    notice.value = { type: 'success', text: `${data.model} 已启用，将用于系统 Agent 的下一次回复。` }
+    notice.value = { type: 'success', text: `${names[slot.value]} 已保存并启用。` }
   }, '模型保存失败')
+}
+
+async function removeBackup() {
+  if (!active.value || !slot.value || busy.value) return
+  const { slot: selected, revision } = active.value
+  try {
+    await ElMessageBox.confirm(`移除后将清除${names[selected]} 的地址、Key 和模型，后续调用会跳过该渠道。`, '移除备用渠道', {
+      confirmButtonText: '移除', cancelButtonText: '取消', type: 'warning',
+    })
+  } catch { return }
+  return run('remove', async () => {
+    populate((await settingsApi.removeAgentBackup(selected, revision)).data)
+    notice.value = { type: 'success', text: `${names[selected]} 已移除。` }
+  }, '移除备用渠道失败')
 }
 
 defineExpose({ load })
 onMounted(load)
+onUnmounted(() => window.clearTimeout(proofTimer))
 </script>
 
 <style scoped>
 h3 { margin: 0 0 10px; font-size: 15px; font-weight: 600; }
-.active-model { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 16px; color: var(--el-text-color-secondary); }
-.active-model strong { color: var(--el-text-color-primary); overflow-wrap: anywhere; }
-.model-form { margin-top: 14px; max-width: 720px; }
+.model-panel { max-width: 720px; }
+.model-hint { margin: 0 0 12px; line-height: 1.6; font-size: 13px; color: var(--el-text-color-regular); }
+.channels { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+.channels button {
+  display: grid; gap: 4px; min-width: 0; padding: 10px 12px; font: inherit; text-align: left;
+  cursor: pointer; color: var(--el-text-color-primary); background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color); border-radius: var(--el-border-radius-base);
+}
+.channels button:hover, .channels button[aria-pressed="true"] { border-color: var(--el-color-primary); }
+.channels button[aria-pressed="true"] { color: var(--el-color-primary); background: var(--el-color-primary-light-9); }
+.channels span { font-weight: 600; }
+.channels small { font-size: 12px; color: var(--el-text-color-regular); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.model-form { margin-top: 14px; }
 .model-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; }
 .model-inline .el-input { flex: 1 1 200px; }
 .model-form :deep(.el-select) { width: 100%; }
 .model-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .model-actions .el-button { margin: 0; }
 .model-notice { margin-top: 14px; }
+.last-call, .call-route { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.last-call { margin-top: 18px; line-height: 1.6; font-size: 13px; color: var(--el-text-color-regular); }
+.call-route { width: 100%; }
+.responded { color: var(--el-color-success-dark-2); }
+.failed { color: var(--el-color-danger-dark-2); }
+@media (max-width: 620px) {
+  .channels button { padding: 8px 5px; font-size: 13px; }
+  .model-form :deep(.el-form-item) { display: block; }
+  .model-form :deep(.el-form-item__content) { margin-left: 0 !important; }
+}
 </style>

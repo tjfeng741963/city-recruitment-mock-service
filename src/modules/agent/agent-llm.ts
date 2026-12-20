@@ -12,9 +12,9 @@
  */
 
 import type { DatabaseSync } from "node:sqlite";
-import { ModelProviderError, providerRequest } from "./agent-model-transport.js";
+import { ModelProviderError, providerHttpError, providerRequest } from "./agent-model-transport.js";
 import type { RecontactStage } from "../recontact/recontact.js";
-import { needsThinkingDisabled, resolveModelConfig, type ModelConfig } from "./model-config.js";
+import { environmentModel, modelChannels, needsThinkingDisabled, type ModelConfig, type ModelSlot } from "./model-config.js";
 
 export type { ModelConfig } from "./model-config.js";
 export { needsThinkingDisabled };
@@ -28,6 +28,14 @@ export type LlmResult = {
   latency_ms: number;
 };
 
+export type ChannelAttempt = {
+  slot: ModelSlot;
+  revision: number;
+  count: number;
+  code: string;
+  http_status?: number;
+};
+
 export type CompleteOptions = {
   temperature?: number;
   maxTokens?: number;
@@ -35,24 +43,55 @@ export type CompleteOptions = {
   config?: ModelConfig;
   /** 传入 db 时优先使用设置页保存的配置 */
   db?: DatabaseSync;
+  allowModel?: (model: string) => boolean;
+  attempts?: ChannelAttempt[];
 };
 
-/** 空补全单独成码：只有它值得自动重试，其它 provider 错误重试只会放大延迟与费用。 */
 const EMPTY_COMPLETION = "empty_completion";
-const EMPTY_COMPLETION_RETRY_MS = 300;
+const RETRY_DELAYS_MS = [300, 600];
 
 export async function complete(
   messages: ChatMessage[],
   opts: CompleteOptions = {},
 ): Promise<LlmResult> {
-  const config = opts.config ?? resolveModelConfig(opts.db);
-  if (!config.apiKey) {
-    const error = new Error("未配置 AGENT_LLM_API_KEY，无法调用模型");
-    (error as Error & { code?: string }).code = "no_api_key";
-    throw error;
+  const started = Date.now();
+  const noKey = new ModelProviderError("no_api_key", "未配置 AGENT_LLM_API_KEY，无法调用模型");
+  if (opts.config) {
+    if (!opts.config.apiKey) throw noKey;
+    return completeOnChannel(messages, opts, opts.config, started, started + opts.config.timeoutMs);
   }
 
-  const started = Date.now();
+  // The client waits 45 s. Split remaining time, including backoff, among
+  // eligible channels. An early failure gives its unused time to the next one.
+  const deadline = started + Math.min(environmentModel().timeoutMs, 38_000);
+  const channels = modelChannels(opts.db).filter(channel =>
+    channel.key_configured && (!opts.allowModel || opts.allowModel(channel.model)));
+  if (!channels.length) throw noKey;
+  let failure = new ModelProviderError("provider_timeout", "请求模型服务超时");
+  for (const [index, channel] of channels.entries()) {
+    const now = Date.now();
+    if (now >= deadline) break;
+    const until = now + Math.ceil((deadline - now) / (channels.length - index));
+    const attempt: ChannelAttempt = { slot: channel.slot, revision: channel.revision, count: 0, code: "failed" };
+    opts.attempts?.push(attempt);
+    try {
+      const result = await completeOnChannel(messages, opts, channel.resolve(), started, until, attempt);
+      attempt.code = "ok";
+      return result;
+    } catch (error) {
+      if (!(error instanceof ModelProviderError)) throw error;
+      attempt.code = error.code;
+      attempt.http_status = error.status;
+      failure = error;
+    }
+  }
+  throw failure;
+}
+
+async function completeOnChannel(
+  messages: ChatMessage[], opts: CompleteOptions, config: ModelConfig, started: number, deadline: number,
+  record?: ChannelAttempt,
+): Promise<LlmResult> {
   const payload: Record<string, unknown> = {
     model: config.model,
     messages,
@@ -60,22 +99,27 @@ export async function complete(
     max_tokens: opts.maxTokens ?? 700,
   };
   if (needsThinkingDisabled(config.baseUrl)) payload.thinking = { type: "disabled" };
-  try {
-    return await requestCompletion(payload, config, started);
-  } catch (error) {
-    // 上游偶发返回空补全（缺 content 或只有空白）时，客户端会把整轮标成 held 并
-    // 暂停该会话，代价远高于再请求一次。这里只对 empty_completion 自动重试一次，
-    // 其余错误（思考内容、HTTP/网络错误）不重试，避免掩盖真实故障或放大计费。
-    if (!(error instanceof ModelProviderError) || error.code !== EMPTY_COMPLETION) throw error;
-    await new Promise(resolve => setTimeout(resolve, EMPTY_COMPLETION_RETRY_MS));
+
+  let previousEmpty = false;
+  for (let attempt = 0; ; attempt++) {
+    const timeoutMs = deadline - Date.now();
+    if (timeoutMs <= 0) throw new ModelProviderError("provider_timeout", "请求模型服务超时");
     try {
-      return await requestCompletion(payload, config, started);
-    } catch (retryError) {
-      if (retryError instanceof ModelProviderError && retryError.code === EMPTY_COMPLETION) {
-        // 重试仍空：把「已重试」写进错误，调用方/看板能区分瞬时空包和持续空包。
-        throw new ModelProviderError(EMPTY_COMPLETION, `模型连续返回空内容（已自动重试 1 次）：${retryError.message}`);
+      if (record) record.count++;
+      return await requestCompletion(payload, { ...config, timeoutMs }, started);
+    } catch (error) {
+      if (!(error instanceof ModelProviderError)) throw error;
+      const empty = error.code === EMPTY_COMPLETION;
+      if (empty && previousEmpty) {
+        throw new ModelProviderError(EMPTY_COMPLETION, `模型连续返回空内容（已自动重试 1 次）：${error.message}`);
       }
-      throw retryError;
+      previousEmpty = empty;
+      const transient = error.code === "provider_unavailable" || error.code === "provider_timeout"
+        || error.status === 408 || (error.status ?? 0) >= 500;
+      const delay = RETRY_DELAYS_MS[attempt];
+      const retry = empty || (transient && !opts.config);
+      if (!retry || delay === undefined || Date.now() + delay >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, delay));
     }
   }
 }
@@ -118,11 +162,16 @@ async function requestCompletion(
       signal: controller.signal,
     });
 
-    const raw = await response.text();
     if (!response.ok) {
-      throw new Error(`模型返回 HTTP ${response.status}：${raw.slice(0, 200)}`);
+      await response.body?.cancel();
+      throw providerHttpError(response.status);
     }
-    return completionResult(JSON.parse(raw), config, started);
+    return completionResult(await response.json(), config, started);
+  } catch (error) {
+    if (error instanceof ModelProviderError) throw error;
+    if (controller.signal.aborted) throw new ModelProviderError("provider_timeout", "请求模型服务超时");
+    if (error instanceof SyntaxError) throw new ModelProviderError("provider_response", "模型服务未返回有效 JSON");
+    throw new ModelProviderError("provider_unavailable", "无法连接模型服务");
   } finally {
     clearTimeout(timer);
   }

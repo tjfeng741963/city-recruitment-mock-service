@@ -1,8 +1,13 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 import { buildServer } from "../src/server.js";
-import { providerRequest } from "../src/modules/agent/agent-model-transport.js";
+import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
+import { providerHttpError, providerRequest } from "../src/modules/agent/agent-model-transport.js";
+import { complete } from "../src/modules/agent/agent-llm.js";
+import { encryptKey, modelChannels, supportsFollowup } from "../src/modules/agent/model-config.js";
 
 vi.mock("../src/modules/agent/agent-model-transport.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/modules/agent/agent-model-transport.js")>(),
@@ -27,12 +32,175 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
   await app.close();
   vi.unstubAllEnvs();
 });
 
 const testDraft = () => app.inject({ method: "POST", url: endpoint + "/test", headers, payload: draft });
 const save = (payload: Record<string, unknown>) => app.inject({ method: "PUT", url: endpoint, headers, payload });
+const readSettings = async () => (await app.inject({ method: "GET", url: endpoint, headers })).json();
+const check = (payload: Record<string, unknown>) => app.inject({ method: "POST", url: endpoint + "/test", headers, payload });
+const backup = { ...draft, slot: 1, api_key: "second-fixture-key", model: "qwen-plus" };
+const last = { ...backup, slot: 2, base_url: "https://last.example/v1", api_key: "third-fixture-key", model: "glm-4-flash" };
+const messages = [{ role: "user" as const, content: "你好" }];
+
+async function activate(...channels: typeof draft[]) {
+  for (const channel of channels) {
+    vi.mocked(providerRequest).mockResolvedValueOnce({ choices: [{ message }] });
+    const checked = await check(channel);
+    expect(checked.statusCode).toBe(200);
+    expect((await save({ ...channel, test_id: checked.json().test_id })).statusCode).toBe(200);
+  }
+  vi.mocked(providerRequest).mockClear();
+}
+
+it("migrates a previously encrypted main channel without rewriting its key or revision", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const apply = (name: string) => db.exec(readFileSync("src/db/migrations/" + name + ".sql", "utf8"));
+    apply("052_agent_execution_trace");
+    apply("060_agent_model_settings");
+    const encrypted = encryptKey(draft.api_key);
+    db.prepare("INSERT INTO agent_model_settings VALUES(1,?,?,?,7,CURRENT_TIMESTAMP)")
+      .run(draft.base_url, encrypted, draft.model);
+    apply("092_agent_model_channels");
+    expect(db.prepare("SELECT encrypted_key,revision FROM agent_model_settings WHERE id=1").get())
+      .toEqual({ encrypted_key: encrypted, revision: 7 });
+    const channels = modelChannels(db);
+    expect(channels.map(channel => channel.key_configured)).toEqual([true, false, false]);
+    expect(channels[0].resolve()).toMatchObject({ apiKey: draft.api_key, model: draft.model });
+  } finally { db.close(); }
+});
+
+it("isolates slot keys, proofs and revisions even on the same provider, including after removal", async () => {
+  vi.mocked(providerRequest).mockResolvedValue({ choices: [{ message }] });
+  expect((await check({ ...backup, slot: 3 })).statusCode).toBe(422);
+  const { test_id } = (await check(backup)).json();
+  expect((await save({ ...backup, slot: 0, test_id })).statusCode).toBe(409);
+  expect((await save({ ...backup, test_id })).statusCode).toBe(200);
+  expect((await check({ ...backup, slot: 2, api_key: "" })).statusCode).toBe(422);
+  expect((await check({ ...backup, revision: 1, api_key: "" })).statusCode).toBe(200);
+  expect(vi.mocked(providerRequest).mock.calls.at(-1)?.[1]).toBe(backup.api_key);
+  const state = await readSettings();
+  expect(state.channels.map((c: { revision: number }) => c.revision)).toEqual([0, 1, 0]);
+  expect(JSON.stringify(state)).not.toContain(backup.api_key);
+  expect(JSON.stringify(app.db.prepare("SELECT * FROM agent_model_settings").all())).not.toContain(backup.api_key);
+  expect((await save({ slot: 0, revision: 0, disable: true })).statusCode).toBe(422);
+  expect((await save({ slot: 1, revision: 0, disable: true })).statusCode).toBe(409);
+  const removed = await save({ slot: 1, revision: 1, disable: true });
+  expect(removed.json().channels[1]).toMatchObject({ key_configured: false, revision: 2, model: "", base_url: "" });
+  expect((await save({ ...backup, test_id })).statusCode).toBe(409);
+  expect((await check({ ...backup, revision: 2, api_key: "" })).statusCode).toBe(422);
+});
+
+it("retries a transient failure twice, switches key and model once, and starts the next chat on primary", async () => {
+  await activate(draft, backup, last);
+  const call = vi.mocked(providerRequest);
+  call.mockRejectedValueOnce(providerHttpError(502)).mockRejectedValueOnce(providerHttpError(502))
+    .mockRejectedValueOnce(providerHttpError(502)).mockResolvedValue({ choices: [{ message }] });
+  const position = app.db.prepare("INSERT INTO service_positions(position_name,status,data_json) VALUES ('测试岗位','enabled','{}')").run();
+  const chat = async () => (await app.inject({ method: "POST", url: "/api/v1/agent/chat", headers,
+    payload: { position_id: Number(position.lastInsertRowid), session_key: "S:routing", text: "你好" } })).json();
+  const first = await chat();
+  expect(first).toMatchObject({ ok: true, model: backup.model });
+  expect(first.reply.messages).toHaveLength(1);
+  expect(call.mock.calls.map(c => c[1])).toEqual([draft.api_key, draft.api_key, draft.api_key, backup.api_key]);
+  expect(call.mock.calls[3][4]?.messages).toEqual(call.mock.calls[0][4]?.messages);
+  expect((await readSettings()).last_call).toBeNull();
+  expect(await chat()).toMatchObject({ ok: true, model: draft.model });
+  expect(call).toHaveBeenCalledTimes(5);
+});
+
+it("skips missing or unreadable channels, never borrows a working backup for a failed settings test", async () => {
+  vi.stubEnv("AGENT_LLM_API_KEY", "");
+  await activate(backup, last);
+  const call = vi.mocked(providerRequest);
+  call.mockRejectedValueOnce(providerHttpError(502)).mockResolvedValue({ choices: [{ message }] });
+  expect((await testDraft()).statusCode).toBe(502);
+  expect(call).toHaveBeenCalledTimes(1);
+  expect((await complete(messages, { db: app.db })).model).toBe(backup.model);
+  app.db.prepare("UPDATE agent_model_settings SET encrypted_key='broken' WHERE model=?").run(backup.model);
+  expect((await complete(messages, { db: app.db })).model).toBe(last.model);
+  expect(call).toHaveBeenCalledTimes(3);
+});
+
+it("moves straight past billing, credentials and rate limits, retaining the summary model allowlist", async () => {
+  await activate(draft, backup, last);
+  const call = vi.mocked(providerRequest);
+  call.mockRejectedValueOnce(providerHttpError(402)).mockRejectedValueOnce(providerHttpError(401))
+    .mockResolvedValueOnce({ choices: [{ message }] });
+  expect((await complete(messages, { db: app.db })).model).toBe(last.model);
+  expect(call.mock.calls.map(c => c[0])).toEqual([draft.base_url, backup.base_url, last.base_url]);
+  call.mockRejectedValueOnce(providerHttpError(429)).mockResolvedValueOnce({ choices: [{ message }] });
+  expect((await complete(messages, { db: app.db, allowModel: supportsFollowup })).model).toBe(last.model);
+  expect(call.mock.calls.slice(3).map(c => c[1])).toEqual([backup.api_key, last.api_key]);
+});
+
+it("reserves time for both backups when the environment primary times out", async () => {
+  vi.stubEnv("AGENT_LLM_TIMEOUT_MS", "9000");
+  await activate(backup, last);
+  vi.useFakeTimers();
+  const fetch = vi.fn((_url: string, options: RequestInit) => new Promise((_resolve, reject) =>
+    options.signal!.addEventListener("abort", () => reject(new Error("timeout")))));
+  vi.stubGlobal("fetch", fetch);
+  const call = vi.mocked(providerRequest);
+  call.mockRejectedValueOnce(providerHttpError(403)).mockResolvedValueOnce({ choices: [{ message }] });
+  const result = complete(messages, { db: app.db });
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(call.mock.calls.map(c => c[3])).toEqual([3000, 6000]);
+  await expect(result).resolves.toMatchObject({ model: last.model, latency_ms: 3000 });
+});
+
+it("records actual device failover and falls back to verified job data only after exhausting the channels", async () => {
+  await activate(draft, backup, last);
+  const code = "model-failover-device";
+  const bridge = new DeviceBridgeStore(app.db);
+  const position = app.db.prepare("INSERT INTO service_positions(position_name,status,data_json) VALUES ('测试岗位','enabled',?)")
+    .run(JSON.stringify({ work_address: "陈村基地" }));
+  app.db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES ('轮换测试','enabled',?)")
+    .run(JSON.stringify({ device_code: code, agent_position_id: Number(position.lastInsertRowid) }));
+  const auth = { authorization: "Bearer " + bridge.pair(code) };
+  bridge.heartbeat(code, "online", "account");
+  const chat = async (text: string) => (await app.inject({ method: "POST", url: "/api/v1/agent/chat", headers: auth,
+    payload: { device_code: code, session_key: "S:account_candidate", text } })).json();
+  const call = vi.mocked(providerRequest);
+  call.mockRejectedValueOnce(providerHttpError(402))
+    .mockRejectedValueOnce(providerHttpError(403)).mockResolvedValueOnce({ choices: [{ message }] });
+  expect(await chat("你好")).toMatchObject({ ok: true, model: last.model });
+  expect((await readSettings()).last_call).toMatchObject({ message_count: 1, delivery_status: "", attempts: [
+    { slot: 0, count: 1, http_status: 402 }, { slot: 1, count: 1, http_status: 403 }, { slot: 2, count: 1, code: "ok" },
+  ] });
+  call.mockRejectedValueOnce(providerHttpError(402)).mockRejectedValueOnce(providerHttpError(429))
+    .mockRejectedValueOnce(providerHttpError(401));
+  const fallback = await chat("这个是在哪里的呢");
+  expect(fallback).toMatchObject({ ok: true, model: "", reply: { messages: [{ content: expect.stringContaining("陈村基地") }] } });
+  expect(call).toHaveBeenCalledTimes(6);
+  expect((await readSettings()).last_call.attempts.map((item: { http_status: number }) => item.http_status)).toEqual([402, 429, 401]);
+});
+
+it("does not emit thinking or accept a disallowed response from a backup", async () => {
+  await activate(draft, backup, last);
+  const call = vi.mocked(providerRequest);
+  call.mockRejectedValueOnce(providerHttpError(401))
+    .mockResolvedValueOnce({ choices: [{ message: { ...message, reasoning_content: "hidden" } }] })
+    .mockResolvedValueOnce({ choices: [{ message }] });
+  await expect(complete(messages, { db: app.db })).resolves.toMatchObject({ model: last.model });
+  for (const parameters of call.mock.calls) expect(parameters[4]?.thinking).toEqual({ type: "disabled" });
+});
+
+it("does not mistake a gateway error followed by an empty reply for two empty replies", async () => {
+  await activate(draft, backup);
+  const call = vi.mocked(providerRequest);
+  call.mockRejectedValueOnce(providerHttpError(502))
+    .mockResolvedValueOnce({ choices: [{ message: { content: "" } }] })
+    .mockResolvedValueOnce({ choices: [{ message }] });
+  const result = await complete(messages, { db: app.db });
+  expect(result.model).toBe(draft.model);
+  expect(call.mock.calls.map(c => c[1])).toEqual([draft.api_key, draft.api_key, draft.api_key]);
+});
 
 it("discovers unique model IDs and protects the settings endpoints", async () => {
   const login = await app.inject({ method: "POST", url: "/api/v1/auth/login",
