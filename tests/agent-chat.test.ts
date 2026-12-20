@@ -1206,6 +1206,34 @@ describe("agent chat routes", () => {
     expect(jobs()).toEqual([]);
   });
 
+  const payrollQuestion = "你不是劳务公司的吗？工资怎么直发";
+  const payrollFacts = "小时工前期挂靠劳务（内部说明）\n后续转正签署的是我们厂里合同，不管前期还是转正工资都是我们厂里直接发的，不通过第三方，内部备注";
+  it.each([
+    [payrollQuestion, payrollFacts, true],
+    ["工资由谁发？", payrollFacts, true],
+    [payrollQuestion, "", false],
+    [payrollQuestion, "小时工前期挂靠劳务，转正后工资由厂里直发", false],
+    [payrollQuestion, payrollFacts + "，现改为劳务代发工资", false],
+    [payrollQuestion + "，每月几号发？", payrollFacts, false],
+    ["你们是劳务公司吗？", payrollFacts, false],
+  ] as const)("checks the current position's payroll terms for %s (%#)", async (question, terms, eligible) => {
+    const fixture = recontactFixture(question);
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.base_sections.social_insurance',?) WHERE id=?")
+      .run(terms, positionId);
+    process.env.AGENT_LLM_API_KEY = "fixture-only";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("unavailable", { status: 502 })));
+    const result = (await fixture.chat()).json();
+    if (eligible) {
+      expect(result.reply?.messages).toEqual([{ type: "text", content:
+        "小时工前期挂靠劳务，转正后和工厂签合同。前期和转正后的工资都由工厂直接发，不经过第三方。" }]);
+      expect(app.db.prepare("SELECT stage,delivery_status FROM agent_execution_trace WHERE trace_id=?").get(result.trace_id))
+        .toMatchObject({ stage: "岗位薪资发放（模型不可用）", delivery_status: "" });
+    } else {
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining("HTTP 502") });
+    }
+    expect(jobs()).toEqual([]);
+  });
+
   it.each(["可以做短期吗，还包住吗", "不可以做短期吗", "可以做短期吗", "一天能做几小时", "住宿几人间", "有宿舍照片吗"])
     ("keeps an outage visible without one unambiguous text FAQ for %s", async input => {
       const fixture = recontactFixture(input);
