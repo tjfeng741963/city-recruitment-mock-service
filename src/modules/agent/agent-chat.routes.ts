@@ -679,6 +679,17 @@ function contactFromHistory(history: DialogueItem[], input: string, requireNameR
   };
 }
 
+function adjacentRegistrationName(rows: MessageFlowRow[], input: string, phone: string): string {
+  const current = rows.at(-1);
+  const previous = rows.at(-2);
+  if (current?.direction !== "inbound" || current.content?.trim() !== input || previous?.direction !== "inbound") return "";
+  const gap = Date.parse(current.created_at || "") - Date.parse(previous.created_at || "");
+  if (!(gap >= 0 && gap <= 5 * 60_000)) return "";
+  const details = previous.content?.normalize("NFKC").trim();
+  if (!details || !/^[\u4e00-\u9fa5]{2,4}[ ,、:]+1[3-9]\d{9}$/u.test(details) || !details.endsWith(phone)) return "";
+  return backfillNameCandidates(details, true, true)[0] || "";
+}
+
 function agentRawForCaller(content: string, admin: boolean, parsed?: Record<string, unknown>): string | undefined {
   if (admin) return content;
   if (!parsed) return undefined;
@@ -1504,8 +1515,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     // 换岗位重置时不再补旧流水，否则会把上一个岗位的对话带回来。
     let history: DialogueItem[];
     let hasDeviceConversation = false;
+    let flowRows: MessageFlowRow[] = [];
     if (sessionKey) {
-      let flowRows: MessageFlowRow[] = [];
       if (!sessionReset && deviceCode) {
         const conversation = db.prepare(
           `SELECT customer_id FROM agent_conversations
@@ -1787,7 +1798,13 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
               const entry = outageFaqAnswer(db, positionId, input, positionKnowledge(db, positionId, buildFacts(db, current)));
               gatewayMedia = outageMediaReply(db, positionId, input);
               const visit = hasRegistrationContext && !consentDraft?.interview_confirmed && !activeInvitation && !draftSlot
-                && /^我?(?:今天|明天|后天)找个时间(?:过来|过去|到厂)(?:面试|看车间)?[。！!]?$/u.test(input.trim());
+                && /^我?(?:今天|明天|后天)(?:找个时间(?:过来|过去|到厂)(?:面试|看车间)?|面试)[。！!]?$/u.test(input.trim());
+              // A gateway failure on a preceding registration can leave no
+              // session entry. Only pair the immediately adjacent actual inbound.
+              if (visit && confirmationIdentity && !contact.name && !savedContact?.name && !savedContact?.phone
+                  && contact.phone) {
+                contact.name = adjacentRegistrationName(flowRows, input, contact.phone);
+              }
               const payroll = outagePayrollReply(current, input);
               const content = entry?.answer || payroll || (visit && "你方便几点到厂面试？我帮你核对一下场次。");
               if (!content && !gatewayMedia) throw error;

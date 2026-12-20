@@ -1286,6 +1286,61 @@ describe("agent chat routes", () => {
     expect((await fixture.chat()).json()).toMatchObject({ ok: false, error: expect.stringContaining("HTTP 502") });
   });
 
+  it.each([
+    ["面试需要带行李吗", "带行李面试吗？", "行李按你自己方便来。"],
+    ["最低可以做多久", "做少能做多久", "最少做满十五天。"],
+    ["过来的路费是会报销的吧", "路费能报销吗？", "按财务审批结果发放。"],
+  ])("matches a complete job FAQ during outages for %s", async (input, question, answer) => {
+    const fixture = recontactFixture(input);
+    app.db.prepare("INSERT INTO kb_faq(question,answer,status,scope_level,scope_position_id) VALUES (?,?,'enabled','position',?)")
+      .run(question, answer, positionId);
+    process.env.AGENT_LLM_API_KEY = "fixture-only";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 502 })));
+    const result = (await fixture.chat()).json();
+    expect(result.reply?.messages).toEqual([{ type: "text", content: answer }]);
+    expect(result.reply.interview.confirmed).toBeFalsy();
+    expect(jobs()).toEqual([]);
+  });
+
+  it.each(["面试需要带行李吗，还要体检吗", "面试不需要带行李吗", "面试需要带行李吗"])(
+    "keeps conflicting or compound luggage questions pending for %s", async input => {
+      const fixture = recontactFixture(input);
+      const insert = app.db.prepare("INSERT INTO kb_faq(question,answer,status,scope_level,scope_position_id) VALUES (?,?,'enabled','position',?)");
+      insert.run("带行李面试吗？", "需要", positionId);
+      insert.run("需要带行李吗？", "不需要", positionId);
+      process.env.AGENT_LLM_API_KEY = "fixture-only";
+      vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 502 })));
+      expect((await fixture.chat()).json()).toMatchObject({ ok: false });
+    });
+
+  it("keeps a submitted contact pair when the next turn asks for tomorrow's interview during an outage", async () => {
+    const fixture = recontactFixture("王小明，13800000001");
+    fixture.recordInbound("457", "明天面试");
+    process.env.AGENT_LLM_API_KEY = "fixture-only";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 502 })));
+    const result = (await fixture.chat({ text: "明天面试", turn_id: "457", ordered_reply: true, durable_appointment_delivery: true })).json();
+    expect(result.reply?.messages).toEqual([{ type: "text", content: "你方便几点到厂面试？我帮你核对一下场次。" }]);
+    expect(result.reply.capture).toMatchObject({ name: "王小明", phone: "13800000001" });
+    expect(result.reply.interview.confirmed).toBeFalsy();
+    expect(app.db.prepare("SELECT name,phone,interview_confirmed,group_notified FROM agent_archive WHERE session_key=?").get(fixture.contact))
+      .toMatchObject({ name: "王小明", phone: "13800000001", interview_confirmed: 0, group_notified: 0 });
+    expect(jobs()).toEqual([]);
+  });
+
+  it.each(["stale", "intervening", "different-number"])("avoids pairing a name across %s registration evidence", async change => {
+    const fixture = recontactFixture("王小明，13800000001");
+    if (change === "stale") app.db.prepare("UPDATE agent_messages SET created_at=datetime('now','-1 hour') WHERE device_code=?").run(fixture.code);
+    if (change === "intervening") fixture.recordInbound("457", "再等等");
+    if (change === "different-number") fixture.recordInbound("457", "13800000002");
+    fixture.recordInbound("458", "明天面试");
+    process.env.AGENT_LLM_API_KEY = "fixture-only";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 502 })));
+    const result = (await fixture.chat({ text: "明天面试", turn_id: "458", ordered_reply: true, durable_appointment_delivery: true })).json();
+    expect(result.reply.capture.name).toBeFalsy();
+    expect(result.reply.interview.confirmed).toBeFalsy();
+    expect(jobs()).toEqual([]);
+  });
+
   it("keeps an unconfirmed visit as a question when the model is unavailable", async () => {
     const fixture = recontactFixture("我明天找个时间过去");
     process.env.AGENT_LLM_API_KEY = "fixture-only";
