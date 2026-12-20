@@ -509,6 +509,20 @@ function availableReplyAssets(db: DatabaseSync, positionId: number) {
 }
 
 /** Only standalone requests can be answered entirely by an existing attachment. */
+function outagePayrollReply(position: PositionRow, input: string): string | undefined {
+  const question = normalizeFaqUtterance(input);
+  if (!/^(?:请问\s*)?(?:你们?不是劳务(?:公司)?的?吗[?,]\s*)?工资(?:怎么直发|是?由?谁发的?|是厂里直发的吗)$/u.test(question)) return;
+  // Only use a complete statement about both periods. The surrounding section
+  // contains internal notes and is never itself a customer-facing answer.
+  const sections = safeJson(position.data_json).base_sections;
+  if (!sections || typeof sections !== "object" || !("social_insurance" in sections)) return;
+  const terms = sections.social_insurance;
+  if (typeof terms !== "string" || !/^小时工前期挂靠劳务/u.test(terms.trim())) return;
+  const proof = /(?:^|[\n。])\s*后续转正签署的是我们厂里合同，不管前期还是转正工资都是我们厂里直接发的，不通过第三方(?=[，。\s]|$)/u;
+  if (!proof.test(terms) || /工资|薪资|代发|发放|改为|作废|取消/u.test(terms.replace(proof, ""))) return;
+  return "小时工前期挂靠劳务，转正后和工厂签合同。前期和转正后的工资都由工厂直接发，不经过第三方。";
+}
+
 function outageMediaReply(db: DatabaseSync, positionId: number, input: string) {
   const question = normalizeFaqUtterance(input);
   if (!/^(?:请问|请|想看|看看|有|发一下|发个|发张)?(?:工作|车间|宿舍|食堂|饭堂)(?:环境|现场)?的?(?:视频|照片|图片)(?:有吗|吗|呢|发一下|看一下)?$/u.test(question)) return;
@@ -1774,9 +1788,10 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
               gatewayMedia = outageMediaReply(db, positionId, input);
               const visit = hasRegistrationContext && !consentDraft?.interview_confirmed && !activeInvitation && !draftSlot
                 && /^我?(?:今天|明天|后天)找个时间(?:过来|过去|到厂)(?:面试|看车间)?[。！!]?$/u.test(input.trim());
-              const content = entry?.answer || (visit && "你方便几点到厂面试？我帮你核对一下场次。");
+              const payroll = outagePayrollReply(current, input);
+              const content = entry?.answer || payroll || (visit && "你方便几点到厂面试？我帮你核对一下场次。");
               if (!content && !gatewayMedia) throw error;
-              const stage = entry ? "岗位问答" : gatewayMedia ? "岗位素材" : "确认到厂时间";
+              const stage = entry ? "岗位问答" : gatewayMedia ? "岗位素材" : payroll ? "岗位薪资发放" : "确认到厂时间";
               traceBase.stage = stage + "（模型不可用）";
               evidence.flow.stage = traceBase.stage;
               request.log.warn({ event: "agent_gateway_fallback", trace_id: traceId, stage, faq_id: entry?.id }, "模型不可用，采用招聘配置");
