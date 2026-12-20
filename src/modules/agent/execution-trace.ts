@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { ChannelAttempt } from "./agent-llm.js";
 
 export type ExecutionTraceStatus = "received" | "dry_run" | "succeeded" | "failed";
 export type ExecutionDeliveryStatus = "sent" | "failed" | "unknown" | "skipped";
@@ -23,6 +24,7 @@ export interface ExecutionTraceInput {
   errorCode?: string;
   errorMessage?: string;
   model?: string;
+  modelChannels?: ChannelAttempt[];
   usage?: Record<string, unknown>;
   latencyMs?: number;
   reply?: Record<string, unknown>;
@@ -47,11 +49,12 @@ export function writeExecutionTrace(db: DatabaseSync, input: ExecutionTraceInput
        trace_id,session_key,device_code,customer_id,position_id,engine,
        flow_version,flow_status,stage,node_key,request_text,facts_json,
        fact_sources_json,scripts_json,status,error_code,error_message,model,
-       usage_json,latency_ms,reply_json,created_at,updated_at
-     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+       usage_json,latency_ms,reply_json,model_channels_json,created_at,updated_at
+     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
      ON CONFLICT(trace_id) DO UPDATE SET
        status=excluded.status,error_code=excluded.error_code,error_message=excluded.error_message,
        model=excluded.model,usage_json=excluded.usage_json,latency_ms=excluded.latency_ms,
+       model_channels_json=excluded.model_channels_json,
        reply_json=excluded.reply_json,stage=excluded.stage,node_key=excluded.node_key,
        updated_at=CURRENT_TIMESTAMP`,
   ).run(
@@ -76,6 +79,7 @@ export function writeExecutionTrace(db: DatabaseSync, input: ExecutionTraceInput
     json(input.usage, "{}"),
     Math.max(0, Math.trunc(Number(input.latencyMs || 0))),
     json(input.reply, "{}"),
+    json(input.modelChannels, "[]"),
   );
   return traceId;
 }

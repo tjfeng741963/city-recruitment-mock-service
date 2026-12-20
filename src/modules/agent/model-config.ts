@@ -2,8 +2,7 @@
  * 模型配置的唯一入口。
  *
  * 优先级：`/settings` 保存到库里的配置 > 环境变量（AGENT_LLM_*）。
- * 其他模块不要再自己读 `process.env.AGENT_LLM_*`，统一调用 `resolveModelConfig(db)`，
- * 这样换供应商、换模型只改一处，也不会出现「判断用环境变量、调用用库配置」的错位。
+ * 只有主渠道可使用环境变量。备用渠道必须独立配置、测试并保存。
  */
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -16,6 +15,9 @@ export type ModelConfig = {
   timeoutMs: number;
   managed?: boolean;
 };
+
+export const MODEL_SLOTS = [0, 1, 2] as const;
+export type ModelSlot = typeof MODEL_SLOTS[number];
 
 /** 库里的原始行，供设置页展示 revision / updated_at。 */
 export type StoredModel = {
@@ -47,11 +49,12 @@ export function needsThinkingDisabled(baseUrl: string): boolean {
 
 /** 环境变量里的兜底配置（没有在设置页保存过时使用）。 */
 export function environmentModel(): ModelConfig {
+  const timeoutMs = Number(process.env.AGENT_LLM_TIMEOUT_MS);
   return {
     baseUrl: (process.env.AGENT_LLM_BASE_URL || "https://api.deepseek.com/v1").replace(/\/+$/, ""),
     apiKey: (process.env.AGENT_LLM_API_KEY || "").trim(),
     model: (process.env.AGENT_LLM_MODEL || "deepseek-chat").trim(),
-    timeoutMs: Number(process.env.AGENT_LLM_TIMEOUT_MS || 45000),
+    timeoutMs: Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 45_000,
   };
 }
 
@@ -83,28 +86,35 @@ function decryptKey(value: string): string {
   }
 }
 
-/** 读取设置页保存的配置行；表不存在或没有记录时返回 undefined。 */
-export function storedModelRow(db: DatabaseSync): StoredModel | undefined {
-  return db.prepare("SELECT base_url,encrypted_key,model,revision,updated_at FROM agent_model_settings WHERE id=1")
-    .get() as StoredModel | undefined;
+export function storedModelRow(db: DatabaseSync, slot: ModelSlot = 0): StoredModel | undefined {
+  return db.prepare("SELECT base_url,encrypted_key,model,revision,updated_at FROM agent_model_settings WHERE id=?")
+    .get(slot + 1) as StoredModel | undefined;
 }
 
-/** 唯一配置入口：库里有就用库里的，否则回落环境变量。 */
-export function resolveModelConfig(db?: DatabaseSync): ModelConfig {
+/** Read metadata first. Decrypt only the channel actually selected for a request. */
+export function modelChannels(db?: DatabaseSync) {
   const defaults = environmentModel();
-  if (!db) return defaults;
-  let current: StoredModel | undefined;
-  try {
-    current = storedModelRow(db);
-  } catch {
-    return defaults;
-  }
-  if (!current) return defaults;
-  return {
-    baseUrl: current.base_url,
-    apiKey: decryptKey(current.encrypted_key),
-    model: current.model,
-    timeoutMs: defaults.timeoutMs,
-    managed: true,
-  };
+  return MODEL_SLOTS.map(slot => {
+    const row = db && storedModelRow(db, slot);
+    const stored = row?.encrypted_key ? row : undefined;
+    const env = slot === 0 && !row ? defaults : undefined;
+    const baseUrl = stored?.base_url ?? env?.baseUrl ?? "";
+    const model = stored?.model ?? env?.model ?? "";
+    return {
+      slot,
+      base_url: baseUrl,
+      model,
+      source: stored ? "settings" : env ? "environment" : "none",
+      key_configured: Boolean(stored || env?.apiKey),
+      revision: row?.revision ?? 0,
+      updated_at: row?.updated_at ?? null,
+      resolve: (): ModelConfig => ({
+        baseUrl,
+        apiKey: stored ? decryptKey(stored.encrypted_key) : env?.apiKey ?? "",
+        model,
+        timeoutMs: defaults.timeoutMs,
+        managed: Boolean(stored),
+      }),
+    };
+  });
 }

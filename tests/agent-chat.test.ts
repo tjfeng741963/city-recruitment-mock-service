@@ -106,6 +106,22 @@ describe("agent chat routes", () => {
   const anchors = () => app.db.prepare("SELECT trace_id,stage,delivered_at FROM recontact_anchors").all();
   const jobs = () => app.db.prepare("SELECT stage,due_at FROM recontact_jobs").all();
 
+  it("links the latest device model attempts to the real trace and updates delivery only from a receipt", async () => {
+    const fixture = recontactFixture("您好");
+    const response = { messages: [{ type: "text", content: "您好，想了解哪个岗位？" }] };
+    const model = mockAgentReply(response);
+    model.mockResolvedValueOnce(new Response("private provider detail", { status: 502 }));
+    const result = (await fixture.chat()).json();
+    expect(result.ok).toBe(true);
+    const latest = async () => (await app.inject({ method: "GET", url: "/api/v1/settings/agent/model", headers: admin })).json().last_call;
+    expect(await latest()).toMatchObject({
+      attempts: [{ slot: 0, count: 2, code: "ok" }], status: "succeeded", delivery_status: "",
+    });
+    expect((await fixture.delivery(result.trace_id, "sent")).statusCode).toBe(200);
+    expect((await latest()).delivery_status).toBe("sent");
+    expect(JSON.stringify(await latest())).not.toContain("private provider detail");
+  });
+
   it("keeps the normal Agent answer when optional follow-up state cannot be read",async()=>{
     const fixture=recontactFixture("工资多少");
     const messages=[{type:"text",content:"工资22元/小时。"}];
@@ -1280,7 +1296,7 @@ describe("agent chat routes", () => {
     vi.stubGlobal("fetch", model);
 
     const result = (await fixture.chat()).json();
-    expect(model).toHaveBeenCalledTimes(1);
+    expect(model).toHaveBeenCalledTimes(status >= 500 ? 3 : 1);
     expect(result.ok).toBe(fallback);
     if (fallback) {
       expect(result.reply).toMatchObject({ skip: false, messages: [{ type: "text", content: expect.stringContaining("陈村基地") }] });

@@ -4,7 +4,18 @@ import { isIP } from "node:net";
 import ipaddr from "ipaddr.js";
 
 export class ModelProviderError extends Error {
-  constructor(public readonly code: string, message: string) { super(message); }
+  constructor(public readonly code: string, message: string, public readonly status?: number) { super(message); }
+}
+
+/** 统一两条传输路径。保留客户端识别网关故障和余额不足所需的标记，不回传供应商原文。 */
+export function providerHttpError(status: number) {
+  const prefix = `模型返回 HTTP ${status}：`;
+  if (status === 402) return new ModelProviderError("provider_balance", prefix + "模型供应商余额不足 (Insufficient Balance)", status);
+  if (status === 401 || status === 403) {
+    return new ModelProviderError("provider_credentials", prefix + "供应商拒绝访问，请检查 API Key 或模型权限", status);
+  }
+  if (status === 429) return new ModelProviderError("provider_rate_limit", prefix + "供应商限流，请稍后重试", status);
+  return new ModelProviderError("provider_http_error", prefix + "模型服务请求失败", status);
 }
 
 function isPublicAddress(address: string): boolean {
@@ -60,11 +71,8 @@ export function providerRequest(
       const status = response.statusCode ?? 502;
       if (status < 200 || status >= 300) {
         response.destroy();
-        if (status === 402) return reject(new ModelProviderError("provider_balance", "模型供应商余额不足"));
-        if (status === 401 || status === 403) return reject(new ModelProviderError("provider_credentials", "供应商拒绝访问，请检查 API Key 或模型权限"));
-        if (status === 429) return reject(new ModelProviderError("provider_rate_limit", "供应商限流，请稍后重试"));
         if (status === 404 && endpoint === "models") return reject(new ModelProviderError("provider_no_catalog", "供应商未提供模型列表，可手动填写模型 ID 后测试"));
-        return reject(new ModelProviderError("provider_http_error", `模型供应商返回 HTTP ${status}`));
+        return reject(providerHttpError(status));
       }
       const chunks: Buffer[] = [];
       let bytes = 0;
@@ -82,8 +90,9 @@ export function providerRequest(
       response.on("error", () => reject(new ModelProviderError("provider_unavailable", "模型服务响应中断")));
       response.on("aborted", () => reject(new ModelProviderError("provider_unavailable", "模型服务响应中断")));
     });
-    req.on("error", error => reject(new ModelProviderError("provider_unavailable",
-      error.name === "AbortError" ? "请求模型服务超时" : "无法连接模型服务，请检查地址或证书")));
+    req.on("error", error => reject(error.name === "AbortError"
+      ? new ModelProviderError("provider_timeout", "请求模型服务超时")
+      : new ModelProviderError("provider_unavailable", "无法连接模型服务，请检查地址或证书")));
     req.end(payload);
   });
 }

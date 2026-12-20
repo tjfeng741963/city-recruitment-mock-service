@@ -13,9 +13,9 @@ import { oldCustomerPaused, oldCustomerPolicy } from "./old-customers.js";
 import { accountPaused } from "./reply-owner.js";
 import { isValidDeviceToken } from "./position-scripts.routes.js";
 import { firstFlowSegment, readFlow } from "./agent-flow.routes.js";
-import { complete, parseAgentFollowup, parseJsonObject } from "./agent-llm.js";
-import { agentModelStatus } from "./agent-model-settings.js";
-import { resolveModelConfig, supportsFollowup } from "./model-config.js";
+import { complete, parseAgentFollowup, parseJsonObject, type ChannelAttempt } from "./agent-llm.js";
+import { ModelProviderError } from "./agent-model-transport.js";
+import { modelChannels, supportsFollowup } from "./model-config.js";
 import { deviceReplyProvider, generateDifyReply, hasDifyDeviceToken, ownsReplyDevice } from "../dify/dify-reply.js";
 import { difyGroupNotificationState } from "../dify/dify-group-notification.js";
 import { difyContext } from "../dify/dify-context.js";
@@ -171,9 +171,6 @@ function containsNavigationLabel(content: string, name: string, address: string)
   if (offset < 0) return body.includes(`${title}(${street})`);
   return !/^[\d号栋楼座单元室之弄巷]/u.test(body.slice(offset + label.length));
 }
-
-// A fallback may answer a standalone location question without losing other intents.
-const unavailableModelGateway = /^模型(?:供应商)?返回 HTTP (?:50[234]|402)(?:[：:]|$)/u;
 
 function chooseAgentLocation(question: string, facts: Record<string, unknown>, previousQuestion: string): AgentLocation {
   const q = question.normalize("NFC").trim();
@@ -748,7 +745,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           lines: script.content.split(/\n+/).filter(Boolean).length,
         })),
         llm: (() => {
-          const { model, key_configured } = agentModelStatus(db);
+          const channels = modelChannels(db);
+          const { model, key_configured } = channels.find(channel => channel.key_configured) ?? channels[0];
           return { model, configured: key_configured };
         })(),
       };
@@ -1290,8 +1288,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     if (!lines.some(line => line.direction === "inbound")) {
       return reply.code(409).send({ code: "no_candidate_messages", detail: "还没有可分析的候选人文字消息" });
     }
-    const config = resolveModelConfig(db);
-    if (!config.apiKey || !supportsFollowup(config.model)) {
+    if (!modelChannels(db).some(channel => channel.key_configured && supportsFollowup(channel.model))) {
       return reply.code(503).send({ detail: "AI 摘要需要配置受支持的非思考模型，请联系管理员" });
     }
     try {
@@ -1631,9 +1628,11 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       facts, fact_sources: factSources,
       scripts: scripts.map((script) => ({ id: script.id, title: script.title })),
     };
+    const attempts: ChannelAttempt[] = [];
     const saveTrace = (status: "received" | "dry_run" | "succeeded" | "failed", extra: Record<string, unknown> = {}) =>
       writeExecutionTrace(db, {
         ...traceBase, status,
+        modelChannels: isAdmin(request) ? undefined : attempts,
         errorCode: typeof extra.code === "string" ? extra.code : "",
         errorMessage: typeof extra.error === "string" ? extra.error : "",
         model: typeof extra.model === "string" ? extra.model : "",
@@ -1762,9 +1761,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const result = preparedText || acknowledgement || confirmsSentSlot
         ? { content: JSON.stringify({ skip: !preparedText, messages: preparedText ? [{ type: "text", content: preparedText }] : [] }),
             model: "", usage: null, latency_ms: 0 }
-        : await complete(messages, { db }).catch((error: unknown) => {
-            if (!(error instanceof Error) || (!unavailableModelGateway.test(error.message) &&
-              (error as { code?: string }).code !== "provider_balance")) throw error;
+        : await complete(messages, { db, attempts }).catch((error: unknown) => {
+            if (!(error instanceof ModelProviderError)) throw error;
+            // A later backup's credential error must not mask an earlier outage.
+            const outage = attempts.some(item => ["provider_balance", "provider_rate_limit", "provider_timeout",
+              "provider_unavailable"].includes(item.code) || item.http_status === 408 || (item.http_status ?? 0) >= 500);
+            if (!outage) throw error;
             if (!asksForLocation(input)) {
               const current = positionRow(db, positionId);
               if (current?.status !== "enabled" || multi || faqMatch) throw error;

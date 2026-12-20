@@ -49,16 +49,18 @@ curl -X POST http://127.0.0.1:8080/api/v1/auth/login \
 
 ## 系统 Agent 大模型
 
-管理员从「设置 → Agent 服务配置 → 系统 Agent 大模型」管理正式回复用的模型。模型 API URL 填供应商提供的 OpenAI 兼容 HTTPS 基础地址，包含供应商要求的版本路径。
+管理员从「账号与设置 → 系统设置 → Agent 服务配置 → 系统 Agent 大模型」分别管理主渠道、备用 1、备用 2。模型 API URL 填供应商提供的 OpenAI 兼容 HTTPS 基础地址，包含供应商要求的版本路径。写入、探测和测试时传数字 `slot`，依次为 0、1、2，省略时默认为主渠道。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/api/v1/settings/agent/model` | 返回生效 URL、模型、配置来源、版本号、Key 是否已配置，以及生产配置指定的 `settings_https_url` |
-| POST | `/api/v1/settings/agent/model/models` | 提交 `base_url` 和 `api_key`，读取供应商 `GET /models` 返回的模型 ID |
-| POST | `/api/v1/settings/agent/model/test` | 带当前 `revision`、连接参数和 `model` 发起一次真实测试，验证 Agent 回复格式并返回五分钟内有效的 `test_id` |
-| PUT | `/api/v1/settings/agent/model` | 使用测试过的参数和 `test_id` 启用配置，返回新的生效状态和版本号 |
+| GET | `/api/v1/settings/agent/model` | 顶层保留主渠道摘要和 `settings_https_url`。按顺序返回 `channels` 各渠道的 slot、URL、模型、配置来源、版本、更新时间和 Key 配置状态，以及 `last_call` |
+| POST | `/api/v1/settings/agent/model/models` | 提交 `slot`、`base_url` 和 `api_key`，读取该供应商 `GET /models` 的模型 ID |
+| POST | `/api/v1/settings/agent/model/test` | 带 `slot`、该渠道的 `revision`、连接参数和 `model` 单独测试，验证 Agent 回复格式并返回绑定当前管理员和渠道参数、五分钟内有效的 `test_id` |
+| PUT | `/api/v1/settings/agent/model` | 原样提交测试参数和 `test_id` 启用该渠道，返回最新设置。传 `{slot: 1 或 2, revision, disable: true}` 移除对应备用渠道并清除其凭据。版本过期返回 409 |
 
-Key 由服务端加密保存，接口响应只显示是否配置。同一地址换模型时可留空沿用当前 Key。供应商未提供模型目录时可直接输入模型 ID。正式 Agent 接待请求使用最新生效配置，无需重启进程。Web 管理配置前，Agent 使用部署环境中的模型参数。
+Key 由服务端加密保存，接口响应只显示是否配置。同一渠道且同一地址时可留空沿用当前 Key。供应商未提供模型目录时可直接输入非思考模型 ID。主渠道首次保存前沿用环境配置。每个新请求按主渠道、备用 1、备用 2 依次尝试，跳过未配置的渠道。连接异常、HTTP 408 和 5xx 在时间允许时按 300、600 毫秒退避重试，空响应最多重试一次。401、402、403、429 直接切换。模型调用总预算取服务端超时和 38 秒中的较小值，按剩余渠道均分剩余时间。全部渠道不可用时，接待沿用原岗位配置的匹配与核验规则。
+
+`last_call` 是最近一条客户端发起的系统 Agent 模型调用，无记录时为 null。包含 UTC 时间 `at`、按顺序列出的 `attempts`（slot、revision、请求次数 count、结果 code 和可选 http_status）、回复处理状态 `status`、回复条数 `message_count` 和客户端上报的 `delivery_status`。空回执表示尚未上报。设置页测试、管理员试答和复聊摘要独立于这条记录。
 
 生产管理员各用自己的账号登录 `https://119.91.113.100/settings`，启用的模型配置对系统 Agent 全局生效。旧的 HTTP 页面会显示 HTTPS 入口链接。旧端口继续服务现有 Windows 客户端。Caddy 在公网 80 完成证书校验并自动续期，在 443 提供 HTTPS，仅通过宿主机回环端口 14222 访问设置监听器。
 

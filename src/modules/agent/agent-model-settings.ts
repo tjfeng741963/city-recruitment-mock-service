@@ -4,22 +4,28 @@ import type { DatabaseSync } from "node:sqlite";
 import { rolePreHandler } from "../../auth/rbac.js";
 import { complete, parseJsonObject } from "./agent-llm.js";
 import { ModelProviderError, modelBaseUrl, providerRequest } from "./agent-model-transport.js";
-import { configSecret, encryptKey, environmentModel, resolveModelConfig, storedModelRow, type ModelConfig } from "./model-config.js";
+import { configSecret, encryptKey, MODEL_SLOTS, modelChannels, storedModelRow, type ModelConfig, type ModelSlot } from "./model-config.js";
 
 const route = "/api/v1/settings/agent/model";
 const proofLifetime = 5 * 60_000;
 
-export function agentModelStatus(db: DatabaseSync) {
-  const current = storedModelRow(db);
-  const defaults = environmentModel();
+function agentModelStatus(db: DatabaseSync) {
+  const channels = modelChannels(db).map(({ resolve, ...summary }) => summary);
+  const latest = db.prepare(`SELECT created_at, status, delivery_status, model_channels_json,
+      CASE WHEN json_valid(reply_json) THEN json_array_length(reply_json,'$.messages') ELSE 0 END AS message_count
+    FROM agent_execution_trace WHERE model_channels_json <> '[]'
+    ORDER BY created_at DESC, rowid DESC LIMIT 1`).get();
   const httpsOrigin = settingsHttpsOrigin();
   return {
-    base_url: current?.base_url ?? defaults.baseUrl,
-    model: current?.model ?? defaults.model,
-    source: current ? "settings" : "environment",
-    key_configured: current ? true : Boolean(defaults.apiKey),
-    revision: current?.revision ?? 0,
-    updated_at: current?.updated_at ?? null,
+    ...channels[0],
+    channels,
+    last_call: latest ? {
+      at: String(latest.created_at).replace(" ", "T") + "Z",
+      status: latest.status,
+      delivery_status: latest.delivery_status,
+      message_count: Number(latest.message_count || 0),
+      attempts: JSON.parse(String(latest.model_channels_json)),
+    } : null,
     settings_https_url: httpsOrigin ? httpsOrigin + "/settings" : "",
   };
 }
@@ -60,13 +66,13 @@ function requireProtectedOrigin(request: FastifyRequest) {
   throw new ModelProviderError("insecure_origin", "请通过 HTTPS 或本机安全转发打开设置后再提交 Key");
 }
 
-function draftCredentials(db: DatabaseSync, body: Record<string, unknown>) {
+function draftCredentials(db: DatabaseSync, slot: ModelSlot, body: Record<string, unknown>) {
   const suppliedUrl = field(body.base_url);
   if (!suppliedUrl || suppliedUrl.length > 512) throw new ModelProviderError("invalid_provider_url", "请填写有效的模型 API 地址");
   const baseUrl = modelBaseUrl(suppliedUrl);
   let apiKey = field(body.api_key);
   if (!apiKey) {
-    const current = resolveModelConfig(db);
+    const current = modelChannels(db)[slot].resolve();
     let activeUrl: string | undefined;
     try { activeUrl = modelBaseUrl(current.baseUrl); } catch { /* a legacy URL is not reusable */ }
     if (activeUrl === baseUrl) apiKey = current.apiKey;
@@ -77,9 +83,9 @@ function draftCredentials(db: DatabaseSync, body: Record<string, unknown>) {
   return { baseUrl, apiKey };
 }
 
-function signedDraft(user: number, revision: unknown, draft: ModelConfig, expires: number): Buffer {
+function signedDraft(user: number, slot: ModelSlot, revision: number, draft: ModelConfig, expires: number): Buffer {
   return createHmac("sha256", configSecret("test-proof"))
-    .update(JSON.stringify([user, revision, draft.baseUrl, draft.apiKey, draft.model, expires])).digest();
+    .update(JSON.stringify([user, slot, revision, draft.baseUrl, draft.apiKey, draft.model, expires])).digest();
 }
 
 export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSync) {
@@ -97,7 +103,22 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
         const body = request.body ?? {};
         try {
           requireProtectedOrigin(request);
-          const credentials = draftCredentials(db, body);
+          const slot = MODEL_SLOTS.find(value => value === (body.slot === undefined ? 0 : body.slot));
+          if (slot === undefined) return reply.code(422).send({ detail: "请选择主渠道、备用 1 或备用 2" });
+          const revision = storedModelRow(db, slot)?.revision ?? 0;
+          if (action !== "models" && body.revision !== revision) {
+            return reply.code(409).send({ detail: "该渠道已更新，请重新加载后测试" });
+          }
+          if (action === "save" && body.disable === true) {
+            if (slot === 0) return reply.code(422).send({ detail: "只能移除备用渠道" });
+            const changed = db.prepare(`UPDATE agent_model_settings
+              SET base_url='',encrypted_key='',model='',revision=revision+1,updated_at=?
+              WHERE id=? AND revision=? AND encrypted_key<>''`)
+              .run(new Date().toISOString(), slot + 1, revision);
+            if (!changed.changes) return reply.code(409).send({ detail: "该渠道已更新，请重新加载" });
+            return agentModelStatus(db);
+          }
+          const credentials = draftCredentials(db, slot, body);
           if (action === "models") {
             const catalog = await providerRequest(credentials.baseUrl, credentials.apiKey, "models", 12_000) as { data?: unknown };
             if (!Array.isArray(catalog?.data)) {
@@ -107,8 +128,6 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
               .filter(id => id && id.length <= 200 && !id.includes(credentials.apiKey));
             return { models: Array.from(new Set(ids)).sort().slice(0, 1000) };
           }
-          const revision = storedModelRow(db)?.revision ?? 0;
-          if (body.revision !== revision) return reply.code(409).send({ detail: "生效配置已更新，请重新加载后测试" });
           const model = field(body.model);
           if (!model || model.length > 200 || /[\u0000-\u001f\u007f]/.test(model) ||
               model.includes(credentials.apiKey) || /(?:reasoner|thinking|glm-z1|(?:^|[\W_])(?:r1|qwq)(?:$|[\W_]))/i.test(model)) {
@@ -118,7 +137,7 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
           const user = request.auth!.id;
           if (action === "test") {
             const expires = Date.now() + proofLifetime;
-            const signature = signedDraft(user, revision, draft, expires);
+            const signature = signedDraft(user, slot, revision, draft, expires);
             const result = await complete([
               { role: "system", content: "Connectivity check. Respond only with a JSON object with a messages array containing one item with type text and nonempty content." },
               { role: "user", content: "Reply briefly with the requested JSON." },
@@ -133,13 +152,13 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
           const proof = /^(\d{13})\.([a-f0-9]{64})$/.exec(field(body.test_id));
           const expires = Number(proof?.[1]);
           if (!proof || expires <= Date.now() ||
-              !timingSafeEqual(Buffer.from(proof[2], "hex"), signedDraft(user, revision, draft, expires))) {
+              !timingSafeEqual(Buffer.from(proof[2], "hex"), signedDraft(user, slot, revision, draft, expires))) {
             return reply.code(409).send({ detail: "请先测试当前 URL、Key 和模型，再保存启用" });
           }
           const changed = db.prepare(`INSERT INTO agent_model_settings(id,base_url,encrypted_key,model,revision,updated_at)
-            VALUES(1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET base_url=excluded.base_url,encrypted_key=excluded.encrypted_key,
+            VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET base_url=excluded.base_url,encrypted_key=excluded.encrypted_key,
             model=excluded.model,revision=excluded.revision,updated_at=excluded.updated_at WHERE agent_model_settings.revision=?`)
-            .run(draft.baseUrl, encryptKey(draft.apiKey), model, revision + 1, new Date().toISOString(), revision);
+            .run(slot + 1, draft.baseUrl, encryptKey(draft.apiKey), model, revision + 1, new Date().toISOString(), revision);
           if (!changed.changes) return reply.code(409).send({ detail: "生效配置已更新，请重新测试" });
           return agentModelStatus(db);
         } catch (error) {

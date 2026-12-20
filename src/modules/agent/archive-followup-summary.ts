@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { complete, parseJsonObject } from "./agent-llm.js";
+import { supportsFollowup } from "./model-config.js";
 
 type ChatLine = { id: number; direction: "inbound" | "outbound"; content: string };
 
@@ -48,7 +49,7 @@ export async function generateFollowupSummary(db: DatabaseSync, lines: ChatLine[
   const result = await complete([
     { role: "system", content: systemPrompt },
     { role: "user", content: JSON.stringify(lines) },
-  ], { temperature: 0.1, maxTokens: 600, db });
+  ], { temperature: 0.1, maxTokens: 600, db, allowModel: supportsFollowup });
   const data = parseJsonObject(result.content);
   if (!["intent", "discussed", "experience", "next_question", "evidence"].every(key => key in data)) {
     throw new Error("Invalid follow-up summary");
