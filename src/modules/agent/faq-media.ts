@@ -52,7 +52,10 @@ export const normalizeFaqUtterance = (text: string): string =>
 function jobQuestion(text: string): string {
   return normalizeFaqUtterance(text).replace(/^请问\s*/u, "")
     .replace(/^工作内容是什么$/u, "工作内容")
-    .replace(/^可以只做短期吗$/u, "可以做短期吗");
+    .replace(/^可以只做短期吗$/u, "可以做短期吗")
+    .replace(/^(?:面试需要带行李吗|带行李面试吗)$/u, "需要带行李吗")
+    .replace(/^(?:做少能做多久|最低可以做多久)$/u, "最少能做多久")
+    .replace(/^过来的路费是会报销的吧$/u, "路费能报销吗");
 }
 
 /** A gateway failure may use a single, complete position answer. Never guess from partial words. */
