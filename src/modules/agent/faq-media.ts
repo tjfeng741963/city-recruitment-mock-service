@@ -49,6 +49,24 @@ export function faqMediaIssues(db: DatabaseSync, row: Record<string, unknown>) {
 export const normalizeFaqUtterance = (text: string): string =>
   text.normalize("NFKC").trim().toLowerCase().replace(/[。！？?!]+$/u, "").trim();
 
+function jobQuestion(text: string): string {
+  return normalizeFaqUtterance(text).replace(/^请问\s*/u, "")
+    .replace(/^工作内容是什么$/u, "工作内容")
+    .replace(/^可以只做短期吗$/u, "可以做短期吗");
+}
+
+/** A gateway failure may use a single, complete position answer. Never guess from partial words. */
+export function outageFaqAnswer(db: DatabaseSync, positionId: number, input: string, knowledge: PositionKnowledge[]) {
+  const question = jobQuestion(input);
+  if (question.length < 4 || /[\r\n,，。?!！？;；]|面试|报名|预约|取消|改期|地址|位置|定位|图片|照片|视频|\d{7}/u.test(question)) return;
+  const rows = db.prepare(`SELECT id,question,keywords,media FROM kb_faq
+    WHERE tenant_id=1 AND scope_level='position' AND scope_position_id=? AND status='enabled'`).all(positionId);
+  const matches = rows.filter(row => jobQuestion(String(row.question)) === question ||
+    stringList(row.keywords).some(keyword => jobQuestion(keyword) === question));
+  if (matches.length !== 1 || String(matches[0].media || "[]").trim() !== "[]") return;
+  return knowledge.find(item => item.scope === "position" && item.id === matches[0].id);
+}
+
 export function faqMediaForQuestion(db: DatabaseSync, positionId: number, text: string, knowledge: PositionKnowledge[]) {
   const question = normalizeFaqUtterance(text);
   if (!question || /(?:别|不要|不用|不必).{0,10}(?:发|给|看)|取消发送/u.test(question)) return;

@@ -30,7 +30,7 @@ import { interviewLocationRequest, locationSendRefused, otherLocationRequest, wo
 import { enforceInterviewTime } from "./interview-time-guard.js";
 import { previewFavoriteLocation } from "../../shared/favorite-location.js";
 import { positionKnowledge } from './position-knowledge.js';
-import { faqMediaForQuestion, normalizeFaqUtterance } from "./faq-media.js";
+import { faqMediaForQuestion, normalizeFaqUtterance, outageFaqAnswer } from "./faq-media.js";
 import { difySendDelays } from "../dify/dify-invitation.js";
 import { listExecutionTraces, newExecutionTraceId, readExecutionTrace, writeExecutionTrace } from "./execution-trace.js";
 import { updateExecutionTraceDelivery } from "./execution-trace.js";
@@ -173,7 +173,7 @@ function containsNavigationLabel(content: string, name: string, address: string)
 }
 
 // A fallback may answer a standalone location question without losing other intents.
-const unavailableModelGateway = /^模型(?:供应商)?返回 HTTP 50[234](?:[：:]|$)/u;
+const unavailableModelGateway = /^模型(?:供应商)?返回 HTTP (?:50[234]|402)(?:[：:]|$)/u;
 
 function chooseAgentLocation(question: string, facts: Record<string, unknown>, previousQuestion: string): AgentLocation {
   const q = question.normalize("NFC").trim();
@@ -506,17 +506,38 @@ function environmentMedia(input: string, previous: string, available: ReplyAsset
   return { selected, notes };
 }
 
+function availableReplyAssets(db: DatabaseSync, positionId: number) {
+  return db.prepare(`SELECT name,kind,position_id FROM media_assets
+    WHERE status='enabled' AND position_id IN (0,?)`).all(positionId) as ReplyAsset[];
+}
+
+/** Only standalone requests can be answered entirely by an existing attachment. */
+function outageMediaReply(db: DatabaseSync, positionId: number, input: string) {
+  const question = normalizeFaqUtterance(input);
+  if (!/^(?:请问|请|想看|看看|有|发一下|发个|发张)?(?:工作|车间|宿舍|食堂|饭堂)(?:环境|现场)?的?(?:视频|照片|图片)(?:有吗|吗|呢|发一下|看一下)?$/u.test(question)) return;
+  const available = availableReplyAssets(db, positionId);
+  const plan = environmentMedia(input, "", available, positionId);
+  if (plan?.selected.length === 1) return plan;
+  // An availability question can be answered with the bound work video, labelled as such.
+  if (!/^(?:请问)?(?:有(?:工作|车间)环境(?:照片|图片)吗|(?:工作|车间)环境(?:照片|图片)有吗)$/u.test(question)) return;
+  if (available.some(asset => asset.kind === "image" && videoTopic(asset.name) === "work")) return;
+  const work = environmentMedia("工作视频", "", available.filter(asset => asset.position_id === positionId), positionId);
+  if (work?.selected.length === 1) {
+    return { selected: work.selected, notes: ["暂时没有工作环境照片，这段是岗位现场视频，给你参考。"] };
+  }
+}
+
 function checkReplyMedia(db: DatabaseSync, positionId: number, facts: Record<string, string>,
-  input: string, messages: ReturnType<typeof normalizeReply>["messages"], allowSelection: boolean, previous: string) {
+  input: string, messages: ReturnType<typeof normalizeReply>["messages"], allowSelection: boolean, previous: string,
+  verifiedPlan?: ReturnType<typeof environmentMedia>) {
   const hasAttachment = messages.some(item => item.type !== "text");
   const wording = messages.map(item => item.content).join(" ");
   const mediaContext = hasAttachment || visual.test(input + wording) || input.includes("环境");
   if (!mediaContext) return messages;
 
   // 岗位问答中人工指定的素材由 faqMediaForQuestion 独立核对。这里控制模型自行挑选的附件。
-  const available = db.prepare(`SELECT name,kind,position_id FROM media_assets
-    WHERE status='enabled' AND position_id IN (0,?)`).all(positionId) as Array<{name:string; kind:string; position_id:number}>;
-  const plan = allowSelection ? environmentMedia(input, previous, available, positionId) : undefined;
+  const available = availableReplyAssets(db, positionId);
+  const plan = allowSelection ? verifiedPlan ?? environmentMedia(input, previous, available, positionId) : undefined;
   const rejectVideo = mediaDeclined.test(input);
   const askVideo = /视频/u.test(input) && visualRequest.test(input) && !rejectVideo;
   const topic = videoTopic(input.match(/(?:车间|工作|岗位|上班|宿舍|住宿|饭堂|食堂|面试)(?:的|环境|现场|实拍)*视频/u)?.[0] || input);
@@ -1737,15 +1758,38 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const confirmsSentSlot = directAppointment && activeInvitation?.immediate
         && activeInvitation.configuredRange && appointmentConsentSignal(input) === "ack";
       let gatewayFallbackLocation: AgentLocation | undefined;
+      let gatewayMedia: ReturnType<typeof environmentMedia>;
       const result = preparedText || acknowledgement || confirmsSentSlot
         ? { content: JSON.stringify({ skip: !preparedText, messages: preparedText ? [{ type: "text", content: preparedText }] : [] }),
             model: "", usage: null, latency_ms: 0 }
         : await complete(messages, { db }).catch((error: unknown) => {
-            if (!(error instanceof Error) || !unavailableModelGateway.test(error.message)
-              || !asksForLocation(input) || locationHasOtherQuestion(input)) throw error;
+            if (!(error instanceof Error) || (!unavailableModelGateway.test(error.message) &&
+              (error as { code?: string }).code !== "provider_balance")) throw error;
+            if (!asksForLocation(input)) {
+              const current = positionRow(db, positionId);
+              if (current?.status !== "enabled" || multi || faqMatch) throw error;
+              const entry = outageFaqAnswer(db, positionId, input, positionKnowledge(db, positionId, buildFacts(db, current)));
+              gatewayMedia = outageMediaReply(db, positionId, input);
+              const visit = hasRegistrationContext && !consentDraft?.interview_confirmed && !activeInvitation && !draftSlot
+                && /^我?(?:今天|明天|后天)找个时间(?:过来|过去|到厂)(?:面试|看车间)?[。！!]?$/u.test(input.trim());
+              const content = entry?.answer || (visit && "你方便几点到厂面试？我帮你核对一下场次。");
+              if (!content && !gatewayMedia) throw error;
+              const stage = entry ? "岗位问答" : gatewayMedia ? "岗位素材" : "确认到厂时间";
+              traceBase.stage = stage + "（模型不可用）";
+              evidence.flow.stage = traceBase.stage;
+              request.log.warn({ event: "agent_gateway_fallback", trace_id: traceId, stage, faq_id: entry?.id }, "模型不可用，采用招聘配置");
+              const messages = gatewayMedia
+                ? gatewayMedia.selected.map(asset => ({ type: asset.kind, name: asset.name }))
+                : [{ type: "text", content }];
+              return { content: JSON.stringify({ messages }),
+                model: "", usage: null, latency_ms: 0 };
+            }
+            if (locationHasOtherQuestion(input)) throw error;
             const choice = chooseAgentLocation(input, safeJson(positionRow(db, positionId)?.data_json ?? ""), previousQuestion);
             if (!choice.location && !choice.address && !choice.clarify) throw error;
             gatewayFallbackLocation = choice;
+            traceBase.stage = "岗位地点（模型不可用）";
+            evidence.flow.stage = traceBase.stage;
             request.log.warn({ event: "agent_location_model_gateway_fallback", trace_id: traceId }, "模型网关不可用，使用岗位地点配置生成答复");
             return { content: JSON.stringify({ skip: true, messages: [] }), model: "", usage: null, latency_ms: 0 };
           });
@@ -1831,7 +1875,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       }
 
       replyPayload.messages = checkReplyMedia(db, positionId, facts, input, replyPayload.messages,
-        !faqMatch && !replyPayload.handoff && !replyPayload.skip && !replyPayload.done, previousQuestion);
+        !faqMatch && !replyPayload.handoff && !replyPayload.skip && !replyPayload.done, previousQuestion, gatewayMedia);
 
       const positionData = safeJson(positionRow(db, positionId)?.data_json ?? "");
       const locationChoice = !replyPayload.handoff && !replyPayload.done
