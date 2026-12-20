@@ -1173,6 +1173,85 @@ describe("agent chat routes", () => {
     expect(model).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["可以做短期吗", "可以只做短期吗？", "长期短期都可以，最少做满15天。", 502],
+    ["工作内容是什么？", "工作内容", "家电零件组装、打包、质检。", 402],
+    ["请问住宿几人间？", "宿舍情况", "宿舍每间四至六人。", 503],
+  ])("recovers a single verified position FAQ for %s during a provider outage", async (input, question, answer, status) => {
+    const fixture = recontactFixture(input);
+    app.db.prepare(`INSERT INTO kb_faq(question,answer,keywords,status,scope_level,scope_position_id)
+      VALUES (?,?,'["住宿几人间"]','enabled','position',?)`).run(question, answer, positionId);
+    process.env.AGENT_LLM_API_KEY = "fixture-only";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("upstream failure", { status })));
+    const result = (await fixture.chat()).json();
+    expect(result).toMatchObject({ ok: true, model: "", reply: { messages: [{ type: "text", content: answer }] } });
+    expect(app.db.prepare("SELECT stage,delivery_status FROM agent_execution_trace WHERE trace_id=?").get(result.trace_id))
+      .toMatchObject({ stage: "岗位问答（模型不可用）", delivery_status: "" });
+    expect(jobs()).toEqual([]);
+  });
+
+  it.each(["可以做短期吗，还包住吗", "不可以做短期吗", "可以做短期吗", "一天能做几小时", "住宿几人间", "有宿舍照片吗"])
+    ("keeps an outage visible without one unambiguous text FAQ for %s", async input => {
+      const fixture = recontactFixture(input);
+      const add = app.db.prepare(`INSERT INTO kb_faq(question,answer,keywords,status,scope_level,scope_position_id,media)
+        VALUES (?,'测试回答',?,?,'position',?,?)`);
+      add.run("可以只做短期吗？", "[]", "enabled", positionId, "[]");
+      add.run("可以做短期吗？", "[]", "enabled", positionId, "[]");
+      add.run("一天能做几小时", "[]", "disabled", positionId, "[]");
+      const other = app.db.prepare("INSERT INTO service_positions(position_name,status,data_json) VALUES ('其他岗位','enabled','{}')").run();
+      add.run("住宿几人间", "[]", "enabled", other.lastInsertRowid, "[]");
+      add.run("有宿舍照片吗", "[]", "enabled", positionId, '["asset:4:broken"]');
+      process.env.AGENT_LLM_API_KEY = "fixture-only";
+      vi.stubGlobal("fetch", vi.fn(async () => new Response("upstream failure", { status: 502 })));
+      const result = (await fixture.chat()).json();
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining("HTTP 502") });
+    });
+
+  it.each([
+    ["工作环境照片有吗", "raw.mp4", "现场视频"],
+    ["有工作视频吗？", "raw.mp4", "现场资料"],
+    ["宿舍照片发一下", "地铁宿舍.jpg", "参考图"],
+    ["只要工作照片，不要视频", "", ""],
+    ["工作视频不用了", "", ""],
+    ["工作环境照片有吗？工资多少？", "", ""],
+    ["发张工作照片", "", ""],
+  ])("uses only verified media on a failed model call for %s", async (input, filename, note) => {
+    const fixture = recontactFixture(input);
+    addRecruitmentMedia();
+    process.env.AGENT_LLM_API_KEY = "fixture-only";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("upstream failure", { status: 502 })));
+    const result = (await fixture.chat({ ordered_reply: true })).json();
+    if (!filename) {
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining("HTTP 502") });
+      return;
+    }
+    expect(result.reply.messages).toEqual([
+      expect.objectContaining({ type: "text", content: expect.stringContaining(note) }),
+      expect.objectContaining({ name: filename }),
+    ]);
+    expect(result.model).toBe("");
+    expect(result.reply.interview.confirmed).toBeFalsy();
+  });
+
+  it("keeps the model failure visible with conflicting job media", async () => {
+    const fixture = recontactFixture("工作环境照片有吗");
+    const add = addRecruitmentMedia();
+    add.run("second.mp4", "video", "second.mp4", "f".repeat(64), positionId, "enabled");
+    process.env.AGENT_LLM_API_KEY = "fixture-only";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("upstream failure", { status: 502 })));
+    expect((await fixture.chat()).json()).toMatchObject({ ok: false, error: expect.stringContaining("HTTP 502") });
+  });
+
+  it("keeps an unconfirmed visit as a question when the model is unavailable", async () => {
+    const fixture = recontactFixture("我明天找个时间过去");
+    process.env.AGENT_LLM_API_KEY = "fixture-only";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("upstream failure", { status: 502 })));
+    const result = (await fixture.chat()).json();
+    expect(result.reply.messages[0].content).toContain("几点");
+    expect(result.reply.interview.confirmed).toBeFalsy();
+    expect(jobs()).toEqual([]);
+  });
+
   it("sends the manually saved location and accompanying text without a captured favorite", async () => {
     const fixture = recontactFixture("发一下面试位置");
     const point = { name: "松下东门", address: "广州测试路 8 号东门", lat: 23.2, lng: 113.5, location_message: "到了东门请联系我。" };
