@@ -15,7 +15,7 @@ import { isValidDeviceToken } from "./position-scripts.routes.js";
 import { firstFlowSegment, readFlow } from "./agent-flow.routes.js";
 import { complete, parseAgentFollowup, parseJsonObject, type ChannelAttempt } from "./agent-llm.js";
 import { ModelProviderError } from "./agent-model-transport.js";
-import { modelChannels, supportsFollowup } from "./model-config.js";
+import { modelChannels, orderedModelChannels, supportsFollowup } from "./model-config.js";
 import { deviceReplyProvider, generateDifyReply, hasDifyDeviceToken, ownsReplyDevice } from "../dify/dify-reply.js";
 import { difyGroupNotificationState } from "../dify/dify-group-notification.js";
 import { difyContext } from "../dify/dify-context.js";
@@ -770,7 +770,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           lines: script.content.split(/\n+/).filter(Boolean).length,
         })),
         llm: (() => {
-          const channels = modelChannels(db);
+          const channels = orderedModelChannels(db);
           const { model, key_configured } = channels.find(channel => channel.key_configured) ?? channels[0];
           return { model, configured: key_configured };
         })(),

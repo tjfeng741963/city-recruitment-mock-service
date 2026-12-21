@@ -41,6 +41,9 @@ afterEach(async () => {
 const testDraft = () => app.inject({ method: "POST", url: endpoint + "/test", headers, payload: draft });
 const save = (payload: Record<string, unknown>) => app.inject({ method: "PUT", url: endpoint, headers, payload });
 const readSettings = async () => (await app.inject({ method: "GET", url: endpoint, headers })).json();
+const reorder = (priority: unknown, priority_revision = 0) => app.inject({
+  method: "PUT", url: endpoint + "/priority", headers, payload: { priority, priority_revision },
+});
 const check = (payload: Record<string, unknown>) => app.inject({ method: "POST", url: endpoint + "/test", headers, payload });
 const backup = { ...draft, slot: 1, api_key: "second-fixture-key", model: "qwen-plus" };
 const last = { ...backup, slot: 2, base_url: "https://last.example/v1", api_key: "third-fixture-key", model: "glm-4-flash" };
@@ -66,12 +69,63 @@ it("migrates a previously encrypted main channel without rewriting its key or re
     db.prepare("INSERT INTO agent_model_settings VALUES(1,?,?,?,7,CURRENT_TIMESTAMP)")
       .run(draft.base_url, encrypted, draft.model);
     apply("092_agent_model_channels");
+    apply("093_agent_model_priority");
     expect(db.prepare("SELECT encrypted_key,revision FROM agent_model_settings WHERE id=1").get())
       .toEqual({ encrypted_key: encrypted, revision: 7 });
     const channels = modelChannels(db);
     expect(channels.map(channel => channel.key_configured)).toEqual([true, false, false]);
     expect(channels[0].resolve()).toMatchObject({ apiKey: draft.api_key, model: draft.model });
   } finally { db.close(); }
+});
+
+it("uses saved priority in context and live chat, without moving credentials or redirecting settings tests", async () => {
+  await activate(draft, backup, last);
+  const initial = await readSettings();
+  expect(initial).toMatchObject({ priority: [0, 1, 2], priority_revision: 0 });
+  const order = await reorder([2, 0, 1]);
+  expect(order.statusCode).toBe(200);
+  expect(order.json()).toEqual({ priority: [2, 0, 1], priority_revision: 1 });
+  const saved = await readSettings();
+  expect(saved.channels).toEqual(initial.channels);
+  expect(saved).toMatchObject({ ...order.json(), model: draft.model });
+  const position = app.db.prepare("INSERT INTO service_positions(position_name,status,data_json) VALUES ('测试岗位','enabled','{}')").run();
+  const context = await app.inject({ method: "GET", headers,
+    url: "/api/v1/agent/context?position_id=" + position.lastInsertRowid });
+  expect(context.json().llm).toEqual({ model: last.model, configured: true });
+  const call = vi.mocked(providerRequest);
+  call.mockRejectedValueOnce(providerHttpError(429)).mockResolvedValue({ choices: [{ message }] });
+  const chat = async () => (await app.inject({ method: "POST", url: "/api/v1/agent/chat", headers,
+    payload: { position_id: Number(position.lastInsertRowid), session_key: "S:priority", text: "你好" } })).json();
+  expect(await chat()).toMatchObject({ ok: true, model: draft.model });
+  expect(await chat()).toMatchObject({ ok: true, model: last.model });
+  expect((await check({ ...backup, api_key: "", revision: 1 })).statusCode).toBe(200);
+  expect(call.mock.calls.map(c => [c[0], c[1], c[4]?.model])).toEqual(
+    [last, draft, last, backup].map(c => [c.base_url, c.api_key, c.model]));
+  expect((await save({ slot: 2, revision: 1, disable: true })).statusCode).toBe(200);
+  expect((await readSettings()).priority).toEqual([2, 0, 1]);
+  expect((await complete(messages, { db: app.db, allowModel: supportsFollowup })).model).toBe(backup.model);
+  expect((await complete(messages, { db: app.db })).model).toBe(draft.model);
+});
+
+it("requires an exact slot permutation, an up-to-date revision and a protected admin request", async () => {
+  for (const invalid of [null, "201", [1, 2], [0, 0, 1], [0, 1, 3], ["0", 1, 2], [0, 1, 2, 0]]) {
+    expect((await reorder(invalid)).statusCode).toBe(422);
+  }
+  const url = endpoint + "/priority";
+  const payload = { priority: [1, 2, 0], priority_revision: 0 };
+  const login = await app.inject({ method: "POST", url: "/api/v1/auth/login",
+    payload: { username: "local-customer", password: "local-demo-only" } });
+  const denied = await app.inject({ method: "PUT", url, payload,
+    headers: { authorization: "Bearer " + login.json().access_token } });
+  expect(denied.statusCode).toBe(403);
+  const insecure = await app.inject({ method: "PUT", url, payload, remoteAddress: "192.0.2.10",
+    headers: { ...headers, "x-forwarded-proto": "https", host: "recruitment.example" } });
+  expect(insecure.statusCode).toBe(400);
+  expect((await reorder(payload.priority)).statusCode).toBe(200);
+  expect((await reorder([2, 1, 0])).statusCode).toBe(409);
+  expect(await readSettings()).toMatchObject({ priority: payload.priority, priority_revision: 1 });
+  expect((await reorder([0, 1, 2], 1)).statusCode).toBe(200);
+  expect(providerRequest).not.toHaveBeenCalled();
 });
 
 it("isolates slot keys, proofs and revisions even on the same provider, including after removal", async () => {

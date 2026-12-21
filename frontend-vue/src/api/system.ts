@@ -245,7 +245,12 @@ export interface AgentModelChannel {
   updated_at: string | null
 }
 
-export interface AgentModelSettings extends AgentModelChannel {
+interface AgentModelPriority {
+  priority: ModelSlot[]
+  priority_revision: number
+}
+
+export interface AgentModelSettings extends AgentModelChannel, AgentModelPriority {
   channels: AgentModelChannel[]
   last_call: {
     at: string
@@ -268,6 +273,8 @@ export const settingsApi = {
   agentSave: (agentBaseUrl: string) =>
     http.put<AgentSettings>('/api/v1/settings/agent', { agent_base_url: agentBaseUrl }),
   agentModel: () => http.get<AgentModelSettings>(agentModelPath),
+  saveAgentModelPriority: (priority: ModelSlot[], priority_revision: number) =>
+    http.put<AgentModelPriority>(agentModelPath + '/priority', { priority, priority_revision }),
   discoverAgentModels: (payload: ModelCredentials) =>
     http.post<{ models: string[] }>(agentModelPath + '/models', payload, { timeout: 15000 }),
   testAgentModel: (payload: ModelDraft) =>

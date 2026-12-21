@@ -14,7 +14,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { ModelProviderError, providerHttpError, providerRequest } from "./agent-model-transport.js";
 import type { RecontactStage } from "../recontact/recontact.js";
-import { environmentModel, modelChannels, needsThinkingDisabled, type ModelConfig, type ModelSlot } from "./model-config.js";
+import { environmentModel, orderedModelChannels, needsThinkingDisabled, type ModelConfig, type ModelSlot } from "./model-config.js";
 
 export type { ModelConfig } from "./model-config.js";
 export { needsThinkingDisabled };
@@ -64,7 +64,7 @@ export async function complete(
   // The client waits 45 s. Split remaining time, including backoff, among
   // eligible channels. An early failure gives its unused time to the next one.
   const deadline = started + Math.min(environmentModel().timeoutMs, 38_000);
-  const channels = modelChannels(opts.db).filter(channel =>
+  const channels = orderedModelChannels(opts.db).filter(channel =>
     channel.key_configured && (!opts.allowModel || opts.allowModel(channel.model)));
   if (!channels.length) throw noKey;
   let failure = new ModelProviderError("provider_timeout", "请求模型服务超时");

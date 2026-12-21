@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { rolePreHandler } from "../../auth/rbac.js";
 import { complete, parseJsonObject } from "./agent-llm.js";
 import { ModelProviderError, modelBaseUrl, providerRequest } from "./agent-model-transport.js";
-import { configSecret, encryptKey, MODEL_SLOTS, modelChannels, storedModelRow, type ModelConfig, type ModelSlot } from "./model-config.js";
+import { configSecret, encryptKey, MODEL_SLOTS, modelChannels, modelPriority, storedModelRow, type ModelConfig, type ModelSlot } from "./model-config.js";
 
 const route = "/api/v1/settings/agent/model";
 const proofLifetime = 5 * 60_000;
@@ -19,6 +19,7 @@ function agentModelStatus(db: DatabaseSync) {
   return {
     ...channels[0],
     channels,
+    ...modelPriority(db),
     last_call: latest ? {
       at: String(latest.created_at).replace(" ", "T") + "Z",
       status: latest.status,
@@ -92,10 +93,10 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
   const admin = { preHandler: rolePreHandler("admin") };
   app.get(route, admin, (_request, reply) => reply.header("Cache-Control", "no-store").send(agentModelStatus(db)));
 
-  for (const action of ["models", "test", "save"] as const) {
+  for (const action of ["models", "test", "save", "priority"] as const) {
     app.route<{ Body: Record<string, unknown> }>({
       ...admin,
-      method: action === "save" ? "PUT" : "POST",
+      method: action === "save" || action === "priority" ? "PUT" : "POST",
       url: action === "save" ? route : route + "/" + action,
       bodyLimit: 8192,
       async handler(request, reply) {
@@ -103,6 +104,18 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
         const body = request.body ?? {};
         try {
           requireProtectedOrigin(request);
+          if (action === "priority") {
+            const { priority, priority_revision } = body;
+            if (!Array.isArray(priority) || priority.length !== MODEL_SLOTS.length ||
+                !MODEL_SLOTS.every(slot => priority.includes(slot)) ||
+                typeof priority_revision !== "number" || !Number.isSafeInteger(priority_revision) || priority_revision < 0) {
+              return reply.code(422).send({ detail: "请提交完整的渠道顺序和优先级版本" });
+            }
+            const changed = db.prepare(`UPDATE agent_model_priority SET priority=?, revision=revision+1
+              WHERE id=1 AND revision=?`).run(JSON.stringify(priority), priority_revision);
+            if (!changed.changes) return reply.code(409).send({ detail: "优先级已更新，请刷新后重新调整" });
+            return modelPriority(db);
+          }
           const slot = MODEL_SLOTS.find(value => value === (body.slot === undefined ? 0 : body.slot));
           if (slot === undefined) return reply.code(422).send({ detail: "请选择主渠道、备用 1 或备用 2" });
           const revision = storedModelRow(db, slot)?.revision ?? 0;

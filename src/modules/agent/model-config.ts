@@ -19,6 +19,17 @@ export type ModelConfig = {
 export const MODEL_SLOTS = [0, 1, 2] as const;
 export type ModelSlot = typeof MODEL_SLOTS[number];
 
+export function modelPriority(db: DatabaseSync) {
+  const row = db.prepare("SELECT priority, revision FROM agent_model_priority WHERE id=1").get()!;
+  return { priority: JSON.parse(String(row.priority)) as ModelSlot[], priority_revision: Number(row.revision) };
+}
+
+/** Only runtime selection uses priority. Credential lookup always uses the original slot. */
+export function orderedModelChannels(db?: DatabaseSync) {
+  const channels = modelChannels(db);
+  return db ? modelPriority(db).priority.map(slot => channels[slot]) : channels;
+}
+
 /** 库里的原始行，供设置页展示 revision / updated_at。 */
 export type StoredModel = {
   base_url: string;

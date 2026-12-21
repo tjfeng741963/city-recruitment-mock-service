@@ -1,14 +1,41 @@
 <template>
   <section v-loading="busy === 'load'" aria-labelledby="agent-model-heading" class="model-panel">
-    <h3 id="agent-model-heading">系统 Agent 大模型</h3>
-    <p class="model-hint">每次从主渠道开始。遇到 502 等临时故障最多重试 2 次，余额不足或密钥失效时直接切换。</p>
+    <div class="model-header">
+      <h3 id="agent-model-heading">系统 Agent 大模型</h3>
+      <el-button :disabled="!secure || !!busy || !settings" @click="editPriority">调整优先级</el-button>
+    </div>
+    <p class="model-hint">按下方顺序调用，跳过未配置的渠道。遇到 502 等临时故障最多重试 2 次，余额不足或密钥失效时直接切换。</p>
     <div class="channels" role="group" aria-label="模型渠道">
-      <button v-for="item in settings?.channels" :key="item.slot" type="button"
+      <button v-for="(item, index) in orderedChannels" :key="item.slot" type="button"
         :aria-pressed="slot === item.slot" :disabled="!!busy" @click="selectChannel(item.slot)">
-        <span>{{ names[item.slot] }}</span>
+        <span>{{ index + 1 }} · {{ names[item.slot] }}</span>
         <small :title="item.model">{{ item.key_configured ? item.model : '未配置' }}</small>
       </button>
     </div>
+    <el-dialog v-if="settings" v-model="priorityOpen" title="调整优先级" width="min(460px, 92vw)"
+      :close-on-click-modal="false" :close-on-press-escape="!busy" :show-close="!busy" append-to-body>
+      <p class="model-hint">保存后，新的模型请求从上到下尝试，跳过未配置的渠道。</p>
+      <ol class="priority-list">
+        <li v-for="(id, index) in priorityDraft" :key="id">
+          <strong>{{ index + 1 }} · {{ names[id] }}</strong>
+          <div class="priority-info">
+            <span>{{ settings.channels[id].key_configured ? settings.channels[id].model : '未配置' }}</span>
+            <small v-if="settings.channels[id].key_configured">{{ settings.channels[id].base_url }}</small>
+          </div>
+          <el-button-group>
+            <el-button :icon="ArrowUp" :disabled="!!busy || index === 0" :aria-label="'上移' + names[id]"
+              title="上移" @click="movePriority(index, -1)" />
+            <el-button :icon="ArrowDown" :disabled="!!busy || index === priorityDraft.length - 1"
+              :aria-label="'下移' + names[id]" title="下移" @click="movePriority(index, 1)" />
+          </el-button-group>
+        </li>
+      </ol>
+      <template #footer>
+        <el-button :disabled="!!busy" @click="priorityOpen = false">取消</el-button>
+        <el-button type="primary" :loading="busy === 'priority'" :disabled="!!busy || !priorityChanged"
+          @click="savePriority">保存顺序</el-button>
+      </template>
+    </el-dialog>
     <p v-if="active?.key_configured" class="model-hint">
       {{ names[slot] }} · {{ active.source === 'settings' ? '网页配置' : '服务器配置' }} · 已配置 Key
     </p>
@@ -69,13 +96,21 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { ArrowDown, ArrowUp } from '@element-plus/icons-vue'
 import { apiErrorMessage, settingsApi, type AgentModelSettings, type ModelSlot } from '../../api/system'
 
 const secure = window.location.protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
 const names = ['主渠道', '备用 1', '备用 2']
 const slot = ref<ModelSlot>(0)
 const settings = ref<AgentModelSettings>()
+const orderedChannels = computed(() => {
+  const current = settings.value
+  return current ? current.priority.map(id => current.channels[id]) : []
+})
+const priorityOpen = ref(false)
+const priorityDraft = ref<ModelSlot[]>([])
+const priorityChanged = computed(() => priorityDraft.value.some((id, index) => id !== settings.value?.priority[index]))
 const active = computed(() => settings.value?.channels[slot.value])
 const lastCall = computed(() => settings.value?.last_call)
 const outcomes: Record<string, string> = {
@@ -98,7 +133,7 @@ const models = ref<string[]>([])
 const manual = ref(false)
 const testId = ref('')
 let proofTimer: number | undefined
-const busy = ref<'load' | 'discover' | 'test' | 'save' | 'remove'>()
+const busy = ref<'load' | 'discover' | 'test' | 'save' | 'remove' | 'priority'>()
 const notice = ref<{ text: string; type: 'success' | 'error' | 'info' }>()
 const reuseKey = computed(() => !!active.value?.key_configured &&
   baseUrl.value.trim().replace(/\/+$/, '') === active.value.base_url.replace(/\/+$/, ''))
@@ -150,7 +185,39 @@ async function run(action: NonNullable<typeof busy.value>, work: () => Promise<v
 }
 
 function load() {
-  return run('load', async () => populate((await settingsApi.agentModel()).data), '模型配置加载失败')
+  return run('load', async () => {
+    const { data } = await settingsApi.agentModel()
+    populate(data, data.priority.find(id => data.channels[id].key_configured) ?? 0)
+  }, '模型配置加载失败')
+}
+
+function editPriority() {
+  if (!settings.value || busy.value) return
+  priorityDraft.value = [...settings.value.priority]
+  priorityOpen.value = true
+}
+
+function movePriority(index: number, direction: -1 | 1) {
+  const order = priorityDraft.value
+  const [moved] = order.splice(index, 1)
+  order.splice(index + direction, 0, moved)
+}
+
+async function savePriority() {
+  const current = settings.value
+  if (!current || busy.value || !priorityChanged.value) return
+  busy.value = 'priority'
+  try {
+    const { data } = await settingsApi.saveAgentModelPriority(priorityDraft.value, current.priority_revision)
+    current.priority = data.priority
+    current.priority_revision = data.priority_revision
+    priorityOpen.value = false
+    ElMessage.success('调用顺序已保存')
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, '保存顺序失败'))
+  } finally {
+    busy.value = undefined
+  }
 }
 
 function credentials() {
@@ -217,7 +284,16 @@ onUnmounted(() => window.clearTimeout(proofTimer))
 </script>
 
 <style scoped>
-h3 { margin: 0 0 10px; font-size: 15px; font-weight: 600; }
+h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.model-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.priority-list { list-style: none; padding: 0; margin: 0; }
+.priority-list li {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center;
+  gap: 12px; padding: 12px 0; border-top: 1px solid var(--el-border-color-lighter);
+}
+.priority-info { display: grid; gap: 4px; overflow-wrap: anywhere; }
+.priority-info small { color: var(--el-text-color-regular); }
+.priority-list .el-button { padding: 8px 10px; }
 .model-panel { max-width: 720px; }
 .model-hint { margin: 0 0 12px; line-height: 1.6; font-size: 13px; color: var(--el-text-color-regular); }
 .channels { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
@@ -243,6 +319,8 @@ h3 { margin: 0 0 10px; font-size: 15px; font-weight: 600; }
 .responded { color: var(--el-color-success-dark-2); }
 .failed { color: var(--el-color-danger-dark-2); }
 @media (max-width: 620px) {
+  .priority-list li { grid-template-columns: 1fr auto; gap: 4px; }
+  .priority-info { grid-row: 2; grid-column: 1 / -1; }
   .channels button { padding: 8px 5px; font-size: 13px; }
   .model-form :deep(.el-form-item) { display: block; }
   .model-form :deep(.el-form-item__content) { margin-left: 0 !important; }
