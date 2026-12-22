@@ -8,7 +8,7 @@ import { normalizeCompletion } from "../src/modules/agent/model-protocol.js";
 vi.mock("node:https", () => ({ request: vi.fn() }));
 
 const key = "synthetic-test-key";
-function respond(body: string, statusCode = 200, headers: Record<string, string> = {}) {
+function respond(body: string, statusCode = 200, headers: Record<string, string> = {}, light = false) {
   vi.mocked(request).mockImplementationOnce(((_url: URL, options: any, receive: Function) => {
     expect(options.headers.accept).toContain("text/event-stream");
     const req = new EventEmitter();
@@ -21,7 +21,7 @@ function respond(body: string, statusCode = 200, headers: Record<string, string>
       response.end();
     } });
   }) as typeof request);
-  return providerRequest("https://provider.example/v1", key, "responses", 2000, { stream: true });
+  return providerRequest("https://provider.example/v1", key, "responses", 2000, { stream: true, ...(light ? { reasoning: { effort: "low" } } : {}) });
 }
 
 const item = { type: "message", role: "assistant", content: [{ type: "output_text", text: "姓名和手机号" }] };
@@ -37,6 +37,14 @@ it("handles split UTF-8, heartbeats, event names and authoritative final Respons
   const finished = frame({ type: "response.output_item.done", item });
   const result = await respond(finished + frame({ type: "response.completed", response: { status: "completed" } }));
   expect(result).toMatchObject({ output: [item] });
+});
+
+it("discards separate reasoning events only in light mode and requires completed assistant text", async () => {
+  const prefix = frame({ type: "response.reasoning_summary_text.delta", delta: key }) +
+    frame({ type: "response.output_item.done", item: { type: "reasoning", summary: key } });
+  const raw = await respond(prefix + frame(done), 200, {}, true);
+  expect(normalizeCompletion("responses", raw, true)).toMatchObject({ choices: [{ message: { content: "姓名和手机号" } }] });
+  await expect(respond(prefix, 200, {}, true)).rejects.toMatchObject({ code: "provider_response" });
 });
 
 it("never accepts partial, failed, tool or reasoning streams as replies", async () => {

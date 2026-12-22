@@ -154,14 +154,14 @@ async function testReply(config: ModelConfig) {
   const result = await complete([
     { role: "system", content: '你是招聘客服。应聘者确认可以来面试，尚未提供姓名和手机号。只用一句简短中文请他提供姓名和手机号以便登记。只输出 JSON 对象，格式为 {"messages":[{"type":"text","content":"你的回复"}]}。' },
     { role: "user", content: testQuestion },
-  ], { temperature: 0.1, maxTokens: 160, config });
+  ], { dialogue: true, config });
   const answer = recruitmentReply(result.content, config.apiKey);
   if (!answer) throw new ModelProviderError("invalid_reply", "模型可连接，但没有返回 Agent 所需的 JSON 格式");
   if (!/姓名|名字|称呼/.test(answer) || !/手机|电话|联系方式|联系号码/.test(answer)) {
     throw new ModelProviderError("invalid_reply", "模型已回复，但未按测试要求询问姓名和电话，请换一个型号再试");
   }
   if (result.reportedModel && !isChatModel(result.reportedModel, config.apiKey)) {
-    throw new ModelProviderError("invalid_reply", "供应商返回的型号不符合非思考模型要求，请换一个型号再试");
+    throw new ModelProviderError("invalid_reply", "供应商返回的型号不适用于轻度对答，请换一个型号再试");
   }
   return {
     requested_model: config.model, returned_model: result.reportedModel ?? null,
@@ -178,7 +178,7 @@ function protocolOrder(choice: ProtocolChoice, model: string): readonly ModelPro
 function testFailure(error: ModelProviderError) {
   if (error.code === "empty_completion") return "模型连续返回空内容，请检查所选型号或稍后重试";
   if (error.message.startsWith("供应商返回 HTTP")) return error.message;
-  if (error.status === 400) return "供应商返回 HTTP 400，请检查型号是否支持对话接口和非思考模式";
+  if (error.status === 400) return "供应商返回 HTTP 400，请检查型号是否支持对话接口和轻度对答";
   if (error.status === 503) return "供应商返回 HTTP 503，当前无法提供该模型，请核对渠道或稍后重试";
   return error.message;
 }
@@ -268,7 +268,7 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
           }
           const model = field(body.model);
           if (!isChatModel(model, credentials.apiKey)) {
-            return reply.code(422).send({ detail: "请选择有效的非思考对话模型" });
+            return reply.code(422).send({ detail: "请选择有效的对话模型" });
           }
           const params = { ...credentials, model, timeoutMs: 20_000, managed: true };
           const user = request.auth!.id;

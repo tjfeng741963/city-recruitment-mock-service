@@ -215,7 +215,13 @@ function replyTexts(item: DialogueItem): string[] {
     .filter(Boolean);
 }
 
-/** assistant 轮次是否有可回灌的内容（空回复不进历史）。 */
+/** 登记或面试进度可以独立于出站消息存在。 */
+export function hasRecruitmentProgress(reply: DialogueItem["reply"]): boolean {
+  const meaningful = (value: unknown) => typeof value === "boolean" ? value : String(value ?? "").trim() !== "";
+  return Object.values(reply?.capture ?? {}).some(meaningful) || Object.values(reply?.interview ?? {}).some(meaningful);
+}
+
+/** 仅有进度的轮次不能用来匹配实际出站。 */
 function hasReplyContent(item: DialogueItem): boolean {
   const messages = item.reply?.messages || [];
   return messages.some((message) => {
@@ -278,6 +284,7 @@ export function rebuildHistory(options: {
     for (let index = 0; index < assistantEntries.length; index += 1) {
       if (consumed.has(index)) continue;
       const entry = assistantEntries[index];
+      if (!hasReplyContent(entry)) continue;
       const texts = replyTexts(entry);
       const exact = texts.includes(rowNorm);
       const contains = !exact && texts.some((text) => text.includes(rowNorm) || rowNorm.includes(text));
@@ -375,9 +382,9 @@ export function rebuildHistory(options: {
     timeline.push({ item: { ...item, text: restored }, time: time ?? Number.NEGATIVE_INFINITY, seq: index - limit });
   }
 
-  // 补回 session 里有、流水里没有的 assistant 轮次（例如开场注入的）。空回复没有内容，跳过。
+  // 补回 session 里有、流水里没有的 assistant 轮次（例如开场注入的）。无正文的登记和面试进度也要保留。
   assistantEntries.forEach((entry, index) => {
-    if (consumed.has(index) || !hasReplyContent(entry)) return;
+    if (consumed.has(index) || (!hasReplyContent(entry) && !hasRecruitmentProgress(entry.reply))) return;
     timeline.push({
       item: { role: "agent", at: entry.at ?? null, reply: entry.reply ?? undefined },
       // 没有时间戳的多半是开场注入，放到最前面，不能排到客户最新一句后面。
@@ -525,7 +532,7 @@ export function buildOrchestration(options: {
       // 旧形状 {role,text}（/dev 调试台）退回纯文本信封。
       const reply = item.reply?.messages?.length
         ? item.reply
-        : { messages: [{ type: "text", content: String(item.text || "") }] };
+        : { ...item.reply, messages: item.text ? [{ type: "text", content: item.text }] : [] };
       messages.push({ role: "assistant", content: assistantEnvelope(reply) });
       continue;
     }

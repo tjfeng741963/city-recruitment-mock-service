@@ -44,6 +44,7 @@ import {
   mergeArchive,
   parseScripts,
   rebuildHistory,
+  hasRecruitmentProgress,
   type ArchiveRecord,
   type DialogueItem,
   type MessageFlowRow,
@@ -658,7 +659,7 @@ function contactFromHistory(history: DialogueItem[], input: string, requireNameR
     ...history.filter((item) => item.role === "customer").slice(-6).map((item) => String(item.text ?? "")),
     input,
   ].filter(Boolean);
-  const lastAgent = [...history].reverse().find(item => item.role === "agent");
+  const lastAgent = [...history].reverse().find(item => item.role === "agent" && (item.reply?.messages?.length || item.text));
   const lastReply = (lastAgent?.reply?.messages ?? []).flatMap(item => item.type === "text" && item.content ? [item.content] : []).join("\n") || lastAgent?.text || "";
   const requestedName = (value: string) => /姓名|名字|怎么称呼/u.test(value) && /发|给|填|留|报|告诉|提供|怎么称呼/u.test(value);
   const collectingName = requestedName(lastReply);
@@ -1786,7 +1787,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const result = preparedText || acknowledgement || confirmsSentSlot
         ? { content: JSON.stringify({ skip: !preparedText, messages: preparedText ? [{ type: "text", content: preparedText }] : [] }),
             model: "", usage: null, latency_ms: 0 }
-        : await complete(messages, { db, attempts }).catch((error: unknown) => {
+        : await complete(messages, { db, attempts, dialogue: true }).catch((error: unknown) => {
             if (!(error instanceof ModelProviderError)) throw error;
             // A later backup's credential error must not mask an earlier outage.
             const outage = attempts.some(item => ["provider_balance", "provider_rate_limit", "provider_timeout",
@@ -2215,13 +2216,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         // 但「没说话」不等于「没做决定」：模型 skip 掉回复时仍可能给出
         // interview.confirmed 这类决策，那是档案更新的依据，丢了会让下一轮重复确认。
         // 所以只要 capture / interview 里有实质内容，这一轮仍要落记忆。
-        const meaningful = (value: unknown): boolean => {
-          if (typeof value === "boolean") return value;
-          return String(value ?? "").trim() !== "";
-        };
-        const decided = Object.values(replyPayload.capture ?? {}).some(meaningful)
-          || Object.values(replyPayload.interview ?? {}).some(meaningful);
-        if (replyPayload.messages.length > 0 || decided) {
+        if (replyPayload.messages.length > 0 || hasRecruitmentProgress(replyPayload)) {
           nextEntries.push({
             role: "agent",
             at: stamp,
