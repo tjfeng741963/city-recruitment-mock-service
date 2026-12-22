@@ -60,6 +60,75 @@ async function activate(...channels: typeof draft[]) {
   vi.mocked(providerRequest).mockClear();
 }
 
+it("requests light reasoning and exposes only the final recruitment answer across protocols", async () => {
+  const call = vi.mocked(providerRequest);
+  const hidden = "internal-only-marker";
+  for (const [protocol, response, expected] of [
+    ["chat", { choices: [{ message: { ...message, reasoning_content: hidden } }] }, { reasoning_effort: "low" }],
+    ["messages", { ...nativeReply, content: [{ type: "thinking", thinking: hidden }, ...nativeReply.content] },
+      { thinking: { type: "adaptive" }, output_config: { effort: "low" } }],
+    ["responses", { ...responsesReply, output: [{ type: "reasoning", summary: hidden }, ...responsesReply.output],
+      usage: { output_tokens_details: { reasoning_tokens: 80 } } }, { reasoning: { effort: "low" } }],
+  ] as const) {
+    call.mockResolvedValueOnce(response);
+    const result = await check({ ...draft, protocol });
+    expect(result.json()).toMatchObject({ reply: replyText, protocol });
+    expect(result.payload).not.toContain(hidden);
+    expect(call.mock.calls.at(-1)?.[4]).toMatchObject(expected);
+  }
+});
+
+it("retries only an explicitly unsupported effort parameter and rejects partial or mixed text", async () => {
+  const call = vi.mocked(providerRequest);
+  call.mockRejectedValueOnce(providerHttpError(400, "unsupported parameter: reasoning_effort"))
+    .mockResolvedValueOnce({ choices: [{ message }] });
+  expect((await testDraft()).statusCode).toBe(200);
+  expect(call.mock.calls[0][4]).toMatchObject({ reasoning_effort: "low" });
+  expect(call.mock.calls[1][4]).not.toHaveProperty("reasoning_effort");
+  for (const choice of [
+    { message, finish_reason: "length" },
+    { message: { reasoning_content: "private-marker" } },
+    { message: { content: "<analysis>private-marker</analysis>" + message.content } },
+    { message: { content: message.content, tool_calls: [{}] } },
+  ]) {
+    call.mockResolvedValueOnce({ choices: [choice] });
+    const result = await testDraft();
+    expect(result.json()).not.toHaveProperty("test_id");
+    expect(result.payload).not.toContain("private-marker");
+  }
+});
+
+it("keeps same-name applicant turns isolated when the dialogue includes separate reasoning", async () => {
+  await activate(draft);
+  const position = app.db.prepare("INSERT INTO service_positions(position_name,status,data_json) VALUES ('测试岗位','enabled','{}') RETURNING id").get()!;
+  const call = vi.mocked(providerRequest);
+  const create = app.db.prepare("INSERT INTO agent_conversations(device_code,customer_id,nickname,external_conversation_id) VALUES ('',?,'张先生',?)");
+  create.run(81001, "S:memory-a");
+  create.run(81002, "S:memory-b");
+  const turn = async (session: string, text: string) => {
+    call.mockResolvedValueOnce({ choices: [{ message: { ...message, reasoning_content: "secret-plan" } }] });
+    const response = await app.inject({ method: "POST", url: "/api/v1/agent/chat", headers,
+      payload: { position_id: position.id, session_key: session, text } });
+    expect(response.json()).toMatchObject({ ok: true, model: draft.model });
+    expect(response.payload).not.toContain("secret-plan");
+    const payload = call.mock.calls.at(-1)![4]!;
+    expect(payload.reasoning_effort).toBe("low");
+    const history = JSON.stringify(payload.messages);
+    expect(history).toContain("张先生");
+    expect(history).not.toContain("secret-plan");
+    return history;
+  };
+  await turn("S:memory-a", "我叫李小林，想明天上午来面试");
+  await turn("S:memory-b", "我叫陈小海，想先问宿舍");
+  const first = await turn("S:memory-a", "现在怎么登记呢");
+  const second = await turn("S:memory-b", "那还有什么费用吗");
+  expect(first).toContain("李小林");
+  expect(first).not.toContain("陈小海");
+  expect(second).toContain("陈小海");
+  expect(second).not.toContain("李小林");
+  expect(JSON.stringify(app.db.prepare("SELECT context_json FROM agent_session").all())).not.toContain("secret-plan");
+});
+
 it("migrates a previously encrypted main channel without rewriting its key or revision", () => {
   const db = new DatabaseSync(":memory:");
   try {
@@ -184,7 +253,7 @@ it("checks all three protocols without saving on failure or revealing raw provid
   const call = vi.mocked(providerRequest);
   call.mockRejectedValueOnce(providerHttpError(503))
     .mockResolvedValueOnce({ choices: [{ message: { content: "invalid" } }] })
-    .mockResolvedValueOnce({ ...responsesReply, output: [{ type: "reasoning" }, ...responsesReply.output] });
+    .mockResolvedValueOnce({ ...responsesReply, output: [{ type: "reasoning" }] });
   const before = await readSettings();
   const failed = await check({ ...backup, protocol: "auto", model: nativeReply.model });
   expect(failed.statusCode).toBeGreaterThanOrEqual(400);
@@ -196,13 +265,13 @@ it("checks all three protocols without saving on failure or revealing raw provid
   expect(await readSettings()).toEqual(before);
 });
 
-it("blocks unexpected protocols, reasoning, truncated responses and provider errors in success envelopes", async () => {
+it("blocks unexpected protocols, reasoning-only outputs, truncated responses and provider errors in success envelopes", async () => {
   expect((await check({ ...draft, protocol: "other" })).statusCode).toBe(422);
   expect(providerRequest).not.toHaveBeenCalled();
   for (const [protocol, body] of [
-    ["messages", { ...nativeReply, content: [{ type: "thinking", thinking: draft.api_key }, ...nativeReply.content] }],
+    ["messages", { ...nativeReply, content: [{ type: "thinking", thinking: draft.api_key }] }],
     ["messages", { ...nativeReply, stop_reason: "max_tokens" }],
-    ["responses", { ...responsesReply, usage: { output_tokens_details: { reasoning_tokens: 1 } } }],
+    ["responses", { ...responsesReply, output: [{ type: "function_call" }, ...responsesReply.output] }],
     ["responses", { ...responsesReply, status: "incomplete" }],
     ["responses", { ...responsesReply, error: { message: draft.api_key } }],
   ] as const) {
@@ -474,7 +543,7 @@ it("rejects a reasoning alias and distinguishes unsupported requests from unavai
   const reasoning = await testDraft();
   expect(reasoning.statusCode).toBe(422);
   expect(reasoning.json()).not.toHaveProperty("test_id");
-  for (const expected of [/HTTP 400.*非思考/, /HTTP 503.*渠道/]) {
+  for (const expected of [/HTTP 400.*轻度/, /HTTP 503.*渠道/]) {
     const failed = await testDraft();
     expect(failed.json().detail).toMatch(expected);
     expect(failed.json()).not.toHaveProperty("test_id");
@@ -505,7 +574,7 @@ it("activates only the tested draft and uses it for the real Agent chat route", 
     expect.objectContaining({ model: draft.model }));
 });
 
-it("rejects private destinations, reasoning replies and browser submissions over plain HTTP", async () => {
+it("rejects private destinations, inline reasoning and browser submissions over plain HTTP", async () => {
   const badUrl = await app.inject({ method: "POST", url: endpoint + "/models", headers,
     payload: { ...draft, base_url: "https://127.0.0.1/v1" } });
   expect(badUrl.statusCode).toBe(422);
@@ -520,7 +589,7 @@ it("rejects private destinations, reasoning replies and browser submissions over
   expect(forbidden.statusCode).toBe(422);
   expect(providerRequest).not.toHaveBeenCalled();
   vi.mocked(providerRequest).mockResolvedValue({ choices: [{ message: { ...message, reasoning_content: "reasoning" } }] });
-  expect((await testDraft()).statusCode).toBe(422);
+  expect((await testDraft()).statusCode).toBe(200);
   vi.mocked(providerRequest).mockResolvedValue({ choices: [{ message: { content: "<think>reasoning</think>" + message.content } }] });
   expect((await testDraft()).statusCode).toBe(422);
 });

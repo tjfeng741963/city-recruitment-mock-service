@@ -56,10 +56,10 @@ curl -X POST http://127.0.0.1:8080/api/v1/auth/login \
 | GET | `/api/v1/settings/agent/model` | 顶层保留主渠道摘要和 `settings_https_url`。`channels` 始终按 slot 0、1、2 返回各渠道的 URL、模型、协议 `protocol`、流式标记 `stream`、配置来源、版本、更新时间和 Key 配置状态。另返回调用顺序 `priority`、顺序版本 `priority_revision` 和 `last_call` |
 | PUT | `/api/v1/settings/agent/model/priority` | 管理员通过 HTTPS 提交 `{"priority":[2,0,1],"priority_revision":0}`，返回保存的顺序和递增后的顺序版本。数字 0、1、2 各出现一次，格式错误返回 422，顺序版本过期返回 409。调序独立于各渠道的 Key、测试凭据和配置版本 |
 | POST | `/api/v1/settings/agent/model/models` | 提交 `slot`、`base_url`、`api_key` 和可选的 `protocol`，读取所选渠道的 `GET /models`。返回去重的候选 ID 列表 `models`，过滤无效 ID 和已知思考型号。`messages` 使用 x-api-key，`auto` 优先使用 Bearer，遇到 400、401、403 或 404 改用 x-api-key。使用新 Key 时，可在同一来源的根路径和 `/v1` 间探测，切换成功后附 `base_url`。复用已保存的 Key 时固定原地址 |
-| POST | `/api/v1/settings/agent/model/test` | 带 `slot`、该渠道的 `revision`、连接参数、`protocol` 和 `model`。用模拟面试来信校验非思考响应、Agent 文本 JSON 和姓名、电话追问。支持 `chat`（默认 Chat Completions）、`messages`（Claude Messages）、`responses` 和 `auto`。显式指定协议或 `auto` 且新填 Key 时可探测同源根路径和 `/v1`，保留自定义前缀。`responses` 可以指定布尔 `stream`，省略时先试普通响应，再试 SSE。按选定型号测试，首次通过即停止。`attempts` 逐次返回地址、协议、流式标记、结果和可用的 HTTP 状态、脱敏原因、`trace_id`。通过后返回实际 `base_url`、`protocol`、`stream`、`requested_model`、`returned_model`（上游未提供时为 null）、`latency_ms`、`question`、`reply` 和绑定当前管理员、渠道参数、协议及版本的五分钟有效 `test_id` |
+| POST | `/api/v1/settings/agent/model/test` | 带 `slot`、该渠道的 `revision`、连接参数、`protocol` 和 `model`。模拟面试测试与招聘对答优先请求轻度推理，接口明确拒绝该参数时回退普通模式。仅使用最终正文校验 Agent 文本 JSON 和姓名、电话追问，独立推理块不进入会话。支持 `chat`（默认 Chat Completions）、`messages`（Claude Messages）、`responses` 和 `auto`。显式指定协议或 `auto` 且新填 Key 时可探测同源根路径和 `/v1`，保留自定义前缀。`responses` 可以指定布尔 `stream`，省略时先试普通响应，再试 SSE。按选定型号测试，首次通过即停止。`attempts` 逐次返回地址、协议、流式标记、结果和可用的 HTTP 状态、脱敏原因、`trace_id`。通过后返回实际 `base_url`、`protocol`、`stream`、`requested_model`、`returned_model`（上游未提供时为 null）、`latency_ms`、`question`、`reply` 和绑定当前管理员、渠道参数、协议及版本的五分钟有效 `test_id` |
 | PUT | `/api/v1/settings/agent/model` | 提交测试参数、测试返回的具体 `base_url`、`protocol`、`stream` 和 `test_id` 启用该渠道，返回最新设置。旧配置默认使用普通响应。省略协议时使用 `chat`。传 `{slot: 1 或 2, revision, disable: true}` 移除对应备用渠道并清除其凭据。版本过期返回 409 |
 
-Key 由服务端加密保存，接口响应只显示是否配置。同一渠道且同一地址时可留空沿用当前 Key。供应商未提供模型目录时可直接输入非思考模型 ID。主渠道首次保存前沿用环境配置。
+Key 由服务端加密保存，接口响应只显示是否配置。同一渠道且同一地址时可留空沿用当前 Key。供应商未提供模型目录时可直接输入对话模型 ID。主渠道首次保存前沿用环境配置。
 
 管理员在「设置 → Agent 服务配置 → 系统 Agent 大模型」选中渠道，点击「探测模型」后可搜索选择或手动填写型号。点击「测试模型」仅生成模拟回复，测试与真实接待记录独立。点击「保存并启用」后新请求使用保存的配置。
 
@@ -324,7 +324,7 @@ Dify 会话与调用表为 `dify_reply_sessions`、`dify_reply_calls`（迁移 0
 
 对话记录支持档案 session_key、`conversation:主键` 和 `event:主键` 的精确关联，不要求先有面试档案。GET 返回 `{conversation,items,has_more}`，`items` 按消息 ID 升序；`before_id` 向前翻页。提醒状态来自实际提醒任务状态或既有提醒计数，不把群聊转发成功当作已经提醒本人。
 
-`dry:true` 返回岗位事实和适用问答 `knowledge:[{id,question,answer,scope}]` 及 prompt，不调用模型、不写业务状态。`preview:true` 仅管理员可用，禁止同时传 `session_key` 或 `device_code`；调用现有非思考模型生成模拟回答，在任何会话/档案/群通知写入前返回。
+`dry:true` 返回岗位事实和适用问答 `knowledge:[{id,question,answer,scope}]` 及 prompt，不调用模型、不写业务状态。`preview:true` 仅管理员可用，禁止同时传 `session_key` 或 `device_code`；按招聘对答模式生成模拟回答，在任何会话/档案/群通知写入前返回。
 
 素材上传 `POST /api/v1/media` 若提供 `position_id>0`，会校验岗位存在，不存在返回 422。网页上传开始时固定目标岗位，文件读取期间切换页面不会把文件误绑到其他岗位。
 

@@ -10,7 +10,11 @@ export class ModelProviderError extends Error {
 }
 
 /** 统一两条传输路径。保留客户端识别网关故障和余额不足所需的标记，不回传供应商原文。 */
-export function providerHttpError(status: number) {
+export function providerHttpError(status: number, body = "") {
+  if ([400, 422].includes(status) && /reasoning(?:_effort)?|output_config|adaptive|thinking/i.test(body) &&
+      /not supported|unsupported|not allowed|unknown (?:parameter|field)|unrecognized|invalid (?:value|parameter)|extra inputs|不支持/i.test(body)) {
+    return new ModelProviderError("unsupported_effort", "该接口不支持轻度推理参数", status);
+  }
   const prefix = `模型返回 HTTP ${status}：`;
   if (status === 402) return new ModelProviderError("provider_balance", prefix + "模型供应商余额不足 (Insufficient Balance)", status);
   if (status === 401 || status === 403) {
@@ -30,15 +34,16 @@ function traceId(headers: IncomingMessage["headers"], key: string) {
 
 async function httpFailure(response: IncomingMessage, key: string) {
   const status = response.statusCode ?? 502;
-  const error = providerHttpError(status);
-  error.traceId = traceId(response.headers, key);
   let body = "";
   try {
     for await (const chunk of response) {
       body += chunk.toString("utf8").slice(0, 16384 - body.length);
       if (body.length >= 16384) break;
     }
-  } catch { return error; }
+  } catch { body = ""; }
+  const error = providerHttpError(status, body);
+  error.traceId = traceId(response.headers, key);
+  if (error.code === "unsupported_effort") return error;
   const prefix = "供应商返回 HTTP " + status + "，";
   if (/no available accounts/i.test(body)) {
     error.message = prefix + "当前渠道没有可用账号";
@@ -55,7 +60,7 @@ async function httpFailure(response: IncomingMessage, key: string) {
 const invalidStream = () => new ModelProviderError("provider_response", "未收到完整的 Responses 流式回复");
 
 // A terminal event is required. Deltas are previews, never a complete recruitment reply.
-async function readResponsesStream(response: IncomingMessage) {
+async function readResponsesStream(response: IncomingMessage, light: boolean) {
   const finished: unknown[] = [];
   let pending = "";
   let bytes = 0;
@@ -75,12 +80,13 @@ async function readResponsesStream(response: IncomingMessage) {
       try { event = JSON.parse(data); } catch { throw invalidStream(); }
       if (typeof event?.type !== "string") throw invalidStream();
       const item = event.item;
-      if (/reasoning|thinking/.test(event.type) || item?.type === "reasoning" || item?.reasoning_content ||
-          event.reasoning_content || event.response?.usage?.output_tokens_details?.reasoning_tokens > 0) {
+      if (event.error || event.type === "error" || /failed|incomplete|refusal|_call/.test(event.type)) throw invalidStream();
+      if (light && item?.type === "reasoning") continue;
+      if (!light && (/reasoning|thinking/.test(event.type) || item?.type === "reasoning" || item?.reasoning_content ||
+          event.reasoning_content || event.response?.usage?.output_tokens_details?.reasoning_tokens > 0)) {
         throw new ModelProviderError("provider_reasoning", "模型返回了思考内容，请选择非思考模型");
       }
-      if (event.error || event.type === "error" || /failed|incomplete|refusal|_call/.test(event.type) ||
-          (item && (item.type !== "message" || item.role !== "assistant"))) throw invalidStream();
+      if (item && (item.type !== "message" || item.role !== "assistant")) throw invalidStream();
       if (event.type === "response.output_item.done") {
         if (!item || (item.status && item.status !== "completed")) throw invalidStream();
         finished.push(item);
@@ -160,7 +166,7 @@ export function providerRequest(
         return;
       }
       if (endpoint === "responses" && /^text\/event-stream\b/i.test(response.headers["content-type"] ?? "")) {
-        readResponsesStream(response).then(resolve, error => reject(
+        readResponsesStream(response, Boolean(body?.reasoning)).then(resolve, error => reject(
           error instanceof ModelProviderError ? error : new ModelProviderError("provider_unavailable", "模型流式响应中断"),
         ));
         return;

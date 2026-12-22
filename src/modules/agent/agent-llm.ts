@@ -4,7 +4,7 @@
  * 配置统一由 model-config.ts 提供：传 db 时优先用设置页保存的配置，
  * 否则回落环境变量。这里只负责发请求和校验响应，**不读 process.env**。
  *
- * 只接受非思考的文本回复。
+ * 对答可使用轻度推理，只返回最终文本。摘要和独立判定沿用原模式。
  *
  * 没有配 key 时不抛到调用方上层崩掉：抛出一个带 code 的 Error，
  * 路由把它转成 {ok:false,error}，调试页能直接看见「没配模型」而不是 500。
@@ -39,6 +39,7 @@ export type ChannelAttempt = {
 };
 
 export type CompleteOptions = {
+  dialogue?: boolean;
   temperature?: number;
   maxTokens?: number;
   /** 显式配置，优先于 db 和环境变量（设置页测试连接用） */
@@ -94,7 +95,10 @@ async function completeOnChannel(
   messages: ChatMessage[], opts: CompleteOptions, config: ModelConfig, started: number, deadline: number,
   record?: ChannelAttempt,
 ): Promise<LlmResult> {
-  const request = completionRequest(config, messages, opts.temperature ?? 0.7, opts.maxTokens ?? 700);
+  const temperature = opts.temperature ?? 0.7;
+  const maxTokens = opts.maxTokens ?? (opts.dialogue ? 1000 : 700);
+  let light = opts.dialogue === true;
+  let request = completionRequest(config, messages, temperature, maxTokens, light);
 
   let previousEmpty = false;
   for (let attempt = 0; ; attempt++) {
@@ -102,9 +106,15 @@ async function completeOnChannel(
     if (timeoutMs <= 0) throw new ModelProviderError("provider_timeout", "请求模型服务超时");
     try {
       if (record) record.count++;
-      return await requestCompletion(request, { ...config, timeoutMs }, started);
+      return await requestCompletion(request, { ...config, timeoutMs }, started, light);
     } catch (error) {
       if (!(error instanceof ModelProviderError)) throw error;
+      // Only downgrade a rejected option, never retry a completed generation for compatibility.
+      if (light && error.code === "unsupported_effort") {
+        light = false;
+        request = completionRequest(config, messages, temperature, maxTokens);
+        continue;
+      }
       const empty = error.code === EMPTY_COMPLETION;
       if (empty && previousEmpty) {
         throw new ModelProviderError(EMPTY_COMPLETION, `模型连续返回空内容（已自动重试 1 次）：${error.message}`);
@@ -139,10 +149,11 @@ async function requestCompletion(
   { endpoint, payload }: ReturnType<typeof completionRequest>,
   config: ModelConfig,
   started: number,
+  light: boolean,
 ): Promise<LlmResult> {
   if (config.managed || endpoint !== "chat/completions") {
     const data = await providerRequest(config.baseUrl, config.apiKey, endpoint, config.timeoutMs, payload);
-    return completionResult(normalizeCompletion(config.protocol, data), config, started);
+    return completionResult(normalizeCompletion(config.protocol, data, light), config, started, light);
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
@@ -159,10 +170,13 @@ async function requestCompletion(
     });
 
     if (!response.ok) {
+      if (light && [400, 422].includes(response.status)) {
+        throw providerHttpError(response.status, await response.text());
+      }
       await response.body?.cancel();
       throw providerHttpError(response.status);
     }
-    return completionResult(await response.json(), config, started);
+    return completionResult(await response.json(), config, started, light);
   } catch (error) {
     if (error instanceof ModelProviderError) throw error;
     if (controller.signal.aborted) throw new ModelProviderError("provider_timeout", "请求模型服务超时");
@@ -173,11 +187,12 @@ async function requestCompletion(
   }
 }
 
-function completionResult(value: unknown, config: ModelConfig, started: number): LlmResult {
+function completionResult(value: unknown, config: ModelConfig, started: number, light: boolean): LlmResult {
   const data = value as {
     model?: string;
+    error?: unknown;
     choices?: Array<{
-      message?: { content?: string; reasoning_content?: unknown; reasoning?: unknown };
+      message?: { content?: string; tool_calls?: unknown; function_call?: unknown; refusal?: unknown; reasoning_content?: unknown; reasoning?: unknown };
       finish_reason?: string;
     }>;
     usage?: LlmResult["usage"] & {
@@ -185,21 +200,28 @@ function completionResult(value: unknown, config: ModelConfig, started: number):
       completion_tokens_details?: { reasoning_tokens?: number };
     };
   } | null;
-  const message = data?.choices?.[0]?.message;
+  const choice = data?.choices?.[0];
+  const message = choice?.message;
   const content = message?.content;
-  if (message?.reasoning_content || message?.reasoning || /<think(?:\s|>)/i.test(content ?? "") ||
+  const separate = message?.reasoning_content || message?.reasoning ||
       Number(data?.usage?.reasoning_tokens) > 0 ||
-      Number(data?.usage?.completion_tokens_details?.reasoning_tokens) > 0) {
-    throw new ModelProviderError("provider_reasoning", "模型返回了思考内容，请选择非思考模型");
+      Number(data?.usage?.completion_tokens_details?.reasoning_tokens) > 0;
+  if ((separate && (!light || typeof content !== "string" || !content.trim())) ||
+      (typeof content === "string" && /<\/?(?:think|thinking|reasoning|analysis)\b/i.test(content))) {
+    throw new ModelProviderError("provider_reasoning", "未收到可安全分离的最终正文");
+  }
+  if (data?.error || message?.tool_calls || message?.function_call || message?.refusal ||
+      (content && choice?.finish_reason && choice.finish_reason !== "stop")) {
+    throw new ModelProviderError("provider_response", "模型未完成文本回复");
   }
   if (typeof content !== "string" || !content.trim()) {
     // 不把空串/缺字段透给调用方：调用方会把它当作正常回复继续解析，最后变成
     // 「模型输出缺少 messages 数组」这类与上游无关的误报。finish_reason 常常就是
     // 根因（length=被 max_tokens 截断，stop=供应商空包），必须原样带出来。
-    const finish = data?.choices?.[0]?.finish_reason;
-    const reason = typeof finish === "string" && finish ? finish : "未知";
-    throw new ModelProviderError(EMPTY_COMPLETION,
-      `模型返回空内容（finish_reason=${reason}；响应片段：${responseSnippet(value, config.apiKey)}）`);
+    const finish = choice?.finish_reason;
+    const reason = typeof finish === "string" && /^[a-z_]{1,32}$/.test(finish) ? finish : "未知";
+    const diagnostic = light ? "" : "；响应片段：" + responseSnippet(value, config.apiKey);
+    throw new ModelProviderError(EMPTY_COMPLETION, `模型返回空内容（finish_reason=${reason}${diagnostic}）`);
   }
   if (config.managed && content.includes(config.apiKey)) {
     throw new ModelProviderError("provider_response", "模型响应包含不应返回的内容");

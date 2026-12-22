@@ -65,7 +65,7 @@
             placeholder="输入关键词搜索并选择型号">
             <el-option v-for="id in models" :key="id" :label="id" :value="id" />
           </el-select>
-          <el-input v-else id="agent-model-id" v-model="model" placeholder="探测后选择，或手填非思考模型 ID" maxlength="200" />
+          <el-input v-else id="agent-model-id" v-model="model" placeholder="探测后选择，或手填对话模型 ID" maxlength="200" />
           <el-button :disabled="!canConnect" :loading="busy === 'discover'" @click="discover">探测模型</el-button>
         </div>
         <el-button v-if="models.length" link type="primary" @click="manual = !manual">
@@ -149,7 +149,7 @@ const active = computed(() => settings.value?.channels[slot.value])
 const lastCall = computed(() => settings.value?.last_call)
 const outcomes: Record<string, string> = {
   ok: '已响应', provider_timeout: '超时', provider_unavailable: '连接失败', settings_secret: 'Key 读取失败',
-  provider_response: '响应异常', provider_reasoning: '返回思考内容', empty_completion: '空响应',
+  provider_response: '响应异常', provider_reasoning: '未获得独立正文', empty_completion: '空响应',
 }
 const delivery: Record<string, string> = {
   sent: '客户端已上报发送', failed: '客户端发送失败', skipped: '客户端已跳过', unknown: '客户端发送结果未知',

@@ -26,6 +26,21 @@ function outbound(content: string, minute: number, id = minute): MessageFlowRow 
 }
 
 describe("rebuildHistory 历史重建", () => {
+  it("保留无正文的登记和确认，不能吞掉同一分钟的真实出站", () => {
+    const progress: DialogueItem = { role: "agent", at: at(2), reply: {
+      messages: [], capture: { name: "李小林" }, interview: { confirmed: true, time: "10:00" },
+    } };
+    for (const rows of [[], [inbound("我能来", 1), outbound("请带证件", 2)]]) {
+      const history = rebuildHistory({ sessionEntries: [progress], messages: rows });
+      const { messages } = buildOrchestration({ persona: "", facts: {}, history, input: "好" });
+      const replies = messages.filter(m => m.role === "assistant").map(m => JSON.parse(m.content));
+      expect(replies).toContainEqual(expect.objectContaining(progress.reply!));
+      if (rows.length) expect(replies).toContainEqual(expect.objectContaining({
+        messages: [{ type: "text", content: "请带证件" }],
+      }));
+    }
+  });
+
   it("历史超过 80 条时只保留最后 80 条", () => {
     const messages: MessageFlowRow[] = [];
     for (let i = 0; i < 100; i += 1) messages.push(inbound(`消息${i}`, i));
