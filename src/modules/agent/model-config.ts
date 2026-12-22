@@ -8,7 +8,11 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:cr
 import type { DatabaseSync } from "node:sqlite";
 import { ModelProviderError } from "./agent-model-transport.js";
 
+export const MODEL_PROTOCOLS = ["chat", "messages", "responses"] as const;
+export type ModelProtocol = typeof MODEL_PROTOCOLS[number];
+
 export type ModelConfig = {
+  protocol?: ModelProtocol;
   baseUrl: string;
   apiKey: string;
   model: string;
@@ -32,6 +36,7 @@ export function orderedModelChannels(db?: DatabaseSync) {
 
 /** 库里的原始行，供设置页展示 revision / updated_at。 */
 export type StoredModel = {
+  protocol: ModelProtocol;
   base_url: string;
   encrypted_key: string;
   model: string;
@@ -98,7 +103,7 @@ function decryptKey(value: string): string {
 }
 
 export function storedModelRow(db: DatabaseSync, slot: ModelSlot = 0): StoredModel | undefined {
-  return db.prepare("SELECT base_url,encrypted_key,model,revision,updated_at FROM agent_model_settings WHERE id=?")
+  return db.prepare("SELECT base_url,encrypted_key,model,protocol,revision,updated_at FROM agent_model_settings WHERE id=?")
     .get(slot + 1) as StoredModel | undefined;
 }
 
@@ -111,8 +116,10 @@ export function modelChannels(db?: DatabaseSync) {
     const env = slot === 0 && !row ? defaults : undefined;
     const baseUrl = stored?.base_url ?? env?.baseUrl ?? "";
     const model = stored?.model ?? env?.model ?? "";
+    const protocol = stored?.protocol ?? "chat";
     return {
       slot,
+      protocol,
       base_url: baseUrl,
       model,
       source: stored ? "settings" : env ? "environment" : "none",
@@ -121,6 +128,7 @@ export function modelChannels(db?: DatabaseSync) {
       updated_at: row?.updated_at ?? null,
       resolve: (): ModelConfig => ({
         baseUrl,
+        protocol,
         apiKey: stored ? decryptKey(stored.encrypted_key) : env?.apiKey ?? "",
         model,
         timeoutMs: defaults.timeoutMs,

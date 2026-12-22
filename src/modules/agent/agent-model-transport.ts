@@ -38,11 +38,13 @@ export function modelBaseUrl(value: string): string {
 export function providerRequest(
   baseUrl: string,
   key: string,
-  endpoint: "models" | "chat/completions",
+  endpoint: "models" | "messages-models" | "chat/completions" | "messages" | "responses",
   timeout: number,
   body?: Record<string, unknown>,
 ): Promise<unknown> {
-  const url = new URL(modelBaseUrl(baseUrl) + "/" + endpoint);
+  const path = endpoint === "messages-models" ? "models" : endpoint;
+  const url = new URL(modelBaseUrl(baseUrl) + "/" + path);
+  const native = endpoint === "messages" || endpoint === "messages-models";
   const payload = body === undefined ? undefined : JSON.stringify(body);
   return new Promise((resolve, reject) => {
     const req = request(url, {
@@ -50,7 +52,7 @@ export function providerRequest(
       agent: false,
       signal: AbortSignal.timeout(timeout),
       headers: {
-        authorization: "Bearer " + key,
+        ...(native ? { "x-api-key": key, "anthropic-version": "2023-06-01" } : { authorization: "Bearer " + key }),
         accept: "application/json",
         ...(payload === undefined ? {} : { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }),
       },

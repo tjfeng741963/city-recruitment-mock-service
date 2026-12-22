@@ -1,11 +1,10 @@
 /**
- * Agent 会话用的模型调用（OpenAI 兼容）。
+ * Agent 会话和设置页测试共用各渠道已选定的协议。
  *
  * 配置统一由 model-config.ts 提供：传 db 时优先用设置页保存的配置，
  * 否则回落环境变量。这里只负责发请求和校验响应，**不读 process.env**。
  *
- * 只用非思考模型：payload 里只有 model + messages + temperature + max_tokens；
- * 第三方中转会被显式关掉思考（见 model-config.needsThinkingDisabled）。
+ * 只接受非思考的文本回复。
  *
  * 没有配 key 时不抛到调用方上层崩掉：抛出一个带 code 的 Error，
  * 路由把它转成 {ok:false,error}，调试页能直接看见「没配模型」而不是 500。
@@ -13,6 +12,7 @@
 
 import type { DatabaseSync } from "node:sqlite";
 import { ModelProviderError, providerHttpError, providerRequest } from "./agent-model-transport.js";
+import { completionRequest, normalizeCompletion } from "./model-protocol.js";
 import type { RecontactStage } from "../recontact/recontact.js";
 import { environmentModel, orderedModelChannels, needsThinkingDisabled, type ModelConfig, type ModelSlot } from "./model-config.js";
 
@@ -94,13 +94,7 @@ async function completeOnChannel(
   messages: ChatMessage[], opts: CompleteOptions, config: ModelConfig, started: number, deadline: number,
   record?: ChannelAttempt,
 ): Promise<LlmResult> {
-  const payload: Record<string, unknown> = {
-    model: config.model,
-    messages,
-    temperature: opts.temperature ?? 0.7,
-    max_tokens: opts.maxTokens ?? 700,
-  };
-  if (needsThinkingDisabled(config.baseUrl)) payload.thinking = { type: "disabled" };
+  const request = completionRequest(config, messages, opts.temperature ?? 0.7, opts.maxTokens ?? 700);
 
   let previousEmpty = false;
   for (let attempt = 0; ; attempt++) {
@@ -108,7 +102,7 @@ async function completeOnChannel(
     if (timeoutMs <= 0) throw new ModelProviderError("provider_timeout", "请求模型服务超时");
     try {
       if (record) record.count++;
-      return await requestCompletion(payload, { ...config, timeoutMs }, started);
+      return await requestCompletion(request, { ...config, timeoutMs }, started);
     } catch (error) {
       if (!(error instanceof ModelProviderError)) throw error;
       const empty = error.code === EMPTY_COMPLETION;
@@ -142,13 +136,13 @@ function responseSnippet(value: unknown, apiKey: string): string {
  * 重试由 complete() 负责，这里保持「一次调用一次请求」。
  */
 async function requestCompletion(
-  payload: Record<string, unknown>,
+  { endpoint, payload }: ReturnType<typeof completionRequest>,
   config: ModelConfig,
   started: number,
 ): Promise<LlmResult> {
-  if (config.managed) {
-    const data = await providerRequest(config.baseUrl, config.apiKey, "chat/completions", config.timeoutMs, payload);
-    return completionResult(data, config, started);
+  if (config.managed || endpoint !== "chat/completions") {
+    const data = await providerRequest(config.baseUrl, config.apiKey, endpoint, config.timeoutMs, payload);
+    return completionResult(normalizeCompletion(config.protocol, data), config, started);
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
