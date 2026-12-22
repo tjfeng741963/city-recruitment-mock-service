@@ -1,9 +1,11 @@
 import { lookup } from "node:dns";
+import type { IncomingMessage } from "node:http";
 import { request } from "node:https";
 import { isIP } from "node:net";
 import ipaddr from "ipaddr.js";
 
 export class ModelProviderError extends Error {
+  traceId?: string;
   constructor(public readonly code: string, message: string, public readonly status?: number) { super(message); }
 }
 
@@ -16,6 +18,81 @@ export function providerHttpError(status: number) {
   }
   if (status === 429) return new ModelProviderError("provider_rate_limit", prefix + "供应商限流，请稍后重试", status);
   return new ModelProviderError("provider_http_error", prefix + "模型服务请求失败", status);
+}
+
+// Never include raw response text, arbitrary headers or provider-supplied URLs in a diagnostic.
+function traceId(headers: IncomingMessage["headers"], key: string) {
+  for (const id of [headers["x-request-id"], headers["request-id"], headers["cf-ray"]]) {
+    if (typeof id !== "string" || /sk-|bearer/i.test(id) || id.includes(key)) continue;
+    if (/^(?:req[_-][\w-]{6,64}|[a-f\d-]{12,48}(?:-[a-z]{3})?)$/i.test(id)) return id;
+  }
+}
+
+async function httpFailure(response: IncomingMessage, key: string) {
+  const status = response.statusCode ?? 502;
+  const error = providerHttpError(status);
+  error.traceId = traceId(response.headers, key);
+  let body = "";
+  try {
+    for await (const chunk of response) {
+      body += chunk.toString("utf8").slice(0, 16384 - body.length);
+      if (body.length >= 16384) break;
+    }
+  } catch { return error; }
+  const prefix = "供应商返回 HTTP " + status + "，";
+  if (/no available accounts/i.test(body)) {
+    error.message = prefix + "当前渠道没有可用账号";
+  } else if (/no available channel|model_not_found|no accounts? support/i.test(body)) {
+    error.message = prefix + "当前分组没有支持所选型号的渠道";
+  } else if (/stream (?:must be|is required)|only supports? streaming/i.test(body)) {
+    error.message = prefix + "该接口要求流式请求";
+  } else if (status === 502 && (/cloudflare/i.test(body) || response.headers.server === "cloudflare")) {
+    error.message = prefix + "Cloudflare 网关返回错误";
+  }
+  return error;
+}
+
+const invalidStream = () => new ModelProviderError("provider_response", "未收到完整的 Responses 流式回复");
+
+// A terminal event is required. Deltas are previews, never a complete recruitment reply.
+async function readResponsesStream(response: IncomingMessage) {
+  const finished: unknown[] = [];
+  let pending = "";
+  let bytes = 0;
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  for await (const chunk of response) {
+    bytes += chunk.length;
+    if (bytes > 2_000_000) throw new ModelProviderError("provider_response", "模型服务响应过大");
+    pending += decoder.decode(chunk, { stream: true });
+    const frames = pending.split(/\r?\n\r?\n/);
+    pending = frames.pop()!;
+    for (const frame of frames) {
+      const data = frame.split(/\r?\n/).filter(line => line.startsWith("data:"))
+        .map(line => line.slice(5).trimStart()).join("\n");
+      if (!data) continue;
+      if (data === "[DONE]") throw invalidStream();
+      let event;
+      try { event = JSON.parse(data); } catch { throw invalidStream(); }
+      if (typeof event?.type !== "string") throw invalidStream();
+      const item = event.item;
+      if (/reasoning|thinking/.test(event.type) || item?.type === "reasoning" || item?.reasoning_content ||
+          event.reasoning_content || event.response?.usage?.output_tokens_details?.reasoning_tokens > 0) {
+        throw new ModelProviderError("provider_reasoning", "模型返回了思考内容，请选择非思考模型");
+      }
+      if (event.error || event.type === "error" || /failed|incomplete|refusal|_call/.test(event.type) ||
+          (item && (item.type !== "message" || item.role !== "assistant"))) throw invalidStream();
+      if (event.type === "response.output_item.done") {
+        if (!item || (item.status && item.status !== "completed")) throw invalidStream();
+        finished.push(item);
+      }
+      if (event.type === "response.completed") {
+        const result = event.response;
+        if (result?.status !== "completed" || result.error) throw invalidStream();
+        return { ...result, output: result.output ?? finished };
+      }
+    }
+  }
+  throw invalidStream();
 }
 
 function isPublicAddress(address: string): boolean {
@@ -53,7 +130,7 @@ export function providerRequest(
       signal: AbortSignal.timeout(timeout),
       headers: {
         ...(native ? { "x-api-key": key, "anthropic-version": "2023-06-01" } : { authorization: "Bearer " + key }),
-        accept: "application/json",
+        accept: body?.stream ? "text/event-stream" : "application/json",
         ...(payload === undefined ? {} : { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }),
       },
       // Validate DNS answers on the lookup used by the socket itself.
@@ -72,9 +149,21 @@ export function providerRequest(
     }, response => {
       const status = response.statusCode ?? 502;
       if (status < 200 || status >= 300) {
+        httpFailure(response, key).then(reject, reject);
+        return;
+      }
+      if (/^text\/html\b/i.test(response.headers["content-type"] ?? "")) {
+        const error = new ModelProviderError("provider_response", "地址返回了网页，请核对 API 路径", status);
+        error.traceId = traceId(response.headers, key);
         response.destroy();
-        if (status === 404 && endpoint === "models") return reject(new ModelProviderError("provider_no_catalog", "供应商未提供模型列表，可手动填写模型 ID 后测试"));
-        return reject(providerHttpError(status));
+        reject(error);
+        return;
+      }
+      if (endpoint === "responses" && /^text\/event-stream\b/i.test(response.headers["content-type"] ?? "")) {
+        readResponsesStream(response).then(resolve, error => reject(
+          error instanceof ModelProviderError ? error : new ModelProviderError("provider_unavailable", "模型流式响应中断"),
+        ));
+        return;
       }
       const chunks: Buffer[] = [];
       let bytes = 0;

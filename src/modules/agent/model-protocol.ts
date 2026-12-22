@@ -5,7 +5,10 @@ import { needsThinkingDisabled, type ModelConfig, type ModelProtocol } from "./m
 export function completionRequest(config: ModelConfig, messages: ChatMessage[], temperature: number, maxTokens: number) {
   const model = config.model;
   if (config.protocol === "responses") {
-    return { endpoint: "responses", payload: { model, input: messages, max_output_tokens: maxTokens, store: false } } as const;
+    return {
+      endpoint: "responses",
+      payload: { model, input: messages, max_output_tokens: maxTokens, store: false, ...(config.stream ? { stream: true } : {}) },
+    } as const;
   }
   const options = {
     model, temperature, max_tokens: maxTokens,
@@ -23,6 +26,7 @@ export function completionRequest(config: ModelConfig, messages: ChatMessage[], 
 }
 
 interface Block {
+  status?: string;
   type?: string;
   text?: string;
   role?: string;
@@ -64,7 +68,8 @@ export function normalizeCompletion(protocol: ModelProtocol | undefined, value: 
     throw new ModelProviderError("provider_reasoning", "模型返回了思考内容，请选择非思考模型");
   }
   const textType = native ? "text" : "output_text";
-  if ((!native && output.some(item => item.type !== "message" || item.role !== "assistant")) ||
+  if ((!native && output.some(item => item.type !== "message" || item.role !== "assistant" ||
+      (item.status && item.status !== "completed"))) ||
       !parts.length || parts.some(part => part.type !== textType || typeof part.text !== "string")) {
     throw new ModelProviderError("provider_response", "模型响应与所选协议的文本格式不匹配");
   }

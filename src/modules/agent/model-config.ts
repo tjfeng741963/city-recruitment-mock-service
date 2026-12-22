@@ -13,6 +13,7 @@ export type ModelProtocol = typeof MODEL_PROTOCOLS[number];
 
 export type ModelConfig = {
   protocol?: ModelProtocol;
+  stream?: boolean;
   baseUrl: string;
   apiKey: string;
   model: string;
@@ -37,6 +38,7 @@ export function orderedModelChannels(db?: DatabaseSync) {
 /** 库里的原始行，供设置页展示 revision / updated_at。 */
 export type StoredModel = {
   protocol: ModelProtocol;
+  stream: number;
   base_url: string;
   encrypted_key: string;
   model: string;
@@ -103,7 +105,7 @@ function decryptKey(value: string): string {
 }
 
 export function storedModelRow(db: DatabaseSync, slot: ModelSlot = 0): StoredModel | undefined {
-  return db.prepare("SELECT base_url,encrypted_key,model,protocol,revision,updated_at FROM agent_model_settings WHERE id=?")
+  return db.prepare("SELECT base_url,encrypted_key,model,protocol,stream,revision,updated_at FROM agent_model_settings WHERE id=?")
     .get(slot + 1) as StoredModel | undefined;
 }
 
@@ -117,9 +119,11 @@ export function modelChannels(db?: DatabaseSync) {
     const baseUrl = stored?.base_url ?? env?.baseUrl ?? "";
     const model = stored?.model ?? env?.model ?? "";
     const protocol = stored?.protocol ?? "chat";
+    const stream = stored?.stream === 1;
     return {
       slot,
       protocol,
+      stream,
       base_url: baseUrl,
       model,
       source: stored ? "settings" : env ? "environment" : "none",
@@ -129,6 +133,7 @@ export function modelChannels(db?: DatabaseSync) {
       resolve: (): ModelConfig => ({
         baseUrl,
         protocol,
+        stream,
         apiKey: stored ? decryptKey(stored.encrypted_key) : env?.apiKey ?? "",
         model,
         timeoutMs: defaults.timeoutMs,

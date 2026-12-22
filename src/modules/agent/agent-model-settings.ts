@@ -108,20 +108,46 @@ function draftCredentials(db: DatabaseSync, slot: ModelSlot, body: Record<string
 
 function signedDraft(user: number, slot: ModelSlot, revision: number, draft: ModelConfig, expires: number): Buffer {
   return createHmac("sha256", configSecret("test-proof"))
-    .update(JSON.stringify([user, slot, revision, draft.baseUrl, draft.apiKey, draft.model, draft.protocol, expires])).digest();
+    .update(JSON.stringify([user, slot, revision, draft.baseUrl, draft.apiKey, draft.model, draft.protocol, !!draft.stream, expires])).digest();
 }
 
 type ProtocolChoice = ModelProtocol | "auto";
 
-async function readCatalog({ baseUrl, apiKey }: Pick<ModelConfig, "baseUrl" | "apiKey">, protocol: ProtocolChoice) {
-  const endpoint = protocol === "messages" ? "messages-models" : "models";
-  try {
-    return await providerRequest(baseUrl, apiKey, endpoint, 12_000);
-  } catch (error) {
-    if (protocol !== "auto" || !(error instanceof ModelProviderError) ||
-        ![400, 401, 403, 404].includes(error.status ?? 0)) throw error;
-    return providerRequest(baseUrl, apiKey, "messages-models", 12_000);
+// Only freshly entered keys can be tested against the other standard path.
+// A saved key is bound to one exact URL, including its path.
+function candidateUrls(baseUrl: string, newKey: boolean) {
+  const url = new URL(baseUrl);
+  if (!newKey || (url.pathname !== "/" && url.pathname !== "/v1")) return [baseUrl];
+  return [baseUrl, url.pathname === "/" ? url.origin + "/v1" : url.origin];
+}
+
+function stopProbe(error: ModelProviderError) {
+  return error.code === "invalid_provider_url" || error.status === 402 || error.status === 429;
+}
+
+async function readCatalog(urls: string[], apiKey: string, protocol: ProtocolChoice) {
+  const endpoints: ("models" | "messages-models")[] = protocol === "messages" ? ["messages-models"] : ["models"];
+  if (protocol === "auto") endpoints.push("messages-models");
+  const deadline = Date.now() + 24_000;
+  let failure = new ModelProviderError("provider_no_catalog", "供应商未提供可读的模型列表，可手动填写模型 ID 后测试");
+  for (const baseUrl of urls) {
+    for (const endpoint of endpoints) {
+      const timeout = Math.min(12_000, deadline - Date.now());
+      if (timeout <= 0) throw failure;
+      try {
+        const catalog = await providerRequest(baseUrl, apiKey, endpoint, timeout) as { data?: unknown };
+        if (!Array.isArray(catalog?.data)) break;
+        const ids = catalog.data.map(item => field(item?.id)).filter(id => isChatModel(id, apiKey));
+        const models = Array.from(new Set(ids)).sort().slice(0, 1000);
+        return baseUrl === urls[0] ? { models } : { models, base_url: baseUrl };
+      } catch (error) {
+        if (!(error instanceof ModelProviderError) || stopProbe(error)) throw error;
+        failure = error;
+        if (![400, 401, 403, 404].includes(error.status ?? 0)) break;
+      }
+    }
   }
+  throw failure;
 }
 
 async function testReply(config: ModelConfig) {
@@ -151,9 +177,43 @@ function protocolOrder(choice: ProtocolChoice, model: string): readonly ModelPro
 
 function testFailure(error: ModelProviderError) {
   if (error.code === "empty_completion") return "模型连续返回空内容，请检查所选型号或稍后重试";
+  if (error.message.startsWith("供应商返回 HTTP")) return error.message;
   if (error.status === 400) return "供应商返回 HTTP 400，请检查型号是否支持对话接口和非思考模式";
   if (error.status === 503) return "供应商返回 HTTP 503，当前无法提供该模型，请核对渠道或稍后重试";
   return error.message;
+}
+
+type ProbeAttempt = {
+  base_url: string; protocol: ModelProtocol; stream: boolean; code: string;
+  http_status?: number; detail?: string; trace_id?: string;
+};
+
+async function probeModel(params: ModelConfig, urls: string[], choice: ProtocolChoice, stream?: boolean) {
+  const routes = urls.flatMap(baseUrl => protocolOrder(choice, params.model).flatMap(protocol => {
+    const modes = protocol !== "responses" ? [false] : stream === undefined ? [false, true] : [stream];
+    return modes.map(mode => ({ baseUrl, protocol, stream: mode }));
+  }));
+  const attempts: ProbeAttempt[] = [];
+  const deadline = Date.now() + 58_000;
+  for (const [index, route] of routes.entries()) {
+    // Share the browser request budget so a slow first protocol cannot starve SSE.
+    const timeoutMs = Math.min(params.timeoutMs, Math.floor((deadline - Date.now()) / (routes.length - index)));
+    if (timeoutMs <= 0) return { attempts };
+    const draft = { ...params, ...route, timeoutMs };
+    const attempt = { base_url: route.baseUrl, protocol: route.protocol, stream: route.stream };
+    try {
+      const result = await testReply(draft);
+      attempts.push({ ...attempt, code: "ok" });
+      return { attempts, draft, result };
+    } catch (error) {
+      if (!(error instanceof ModelProviderError)) throw error;
+      attempts.push({ ...attempt, code: error.code, http_status: error.status, detail: testFailure(error), trace_id: error.traceId });
+      if (stopProbe(error) || error.code === "provider_reasoning" || (choice !== "auto" && error.code === "invalid_reply")) {
+        return { attempts, error };
+      }
+    }
+  }
+  return { attempts };
 }
 
 export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSync) {
@@ -192,7 +252,7 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
           if (action === "save" && body.disable === true) {
             if (slot === 0) return reply.code(422).send({ detail: "只能移除备用渠道" });
             const changed = db.prepare(`UPDATE agent_model_settings
-              SET base_url='',encrypted_key='',model='',protocol='chat',revision=revision+1,updated_at=?
+              SET base_url='',encrypted_key='',model='',protocol='chat',stream=0,revision=revision+1,updated_at=?
               WHERE id=? AND revision=? AND encrypted_key<>''`)
               .run(new Date().toISOString(), slot + 1, revision);
             if (!changed.changes) return reply.code(409).send({ detail: "该渠道已更新，请重新加载" });
@@ -202,14 +262,9 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
           const protocol = choice === "auto" ? "auto" : MODEL_PROTOCOLS.find(value => value === choice);
           if (!protocol) return reply.code(422).send({ detail: "请选择有效的接口协议" });
           const credentials = draftCredentials(db, slot, body);
+          const urls = candidateUrls(credentials.baseUrl, !!field(body.api_key));
           if (action === "models") {
-            const catalog = await readCatalog(credentials, protocol) as { data?: unknown };
-            if (!Array.isArray(catalog?.data)) {
-              throw new ModelProviderError("provider_no_catalog", "供应商未提供可读的模型列表，可手动填写模型 ID 后测试");
-            }
-            const ids = catalog.data.map(item => field(item?.id))
-              .filter(id => isChatModel(id, credentials.apiKey));
-            return { models: Array.from(new Set(ids)).sort().slice(0, 1000) };
+            return await readCatalog(urls, credentials.apiKey, protocol);
           }
           const model = field(body.model);
           if (!isChatModel(model, credentials.apiKey)) {
@@ -217,37 +272,38 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
           }
           const params = { ...credentials, model, timeoutMs: 20_000, managed: true };
           const user = request.auth!.id;
+          const stream = body.stream;
+          if (stream !== undefined && (typeof stream !== "boolean" || (stream && protocol !== "responses"))) {
+            return reply.code(422).send({ detail: "仅 Responses 支持流式配置" });
+          }
           if (action === "test") {
-            const attempts = [];
-            for (const candidate of protocolOrder(protocol, model)) {
-              const draft = { ...params, protocol: candidate };
-              const expires = Date.now() + proofLifetime;
-              const signature = signedDraft(user, slot, revision, draft, expires);
-              try {
-                const result = await testReply(draft);
-                attempts.push({ protocol: candidate, code: "ok" });
-                return { ...result, protocol: candidate, attempts, test_id: `${expires}.${signature.toString("hex")}` };
-              } catch (error) {
-                if (!(error instanceof ModelProviderError) || protocol !== "auto") throw error;
-                attempts.push({ protocol: candidate, code: error.code, http_status: error.status, detail: testFailure(error) });
-                if (error.code === "invalid_provider_url" || error.status === 402 || error.status === 429) break;
-              }
+            const paths = body.protocol === undefined ? [credentials.baseUrl] : urls;
+            const { draft, result, attempts, error } = await probeModel(params, paths, protocol, stream);
+            if (!draft) {
+              const last = attempts.at(-1);
+              const detail = last?.detail ?? "探测超时，请稍后再试";
+              const status = error?.code === "invalid_reply" || error?.code === "provider_reasoning" ||
+                error?.code === "invalid_provider_url" ? 422 : 502;
+              return reply.code(status).send({ code: protocol === "auto" ? "protocol_failed" : last?.code, detail, attempts });
             }
-            return reply.code(502).send({ code: "protocol_failed", detail: "所试协议均未通过招聘测试。", attempts });
+            const expires = Date.now() + proofLifetime;
+            const signature = signedDraft(user, slot, revision, draft, expires);
+            return { ...result, base_url: draft.baseUrl, protocol: draft.protocol, stream: draft.stream, attempts,
+              test_id: `${expires}.${signature.toString("hex")}` };
           }
           if (protocol === "auto") return reply.code(422).send({ detail: "请先探测协议" });
-          const draft = { ...params, protocol };
+          const draft = { ...params, protocol, stream: stream === true };
           const proof = /^(\d{13})\.([a-f0-9]{64})$/.exec(field(body.test_id));
           const expires = Number(proof?.[1]);
           if (!proof || expires <= Date.now() ||
               !timingSafeEqual(Buffer.from(proof[2], "hex"), signedDraft(user, slot, revision, draft, expires))) {
             return reply.code(409).send({ detail: "请先测试当前 URL、Key 和模型，再保存启用" });
           }
-          const changed = db.prepare(`INSERT INTO agent_model_settings(id,base_url,encrypted_key,model,protocol,revision,updated_at)
-            VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET base_url=excluded.base_url,encrypted_key=excluded.encrypted_key,
-            model=excluded.model,protocol=excluded.protocol,revision=excluded.revision,updated_at=excluded.updated_at
+          const changed = db.prepare(`INSERT INTO agent_model_settings(id,base_url,encrypted_key,model,protocol,stream,revision,updated_at)
+            VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET base_url=excluded.base_url,encrypted_key=excluded.encrypted_key,
+            model=excluded.model,protocol=excluded.protocol,stream=excluded.stream,revision=excluded.revision,updated_at=excluded.updated_at
             WHERE agent_model_settings.revision=?`)
-            .run(slot + 1, draft.baseUrl, encryptKey(draft.apiKey), model, protocol, revision + 1, new Date().toISOString(), revision);
+            .run(slot + 1, draft.baseUrl, encryptKey(draft.apiKey), model, protocol, Number(draft.stream), revision + 1, new Date().toISOString(), revision);
           if (!changed.changes) return reply.code(409).send({ detail: "生效配置已更新，请重新测试" });
           return agentModelStatus(db);
         } catch (error) {
@@ -255,7 +311,7 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
           const status = error.code === "insecure_origin" ? 400 : error.code === "settings_secret" ? 503 :
             error.code.startsWith("invalid_") || error.code === "provider_reasoning" ? 422 : 502;
           const detail = action === "test" ? testFailure(error) : error.message;
-          return reply.code(status).send({ code: error.code, detail });
+          return reply.code(status).send({ code: error.code, detail, trace_id: error.traceId });
         }
       },
     });
