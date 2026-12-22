@@ -234,8 +234,17 @@ export interface ImportResult {
 export type SettingsPayload = GlobalSettings & Record<string, unknown>
 
 export type ModelSlot = 0 | 1 | 2
+export type ModelProtocol = 'chat' | 'messages' | 'responses'
+export type ProtocolChoice = ModelProtocol | 'auto'
+export interface ProtocolAttempt {
+  protocol: ModelProtocol
+  code: string
+  http_status?: number
+  detail?: string
+}
 
 export interface AgentModelChannel {
+  protocol: ModelProtocol
   slot: ModelSlot
   base_url: string
   model: string
@@ -262,9 +271,11 @@ export interface AgentModelSettings extends AgentModelChannel, AgentModelPriorit
   settings_https_url?: string
 }
 
-type ModelCredentials = { slot: ModelSlot; base_url: string; api_key?: string }
+type ModelCredentials = { slot: ModelSlot; base_url: string; api_key?: string; protocol: ProtocolChoice }
 type ModelDraft = ModelCredentials & { model: string; revision: number }
 export interface AgentModelTest {
+  protocol: ModelProtocol
+  attempts: ProtocolAttempt[]
   test_id: string
   requested_model: string
   returned_model: string | null
@@ -284,9 +295,9 @@ export const settingsApi = {
   saveAgentModelPriority: (priority: ModelSlot[], priority_revision: number) =>
     http.put<AgentModelPriority>(agentModelPath + '/priority', { priority, priority_revision }),
   discoverAgentModels: (payload: ModelCredentials) =>
-    http.post<{ models: string[] }>(agentModelPath + '/models', payload, { timeout: 15000 }),
+    http.post<{ models: string[] }>(agentModelPath + '/models', payload, { timeout: 28000 }),
   testAgentModel: (payload: ModelDraft) =>
-    http.post<AgentModelTest>(agentModelPath + '/test', payload, { timeout: 25000 }),
+    http.post<AgentModelTest>(agentModelPath + '/test', payload, { timeout: payload.protocol === 'auto' ? 65000 : 25000 }),
   saveAgentModel: (payload: ModelDraft & { test_id: string }) =>
     http.put<AgentModelSettings>(agentModelPath, payload),
   removeAgentBackup: (slot: ModelSlot, revision: number) =>

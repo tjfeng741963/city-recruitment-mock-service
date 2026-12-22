@@ -4,7 +4,10 @@ import type { DatabaseSync } from "node:sqlite";
 import { rolePreHandler } from "../../auth/rbac.js";
 import { complete, parseJsonObject } from "./agent-llm.js";
 import { ModelProviderError, modelBaseUrl, providerRequest } from "./agent-model-transport.js";
-import { configSecret, encryptKey, MODEL_SLOTS, modelChannels, modelPriority, storedModelRow, type ModelConfig, type ModelSlot } from "./model-config.js";
+import {
+  configSecret, encryptKey, MODEL_PROTOCOLS, MODEL_SLOTS, modelChannels, modelPriority, storedModelRow,
+  type ModelConfig, type ModelProtocol, type ModelSlot,
+} from "./model-config.js";
 
 const route = "/api/v1/settings/agent/model";
 const proofLifetime = 5 * 60_000;
@@ -105,7 +108,52 @@ function draftCredentials(db: DatabaseSync, slot: ModelSlot, body: Record<string
 
 function signedDraft(user: number, slot: ModelSlot, revision: number, draft: ModelConfig, expires: number): Buffer {
   return createHmac("sha256", configSecret("test-proof"))
-    .update(JSON.stringify([user, slot, revision, draft.baseUrl, draft.apiKey, draft.model, expires])).digest();
+    .update(JSON.stringify([user, slot, revision, draft.baseUrl, draft.apiKey, draft.model, draft.protocol, expires])).digest();
+}
+
+type ProtocolChoice = ModelProtocol | "auto";
+
+async function readCatalog({ baseUrl, apiKey }: Pick<ModelConfig, "baseUrl" | "apiKey">, protocol: ProtocolChoice) {
+  const endpoint = protocol === "messages" ? "messages-models" : "models";
+  try {
+    return await providerRequest(baseUrl, apiKey, endpoint, 12_000);
+  } catch (error) {
+    if (protocol !== "auto" || !(error instanceof ModelProviderError) ||
+        ![400, 401, 403, 404].includes(error.status ?? 0)) throw error;
+    return providerRequest(baseUrl, apiKey, "messages-models", 12_000);
+  }
+}
+
+async function testReply(config: ModelConfig) {
+  const result = await complete([
+    { role: "system", content: '你是招聘客服。应聘者确认可以来面试，尚未提供姓名和手机号。只用一句简短中文请他提供姓名和手机号以便登记。只输出 JSON 对象，格式为 {"messages":[{"type":"text","content":"你的回复"}]}。' },
+    { role: "user", content: testQuestion },
+  ], { temperature: 0.1, maxTokens: 160, config });
+  const answer = recruitmentReply(result.content, config.apiKey);
+  if (!answer) throw new ModelProviderError("invalid_reply", "模型可连接，但没有返回 Agent 所需的 JSON 格式");
+  if (!/姓名|名字|称呼/.test(answer) || !/手机|电话|联系方式|联系号码/.test(answer)) {
+    throw new ModelProviderError("invalid_reply", "模型已回复，但未按测试要求询问姓名和电话，请换一个型号再试");
+  }
+  if (result.reportedModel && !isChatModel(result.reportedModel, config.apiKey)) {
+    throw new ModelProviderError("invalid_reply", "供应商返回的型号不符合非思考模型要求，请换一个型号再试");
+  }
+  return {
+    requested_model: config.model, returned_model: result.reportedModel ?? null,
+    latency_ms: result.latency_ms, question: testQuestion, reply: answer,
+  };
+}
+
+function protocolOrder(choice: ProtocolChoice, model: string): readonly ModelProtocol[] {
+  if (choice !== "auto") return [choice];
+  if (/claude/i.test(model)) return ["messages", "chat", "responses"];
+  return MODEL_PROTOCOLS;
+}
+
+function testFailure(error: ModelProviderError) {
+  if (error.code === "empty_completion") return "模型连续返回空内容，请检查所选型号或稍后重试";
+  if (error.status === 400) return "供应商返回 HTTP 400，请检查型号是否支持对话接口和非思考模式";
+  if (error.status === 503) return "供应商返回 HTTP 503，当前无法提供该模型，请核对渠道或稍后重试";
+  return error.message;
 }
 
 export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSync) {
@@ -144,15 +192,18 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
           if (action === "save" && body.disable === true) {
             if (slot === 0) return reply.code(422).send({ detail: "只能移除备用渠道" });
             const changed = db.prepare(`UPDATE agent_model_settings
-              SET base_url='',encrypted_key='',model='',revision=revision+1,updated_at=?
+              SET base_url='',encrypted_key='',model='',protocol='chat',revision=revision+1,updated_at=?
               WHERE id=? AND revision=? AND encrypted_key<>''`)
               .run(new Date().toISOString(), slot + 1, revision);
             if (!changed.changes) return reply.code(409).send({ detail: "该渠道已更新，请重新加载" });
             return agentModelStatus(db);
           }
+          const choice = body.protocol === undefined ? "chat" : body.protocol;
+          const protocol = choice === "auto" ? "auto" : MODEL_PROTOCOLS.find(value => value === choice);
+          if (!protocol) return reply.code(422).send({ detail: "请选择有效的接口协议" });
           const credentials = draftCredentials(db, slot, body);
           if (action === "models") {
-            const catalog = await providerRequest(credentials.baseUrl, credentials.apiKey, "models", 12_000) as { data?: unknown };
+            const catalog = await readCatalog(credentials, protocol) as { data?: unknown };
             if (!Array.isArray(catalog?.data)) {
               throw new ModelProviderError("provider_no_catalog", "供应商未提供可读的模型列表，可手动填写模型 ID 后测试");
             }
@@ -164,54 +215,46 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
           if (!isChatModel(model, credentials.apiKey)) {
             return reply.code(422).send({ detail: "请选择有效的非思考对话模型" });
           }
-          const draft = { ...credentials, model, timeoutMs: 20_000, managed: true };
+          const params = { ...credentials, model, timeoutMs: 20_000, managed: true };
           const user = request.auth!.id;
           if (action === "test") {
-            const expires = Date.now() + proofLifetime;
-            const signature = signedDraft(user, slot, revision, draft, expires);
-            const result = await complete([
-              { role: "system", content: '你是招聘客服。应聘者确认可以来面试，尚未提供姓名和手机号。只用一句简短中文请他提供姓名和手机号以便登记。只输出 JSON 对象，格式为 {"messages":[{"type":"text","content":"你的回复"}]}。' },
-              { role: "user", content: testQuestion },
-            ], { temperature: 0.1, maxTokens: 160, config: draft });
-            const answer = recruitmentReply(result.content, credentials.apiKey);
-            if (!answer) {
-              return reply.code(422).send({ detail: "模型可连接，但没有返回 Agent 所需的 JSON 格式" });
+            const attempts = [];
+            for (const candidate of protocolOrder(protocol, model)) {
+              const draft = { ...params, protocol: candidate };
+              const expires = Date.now() + proofLifetime;
+              const signature = signedDraft(user, slot, revision, draft, expires);
+              try {
+                const result = await testReply(draft);
+                attempts.push({ protocol: candidate, code: "ok" });
+                return { ...result, protocol: candidate, attempts, test_id: `${expires}.${signature.toString("hex")}` };
+              } catch (error) {
+                if (!(error instanceof ModelProviderError) || protocol !== "auto") throw error;
+                attempts.push({ protocol: candidate, code: error.code, http_status: error.status, detail: testFailure(error) });
+                if (error.code === "invalid_provider_url" || error.status === 402 || error.status === 429) break;
+              }
             }
-            if (!/姓名|名字|称呼/.test(answer) || !/手机|电话|联系方式|联系号码/.test(answer)) {
-              return reply.code(422).send({ detail: "模型已回复，但未按测试要求询问姓名和电话，请换一个型号再试" });
-            }
-            if (result.reportedModel && !isChatModel(result.reportedModel, credentials.apiKey)) {
-              return reply.code(422).send({ detail: "供应商返回的型号不符合非思考模型要求，请换一个型号再试" });
-            }
-            return {
-              test_id: `${expires}.${signature.toString("hex")}`,
-              requested_model: model,
-              returned_model: result.reportedModel ?? null,
-              latency_ms: result.latency_ms,
-              question: testQuestion,
-              reply: answer,
-            };
+            return reply.code(502).send({ code: "protocol_failed", detail: "所试协议均未通过招聘测试。", attempts });
           }
+          if (protocol === "auto") return reply.code(422).send({ detail: "请先探测协议" });
+          const draft = { ...params, protocol };
           const proof = /^(\d{13})\.([a-f0-9]{64})$/.exec(field(body.test_id));
           const expires = Number(proof?.[1]);
           if (!proof || expires <= Date.now() ||
               !timingSafeEqual(Buffer.from(proof[2], "hex"), signedDraft(user, slot, revision, draft, expires))) {
             return reply.code(409).send({ detail: "请先测试当前 URL、Key 和模型，再保存启用" });
           }
-          const changed = db.prepare(`INSERT INTO agent_model_settings(id,base_url,encrypted_key,model,revision,updated_at)
-            VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET base_url=excluded.base_url,encrypted_key=excluded.encrypted_key,
-            model=excluded.model,revision=excluded.revision,updated_at=excluded.updated_at WHERE agent_model_settings.revision=?`)
-            .run(slot + 1, draft.baseUrl, encryptKey(draft.apiKey), model, revision + 1, new Date().toISOString(), revision);
+          const changed = db.prepare(`INSERT INTO agent_model_settings(id,base_url,encrypted_key,model,protocol,revision,updated_at)
+            VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET base_url=excluded.base_url,encrypted_key=excluded.encrypted_key,
+            model=excluded.model,protocol=excluded.protocol,revision=excluded.revision,updated_at=excluded.updated_at
+            WHERE agent_model_settings.revision=?`)
+            .run(slot + 1, draft.baseUrl, encryptKey(draft.apiKey), model, protocol, revision + 1, new Date().toISOString(), revision);
           if (!changed.changes) return reply.code(409).send({ detail: "生效配置已更新，请重新测试" });
           return agentModelStatus(db);
         } catch (error) {
           if (!(error instanceof ModelProviderError)) throw error;
           const status = error.code === "insecure_origin" ? 400 : error.code === "settings_secret" ? 503 :
             error.code.startsWith("invalid_") || error.code === "provider_reasoning" ? 422 : 502;
-          let detail = error.message;
-          if (error.code === "empty_completion") detail = "模型连续返回空内容，请检查所选型号或稍后重试";
-          if (action === "test" && error.status === 400) detail = "供应商返回 HTTP 400，请检查型号是否支持对话接口和非思考模式";
-          if (action === "test" && error.status === 503) detail = "供应商返回 HTTP 503，当前无法提供该模型，请核对渠道或稍后重试";
+          const detail = action === "test" ? testFailure(error) : error.message;
           return reply.code(status).send({ code: error.code, detail });
         }
       },

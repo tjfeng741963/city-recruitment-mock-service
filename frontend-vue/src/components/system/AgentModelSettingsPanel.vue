@@ -37,7 +37,7 @@
       </template>
     </el-dialog>
     <p v-if="active?.key_configured" class="model-hint">
-      {{ names[slot] }} · {{ active.source === 'settings' ? '网页配置' : '服务器配置' }} · 已配置 Key
+      {{ names[slot] }} · {{ active.source === 'settings' ? '网页配置' : '服务器配置' }} · 已配置 Key · {{ protocolNames[active.protocol] }}
     </p>
     <el-alert v-if="!secure" type="warning" :closable="false" show-icon
       title="请通过 HTTPS 打开设置，再填写 API Key。">
@@ -47,38 +47,53 @@
     </el-alert>
     <el-form label-width="110px" label-position="left" :disabled="!secure || !!busy || !active" class="model-form">
       <el-form-item label="模型 API URL" for="agent-model-url">
-        <el-input id="agent-model-url" v-model="baseUrl" placeholder="https://api.example.com/v1" maxlength="512" />
+        <el-input id="agent-model-url" v-model="baseUrl" placeholder="https://api.example.com/v1" maxlength="512"
+          @change="normalizeBaseUrl" />
       </el-form-item>
       <el-form-item label="API Key" for="agent-model-key">
-        <div class="model-inline">
-          <el-input id="agent-model-key" v-model="apiKey" type="password" autocomplete="new-password"
-            :placeholder="reuseKey ? '留空使用当前 Key' : '输入供应商的 API Key'" maxlength="2048" />
-          <el-button :disabled="!canConnect" :loading="busy === 'discover'" @click="discover">探测模型</el-button>
-        </div>
+        <el-input id="agent-model-key" v-model="apiKey" type="password" autocomplete="new-password"
+          :placeholder="reuseKey ? '留空使用当前 Key' : '输入供应商的 API Key'" maxlength="2048" />
+      </el-form-item>
+      <el-form-item label="接口协议" for="agent-model-protocol">
+        <el-select id="agent-model-protocol" v-model="protocol">
+          <el-option v-for="(label, value) in protocolNames" :key="value" :label="label" :value="value" />
+        </el-select>
       </el-form-item>
       <el-form-item label="模型" for="agent-model-id">
-        <el-select v-if="models.length && !manual" id="agent-model-id" v-model="model" filterable
-          placeholder="输入关键词搜索并选择型号">
-          <el-option v-for="id in models" :key="id" :label="id" :value="id" />
-        </el-select>
-        <el-input v-else id="agent-model-id" v-model="model" placeholder="探测后选择，或手填非思考模型 ID" maxlength="200" />
+        <div class="model-inline">
+          <el-select v-if="models.length && !manual" id="agent-model-id" v-model="model" filterable
+            placeholder="输入关键词搜索并选择型号">
+            <el-option v-for="id in models" :key="id" :label="id" :value="id" />
+          </el-select>
+          <el-input v-else id="agent-model-id" v-model="model" placeholder="探测后选择，或手填非思考模型 ID" maxlength="200" />
+          <el-button :disabled="!canConnect" :loading="busy === 'discover'" @click="discover">探测模型</el-button>
+        </div>
         <el-button v-if="models.length" link type="primary" @click="manual = !manual">
           {{ manual ? '从列表选择' : '手动填写' }}
         </el-button>
         <span v-if="models.length" class="catalog-note">探测到 {{ models.length }} 个候选型号，选定后请测试。</span>
       </el-form-item>
+      <p class="model-hint">选定型号后，探测协议会依次试用最多 3 种协议，首个通过模拟面试的协议会自动选中。</p>
       <div class="model-actions">
-        <el-button :disabled="!canConnect || !model.trim()" :loading="busy === 'test'" @click="test">测试模型</el-button>
+        <el-button :disabled="!canConnect || !model.trim()" :loading="busy === 'probe'" @click="test('probe')">探测协议</el-button>
+        <el-button :disabled="!canConnect || !model.trim()" :loading="busy === 'test'" @click="test('test')">测试模型</el-button>
         <el-button type="primary" :disabled="!testResult" :loading="busy === 'save'" @click="save">保存并启用</el-button>
         <el-button v-if="slot !== 0 && active?.key_configured" type="danger" link
           :loading="busy === 'remove'" @click="removeBackup">移除备用渠道</el-button>
       </div>
     </el-form>
     <el-alert v-if="notice" class="model-notice" :title="notice.text" :type="notice.type" :closable="false" show-icon />
+    <ul v-if="attempts.length" class="probe-results" aria-label="协议探测结果" aria-live="polite">
+      <li v-for="item in attempts" :key="item.protocol">
+        <span>{{ protocolNames[item.protocol] }}</span>
+        <span :class="item.code === 'ok' ? 'responded' : 'failed'">{{ item.code === 'ok' ? '通过' : item.detail }}</span>
+      </li>
+    </ul>
     <div v-if="testResult" class="test-result" role="status">
       <strong>{{ names[slot] }} · 模拟招聘测试通过</strong>
       <span>{{ testResult.latency_ms }} 毫秒</span>
       <dl>
+        <dt>通过协议</dt><dd>{{ protocolNames[testResult.protocol] }}</dd>
         <dt>请求型号</dt><dd>{{ testResult.requested_model }}</dd>
         <dt>返回型号</dt><dd>{{ testResult.returned_model || '供应商未提供' }}</dd>
         <dt>模拟来信</dt><dd>{{ testResult.question }}</dd>
@@ -110,7 +125,10 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowDown, ArrowUp } from '@element-plus/icons-vue'
-import { apiErrorMessage, settingsApi, type AgentModelSettings, type AgentModelTest, type ModelSlot } from '../../api/system'
+import {
+  apiErrorMessage, settingsApi, type AgentModelSettings, type AgentModelTest, type ModelSlot,
+  type ProtocolAttempt, type ProtocolChoice,
+} from '../../api/system'
 
 const secure = window.location.protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
 const names = ['主渠道', '备用 1', '备用 2']
@@ -140,12 +158,17 @@ const generation = computed(() => {
 })
 const baseUrl = ref('')
 const apiKey = ref('')
+const protocolNames: Record<ProtocolChoice, string> = {
+  auto: '自动识别', chat: 'Chat Completions', messages: 'Claude Messages', responses: 'Responses',
+}
+const protocol = ref<ProtocolChoice>('auto')
+const attempts = ref<ProtocolAttempt[]>([])
 const model = ref('')
 const models = ref<string[]>([])
 const manual = ref(false)
 const testResult = ref<AgentModelTest>()
 let proofTimer: number | undefined
-const busy = ref<'load' | 'discover' | 'test' | 'save' | 'remove' | 'priority'>()
+const busy = ref<'load' | 'discover' | 'probe' | 'test' | 'save' | 'remove' | 'priority'>()
 const notice = ref<{ text: string; type: 'success' | 'error' | 'info' }>()
 const reuseKey = computed(() => !!active.value?.key_configured &&
   baseUrl.value.trim().replace(/\/+$/, '') === active.value.base_url.replace(/\/+$/, ''))
@@ -155,7 +178,8 @@ watch([baseUrl, apiKey], () => {
   models.value = []
   manual.value = false
 }, { flush: 'sync' })
-watch([baseUrl, apiKey, model], () => {
+watch([baseUrl, apiKey, model, protocol], () => {
+  attempts.value = []
   testResult.value = undefined
   notice.value = undefined
 }, { flush: 'sync' })
@@ -165,6 +189,8 @@ function populate(data: AgentModelSettings, selected = slot.value) {
   slot.value = selected
   baseUrl.value = data.channels[selected].base_url
   apiKey.value = ''
+  protocol.value = data.channels[selected].key_configured ? data.channels[selected].protocol : 'auto'
+  attempts.value = []
   model.value = data.channels[selected].model
   models.value = []
   manual.value = false
@@ -174,7 +200,8 @@ function populate(data: AgentModelSettings, selected = slot.value) {
 
 async function selectChannel(next: ModelSlot) {
   if (busy.value || next === slot.value || !settings.value || !active.value) return
-  if (apiKey.value || baseUrl.value !== active.value.base_url || model.value !== active.value.model) {
+  if (apiKey.value || baseUrl.value !== active.value.base_url || model.value !== active.value.model ||
+      protocol.value !== (active.value.key_configured ? active.value.protocol : 'auto')) {
     try {
       await ElMessageBox.confirm('切换渠道会清空当前未保存的修改。', '切换渠道', {
         confirmButtonText: '放弃修改并切换', cancelButtonText: '继续编辑',
@@ -190,7 +217,7 @@ async function run(action: NonNullable<typeof busy.value>, work: () => Promise<v
   notice.value = undefined
   try { await work() }
   catch (error) {
-    const prefix = action === 'test' ? `${names[slot.value]} · ${model.value.trim()} 测试失败。` : ''
+    const prefix = action === 'test' || action === 'probe' ? `${names[slot.value]} · ${model.value.trim()} 测试失败。` : ''
     notice.value = { type: 'error', text: prefix + apiErrorMessage(error, fallback) }
   } finally {
     busy.value = undefined
@@ -233,8 +260,18 @@ async function savePriority() {
   }
 }
 
+function normalizeBaseUrl() {
+  if (reuseKey.value) return
+  const url = baseUrl.value.trim().replace(/\/+$/, '')
+  if (/^https:\/\/[^/?#]+$/i.test(url) && protocol.value === 'auto') {
+    baseUrl.value = url + '/v1'
+  } else {
+    baseUrl.value = url.replace(/(\/v1)\/(chat\/completions|messages|responses|models)$/i, '$1')
+  }
+}
+
 function credentials() {
-  return { slot: slot.value, base_url: baseUrl.value.trim(), api_key: apiKey.value.trim() || undefined }
+  return { slot: slot.value, base_url: baseUrl.value.trim(), api_key: apiKey.value.trim() || undefined, protocol: protocol.value }
 }
 
 function draft() {
@@ -244,6 +281,7 @@ function draft() {
 function discover() {
   return run('discover', async () => {
     testResult.value = undefined
+    attempts.value = []
     models.value = []
     manual.value = false
     const { data } = await settingsApi.discoverAgentModels(credentials())
@@ -257,11 +295,18 @@ function discover() {
   }, '探测模型失败')
 }
 
-function test() {
-  return run('test', async () => {
+function test(action: 'probe' | 'test') {
+  return run(action, async () => {
+    attempts.value = []
     testResult.value = undefined
     const started = Date.now()
-    const { data } = await settingsApi.testAgentModel(draft())
+    const selected = action === 'probe' ? 'auto' : protocol.value
+    const { data } = await settingsApi.testAgentModel({ ...draft(), protocol: selected }).catch(error => {
+      attempts.value = error.response?.data?.attempts ?? []
+      throw error
+    })
+    protocol.value = data.protocol
+    attempts.value = selected === 'auto' ? data.attempts : []
     testResult.value = data
     window.clearTimeout(proofTimer)
     proofTimer = window.setTimeout(() => {
@@ -269,7 +314,7 @@ function test() {
       testResult.value = undefined
       notice.value = { type: 'info', text: '测试结果已过期，请重新测试。' }
     }, 300000 - (Date.now() - started))
-  }, '模型测试失败')
+  }, action === 'probe' ? '协议探测失败' : '模型测试失败')
 }
 
 function save() {
@@ -326,7 +371,10 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .channels small { font-size: 12px; color: var(--el-text-color-regular); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .model-form { margin-top: 14px; }
 .model-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; }
-.model-inline .el-input { flex: 1 1 200px; }
+.model-inline .el-input, .model-inline .el-select { flex: 1 1 200px; min-width: 0; }
+.probe-results { display: grid; gap: 6px; padding: 0; list-style: none; font-size: 13px; }
+.probe-results li { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.probe-results li span:first-child { min-width: 150px; }
 .model-form :deep(.el-select) { width: 100%; }
 .catalog-note { color: var(--el-text-color-regular); font-size: 12px; margin-left: 8px; }
 .model-actions { display: flex; flex-wrap: wrap; gap: 8px; }

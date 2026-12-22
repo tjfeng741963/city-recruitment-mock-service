@@ -71,12 +71,107 @@ it("migrates a previously encrypted main channel without rewriting its key or re
       .run(draft.base_url, encrypted, draft.model);
     apply("092_agent_model_channels");
     apply("093_agent_model_priority");
+    apply("094_agent_model_protocol");
     expect(db.prepare("SELECT encrypted_key,revision FROM agent_model_settings WHERE id=1").get())
       .toEqual({ encrypted_key: encrypted, revision: 7 });
     const channels = modelChannels(db);
     expect(channels.map(channel => channel.key_configured)).toEqual([true, false, false]);
-    expect(channels[0].resolve()).toMatchObject({ apiKey: draft.api_key, model: draft.model });
+    expect(channels[0].resolve()).toMatchObject({ apiKey: draft.api_key, model: draft.model, protocol: "chat" });
   } finally { db.close(); }
+});
+
+const nativeReply = {
+  model: "claude-sonnet-4-6", content: [{ type: "text", text: message.content }],
+  usage: { input_tokens: 10, output_tokens: 9 }, stop_reason: "end_turn",
+};
+const responsesReply = {
+  model: "fixture-chat", status: "completed",
+  output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: message.content }] }],
+};
+
+it("probes only the selected model, signs the first working protocol and persists it for subsequent chat", async () => {
+  const call = vi.mocked(providerRequest);
+  call.mockRejectedValueOnce(providerHttpError(404)).mockResolvedValueOnce(nativeReply);
+  const checked = await check({ ...backup, protocol: "auto" });
+  expect(checked.statusCode).toBe(200);
+  expect(checked.json()).toMatchObject({ protocol: "messages", reply: replyText, attempts: [
+    { protocol: "chat", http_status: 404 }, { protocol: "messages", code: "ok" },
+  ] });
+  expect(call.mock.calls.map(c => [c[1], c[2], c[4]?.model])).toEqual([
+    [backup.api_key, "chat/completions", backup.model], [backup.api_key, "messages", backup.model],
+  ]);
+  const tested = { ...backup, test_id: checked.json().test_id };
+  expect((await save({ ...tested, protocol: "responses" })).statusCode).toBe(409);
+  expect((await save({ ...tested, protocol: "messages" })).statusCode).toBe(200);
+  expect((await readSettings()).channels[1]).toMatchObject({ protocol: "messages", revision: 1 });
+  expect((await reorder([1, 0, 2])).statusCode).toBe(200);
+  call.mockResolvedValueOnce(nativeReply);
+  const result = await complete([
+    { role: "system", content: "招聘" }, { role: "system", content: "已发定位卡" },
+    { role: "user", content: "面试" }, { role: "assistant", content: "明天可以吗" }, ...messages,
+  ], { db: app.db });
+  expect(result).toMatchObject({ content: message.content, usage: { prompt_tokens: 10, completion_tokens: 9, total_tokens: 19 } });
+  expect(call.mock.calls[2][2]).toBe("messages");
+  expect(call.mock.calls[2][4]).toMatchObject({ system: "招聘\n\n已发定位卡", messages: [
+    { role: "user", content: "面试" }, { role: "assistant", content: "明天可以吗" }, ...messages,
+  ] });
+  expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands").get()!.n).toBe(0);
+});
+
+it("uses the saved Responses payload after a failed Chat Completions channel", async () => {
+  await activate(draft);
+  const call = vi.mocked(providerRequest);
+  call.mockResolvedValueOnce(responsesReply);
+  const chosen = { ...backup, protocol: "responses" };
+  const checked = await check(chosen);
+  expect(checked.json()).toMatchObject({ protocol: "responses", reply: replyText });
+  expect((await save({ ...chosen, test_id: checked.json().test_id })).statusCode).toBe(200);
+  call.mockRejectedValueOnce(providerHttpError(401)).mockResolvedValueOnce(responsesReply);
+  expect((await complete(messages, { db: app.db })).content).toBe(message.content);
+  expect(call.mock.calls.map(c => c[2])).toEqual(["responses", "chat/completions", "responses"]);
+  expect(call.mock.calls[2][4]).toEqual({ model: backup.model, input: messages, max_output_tokens: 700, store: false });
+});
+
+it("checks all three protocols without saving on failure or revealing raw provider content", async () => {
+  const call = vi.mocked(providerRequest);
+  call.mockRejectedValueOnce(providerHttpError(503))
+    .mockResolvedValueOnce({ choices: [{ message: { content: "invalid" } }] })
+    .mockResolvedValueOnce({ ...responsesReply, output: [{ type: "reasoning" }, ...responsesReply.output] });
+  const before = await readSettings();
+  const failed = await check({ ...backup, protocol: "auto", model: nativeReply.model });
+  expect(failed.statusCode).toBeGreaterThanOrEqual(400);
+  expect(failed.json().attempts).toMatchObject([
+    { protocol: "messages", http_status: 503 }, { protocol: "chat" }, { protocol: "responses", code: "provider_reasoning" },
+  ]);
+  expect(failed.json()).not.toHaveProperty("test_id");
+  expect(failed.payload).not.toContain(backup.api_key);
+  expect(await readSettings()).toEqual(before);
+});
+
+it("blocks unexpected protocols, reasoning, truncated responses and provider errors in success envelopes", async () => {
+  expect((await check({ ...draft, protocol: "other" })).statusCode).toBe(422);
+  expect(providerRequest).not.toHaveBeenCalled();
+  for (const [protocol, body] of [
+    ["messages", { ...nativeReply, content: [{ type: "thinking", thinking: draft.api_key }, ...nativeReply.content] }],
+    ["messages", { ...nativeReply, stop_reason: "max_tokens" }],
+    ["responses", { ...responsesReply, usage: { output_tokens_details: { reasoning_tokens: 1 } } }],
+    ["responses", { ...responsesReply, status: "incomplete" }],
+    ["responses", { ...responsesReply, error: { message: draft.api_key } }],
+  ] as const) {
+    vi.mocked(providerRequest).mockResolvedValueOnce(body);
+    const failed = await check({ ...draft, protocol });
+    expect(failed.statusCode).toBeGreaterThanOrEqual(400);
+    expect(failed.payload).not.toContain(draft.api_key);
+    expect(failed.json()).not.toHaveProperty("test_id");
+  }
+});
+
+it("uses native authentication when probing a Claude-only catalog", async () => {
+  vi.mocked(providerRequest).mockRejectedValueOnce(providerHttpError(401))
+    .mockResolvedValueOnce({ data: [{ id: nativeReply.model }] });
+  const found = await app.inject({ method: "POST", url: endpoint + "/models", headers, payload: { ...backup, protocol: "auto" } });
+  expect(found.json()).toEqual({ models: [nativeReply.model] });
+  expect(vi.mocked(providerRequest).mock.calls.map(c => c[2])).toEqual(["models", "messages-models"]);
 });
 
 it("uses saved priority in context and live chat, without moving credentials or redirecting settings tests", async () => {
