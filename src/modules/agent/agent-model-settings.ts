@@ -35,6 +35,25 @@ function field(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function isChatModel(id: string, apiKey: string): boolean {
+  return id.length > 0 && id.length <= 200 && !/[\u0000-\u001f\u007f]/.test(id) &&
+    !id.includes(apiKey) && !/(?:reasoner|thinking|glm-z1|(?:^|[\W_])(?:r1|qwq)(?:$|[\W_]))/i.test(id);
+}
+
+const testQuestion = "我明天可以来面试。";
+
+function recruitmentReply(content: string, apiKey: string): string {
+  let output: Record<string, unknown>;
+  try { output = parseJsonObject(content); } catch { return ""; }
+  const items = output.messages;
+  if (output.skip === true || !Array.isArray(items) || !items.length ||
+      !items.every(item => item?.type === "text" && field(item.content))) return "";
+  const reply = items.map(item => field(item.content)).join("\n");
+  // JSON 转义在解析后才还原，不能只检查上游的原始字符串。
+  if (reply.includes(apiKey) || reply.length > 500) return "";
+  return reply;
+}
+
 function settingsHttpsOrigin(): string {
   try {
     const url = new URL(process.env.REA_AGENT_SETTINGS_HTTPS_ORIGIN ?? "");
@@ -138,12 +157,11 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
               throw new ModelProviderError("provider_no_catalog", "供应商未提供可读的模型列表，可手动填写模型 ID 后测试");
             }
             const ids = catalog.data.map(item => field(item?.id))
-              .filter(id => id && id.length <= 200 && !id.includes(credentials.apiKey));
+              .filter(id => isChatModel(id, credentials.apiKey));
             return { models: Array.from(new Set(ids)).sort().slice(0, 1000) };
           }
           const model = field(body.model);
-          if (!model || model.length > 200 || /[\u0000-\u001f\u007f]/.test(model) ||
-              model.includes(credentials.apiKey) || /(?:reasoner|thinking|glm-z1|(?:^|[\W_])(?:r1|qwq)(?:$|[\W_]))/i.test(model)) {
+          if (!isChatModel(model, credentials.apiKey)) {
             return reply.code(422).send({ detail: "请选择有效的非思考对话模型" });
           }
           const draft = { ...credentials, model, timeoutMs: 20_000, managed: true };
@@ -152,15 +170,27 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
             const expires = Date.now() + proofLifetime;
             const signature = signedDraft(user, slot, revision, draft, expires);
             const result = await complete([
-              { role: "system", content: "Connectivity check. Respond only with a JSON object with a messages array containing one item with type text and nonempty content." },
-              { role: "user", content: "Reply briefly with the requested JSON." },
+              { role: "system", content: '你是招聘客服。应聘者确认可以来面试，尚未提供姓名和手机号。只用一句简短中文请他提供姓名和手机号以便登记。只输出 JSON 对象，格式为 {"messages":[{"type":"text","content":"你的回复"}]}。' },
+              { role: "user", content: testQuestion },
             ], { temperature: 0.1, maxTokens: 160, config: draft });
-            let output: unknown;
-            try { output = parseJsonObject(result.content).messages; } catch { /* give a fixed error below */ }
-            if (!Array.isArray(output) || !output.length || !output.every(item => item?.type === "text" && field(item?.content))) {
+            const answer = recruitmentReply(result.content, credentials.apiKey);
+            if (!answer) {
               return reply.code(422).send({ detail: "模型可连接，但没有返回 Agent 所需的 JSON 格式" });
             }
-            return { test_id: `${expires}.${signature.toString("hex")}`, latency_ms: result.latency_ms };
+            if (!/姓名|名字|称呼/.test(answer) || !/手机|电话|联系方式|联系号码/.test(answer)) {
+              return reply.code(422).send({ detail: "模型已回复，但未按测试要求询问姓名和电话，请换一个型号再试" });
+            }
+            if (result.reportedModel && !isChatModel(result.reportedModel, credentials.apiKey)) {
+              return reply.code(422).send({ detail: "供应商返回的型号不符合非思考模型要求，请换一个型号再试" });
+            }
+            return {
+              test_id: `${expires}.${signature.toString("hex")}`,
+              requested_model: model,
+              returned_model: result.reportedModel ?? null,
+              latency_ms: result.latency_ms,
+              question: testQuestion,
+              reply: answer,
+            };
           }
           const proof = /^(\d{13})\.([a-f0-9]{64})$/.exec(field(body.test_id));
           const expires = Number(proof?.[1]);
@@ -178,7 +208,11 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
           if (!(error instanceof ModelProviderError)) throw error;
           const status = error.code === "insecure_origin" ? 400 : error.code === "settings_secret" ? 503 :
             error.code.startsWith("invalid_") || error.code === "provider_reasoning" ? 422 : 502;
-          return reply.code(status).send({ code: error.code, detail: error.message });
+          let detail = error.message;
+          if (error.code === "empty_completion") detail = "模型连续返回空内容，请检查所选型号或稍后重试";
+          if (action === "test" && error.status === 400) detail = "供应商返回 HTTP 400，请检查型号是否支持对话接口和非思考模式";
+          if (action === "test" && error.status === 503) detail = "供应商返回 HTTP 503，当前无法提供该模型，请核对渠道或稍后重试";
+          return reply.code(status).send({ code: error.code, detail });
         }
       },
     });

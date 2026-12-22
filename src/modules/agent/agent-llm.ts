@@ -24,6 +24,8 @@ export type ChatMessage = { role: "system" | "user" | "assistant"; content: stri
 export type LlmResult = {
   content: string;
   model: string;
+  /** 供应商明确回报的型号。model 兼容旧调用，在缺失时回退到请求型号。 */
+  reportedModel?: string;
   usage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | null;
   latency_ms: number;
 };
@@ -209,9 +211,12 @@ function completionResult(value: unknown, config: ModelConfig, started: number):
     throw new ModelProviderError("provider_response", "模型响应包含不应返回的内容");
   }
   const model = data?.model;
+  const reportedModel = typeof model === "string" && model.trim() && (!config.managed || !model.includes(config.apiKey))
+    ? model : undefined;
   return {
     content,
-    model: typeof model === "string" && model && (!config.managed || !model.includes(config.apiKey)) ? model : config.model,
+    model: reportedModel ?? config.model,
+    reportedModel,
     usage: data?.usage ? {
       prompt_tokens: Number.isFinite(data.usage.prompt_tokens) ? data.usage.prompt_tokens : undefined,
       completion_tokens: Number.isFinite(data.usage.completion_tokens) ? data.usage.completion_tokens : undefined,

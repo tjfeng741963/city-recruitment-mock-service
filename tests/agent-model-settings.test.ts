@@ -18,7 +18,8 @@ let app: ReturnType<typeof buildServer>;
 let headers: { authorization: string };
 const endpoint = "/api/v1/settings/agent/model";
 const draft = { base_url: "https://models.example/v1", api_key: "synthetic-provider-key", model: "fixture-chat", revision: 0 };
-const message = { content: JSON.stringify({ messages: [{ type: "text", content: "配置已接通" }] }) };
+const replyText = "好的，麻烦提供一下姓名和手机号，方便我帮您登记。";
+const message = { content: JSON.stringify({ messages: [{ type: "text", content: replyText }] }) };
 
 beforeEach(async () => {
   vi.stubEnv("REA_DATABASE_PATH", ":memory:");
@@ -267,6 +268,75 @@ it("discovers unique model IDs and protects the settings endpoints", async () =>
   expect(found.statusCode).toBe(200);
   expect(found.json()).toEqual({ models: ["fixture-chat", "other"] });
   expect(providerRequest).toHaveBeenCalledWith(draft.base_url, draft.api_key, "models", expect.any(Number));
+});
+
+it("keeps catalog IDs consistent with testable IDs and does not expose provider credentials", async () => {
+  vi.mocked(providerRequest).mockResolvedValueOnce({
+    data: [" deepseek-flash ", "deepseek-flash", "deepseek-reasoner", "model\nname", draft.api_key, "qwq-32b"]
+      .map(id => ({ id })),
+  });
+  const catalog = await app.inject({ method: "POST", url: endpoint + "/models", headers, payload: draft });
+  expect(catalog.statusCode).toBe(200);
+  expect(catalog.json().models).toEqual(["deepseek-flash"]);
+  expect(catalog.payload).not.toContain(draft.api_key);
+  expect((await readSettings()).revision).toBe(0);
+});
+
+it("rejects empty or unrelated replies without returning a test proof or provider diagnostics", async () => {
+  const call = vi.mocked(providerRequest);
+  for (const content of ["ok", "{}", JSON.stringify({ messages: [{ type: "text", content: "服务已连接" }] }),
+    JSON.stringify({ skip: true, messages: JSON.parse(message.content).messages }),
+    JSON.stringify({ messages: [{ type: "text", content: replyText + draft.api_key }] }).replace("synthetic", "\\u0073ynthetic")]) {
+    call.mockResolvedValueOnce({ choices: [{ message: { content } }] });
+    const checked = await testDraft();
+    expect(checked.statusCode).toBe(422);
+    expect(checked.json()).not.toHaveProperty("test_id");
+    expect(checked.payload).not.toContain(draft.api_key);
+  }
+  call.mockResolvedValue({ choices: [{ finish_reason: draft.api_key, message: {} }], echo: "private diagnostic" });
+  const empty = await testDraft();
+  expect(empty.payload).not.toContain(draft.api_key);
+  expect(empty.payload).not.toContain("private diagnostic");
+  expect(empty.json()).not.toHaveProperty("test_id");
+});
+
+it("tests the exact selected model with a synthetic interview and shows only the provider's reported model", async () => {
+  const call = vi.mocked(providerRequest);
+  call.mockResolvedValueOnce({ model: "fixture-chat-dated", choices: [{ message }] })
+    .mockResolvedValueOnce({ choices: [{ message }] });
+  const before = await readSettings();
+  const checked = await check(backup);
+  expect(checked.statusCode).toBe(200);
+  expect(checked.json()).toMatchObject({
+    requested_model: backup.model, returned_model: "fixture-chat-dated", latency_ms: expect.any(Number),
+    question: "我明天可以来面试。", reply: replyText, test_id: expect.any(String),
+  });
+  expect(call).toHaveBeenCalledWith(backup.base_url, backup.api_key, "chat/completions", expect.any(Number),
+    expect.objectContaining({ model: backup.model, messages: [
+      { role: "system", content: expect.stringContaining("姓名和手机号") },
+      { role: "user", content: checked.json().question },
+    ] }));
+  expect(checked.payload).not.toContain(backup.api_key);
+  const noModel = await testDraft();
+  expect(noModel.json()).toMatchObject({ requested_model: draft.model, returned_model: null });
+  expect(await readSettings()).toEqual(before);
+  expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands").get()!.n).toBe(0);
+});
+
+it("rejects a reasoning alias and distinguishes unsupported requests from unavailable channels", async () => {
+  const call = vi.mocked(providerRequest);
+  call.mockResolvedValueOnce({ model: "deepseek-reasoner", choices: [{ message }] })
+    .mockRejectedValueOnce(providerHttpError(400))
+    .mockRejectedValueOnce(providerHttpError(503));
+  const reasoning = await testDraft();
+  expect(reasoning.statusCode).toBe(422);
+  expect(reasoning.json()).not.toHaveProperty("test_id");
+  for (const expected of [/HTTP 400.*非思考/, /HTTP 503.*渠道/]) {
+    const failed = await testDraft();
+    expect(failed.json().detail).toMatch(expected);
+    expect(failed.json()).not.toHaveProperty("test_id");
+  }
+  expect(call).toHaveBeenCalledTimes(3);
 });
 
 it("activates only the tested draft and uses it for the real Agent chat route", async () => {

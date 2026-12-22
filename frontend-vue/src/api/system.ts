@@ -264,6 +264,14 @@ export interface AgentModelSettings extends AgentModelChannel, AgentModelPriorit
 
 type ModelCredentials = { slot: ModelSlot; base_url: string; api_key?: string }
 type ModelDraft = ModelCredentials & { model: string; revision: number }
+export interface AgentModelTest {
+  test_id: string
+  requested_model: string
+  returned_model: string | null
+  latency_ms: number
+  question: string
+  reply: string
+}
 const agentModelPath = '/api/v1/settings/agent/model'
 
 export const settingsApi = {
@@ -278,7 +286,7 @@ export const settingsApi = {
   discoverAgentModels: (payload: ModelCredentials) =>
     http.post<{ models: string[] }>(agentModelPath + '/models', payload, { timeout: 15000 }),
   testAgentModel: (payload: ModelDraft) =>
-    http.post<{ test_id: string; latency_ms: number }>(agentModelPath + '/test', payload, { timeout: 25000 }),
+    http.post<AgentModelTest>(agentModelPath + '/test', payload, { timeout: 25000 }),
   saveAgentModel: (payload: ModelDraft & { test_id: string }) =>
     http.put<AgentModelSettings>(agentModelPath, payload),
   removeAgentBackup: (slot: ModelSlot, revision: number) =>

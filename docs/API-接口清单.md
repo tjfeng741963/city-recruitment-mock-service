@@ -55,11 +55,13 @@ curl -X POST http://127.0.0.1:8080/api/v1/auth/login \
 |---|---|---|
 | GET | `/api/v1/settings/agent/model` | 顶层保留主渠道摘要和 `settings_https_url`。`channels` 始终按 slot 0、1、2 返回各渠道的 URL、模型、配置来源、版本、更新时间和 Key 配置状态。另返回调用顺序 `priority`、顺序版本 `priority_revision` 和 `last_call` |
 | PUT | `/api/v1/settings/agent/model/priority` | 管理员通过 HTTPS 提交 `{"priority":[2,0,1],"priority_revision":0}`，返回保存的顺序和递增后的顺序版本。数字 0、1、2 各出现一次，格式错误返回 422，顺序版本过期返回 409。调序独立于各渠道的 Key、测试凭据和配置版本 |
-| POST | `/api/v1/settings/agent/model/models` | 提交 `slot`、`base_url` 和 `api_key`，读取该供应商 `GET /models` 的模型 ID |
-| POST | `/api/v1/settings/agent/model/test` | 带 `slot`、该渠道的 `revision`、连接参数和 `model` 单独测试，验证 Agent 回复格式并返回绑定当前管理员和渠道参数、五分钟内有效的 `test_id` |
+| POST | `/api/v1/settings/agent/model/models` | 提交 `slot`、`base_url` 和 `api_key`，读取所选渠道的 `GET /models`。返回去重的候选 ID 列表 `models`，过滤无效 ID 和已知思考型号。实际可用性由测试确认 |
+| POST | `/api/v1/settings/agent/model/test` | 带 `slot`、该渠道的 `revision`、连接参数和 `model`，仅调用选中型号。测试固定的模拟面试来信，校验非思考响应、Agent 文本 JSON 和姓名、电话追问。通过后返回 `requested_model`、`returned_model`（上游未提供时为 null）、`latency_ms`、`question`、`reply` 和绑定当前管理员、渠道参数及版本的五分钟有效 `test_id` |
 | PUT | `/api/v1/settings/agent/model` | 原样提交测试参数和 `test_id` 启用该渠道，返回最新设置。传 `{slot: 1 或 2, revision, disable: true}` 移除对应备用渠道并清除其凭据。版本过期返回 409 |
 
 Key 由服务端加密保存，接口响应只显示是否配置。同一渠道且同一地址时可留空沿用当前 Key。供应商未提供模型目录时可直接输入非思考模型 ID。主渠道首次保存前沿用环境配置。
+
+管理员在「设置 → Agent 服务配置 → 系统 Agent 大模型」选中渠道，点击「探测模型」后可搜索选择或手动填写型号。点击「测试模型」仅生成模拟回复，测试与真实接待记录独立。点击「保存并启用」后新请求使用保存的配置。
 
 管理员在「系统 Agent 大模型 → 调整优先级」上下移动渠道，点击「保存顺序」后，每个新请求按保存的顺序尝试，默认顺序为主渠道、备用 1、备用 2。跳过未配置的渠道，复聊摘要额外跳过不支持的模型。模型探测和测试只访问选中渠道。连接异常、HTTP 408 和 5xx 在时间允许时按 300、600 毫秒退避重试，空响应最多重试一次。401、402、403、429 直接切换。模型调用总预算取服务端超时和 38 秒中的较小值，按剩余渠道均分剩余时间。全部渠道不可用时，接待沿用原岗位配置的匹配与核验规则。
 

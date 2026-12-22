@@ -58,22 +58,34 @@
       </el-form-item>
       <el-form-item label="模型" for="agent-model-id">
         <el-select v-if="models.length && !manual" id="agent-model-id" v-model="model" filterable
-          :placeholder="'请选择模型（找到 ' + models.length + ' 个）'">
+          placeholder="输入关键词搜索并选择型号">
           <el-option v-for="id in models" :key="id" :label="id" :value="id" />
         </el-select>
-        <el-input v-else id="agent-model-id" v-model="model" placeholder="输入非思考模型 ID" maxlength="200" />
+        <el-input v-else id="agent-model-id" v-model="model" placeholder="探测后选择，或手填非思考模型 ID" maxlength="200" />
         <el-button v-if="models.length" link type="primary" @click="manual = !manual">
           {{ manual ? '从列表选择' : '手动填写' }}
         </el-button>
+        <span v-if="models.length" class="catalog-note">探测到 {{ models.length }} 个候选型号，选定后请测试。</span>
       </el-form-item>
       <div class="model-actions">
         <el-button :disabled="!canConnect || !model.trim()" :loading="busy === 'test'" @click="test">测试模型</el-button>
-        <el-button type="primary" :disabled="!testId" :loading="busy === 'save'" @click="save">保存并启用</el-button>
+        <el-button type="primary" :disabled="!testResult" :loading="busy === 'save'" @click="save">保存并启用</el-button>
         <el-button v-if="slot !== 0 && active?.key_configured" type="danger" link
           :loading="busy === 'remove'" @click="removeBackup">移除备用渠道</el-button>
       </div>
     </el-form>
     <el-alert v-if="notice" class="model-notice" :title="notice.text" :type="notice.type" :closable="false" show-icon />
+    <div v-if="testResult" class="test-result" role="status">
+      <strong>{{ names[slot] }} · 模拟招聘测试通过</strong>
+      <span>{{ testResult.latency_ms }} 毫秒</span>
+      <dl>
+        <dt>请求型号</dt><dd>{{ testResult.requested_model }}</dd>
+        <dt>返回型号</dt><dd>{{ testResult.returned_model || '供应商未提供' }}</dd>
+        <dt>模拟来信</dt><dd>{{ testResult.question }}</dd>
+        <dt>模型回复</dt><dd>{{ testResult.reply }}</dd>
+      </dl>
+      <span>测试仅在此预览。要启用当前配置，请在 5 分钟内保存。</span>
+    </div>
     <div v-if="settings" class="last-call">
       <strong>最近一次客户端模型调用</strong>
       <template v-if="lastCall">
@@ -98,7 +110,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowDown, ArrowUp } from '@element-plus/icons-vue'
-import { apiErrorMessage, settingsApi, type AgentModelSettings, type ModelSlot } from '../../api/system'
+import { apiErrorMessage, settingsApi, type AgentModelSettings, type AgentModelTest, type ModelSlot } from '../../api/system'
 
 const secure = window.location.protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
 const names = ['主渠道', '备用 1', '备用 2']
@@ -131,7 +143,7 @@ const apiKey = ref('')
 const model = ref('')
 const models = ref<string[]>([])
 const manual = ref(false)
-const testId = ref('')
+const testResult = ref<AgentModelTest>()
 let proofTimer: number | undefined
 const busy = ref<'load' | 'discover' | 'test' | 'save' | 'remove' | 'priority'>()
 const notice = ref<{ text: string; type: 'success' | 'error' | 'info' }>()
@@ -144,7 +156,7 @@ watch([baseUrl, apiKey], () => {
   manual.value = false
 }, { flush: 'sync' })
 watch([baseUrl, apiKey, model], () => {
-  testId.value = ''
+  testResult.value = undefined
   notice.value = undefined
 }, { flush: 'sync' })
 
@@ -156,7 +168,7 @@ function populate(data: AgentModelSettings, selected = slot.value) {
   model.value = data.channels[selected].model
   models.value = []
   manual.value = false
-  testId.value = ''
+  testResult.value = undefined
   notice.value = undefined
 }
 
@@ -178,7 +190,8 @@ async function run(action: NonNullable<typeof busy.value>, work: () => Promise<v
   notice.value = undefined
   try { await work() }
   catch (error) {
-    notice.value = { type: 'error', text: apiErrorMessage(error, fallback) }
+    const prefix = action === 'test' ? `${names[slot.value]} · ${model.value.trim()} 测试失败。` : ''
+    notice.value = { type: 'error', text: prefix + apiErrorMessage(error, fallback) }
   } finally {
     busy.value = undefined
   }
@@ -230,35 +243,40 @@ function draft() {
 
 function discover() {
   return run('discover', async () => {
+    testResult.value = undefined
+    models.value = []
+    manual.value = false
     const { data } = await settingsApi.discoverAgentModels(credentials())
     models.value = data.models
-    manual.value = false
-    if (data.models.length && !data.models.includes(model.value)) model.value = ''
-    notice.value = data.models.length
-      ? { type: 'info', text: `发现 ${data.models.length} 个模型。请选择一个非思考模型并测试。` }
-      : { type: 'info', text: '供应商未返回模型。可以手动填写模型 ID 后测试。' }
+    if (!data.models.length) {
+      notice.value = { type: 'info', text: '没有找到候选型号，可以手动填写模型 ID 后测试。' }
+    } else if (model.value.trim() && !data.models.includes(model.value.trim())) {
+      manual.value = true
+      notice.value = { type: 'info', text: '目录中没有当前型号。可直接测试，或从列表选择其他型号。' }
+    }
   }, '探测模型失败')
 }
 
 function test() {
   return run('test', async () => {
-    testId.value = ''
+    testResult.value = undefined
     const started = Date.now()
     const { data } = await settingsApi.testAgentModel(draft())
-    testId.value = data.test_id
-    notice.value = { type: 'success', text: `${names[slot.value]} 测试通过，用时 ${data.latency_ms} 毫秒。请在 5 分钟内保存。` }
+    testResult.value = data
     window.clearTimeout(proofTimer)
     proofTimer = window.setTimeout(() => {
-      if (testId.value !== data.test_id) return
-      testId.value = ''
+      if (testResult.value?.test_id !== data.test_id) return
+      testResult.value = undefined
       notice.value = { type: 'info', text: '测试结果已过期，请重新测试。' }
     }, 300000 - (Date.now() - started))
   }, '模型测试失败')
 }
 
 function save() {
+  const result = testResult.value
+  if (!result) return
   return run('save', async () => {
-    const { data } = await settingsApi.saveAgentModel({ ...draft(), test_id: testId.value })
+    const { data } = await settingsApi.saveAgentModel({ ...draft(), test_id: result.test_id })
     populate(data)
     notice.value = { type: 'success', text: `${names[slot.value]} 已保存并启用。` }
   }, '模型保存失败')
@@ -310,9 +328,18 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .model-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; }
 .model-inline .el-input { flex: 1 1 200px; }
 .model-form :deep(.el-select) { width: 100%; }
+.catalog-note { color: var(--el-text-color-regular); font-size: 12px; margin-left: 8px; }
 .model-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .model-actions .el-button { margin: 0; }
 .model-notice { margin-top: 14px; }
+.test-result {
+  margin-top: 14px; padding: 12px 14px; border-radius: var(--el-border-radius-base);
+  background: var(--el-fill-color-light); font-size: 13px; line-height: 1.6;
+}
+.test-result strong { color: var(--el-color-success-dark-2); margin-right: 12px; }
+.test-result dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 14px; margin: 8px 0; }
+.test-result dd { margin: 0; white-space: pre-line; overflow-wrap: anywhere; }
+.test-result dt, .test-result span { color: var(--el-text-color-regular); }
 .last-call, .call-route { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
 .last-call { margin-top: 18px; line-height: 1.6; font-size: 13px; color: var(--el-text-color-regular); }
 .call-route { width: 100%; }
