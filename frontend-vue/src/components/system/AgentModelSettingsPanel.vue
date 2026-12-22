@@ -37,7 +37,7 @@
       </template>
     </el-dialog>
     <p v-if="active?.key_configured" class="model-hint">
-      {{ names[slot] }} · {{ active.source === 'settings' ? '网页配置' : '服务器配置' }} · 已配置 Key · {{ protocolNames[active.protocol] }}
+      {{ names[slot] }} · {{ active.source === 'settings' ? '网页配置' : '服务器配置' }} · 已配置 Key · {{ modeName(active) }}
     </p>
     <el-alert v-if="!secure" type="warning" :closable="false" show-icon
       title="请通过 HTTPS 打开设置，再填写 API Key。">
@@ -73,7 +73,7 @@
         </el-button>
         <span v-if="models.length" class="catalog-note">探测到 {{ models.length }} 个候选型号，选定后请测试。</span>
       </el-form-item>
-      <p class="model-hint">选定型号后，探测协议会依次试用最多 3 种协议，首个通过模拟面试的协议会自动选中。</p>
+      <p class="model-hint">探测协议会自动选择通过模拟面试的配置。Responses 支持普通和流式回复。</p>
       <div class="model-actions">
         <el-button :disabled="!canConnect || !model.trim()" :loading="busy === 'probe'" @click="test('probe')">探测协议</el-button>
         <el-button :disabled="!canConnect || !model.trim()" :loading="busy === 'test'" @click="test('test')">测试模型</el-button>
@@ -84,16 +84,20 @@
     </el-form>
     <el-alert v-if="notice" class="model-notice" :title="notice.text" :type="notice.type" :closable="false" show-icon />
     <ul v-if="attempts.length" class="probe-results" aria-label="协议探测结果" aria-live="polite">
-      <li v-for="item in attempts" :key="item.protocol">
-        <span>{{ protocolNames[item.protocol] }}</span>
-        <span :class="item.code === 'ok' ? 'responded' : 'failed'">{{ item.code === 'ok' ? '通过' : item.detail }}</span>
+      <li v-for="item in attempts" :key="[item.base_url, item.protocol, item.stream].join('|')">
+        <span>{{ modeName(item) }} · {{ routePath(item.base_url) }}</span>
+        <div>
+          <span :class="item.code === 'ok' ? 'responded' : 'failed'">{{ item.code === 'ok' ? '通过' : item.detail }}</span>
+          <small v-if="item.trace_id">追踪编号 {{ item.trace_id }}</small>
+        </div>
       </li>
     </ul>
     <div v-if="testResult" class="test-result" role="status">
       <strong>{{ names[slot] }} · 模拟招聘测试通过</strong>
       <span>{{ testResult.latency_ms }} 毫秒</span>
       <dl>
-        <dt>通过协议</dt><dd>{{ protocolNames[testResult.protocol] }}</dd>
+        <dt>通过地址</dt><dd>{{ testResult.base_url }}</dd>
+        <dt>通过协议</dt><dd>{{ modeName(testResult) }}</dd>
         <dt>请求型号</dt><dd>{{ testResult.requested_model }}</dd>
         <dt>返回型号</dt><dd>{{ testResult.returned_model || '供应商未提供' }}</dd>
         <dt>模拟来信</dt><dd>{{ testResult.question }}</dd>
@@ -162,6 +166,12 @@ const protocolNames: Record<ProtocolChoice, string> = {
   auto: '自动识别', chat: 'Chat Completions', messages: 'Claude Messages', responses: 'Responses',
 }
 const protocol = ref<ProtocolChoice>('auto')
+function modeName(item: { protocol: ProtocolChoice; stream: boolean }) {
+  return protocolNames[item.protocol] + (item.protocol === 'responses' ? (item.stream ? ' 流式' : ' 普通') : '')
+}
+function routePath(url: string) {
+  return url ? new URL(url).pathname : '/'
+}
 const attempts = ref<ProtocolAttempt[]>([])
 const model = ref('')
 const models = ref<string[]>([])
@@ -218,7 +228,8 @@ async function run(action: NonNullable<typeof busy.value>, work: () => Promise<v
   try { await work() }
   catch (error) {
     const prefix = action === 'test' || action === 'probe' ? `${names[slot.value]} · ${model.value.trim()} 测试失败。` : ''
-    notice.value = { type: 'error', text: prefix + apiErrorMessage(error, fallback) }
+    const trace = (error as { response?: { data?: { trace_id?: string } } })?.response?.data?.trace_id
+    notice.value = { type: 'error', text: prefix + apiErrorMessage(error, fallback) + (trace ? ' · 追踪编号 ' + trace : '') }
   } finally {
     busy.value = undefined
   }
@@ -263,11 +274,7 @@ async function savePriority() {
 function normalizeBaseUrl() {
   if (reuseKey.value) return
   const url = baseUrl.value.trim().replace(/\/+$/, '')
-  if (/^https:\/\/[^/?#]+$/i.test(url) && protocol.value === 'auto') {
-    baseUrl.value = url + '/v1'
-  } else {
-    baseUrl.value = url.replace(/(\/v1)\/(chat\/completions|messages|responses|models)$/i, '$1')
-  }
+  baseUrl.value = url.replace(/(^https:\/\/[^/?#]+|\/v1)\/(chat\/completions|messages|responses|models)$/i, '$1')
 }
 
 function credentials() {
@@ -285,6 +292,7 @@ function discover() {
     models.value = []
     manual.value = false
     const { data } = await settingsApi.discoverAgentModels(credentials())
+    if (data.base_url) baseUrl.value = data.base_url
     models.value = data.models
     if (!data.models.length) {
       notice.value = { type: 'info', text: '没有找到候选型号，可以手动填写模型 ID 后测试。' }
@@ -299,21 +307,23 @@ function test(action: 'probe' | 'test') {
   return run(action, async () => {
     attempts.value = []
     testResult.value = undefined
-    const started = Date.now()
     const selected = action === 'probe' ? 'auto' : protocol.value
-    const { data } = await settingsApi.testAgentModel({ ...draft(), protocol: selected }).catch(error => {
+    const stream = selected === 'responses' && reuseKey.value && !apiKey.value.trim() &&
+      active.value?.protocol === selected && active.value.model === model.value.trim() ? active.value.stream : undefined
+    const { data } = await settingsApi.testAgentModel({ ...draft(), protocol: selected, stream }).catch(error => {
       attempts.value = error.response?.data?.attempts ?? []
       throw error
     })
+    baseUrl.value = data.base_url
     protocol.value = data.protocol
-    attempts.value = selected === 'auto' ? data.attempts : []
+    attempts.value = selected === 'auto' || data.attempts.length > 1 ? data.attempts : []
     testResult.value = data
     window.clearTimeout(proofTimer)
     proofTimer = window.setTimeout(() => {
       if (testResult.value?.test_id !== data.test_id) return
       testResult.value = undefined
       notice.value = { type: 'info', text: '测试结果已过期，请重新测试。' }
-    }, 300000 - (Date.now() - started))
+    }, 300000)
   }, action === 'probe' ? '协议探测失败' : '模型测试失败')
 }
 
@@ -321,7 +331,7 @@ function save() {
   const result = testResult.value
   if (!result) return
   return run('save', async () => {
-    const { data } = await settingsApi.saveAgentModel({ ...draft(), test_id: result.test_id })
+    const { data } = await settingsApi.saveAgentModel({ ...draft(), stream: result.stream, test_id: result.test_id })
     populate(data)
     notice.value = { type: 'success', text: `${names[slot.value]} 已保存并启用。` }
   }, '模型保存失败')
@@ -374,7 +384,9 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .model-inline .el-input, .model-inline .el-select { flex: 1 1 200px; min-width: 0; }
 .probe-results { display: grid; gap: 6px; padding: 0; list-style: none; font-size: 13px; }
 .probe-results li { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
-.probe-results li span:first-child { min-width: 150px; }
+.probe-results li > span { min-width: 165px; overflow-wrap: anywhere; }
+.probe-results li > div { flex: 1 1 250px; overflow-wrap: anywhere; }
+.probe-results small { display: block; margin-top: 3px; color: var(--el-text-color-regular); }
 .model-form :deep(.el-select) { width: 100%; }
 .catalog-note { color: var(--el-text-color-regular); font-size: 12px; margin-left: 8px; }
 .model-actions { display: flex; flex-wrap: wrap; gap: 8px; }

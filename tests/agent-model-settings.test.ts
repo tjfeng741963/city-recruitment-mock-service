@@ -72,11 +72,12 @@ it("migrates a previously encrypted main channel without rewriting its key or re
     apply("092_agent_model_channels");
     apply("093_agent_model_priority");
     apply("094_agent_model_protocol");
+    apply("095_agent_model_stream");
     expect(db.prepare("SELECT encrypted_key,revision FROM agent_model_settings WHERE id=1").get())
       .toEqual({ encrypted_key: encrypted, revision: 7 });
     const channels = modelChannels(db);
     expect(channels.map(channel => channel.key_configured)).toEqual([true, false, false]);
-    expect(channels[0].resolve()).toMatchObject({ apiKey: draft.api_key, model: draft.model, protocol: "chat" });
+    expect(channels[0].resolve()).toMatchObject({ apiKey: draft.api_key, model: draft.model, protocol: "chat", stream: false });
   } finally { db.close(); }
 });
 
@@ -130,6 +131,53 @@ it("uses the saved Responses payload after a failed Chat Completions channel", a
   expect((await complete(messages, { db: app.db })).content).toBe(message.content);
   expect(call.mock.calls.map(c => c[2])).toEqual(["responses", "chat/completions", "responses"]);
   expect(call.mock.calls[2][4]).toEqual({ model: backup.model, input: messages, max_output_tokens: 700, store: false });
+});
+
+it("finds a streaming Responses endpoint, signs the exact route and reuses it for recruitment", async () => {
+  const request = { ...backup, base_url: "https://models.example", protocol: "responses" };
+  const call = vi.mocked(providerRequest);
+  call.mockRejectedValueOnce(providerHttpError(404)).mockRejectedValueOnce(providerHttpError(404))
+    .mockRejectedValueOnce(providerHttpError(400)).mockResolvedValueOnce(responsesReply);
+  const tested = await check(request);
+  expect(tested.json()).toMatchObject({ base_url: draft.base_url, protocol: "responses", stream: true, reply: replyText });
+  expect(call.mock.calls.map(c => [c[0], !!c[4]?.stream])).toEqual([
+    [request.base_url, false], [request.base_url, true], [draft.base_url, false], [draft.base_url, true],
+  ]);
+  const result = { ...request, stream: true, test_id: tested.json().test_id };
+  expect((await save(result)).statusCode).toBe(409);
+  expect((await save({ ...result, base_url: draft.base_url, stream: false })).statusCode).toBe(409);
+  const saved = await save({ ...result, base_url: draft.base_url });
+  expect(saved.json().channels[1]).toMatchObject({ base_url: draft.base_url, stream: true, protocol: "responses" });
+  await reorder([1, 0, 2]);
+  call.mockResolvedValueOnce(responsesReply);
+  await complete(messages, { db: app.db });
+  expect(call.mock.calls.at(-1)).toMatchObject([draft.base_url, backup.api_key, "responses", expect.any(Number),
+    { model: backup.model, stream: true, store: false, input: messages }]);
+  call.mockClear().mockRejectedValue(providerHttpError(404));
+  await check({ ...request, base_url: draft.base_url, stream: true, revision: 1, api_key: "" });
+  expect(call.mock.calls.map(c => c[0])).toEqual([draft.base_url]);
+});
+
+it("tries SSE in auto mode, stops on rate limits and leaves custom prefixes alone", async () => {
+  const call = vi.mocked(providerRequest);
+  call.mockRejectedValueOnce(providerHttpError(404)).mockRejectedValueOnce(providerHttpError(404))
+    .mockRejectedValueOnce(providerHttpError(502)).mockResolvedValueOnce(responsesReply);
+  const tested = await check({ ...draft, protocol: "auto" });
+  expect(tested.json()).toMatchObject({ protocol: "responses", stream: true });
+  expect(call.mock.calls.at(-1)?.[4]).toMatchObject({ stream: true, store: false });
+  call.mockClear().mockRejectedValue(providerHttpError(429));
+  expect((await check({ ...draft, protocol: "auto" })).json().attempts).toHaveLength(1);
+  call.mockClear().mockRejectedValue(providerHttpError(404));
+  await check({ ...draft, protocol: "auto", base_url: "https://models.example/team/v1" });
+  expect(new Set(call.mock.calls.map(c => c[0]))).toEqual(new Set(["https://models.example/team/v1"]));
+  expect((await check({ ...draft, protocol: "chat", stream: true })).statusCode).toBe(422);
+});
+
+it("discovers the root catalog after /v1 returns HTML and never reports an untested model as active", async () => {
+  vi.mocked(providerRequest).mockResolvedValueOnce({}).mockResolvedValueOnce({ data: [{ id: "fixture-chat" }] });
+  const result = await app.inject({ method: "POST", url: endpoint + "/models", headers, payload: draft });
+  expect(result.json()).toEqual({ models: ["fixture-chat"], base_url: "https://models.example" });
+  expect((await readSettings()).revision).toBe(0);
 });
 
 it("checks all three protocols without saving on failure or revealing raw provider content", async () => {
