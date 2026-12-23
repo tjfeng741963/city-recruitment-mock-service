@@ -312,7 +312,11 @@ Dify 的 `city_materials` 保留原接口名称，内容含当前生效的岗位
 | PUT | `/api/v1/dify/cities/:id/materials` | 城市访问权限 | 合并保存城市默认资料。支持 `salary`、`work_hours`、`requirements`、`interview`、`prompt_sections`、`prompt_section_labels`、`social_insurances`、`interview_site_name` 和 `available_lines`，保留未提交字段和原嵌套键，写入城市历史 |
 | POST | `/api/v1/dify/preview` | admin | `{position_id,text,dry:true}` 查看实际城市/岗位回退来源与适用知识；非 dry 需独立 `session_key:dify-preview:...`，生成模拟回答，不发送消息、不切换设备 |
 
-首页 `/api/v1/agent/status/dashboard` 的 `errors.failed_today/ai_abnormal/dify_health/degraded` 读取北京时间当天真实 Dify 调用记录，按设备权限过滤；`queue.pending` 读取实际待发/已领取桥接命令。普通发送失败不计为 Dify 调用失败。
+招聘工作台 `GET /api/v1/agent/recruitment-home` 从当前登录企业读取授权账号、接待待办、近期面试（含 14 天内临时加场）和招聘趋势。可按 `device_code` 筛选，越权返回 403。队列未同步或截断时标记覆盖不完整。面试登记 `GET /api/v1/agent/archive/list` 允许招聘员只读本人授权设备的登记，响应包含岗位 ID 供首页带条件跳转。
+
+企业管理 `GET /api/v1/enterprises` 新增企业级 `service`（待发命令数、当日 Dify 失败与异常）和账号连接状态，仍为平台管理员专用。
+
+设备报表 `/api/v1/agent/status/dashboard` 的 `errors.failed_today/ai_abnormal/dify_health/degraded` 读取北京时间当天真实 Dify 调用记录，按设备权限过滤；`queue.pending` 读取实际待发/已领取桥接命令。普通发送失败不计为 Dify 调用失败。
 
 对话管理复用 `POST /api/v1/agent/takeover`。传入 `{device_code,customer_id,takeover:boolean}`，返回 `{success:true,takeover:boolean}`，只更新调用方有权限的单个会话。切到人工后，服务端阻止 Agent/Dify 为该会话生成新回复，取消尚未领取的自动提醒并停止自动复聊，网页人工发送可继续使用。恢复沿用当前回复来源，已撤掉的旧提醒和进入待核对的 Windows 画布流程需单独处理。设备配置 `takeover_sessions` 增删时 `version` 随名单变化，下发给 Windows 热更新。接口成功表示服务端已保存，客户端同步和已领取消息以各自执行证据为准。
 

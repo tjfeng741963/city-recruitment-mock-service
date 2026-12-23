@@ -8,6 +8,7 @@ import jwt from "jsonwebtoken";
 import { AuthService } from "./auth/auth.service.js";
 import { hashPassword } from "./db/seed.js";
 import { config } from "./config.js";
+import { difyDashboard } from "./modules/dify/dify-context.js";
 import { enterpriseContext, type EnterpriseContext } from "./enterprise-context.js";
 
 type Company = { id: number; name: string; slug: string; directory: string; active: number };
@@ -207,19 +208,28 @@ export class EnterpriseDirectory {
         FROM agent_token_usage WHERE day>=date('now','+8 hours','start of month')`,
         )
         .get();
+      const codes = accounts.map(account => String(account.account_code));
+      const dify = codes.length ? difyDashboard(db, codes) : { failed: 0, abnormal: 0 };
+      const pending = db.prepare(`SELECT COUNT(*) total FROM bridge_commands c
+        WHERE c.status IN ('queued','claimed') AND c.device_code IN (SELECT value FROM json_each(?))`)
+        .get(JSON.stringify(codes));
+      const now = Date.now();
       return {
         id,
         name,
         slug,
         active: Boolean(active),
         usage,
+        service: { pending: Number(pending?.total ?? 0), dify_failed: dify.failed, ai_abnormal: dify.abnormal },
         accounts: accounts.map((account) => {
           const state = db
             .prepare(
               "SELECT state,heartbeat_at,client_commit, d.device_name AS name FROM bridge_devices b JOIN agent_devices d ON d.data_json->>'device_code'=b.device_code WHERE b.device_code=?",
             )
             .get(account.account_code);
-          return { ...account, ...state };
+          const heartbeat = Number(state?.heartbeat_at);
+          const connection = !heartbeat ? "unseen" : now - heartbeat > 60_000 ? "offline" : String(state?.state);
+          return { ...account, ...state, connection };
         }),
       };
     });

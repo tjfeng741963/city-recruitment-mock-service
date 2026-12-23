@@ -5,7 +5,7 @@
         <div class="arch-card">
           <div class="card-head" data-onboarding="interview-list">
             <b>面试登记清单（{{ filteredItems.length }} 条）</b>
-            <el-button v-if="!linkedConversation" link type="primary" @click="openManual">手动登记</el-button>
+            <el-button v-if="canEdit && !linkedConversation" link type="primary" @click="openManual">手动登记</el-button>
           </div>
           <div class="arch-filter">
             <el-select v-model="interviewFilter" size="small" class="arch-filter-select" aria-label="按面试状态筛选">
@@ -61,6 +61,10 @@
       </div>
 
       <div class="arch-right">
+        <div v-if="!linkedConversation && (route.query.interview_date || route.query.registration)" class="archive-navigation">
+          <router-link class="group-settings-link" :to="{ name: 'dashboard', query: linkedDeviceCode ? { device_code: linkedDeviceCode } : {} }">返回招聘工作台</router-link>
+          <router-link class="group-settings-link" :to="{ name: 'archive' }">查看全部登记</router-link>
+        </div>
         <div v-if="linkedConversation" class="archive-navigation">
           <router-link class="group-settings-link" :to="{ name: 'conversations', query: { device_code: linkedDeviceCode, customer_id: linkedCustomerId } }">返回原对话</router-link>
           <router-link class="group-settings-link" :to="{ name: 'archive' }">查看全部登记</router-link>
@@ -76,7 +80,7 @@
               <div class="k">备注</div>
               <div class="v">
                 {{ selected.remark || selected.customer_nickname || '-' }}
-                <el-button link type="primary" size="small" @click="editRemark">修改</el-button>
+                <el-button v-if="canEdit" link type="primary" size="small" @click="editRemark">修改</el-button>
               </div>
               <div class="k">城市</div>
               <div class="v">{{ selected.city || '-' }}</div>
@@ -130,6 +134,7 @@
               <el-select
                 :model-value="selected.arrival_status || ''"
                 class="arrival-select"
+                :disabled="!canEdit"
                 @change="(value: string) => setArrival(value)"
               >
                 <el-option label="待定" value="" />
@@ -142,14 +147,14 @@
         </div>
         <div v-else class="arch-card arch-empty">{{ loading ? '加载中…' : loadError ? '暂时无法查看登记' : linkedConversation ? '未找到与该会话关联的面试登记' : '选择左侧一条登记查看详情' }}</div>
 
-        <section v-if="selected" class="followup-panel" aria-labelledby="followup-title">
+        <section v-if="canEdit && selected" class="followup-panel" aria-labelledby="followup-title">
           <div class="followup-head">
             <div>
               <h2 id="followup-title">AI 跟进分析</h2>
               <p v-if="currentFollowup?.summary" class="followup-source">来源：近期对话</p>
             </div>
             <el-button
-              v-if="selected.has_conversation"
+              v-if="canEdit && selected.has_conversation"
               :loading="currentFollowup?.loading"
               @click="generateFollowup"
             >
@@ -233,7 +238,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useAuthStore } from '../stores/auth'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Aim, ChatLineRound, Flag, Suitcase } from '@element-plus/icons-vue'
@@ -251,6 +257,10 @@ interface ArchiveItem {
   /** 用于登记核对。 */
   remark?: string
   city?: string
+  recruit_status?: string
+  position_id?: number
+  interview_address?: string
+  interview_point?: string
   interview_date?: string
   interview_time?: string
   interview_confirmed?: boolean
@@ -270,9 +280,11 @@ interface DeviceRow {
 }
 
 const route = useRoute()
-const linkedDeviceCode = typeof route.query.device_code === 'string' ? route.query.device_code : ''
-const linkedCustomerId = typeof route.query.customer_id === 'string' ? route.query.customer_id : ''
-const linkedConversation = Boolean(linkedDeviceCode && linkedCustomerId)
+const auth = useAuthStore()
+const canEdit = computed(() => auth.user?.role === 'admin')
+const linkedDeviceCode = computed(() => typeof route.query.device_code === 'string' ? route.query.device_code : '')
+const linkedCustomerId = computed(() => typeof route.query.customer_id === 'string' ? route.query.customer_id : '')
+const linkedConversation = computed(() => Boolean(linkedDeviceCode.value && linkedCustomerId.value))
 const items = ref<ArchiveItem[]>([])
 const linkedCount = computed(() => items.value.filter(item => item.has_conversation).length)
 
@@ -387,14 +399,27 @@ function groupStatusText(status?: string): string {
   return GROUP_STATUS_TEXT[String(status || 'absent')] || String(status || '无群通知')
 }
 
+let loadVersion = 0
 async function load(): Promise<void> {
+  const request = ++loadVersion
   loading.value = true
   loadError.value = ''
   try {
     const { data } = await http.get<{ items?: ArchiveItem[] }>('/api/v1/agent/archive/list')
-    const records = data.items || []
-    items.value = linkedConversation
-      ? records.filter(item => item.device_code === linkedDeviceCode && item.customer_id === linkedCustomerId)
+    if (loadVersion !== request) return
+    const date = typeof route.query.interview_date === 'string' ? route.query.interview_date : ''
+    const code = typeof route.query.device_code === 'string' ? route.query.device_code : ''
+    const position = typeof route.query.position_id === 'string' ? route.query.position_id : ''
+    const start = typeof route.query.interview_time === 'string' ? route.query.interview_time : ''
+    const end = typeof route.query.interview_end === 'string' ? route.query.interview_end : start
+    const point = typeof route.query.interview_point === 'string' ? route.query.interview_point : ''
+    const records = (data.items || []).filter(item => (!date || item.interview_date === date)
+      && (!code || item.device_code === code) && (!position || String(item.position_id) === position)
+      && (!start || Boolean(item.interview_time && item.interview_time >= start && item.interview_time <= end))
+      && (!point || (item.interview_point || item.interview_address) === point)
+      && (route.query.confirmed !== '1' || (interviewStateOf(item) === 'confirmed' && item.recruit_status !== 'disqualified')))
+    items.value = linkedConversation.value
+      ? records.filter(item => item.device_code === linkedDeviceCode.value && item.customer_id === linkedCustomerId.value)
       : records
     const explicitKey = route.query.registration
     const key = selected.value?.session_key ?? explicitKey
@@ -402,9 +427,9 @@ async function load(): Promise<void> {
       ? items.value.find(item => item.session_key === key) ?? null
       : items.value[0] ?? null
   } catch (error: any) {
-    loadError.value = error?.response?.status === 403 ? '当前账号无权查看面试登记' : '面试登记加载失败'
+    if (request === loadVersion) loadError.value = error?.response?.status === 403 ? '当前账号无权查看面试登记' : '面试登记加载失败'
   } finally {
-    loading.value = false
+    if (request === loadVersion) loading.value = false
   }
 }
 
@@ -512,6 +537,11 @@ async function submitManual(): Promise<void> {
   }
 }
 
+watch(() => route.fullPath, () => {
+  if (route.name !== 'archive') return
+  selected.value = null
+  void load()
+})
 onMounted(async () => {
   await Promise.all([load(), loadDevices()])
 })

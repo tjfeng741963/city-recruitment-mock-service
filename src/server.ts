@@ -21,6 +21,7 @@ import { registerPositionFactoryRoutes } from "./modules/core/position-factory.r
 import { registerGenericRoutes } from "./modules/generic/generic.routes.js";
 import { registerResourceRoutes } from "./modules/resources/resource.routes.js";
 import { registerFileRoutes } from "./modules/files/file.routes.js";
+import { registerRecruitmentHomeRoutes } from "./modules/agent/recruitment-home.routes.js";
 import { registerAgentRoutes } from "./modules/agent/agent.routes.js";
 import { registerRecontactRoutes } from "./modules/recontact/recontact.routes.js";
 import { registerOldCustomerRoutes } from "./modules/agent/old-customers.js";
@@ -321,6 +322,7 @@ function createApplication(options: { logger?: FastifyServerOptions["logger"] },
   const bridgeStore = registerDeviceBridgeRoutes(app, db, notifier, clearLoginVerification);
   registerOldCustomerRoutes(app, db, bridgeStore);
   registerQueueRoutes(app, db);
+  registerRecruitmentHomeRoutes(app, db);
   registerAiControlRoutes(app, db);
   registerCloudAgentAssignment(app, db, bridgeStore);
   // 掉线清扫（契约：掉线提醒）：每 30s 把 60s 无心跳的“在线”设备翻成 offline，

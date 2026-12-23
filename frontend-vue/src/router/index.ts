@@ -1,9 +1,12 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { hasToken, readStoredUser } from '../api/auth'
+import { defaultHome, hasToken, readStoredUser } from '../api/auth'
 
 /** 业务页面按路由懒加载。 */
 const router = createRouter({
   history: createWebHistory(),
+  scrollBehavior(to) {
+    if (to.hash === '#enterprise-management') return { el: to.hash }
+  },
   routes: [
     {
       path: '/login',
@@ -20,14 +23,14 @@ const router = createRouter({
     {
       path: '/',
       component: () => import('../layouts/MainLayout.vue'),
-      redirect: '/dashboard',
+      redirect: () => defaultHome(readStoredUser()),
       children: [
         // 监控
         {
           path: 'dashboard',
           name: 'dashboard',
-          component: () => import('../views/StatusDashboardView.vue'),
-          meta: { title: '首页', group: '监控' },
+          component: () => import('../views/RecruitmentHomeView.vue'),
+          meta: { title: '招聘工作台', group: '日常招聘' },
         },
         {
           path: 'device-report',
@@ -217,7 +220,8 @@ router.beforeEach((to) => {
   const user = readStoredUser()
   if (to.name === 'settings' && user?.enterprise) return '/dashboard'
   if (to.name === 'templates' && user?.role !== 'admin') return '/dashboard'
-  if (to.path === '/login' && hasToken()) return '/dashboard'
+  if (to.path === '/login' && hasToken()) return defaultHome(user)
+  if (to.hash === '#enterprise-management' && (user?.enterprise || user?.role !== 'admin')) return '/dashboard'
   return true
 })
 

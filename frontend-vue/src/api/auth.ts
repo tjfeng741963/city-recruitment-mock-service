@@ -25,6 +25,10 @@ export function readStoredUser(): User | null {
   }
 }
 
+export function defaultHome(user: User | null): string {
+  return user?.role === 'admin' && !user.enterprise ? '/users#enterprise-management' : '/dashboard'
+}
+
 export function clearSession(): void {
   localStorage.removeItem(TOKEN_KEY)
   localStorage.removeItem(USER_KEY)

@@ -137,7 +137,8 @@ const collapsed = computed(() => collapsedPreference.value && guideMode.value !=
 const dismissedGuides = new Set<string>()
 const guideKey = computed(() => {
   const user = auth.user
-  return user ? guideStatusKey(user.id ?? `name:${user.username}`) : ''
+  const identity = user?.id ?? (user ? `name:${user.username}` : '')
+  return user ? guideStatusKey(user.enterprise ? `${user.enterprise.slug}:${identity}` : identity) : ''
 })
 const steps = computed(() => guideSteps(navigation.value, auth.user?.role || 'customer'))
 const guideStep = computed(() => steps.value[guideIndex.value])

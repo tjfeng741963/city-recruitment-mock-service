@@ -79,6 +79,7 @@ import { isAxiosError } from 'axios'
 import { nextTick, onBeforeUnmount, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import YuanyiMark from '../components/YuanyiMark.vue'
+import { defaultHome } from '../api/auth'
 import { useAuthStore } from '../stores/auth'
 
 const router = useRouter()
@@ -143,7 +144,9 @@ async function handleSubmit(): Promise<void> {
   submitting.value = true
   try {
     await auth.login(username, form.password)
-    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/cities'
+    const requested = typeof route.query.redirect === 'string' && route.query.redirect.startsWith('/')
+      && !route.query.redirect.startsWith('//') ? route.query.redirect : ''
+    const redirect = requested && requested !== '/' ? requested : defaultHome(auth.user)
     await router.replace(redirect)
   } catch (error: unknown) {
     const response = isAxiosError(error) ? error.response : undefined

@@ -1,4 +1,5 @@
 import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js";
+import { canAccessDevice, getUserScope } from "../../auth/user-scopes.js";
 import { archiveCandidates, type InterviewState } from './archive-candidates.js';
 import { buildArchiveNoticeLine, groupNoticeAlreadyQueued, markGroupNoticeQueued } from './archive-notify.js';
 import { appointmentSettings, appointmentDispatchState, noteAppointmentConfirmation, privateAppointmentNotice, queueAppointmentDispatch } from './appointment-dispatch.js';
@@ -1131,7 +1132,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
   // 通知状态从 bridge_commands 实时 join（sent=已推送群聊；queued=待设备发送；
   // failed=推送失败需人工在群里补一句；incomplete/no-group=条件未齐或群聊未配）。
   app.get<{ Querystring: { interview_state?: string } }>("/api/v1/agent/archive/list", async (request, reply) => {
-    if (request.auth?.role !== "admin") return reply.code(403).send({ detail: "Admin access required" });
+    if (request.auth?.role !== "admin" && request.auth?.role !== "recruiter") return reply.code(403).send({ detail: "无权查看面试登记" });
+    const scope = getUserScope(db, request.auth);
     // 面试状态筛选：非法值忽略（不报 422），与 candidates 接口保持同一口径。
     const requestedState = text(request.query.interview_state).trim();
     const interviewState = (["confirmed", "pending", "none", "incomplete"] as const)
@@ -1160,6 +1162,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       if (interviewState && !candidateBySession.has(sessionKey)) continue;
       const shared = candidateBySession.get(sessionKey);
       const deviceCode = shared?.device_code || String(row.device_code ?? "");
+      if (!canAccessDevice(scope, deviceCode)) continue;
       // agent_devices 没有 device_code 列（在 data_json 里），按 JSON 提取匹配
       const devRow = db.prepare(
         "SELECT data_json FROM agent_devices WHERE json_extract(data_json,'$.device_code')=?",
@@ -1216,6 +1219,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       }
       items.push({
         session_key: sessionKey,
+        position_id: shared?.position_id,
+        recruit_status: shared?.status,
         customer_nickname: shared?.nickname || String(row.customer_nickname ?? ""),
         device_code: deviceCode,
         ...(shared?.has_conversation && { customer_id: shared.customer_id }),
