@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import type { EnterpriseContext } from "./enterprise-context.js";
-import { deviceBindings, today, type EnterpriseDirectory } from "./enterprise.js";
+import { accountExpired, deviceBindings, today, type EnterpriseDirectory } from "./enterprise.js";
 import { rolePreHandler } from "./auth/rbac.js";
 import { registerMarket } from "./template-market.js";
 
@@ -149,7 +149,7 @@ export function protectBusinessRoutes(
         const account = company.platform
           .prepare("SELECT expires_on FROM enterprise_account WHERE enterprise_id=? AND account_code=?")
           .get(company.id, code);
-        if (account && String(account.expires_on) < today())
+        if (account && accountExpired(account.expires_on))
           return reply.code(403).send({ detail: "账号已到期，请联系管理员续费" });
       }
     }
@@ -160,7 +160,7 @@ export function protectBusinessRoutes(
       if (
         row &&
         !company.platform
-          .prepare("SELECT 1 FROM enterprise_account WHERE account_code=? AND enterprise_id=? AND expires_on>=?")
+          .prepare("SELECT 1 FROM enterprise_account WHERE account_code=? AND enterprise_id=? AND (expires_on='' OR expires_on>=?)")
           .get(row.code, company.id, today())
       )
         return reply.code(403).send({ detail: "账号不可用，请联系管理员" });
@@ -209,7 +209,7 @@ export function protectBusinessRoutes(
       );
       for (const item of data.items ?? []) {
         item.expires_on = expiry.get(company.id, String(item.device_code))?.expires_on;
-        item.expired = !item.expires_on || String(item.expires_on) < today();
+        item.expired = accountExpired(item.expires_on);
         const paused = app.db
           .prepare("SELECT paused FROM agent_account_controls WHERE device_code=?")
           .get(String(item.device_code))?.paused;
@@ -236,8 +236,8 @@ export function registerEnterpriseRoutes(
   const base = "/api/v1/enterprises";
   app.get(base, admin, async () => ({ items: directory.list(), available: directory.available() }));
   app.post<{ Body: Input }>(base, admin, async (request) => directory.create(request.body ?? {}));
-  app.put<{ Params: { id: string }; Body: { active: boolean } }>(base + "/:id", admin, async (request) =>
-    directory.setActive(Number(request.params.id), request.body?.active),
+  app.put<{ Params: { id: string }; Body: Input }>(base + "/:id", admin, async (request) =>
+    directory.update(Number(request.params.id), request.body ?? {}),
   );
   app.post<{ Params: { id: string }; Body: Input }>(base + "/:id/accounts", admin, async (request) =>
     directory.assign(Number(request.params.id), request.body ?? {}),

@@ -20,14 +20,23 @@
           <el-tag :type="row.active ? 'success' : 'info'">{{ row.active ? '正常' : '已暂停' }}</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="企微账号 · 包月到期日（北京时间）" min-width="310">
+      <el-table-column label="企微账号 · 服务期限" min-width="310">
         <template #default="{row}">
           <span v-if="!row.accounts.length" class="note">待分配</span>
           <div v-for="account in row.accounts" :key="account.device_code" class="account">
             <span>{{ account.name }} · {{ account.device_code }}</span>
-            <span>{{ account.expires_on }}</span>
-            <el-button link type="primary" @click="open(row, account)">续费</el-button>
+            <span>{{ account.expires_on || '内测 · 长期有效' }}</span>
+            <el-button link type="primary" @click="open(row, account)">设置期限</el-button>
           </div>
+        </template>
+      </el-table-column>
+      <el-table-column label="发布公共模板" width="122">
+        <template #default="{row}">
+          <el-popconfirm :title="(row.can_publish_templates ? '取消' : '授予') + row.name + '管理员的公共模板发布权限？'" @confirm="togglePublisher(row)">
+            <template #reference>
+              <el-switch :model-value="row.can_publish_templates" :aria-label="row.name + '发布公共模板'" />
+            </template>
+          </el-popconfirm>
         </template>
       </el-table-column>
       <el-table-column label="本月 Token" width="146">
@@ -45,7 +54,7 @@
         </template>
       </el-table-column>
     </el-table>
-    <el-dialog v-model="visible" :title="!company ? '开通企业' : (renewing ? '续费 · ' : '分配企微 · ') + company.name"
+    <el-dialog v-model="visible" :title="!company ? '开通企业' : (renewing ? '设置期限 · ' : '分配企微 · ') + company.name"
       width="min(460px, 94vw)" :close-on-click-modal="false" @closed="form.password = ''">
       <el-form label-position="top" @submit.prevent="save">
         <template v-if="!company">
@@ -55,6 +64,7 @@
             <el-input v-model.trim="form.username"><template #prepend>{{ form.slug.toLowerCase() || '企业代码' }}/</template></el-input>
           </el-form-item>
           <el-form-item label="初始密码"><el-input v-model="form.password" type="password" autocomplete="new-password" placeholder="8 至 128 位" /></el-form-item>
+          <el-checkbox v-model="form.can_publish_templates">允许企业管理员发布公共模板</el-checkbox>
         </template>
         <template v-else>
           <el-form-item v-if="!renewing" label="空闲账号">
@@ -64,8 +74,8 @@
           </el-form-item>
           <el-form-item v-if="!renewing" label="企业可见的账号名称"><el-input v-model.trim="form.name" /></el-form-item>
           <p v-else>{{ form.name }} · {{ form.device_code }}</p>
-          <el-form-item label="包月到期日（含当天，北京时间）">
-            <el-date-picker v-model="form.expires_on" value-format="YYYY-MM-DD" :clearable="false" />
+          <el-form-item v-if="renewing" label="到期日（含当天，北京时间）">
+            <el-date-picker v-model="form.expires_on" value-format="YYYY-MM-DD" placeholder="留空即内测长期有效" />
           </el-form-item>
           <p class="note" v-if="!renewing">分配后由该企业独占。接待默认暂停，请先设置岗位和报名群。</p>
         </template>
@@ -73,7 +83,7 @@
       </el-form>
       <template #footer>
         <el-button :disabled="saving" @click="visible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="save">{{ !company ? '确认开通' : renewing ? '保存到期日' : '确认分配' }}</el-button>
+        <el-button type="primary" :loading="saving" @click="save">{{ !company ? '确认开通' : renewing ? '保存期限' : '确认分配' }}</el-button>
       </template>
     </el-dialog>
   </section>
@@ -85,7 +95,7 @@ import { ElMessage } from 'element-plus'
 import http from '../../api/http'
 
 type Account = {device_code: string; name: string; expires_on: string}
-type Company = {id: number; slug: string; name: string; active: boolean; accounts: Account[]; usage: {tokens: number|null; requests: number; missing: number}}
+type Company = {id: number; can_publish_templates:boolean; slug: string; name: string; active: boolean; accounts: Account[]; usage: {tokens: number|null; requests: number; missing: number}}
 const base = '/api/v1/enterprises'
 const companies = ref<Company[]>([])
 const available = ref<Account[]>([])
@@ -96,7 +106,7 @@ const visible = ref(false)
 const renewing = ref(false)
 const error = ref('')
 const issue = ref('')
-const form = reactive({name:'',slug:'',username:'',password:'',device_code:'',expires_on:''})
+const form = reactive({can_publish_templates:false,name:'',slug:'',username:'',password:'',device_code:'',expires_on:''})
 
 async function load() {
   loading.value = true
@@ -114,7 +124,7 @@ function open(target?: Company, account?: Account) {
   company.value = target
   renewing.value = !!account
   issue.value = ''
-  Object.assign(form, {name: account?.name || '', slug:'', username:'', password:'', device_code:account?.device_code || '', expires_on:account?.expires_on || ''})
+  Object.assign(form, {can_publish_templates:false, name: account?.name || '', slug:'', username:'', password:'', device_code:account?.device_code || '', expires_on:account?.expires_on || ''})
   visible.value = true
 }
 
@@ -125,21 +135,28 @@ async function toggle(row: Company) {
   } catch { ElMessage.error('更新失败，请刷新企业状态') }
 }
 
+async function togglePublisher(row: Company) {
+  try {
+    await http.put(base + '/' + row.id, {can_publish_templates: !row.can_publish_templates})
+    await load()
+  } catch { ElMessage.error('权限更新失败，请刷新企业状态') }
+}
+
 async function save() {
   if (saving.value) return
   saving.value = true
   issue.value = ''
   try {
     if (!company.value) {
-      const {name,slug,username,password} = form
-      const {data} = await http.post(base,{name,slug,username,password})
+      const {name,slug,username,password,can_publish_templates} = form
+      const {data} = await http.post(base,{name,slug,username,password,can_publish_templates})
       ElMessage.success('已开通，管理员登录名为 ' + data.login)
     } else {
       const path = base + '/' + company.value.id + '/accounts'
       const {device_code, name, expires_on} = form
-      if (renewing.value) await http.put(path + '/' + encodeURIComponent(device_code),{expires_on})
-      else await http.post(path,{device_code,name,expires_on})
-      ElMessage.success(renewing.value ? '已保存到期日' : '已分配企微')
+      if (renewing.value) await http.put(path + '/' + encodeURIComponent(device_code),{expires_on:expires_on || ''})
+      else await http.post(path,{device_code,name})
+      ElMessage.success(renewing.value ? '已保存期限' : '已分配企微')
     }
     visible.value = false
     await load()
