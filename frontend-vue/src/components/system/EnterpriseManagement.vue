@@ -1,8 +1,9 @@
 <template>
-  <section class="enterprises" aria-label="企业管理" v-loading="loading">
+  <section id="enterprise-management" class="enterprises" aria-label="企业管理" v-loading="loading">
     <div class="page-header">
       <h3>企业管理</h3>
       <div>
+        <router-link class="workbench-link" to="/dashboard">查看永城工作台</router-link>
         <el-button @click="load">刷新企业</el-button>
         <el-button type="primary" plain @click="open()">开通企业</el-button>
       </div>
@@ -25,9 +26,18 @@
           <span v-if="!row.accounts.length" class="note">待分配</span>
           <div v-for="account in row.accounts" :key="account.device_code" class="account">
             <span>{{ account.name }} · {{ account.device_code }}</span>
-            <span>{{ account.expires_on || '内测 · 长期有效' }}</span>
+            <span>{{ account.expires_on || '内测 · 长期有效' }} · {{ account.connection === 'online' ? '已连接' : account.connection === 'scanning' ? '待扫码' : account.connection === 'offline' ? '掉线' : '未连接' }}</span>
             <el-button link type="primary" @click="open(row, account)">设置期限</el-button>
           </div>
+        </template>
+      </el-table-column>
+      <el-table-column label="接待状态" min-width="146">
+        <template #default="{row}">
+          <template v-if="row.accounts.length">
+            <div>发送队列 {{ row.service.pending }}</div>
+            <div class="note">今日 Dify 失败 {{ row.service.dify_failed }} · AI 异常 {{ row.service.ai_abnormal }}</div>
+          </template>
+          <span v-else class="note">暂无企微账号</span>
         </template>
       </el-table-column>
       <el-table-column label="发布公共模板" width="122">
@@ -94,8 +104,8 @@ import { ref, reactive, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import http from '../../api/http'
 
-type Account = {device_code: string; name: string; expires_on: string}
-type Company = {id: number; can_publish_templates:boolean; slug: string; name: string; active: boolean; accounts: Account[]; usage: {tokens: number|null; requests: number; missing: number}}
+type Account = {device_code: string; name: string; expires_on: string; connection: string}
+type Company = {id: number; can_publish_templates: boolean; slug: string; name: string; active: boolean; accounts: Account[]; service: {pending: number; dify_failed: number; ai_abnormal: number}; usage: {tokens: number|null; requests: number; missing: number}}
 const base = '/api/v1/enterprises'
 const companies = ref<Company[]>([])
 const available = ref<Account[]>([])
@@ -167,6 +177,7 @@ async function save() {
 </script>
 
 <style scoped>
+.workbench-link { color: var(--el-color-primary); margin-right: 12px; }
 .enterprises { margin-bottom: 22px; padding: 18px 22px; border: 1px solid var(--el-border-color-lighter); border-radius: 10px; background: var(--el-bg-color); }
 h3 { margin: 0; font-size: 16px; }
 .account { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 12px; padding: 4px 0; }

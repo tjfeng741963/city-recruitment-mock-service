@@ -391,3 +391,79 @@ it("installs a reviewed public version once into a blank position and preserves 
     db.close();
   }
 });
+
+it("isolates the recruitment home, queue totals and archive links by enterprise and recruiter", async () => {
+  const alpha = await company("alpha");
+  const beta = await company("beta");
+  const code = "WORKBENCH-ACCOUNT";
+  app.db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES (?,'enabled',?)")
+    .run("Test", JSON.stringify({ device_code: code, observe_only: true }));
+  const device = new DeviceBridgeStore(app.db).pair(code);
+  await call(platform, "enterprises/" + alpha.id + "/accounts", "POST",
+    { device_code: code, name: "松下招聘", expires_on: "2099-01-01" });
+  const alias = (await call(alpha.token, "agent/devices")).items[0].device_code;
+  const bridge = "bridge/devices/" + code;
+  await call(device, bridge + "/heartbeat", "POST", { state: "online", account_id: "123" });
+  const session = "S:123_456";
+  await call(device, bridge + "/inbound", "POST",
+    { event_id: "workbench-inbound", contact_id: session, nickname: "。", content: "报名" });
+
+  const endpoint = "agent/recruitment-home";
+  const earlier = await call(alpha.token, endpoint);
+  expect(earlier).toMatchObject({ incomplete: 1, pending: 0, new_today: 1 });
+  expect(earlier.trend).toHaveLength(7);
+  const now = Date.now();
+  await call(device, bridge + "/reply-queue/sync", "POST", {
+    account_id: "123", epoch: "workbench", sequence: 1, observed_at: now, total: 1, executable: 1,
+    items: [{ conv_id: session, message_id: "x", version: "v1", state: "pending", queued_at: now, nickname: "。" }],
+  });
+  const alphaDb = business(alpha.id);
+  try {
+    alphaDb.prepare("INSERT INTO cities(id,city_name) VALUES(1,'测试城市')").run();
+    alphaDb.prepare(`INSERT INTO service_positions(id,city_id,position_name,status,data_json)
+      VALUES (500,1,'测试岗位','enabled',?)`).run(JSON.stringify({
+        interview_points: [{ name: "正门", address: "正门地址" }],
+        interview_extra_slots: [{ date: new Date(Date.parse(earlier.date) + 86_400_000).toISOString().slice(0, 10),
+          start: "12:00", end: "12:30", point: "正门" }],
+      }));
+    alphaDb.prepare(`INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time,interview_confirmed)
+      VALUES (?,500,'测试候选人','13800000000',?,'12:00',1)`).run(session, earlier.date);
+    alphaDb.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,kind,created_at)
+      VALUES ('workbench-group',?,1,'R:fixture','','group-notify:' || ?,'group-notify',?)`).run(alias,session,now);
+    alphaDb.prepare(`INSERT INTO agent_multi_applicants(device_code,account_id,session_key,position_id,name,phone,
+      interview_date,interview_time,admitted_at) VALUES (?,'123',?,500,'同行报名','13900000000',?,'12:00',?)`)
+      .run(alias,session,earlier.date,now);
+  } finally { alphaDb.close(); }
+
+  const result = await call(alpha.token, endpoint);
+  expect(result).toMatchObject({ incomplete: 0, pending: 1, group: 2, interviews_today: 1, new_today: 1 });
+  expect(result.tasks).toEqual(expect.arrayContaining([
+    expect.objectContaining({ name: "。", device_code: alias, customer_id: expect.any(Number), label: "等待回复" }),
+    expect.objectContaining({ name: "测试候选人", registration: session, label: "报名群名单待发送" }),
+    expect.objectContaining({ name: "同行报名", registration: session, label: "报名群名单未入队" }),
+  ]));
+  expect(result.slots).toEqual(expect.arrayContaining([expect.objectContaining({ extra: true, position_id: 500, count: 0 })]));
+  expect(JSON.stringify(result)).not.toContain("13800000000");
+  expect(await call(beta.token, endpoint)).toMatchObject({ accounts: [], tasks: [], slots: [], interviews_today: 0 });
+  expect((await call(beta.token, "agent/archive/list")).items).toEqual([]);
+  await call(beta.token, endpoint + "?device_code=" + alias, "GET", undefined, 403);
+  expect((await call(platform, endpoint)).accounts.map((row: {code:string}) => row.code)).not.toContain(alias);
+  const listing = await call(platform, "enterprises");
+  expect(listing.items.find((row: {id:number}) => row.id === alpha.id)).toMatchObject({ service: { pending: 1 } });
+  expect(JSON.stringify(listing)).not.toContain("测试候选人");
+
+  const recruiter = await call(alpha.token, "auth/users", "POST", {
+    username: "worker", password, role: "recruiter", scopes: [{ type: "city", id: "1" }],
+  });
+  const worker = await login("alpha/worker");
+  await call(worker, endpoint + "?device_code=" + alias, "GET", undefined, 403);
+  expect((await call(worker, "agent/archive/list")).items).toEqual([]);
+  const scoped = business(alpha.id);
+  try {
+    scoped.prepare("INSERT INTO user_scope_assignments(user_id,scope_type,scope_id) VALUES (?,'device',?)").run(recruiter.id,alias);
+  } finally { scoped.close(); }
+  expect((await call(worker, endpoint + "?device_code=" + alias)).pending).toBe(1);
+  expect((await call(worker, "agent/archive/list")).items).toEqual([
+    expect.objectContaining({ session_key: session, position_id: 500 }),
+  ]);
+});

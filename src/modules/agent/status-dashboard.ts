@@ -93,9 +93,18 @@ export function readStatusDashboard(db: DatabaseSync, scope: UserScope, now: Dat
 
   const state_distribution: Record<string, number> = {};
   const monthlyCounts = new Map<string, DailyCount>();
+  const week = Array.from({ length: 7 }, (_, index) => new Date(
+    dayStartMs + (index - 6) * 86_400_000 + SHANGHAI_OFFSET_MS
+  ).toISOString().slice(0, 10));
+  const recent = new Map(week.map(day => [day, { total: 0, invited: 0 }]));
   const month = today.slice(0, 7);
   for (const row of counts) {
     state_distribution[row.display_state] = (state_distribution[row.display_state] ?? 0) + row.count;
+    const recentDay = row.day && recent.get(row.day);
+    if (recentDay) {
+      recentDay.total += row.count;
+      recentDay.invited += row.invited;
+    }
     if (row.day?.startsWith(month)) {
       const point = monthlyCounts.get(row.day) ?? { total: 0, invited: 0 };
       point.total += row.count;
@@ -112,5 +121,6 @@ export function readStatusDashboard(db: DatabaseSync, scope: UserScope, now: Dat
     devices: { total: configured.length, active_today: activeToday },
     messages: { total, hourly },
     state_distribution, device_ranking, daily_trend,
+    recent_trend: Array.from(recent, ([date, count]) => ({ date, ...count })),
   };
 }

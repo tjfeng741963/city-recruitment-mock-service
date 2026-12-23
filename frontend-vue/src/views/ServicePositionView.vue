@@ -360,7 +360,12 @@ async function removePosition(row: PositionRow): Promise<void> {
   }
 }
 
-onMounted(load)
+onMounted(async () => {
+  await load()
+  if (route.query.interview !== '1') return
+  const row = positions.value.find(position => String(position.id) === route.query.position_id)
+  if (row) openEdit(row, true)
+})
 </script>
 
 <style scoped>

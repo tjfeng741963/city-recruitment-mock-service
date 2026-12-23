@@ -689,6 +689,7 @@ async function loadDevices(): Promise<void> {
       const selection = selectDevice(device, true)
       const selected = deviceSelection
       await selection
+      if (selected === deviceSelection && route.query.queue === '1') openQueue(device)
       if (typeof linkedCustomer === 'string' && selected === deviceSelection) {
         const conversation = conversations.value.find(item => String(item.customer_id) === linkedCustomer)
         if (conversation) await selectConversation(conversation)
