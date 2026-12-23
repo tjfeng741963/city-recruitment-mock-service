@@ -92,9 +92,9 @@
           </template>
         </el-table-column>
 
-        <el-table-column v-if="enterprise" label="包月到期日" width="155">
+        <el-table-column v-if="enterprise" label="服务期限" width="155">
           <template #default="{ row }">
-            <div>{{ row.expires_on }}</div>
+            <div>{{ row.expires_on === '' ? '内测 · 长期有效' : row.expires_on }}</div>
             <el-tag v-if="row.expired" type="danger">已到期</el-tag>
             <el-tag v-else-if="row.paused" type="info">已暂停接待</el-tag>
             <span v-else class="muted">{{ row.reply_ready ? '自动回复就绪' : '自动回复待确认' }}</span>

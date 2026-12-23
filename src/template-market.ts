@@ -23,7 +23,16 @@ type Draft = {
   question: string;
   answer: string;
 };
-type Published = { id: number; name: string; version: number; content: string; published: number };
+type Published = {
+  id: number;
+  name: string;
+  version: number;
+  content: string;
+  published: number;
+  created_at: string;
+  publisher_enterprise_id: number | null;
+  media_snapshot: string | null;
+};
 type Body = Record<string, unknown>;
 const admin = { preHandler: rolePreHandler("admin") };
 const base = "/api/v1/templates";
@@ -40,20 +49,49 @@ function publicText(value: unknown) {
   return value.trim();
 }
 
-function copyMedia(db: DatabaseSync, platform: DatabaseSync, asset: Asset, position: number) {
-  const row = platform
-    .prepare(
-      `SELECT storage_path FROM media_assets WHERE name=? AND kind=? AND sha256=?
-    AND status='enabled' AND position_id=0`,
-    )
-    .get(asset.name, asset.kind, asset.sha256);
-  const source = row && enterpriseContext.exit(() => mediaAbsolutePath(String(row.storage_path)));
+function readAsset(source: string | null, asset: Asset) {
   if (!source || !existsSync(source))
     throw Object.assign(new Error("公共素材已变更，请重新选择模板"), { statusCode: 409 });
   const bytes = readFileSync(source);
   if (createHash("sha256").update(bytes).digest("hex") !== asset.sha256) {
     throw Object.assign(new Error("公共素材校验失败"), { statusCode: 409 });
   }
+  return bytes;
+}
+
+function snapshotMedia(storagePath: string, asset: Asset) {
+  const bytes = readAsset(mediaAbsolutePath(storagePath), asset);
+  const filename = path.basename(storagePath);
+  if (!/^[a-f0-9]{64}\.[a-z0-9]+$/.test(filename) || !filename.startsWith(asset.sha256 + ".")) {
+    throw Object.assign(new Error("素材文件名无效，请重新上传"), { statusCode: 422 });
+  }
+  const folder = enterpriseContext.exit(() => path.join(mediaDir(), "template-assets"));
+  mkdirSync(folder, { recursive: true });
+  const target = path.join(folder, filename);
+  if (existsSync(target)) readAsset(target, asset);
+  else writeFileSync(target, bytes, { flag: "wx" });
+  return filename;
+}
+
+function publicSource(platform: DatabaseSync, template: Published, asset: Asset) {
+  if (template.publisher_enterprise_id !== null) {
+    const file = template.media_snapshot;
+    if (!file || path.basename(file) !== file || !file.startsWith(asset.sha256 + ".")) return null;
+    return mediaAbsolutePath("template-assets/" + file);
+  }
+  const row = platform
+    .prepare(
+      `SELECT storage_path FROM media_assets WHERE name=? AND kind=? AND sha256=?
+    AND status='enabled' AND position_id=0`,
+    )
+    .get(asset.name, asset.kind, asset.sha256);
+  return row ? mediaAbsolutePath(String(row.storage_path)) : null;
+}
+
+function copyMedia(db: DatabaseSync, platform: DatabaseSync, template: Published, asset: Asset, position: number) {
+  const source = enterpriseContext.exit(() => publicSource(platform, template, asset));
+  if (!source) throw Object.assign(new Error("公共素材不可用，请重新选择模板"), { statusCode: 409 });
+  const bytes = readAsset(source, asset);
   const name = "模板-" + position + "-" + asset.name;
   if (db.prepare("SELECT 1 FROM media_assets WHERE name=?").get(name)) {
     throw Object.assign(new Error("素材库已存在同名文件"), { statusCode: 409 });
@@ -61,7 +99,8 @@ function copyMedia(db: DatabaseSync, platform: DatabaseSync, asset: Asset, posit
   const filename = path.basename(source);
   mkdirSync(mediaDir(), { recursive: true });
   const destination = path.join(mediaDir(), filename);
-  if (!existsSync(destination)) writeFileSync(destination, bytes, { flag: "wx" });
+  if (existsSync(destination)) readAsset(destination, asset);
+  else writeFileSync(destination, bytes, { flag: "wx" });
   db.prepare(
     `INSERT INTO media_assets(name,kind,sha256,storage_path,bytes,status,position_id)
     VALUES (?,?,?,?,?,'enabled',?)`,
@@ -122,7 +161,7 @@ function install(db: DatabaseSync, platform: DatabaseSync, template: Published, 
     );
     addOpening.run(position, 1, "text", opening, 5000);
     addOpening.run(position, 2, "location", JSON.stringify(point), 0);
-    if (draft.media) copyMedia(db, platform, draft.media, position);
+    if (draft.media) copyMedia(db, platform, template, draft.media, position);
     const messages = sharedOpeningParts(db, position);
     try {
       validateSharedOpening(db, position, messages);
@@ -160,11 +199,32 @@ function install(db: DatabaseSync, platform: DatabaseSync, template: Published, 
 
 export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?: EnterpriseContext) {
   const platform = company?.platform ?? db;
+  const owner = company?.id ?? null;
+  function canPublish() {
+    return !company || !!platform
+      .prepare("SELECT 1 FROM enterprise WHERE id=? AND active=1 AND can_publish_templates=1")
+      .get(company.id);
+  }
+
   app.get(base, admin, async () => {
+    const allowed = canPublish();
     const rows = platform
-      .prepare("SELECT * FROM published_template WHERE published=1 OR ?=1 ORDER BY id DESC")
-      .all(company ? 0 : 1) as Published[];
-    return { items: rows.map((row) => ({ ...row, content: JSON.parse(row.content) })) };
+      .prepare(`SELECT * FROM published_template
+        WHERE published=1 OR ?=1 OR publisher_enterprise_id=? ORDER BY id DESC`)
+      .all(company ? 0 : 1, allowed ? owner : null) as Published[];
+    return {
+      can_publish: allowed,
+      items: rows.map((row) => ({
+        id: row.id,
+        name: row.name,
+        version: row.version,
+        published: row.published,
+        created_at: row.created_at,
+        content: JSON.parse(row.content),
+        can_version: allowed && row.publisher_enterprise_id === owner,
+        can_manage: !company || (allowed && row.publisher_enterprise_id === owner),
+      })),
+    };
   });
   app.post<{ Params: { id: string }; Body: { position_id: number } }>(
     base + "/:id/install",
@@ -183,8 +243,8 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
       .get(Number(request.params.position));
     return { formats: row ?? null };
   });
-  if (company) return;
   app.post<{ Body: Body }>(base, admin, async (request, reply) => {
+    if (!canPublish()) return reply.code(403).send({ detail: "未授权发布模板" });
     const body = request.body ?? {};
     const name = publicText(body.name);
     const draft: Draft = {
@@ -196,13 +256,17 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
       question: publicText(body.question),
       answer: publicText(body.answer),
     };
+    let storagePath = "";
     if (body.media_id) {
       const row = db
-        .prepare("SELECT name,kind,sha256 FROM media_assets WHERE id=? AND position_id=0 AND status='enabled'")
-        .get(Number(body.media_id)) as Asset | undefined;
+        .prepare("SELECT name,kind,sha256,storage_path FROM media_assets WHERE id=? AND position_id=0 AND status='enabled'")
+        .get(Number(body.media_id)) as (Asset & { storage_path: string }) | undefined;
       if (!row || !publicText(row.name) || row.name.length > 170)
         return reply.code(422).send({ detail: "请选择已授权的通用素材" });
-      draft.media = row;
+      if ((company || body.media_sha256 !== undefined) && body.media_sha256 !== row.sha256)
+        return reply.code(409).send({ detail: "所选素材已变更，请重新打开模板核对后发布" });
+      storagePath = row.storage_path;
+      draft.media = { name: row.name, kind: row.kind, sha256: row.sha256 };
     }
     if (
       !validNoticeTemplate(draft.notice) ||
@@ -225,22 +289,36 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
         .code(422)
         .send({ detail: "请填写完整的脱敏模板，保留开场中的 {岗位} 和 {工资}，并确认可公开发布" });
     }
-    return db
-      .prepare(
-        `INSERT INTO published_template(name,version,content)
-      SELECT ?,coalesce(max(version),0)+1,? FROM published_template WHERE name=? RETURNING id,version`,
-      )
-      .get(name, JSON.stringify(draft), name);
+    platform.exec("BEGIN IMMEDIATE");
+    try {
+      const last = platform
+        .prepare("SELECT publisher_enterprise_id,version FROM published_template WHERE name=? ORDER BY version DESC LIMIT 1")
+        .get(name);
+      if (last && last.publisher_enterprise_id !== owner) {
+        throw Object.assign(new Error("模板名称已被使用，请更换名称"), { statusCode: 409 });
+      }
+      const snapshot = company && draft.media ? snapshotMedia(storagePath, draft.media) : null;
+      const created = platform
+        .prepare(`INSERT INTO published_template(name,version,content,publisher_enterprise_id,media_snapshot)
+          VALUES (?,?,?,?,?) RETURNING id,version`)
+        .get(name, Number(last?.version ?? 0) + 1, JSON.stringify(draft), owner, snapshot);
+      platform.exec("COMMIT");
+      return created;
+    } catch (error) {
+      platform.exec("ROLLBACK");
+      throw error;
+    }
   });
   app.put<{ Params: { id: string }; Body: { published: boolean } }>(
     base + "/:id",
     admin,
     async (request, reply) => {
+      if (!canPublish()) return reply.code(403).send({ detail: "未授权管理模板" });
       if (typeof request.body?.published !== "boolean")
         return reply.code(422).send({ detail: "请选择上下架状态" });
-      const result = db
-        .prepare("UPDATE published_template SET published=? WHERE id=?")
-        .run(Number(request.body.published), Number(request.params.id));
+      const result = platform
+        .prepare("UPDATE published_template SET published=? WHERE id=? AND (?=1 OR publisher_enterprise_id=?)")
+        .run(Number(request.body.published), Number(request.params.id), company ? 0 : 1, owner);
       if (!result.changes) return reply.code(404).send({ detail: "模板不存在" });
       return { success: true };
     },
