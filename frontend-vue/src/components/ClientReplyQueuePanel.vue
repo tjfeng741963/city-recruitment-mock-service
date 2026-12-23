@@ -6,7 +6,7 @@
       <el-button size="small" :loading="loading" @click="load">刷新</el-button>
     </div>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
-    <el-alert v-if="queue && !queue.supported" title="客户端尚未上报完整队列，请检查客户端版本与连接。" type="info" :closable="false" />
+    <el-alert v-if="queue && !queue.supported" title="队列尚未同步完整，请刷新后重试。" type="info" :closable="false" />
     <el-alert v-else-if="queue?.stale" title="队列同步已过期，恢复连接并刷新后才能调整。" type="warning" :closable="false" />
     <el-table :data="queue?.items || []" row-key="conv_id" size="small" empty-text="当前没有待处理的来信">
       <el-table-column label="顺序" width="56" prop="order" />

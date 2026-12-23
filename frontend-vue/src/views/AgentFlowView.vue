@@ -61,12 +61,12 @@
     </div>
 
     <div v-if="savedFlow && !loading" class="runtime-status-bar">
-      <span><strong>绑定设备</strong>：{{ boundDevices.length ? boundDevices.map(device => device.device_code).join('、') : devicesAvailable ? '未绑定设备，当前无人执行该岗位' : '设备列表读取失败，绑定状态未知' }}</span>
+      <span><strong>绑定设备</strong>：{{ boundDevices.length ? boundDevices.map(device => auth.user?.enterprise ? device.device_name || device.name : device.device_code).join('、') : devicesAvailable ? '未绑定设备，当前无人执行该岗位' : '设备列表读取失败，绑定状态未知' }}</span>
       <span class="field-note">系统 Agent 保存路径：{{ savedFlow.status === 'enabled' ? '节点流程' : '旧开场' }}；保存版本 {{ savedFlow.status === 'enabled' ? `v${savedFlow.version}` : openingVersion ? openingVersion.slice(0, 10) : '未知' }}</span>
       <el-button link type="primary" @click="runtimeDetails = !runtimeDetails">{{ runtimeDetails ? '收起运行说明' : '查看运行说明与状态' }}</el-button>
     </div>
 
-    <div v-if="boundDevices.length && savedFlow && !loading" class="config-sync-status">
+    <div v-if="!auth.user?.enterprise && boundDevices.length && savedFlow && !loading" class="config-sync-status">
       <div v-for="device in boundDevices" :key="device.device_code" class="config-sync-row">
         <strong>{{ device.device_code }}</strong>
         <el-tag size="small" :title="syncView(device.device_code).detail" :type="syncView(device.device_code).state === 'synced' ? 'success' : syncView(device.device_code).state === 'blocked' ? 'danger' : 'info'">{{ syncView(device.device_code).label }}</el-tag>
@@ -84,14 +84,15 @@
     </div>
 
     <div v-if="runtimeDetails && savedFlow" class="runtime-details">
-      <p>这里显示按服务器配置推导的路径。没有运行客户端、企微未登录或没有客户触发时，不会自动发送。网页点击节点只查看配置。</p>
+      <p v-if="auth.user?.enterprise">这里展示已保存的接待流程。实际发送记录可在对话管理查看。</p>
+      <p v-else>这里显示按服务器配置推导的路径。没有运行客户端、企微未登录或没有客户触发时，不会自动发送。网页点击节点只查看配置。</p>
       <p v-if="isDirty">编辑器有未保存修改；实际执行路径仍使用上次保存的 v{{ savedFlow.version }}。</p>
       <p v-if="savedFlow.shared_opening?.length">岗位和画布共用开场。节点连接控制等待和后续步骤。</p>
       <p v-else-if="contentMatches">节点内容与旧开场逐条一致；等待方式仍以节点连接为准，内容一致不代表发送节奏一致。</p>
       <p v-else>节点流程与旧开场内容不同。启用时走节点流程，停用时新客户走旧开场；已有会话保留自己的流程快照。</p>
       <p>节点流程会在本轮文本确认发到目标会话后发送素材。按需素材随答复选择。</p>
       <div v-for="device in boundDevices" :key="device.device_code" class="device-evidence">
-        <strong>{{ device.device_code }}</strong> · 最后心跳 {{ formatTime(device.last_online) }}
+        <strong>{{ auth.user?.enterprise ? device.device_name || device.name : device.device_code }}</strong> · 最后心跳 {{ formatTime(device.last_online) }}
         <template v-if="mirrorErrors.includes(device.device_code)"> · 状态汇总读取失败</template>
         <template v-else-if="!mirrors.some(row => row.device_code === device.device_code)"> · 没有流程状态上报；无法证明该设备已执行节点</template>
         <div v-for="row in mirrors.filter(item => item.device_code === device.device_code)" :key="`${row.position_id}-${row.flow_version}-${row.node_key}-${row.phase}`">
@@ -354,7 +355,7 @@
                         <el-form-item label="轮到本条后等待（秒）" class="compact-item">
                           <el-input-number :model-value="(part.delay_before_ms ?? 0) / 1000" :min="0" :max="60" :step="0.5" :precision="1"
                             controls-position="right" @update:model-value="(value: number | undefined) => part.delay_before_ms = Math.round((value ?? 0) * 1000)" />
-                          <div class="field-note">新版 Windows 按列表顺序发送。请在同一节点保留一条文字、图片或视频，以兼容旧客户端。</div>
+                          <div v-if="!auth.user?.enterprise" class="field-note">新版 Windows 按列表顺序发送。请在同一节点保留一条文字、图片或视频，以兼容旧客户端。</div>
                         </el-form-item>
                       </template>
                       <el-select
@@ -616,7 +617,7 @@ const displayEdgeIndex = computed(() => viewMode.value === 'runtime' ? runtimeEd
 const runtimeNode = computed(() => runtimeFlow.value.nodes.find(node => node.node_key === runtimeNodeKey.value) || null)
 const runtimeEdge = computed(() => runtimeEdgeIndex.value === null ? null : runtimeFlow.value.edges[runtimeEdgeIndex.value] || null)
 const contentMatches = computed(() => Boolean(savedFlow.value?.nodes.length && compareOpeningContents(savedFlow.value, legacyOpenings.value)))
-const selectedNodeExplanation = computed(() => selectedNode.value && flow.value ? describeRuntimeNode(selectedNode.value, flow.value, false) : [])
+const selectedNodeExplanation = computed(() => selectedNode.value && flow.value ? describeRuntimeNode(selectedNode.value, flow.value, false, !!auth.user?.enterprise) : [])
 
 const isDirty = computed(() => Boolean(flow.value && JSON.stringify(flow.value) !== baseline.value))
 const nextFlowStatus = computed(() => savedFlow.value?.status === 'enabled' ? 'disabled' : 'enabled')
@@ -767,6 +768,7 @@ function onLocationPointSaved(): void {
 }
 
 async function loadClientSync(id: number, sequence: number): Promise<void> {
+  if (auth.user?.enterprise) return
   const scoped = devices.value.filter(device => Number(device.position_id) === id)
   const results = await Promise.all(scoped.map(async device => {
     try { const { data } = await agentApi.configSync(device.device_code); return [device.device_code, data] as const }

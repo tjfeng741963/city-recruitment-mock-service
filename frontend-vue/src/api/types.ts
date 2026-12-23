@@ -81,6 +81,7 @@ export interface AgentDevice {
 }
 
 export interface User {
+  enterprise?: { name: string; slug: string }
   id?: number
   username: string
   role?: string

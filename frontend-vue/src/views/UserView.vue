@@ -10,6 +10,8 @@
       </div>
     </div>
 
+    <EnterpriseManagement v-if="auth.user?.role === 'admin' && !auth.user.enterprise" />
+    <div v-if="auth.user?.enterprise" class="page-header">员工登录名格式为 {{ auth.user.enterprise.slug }}/用户名</div>
     <div class="stats-row">
       <div class="stat-card">
         <div class="stat-value">{{ users.length }}</div>
@@ -137,6 +139,7 @@
 </template>
 
 <script setup lang="ts">
+import EnterpriseManagement from '../components/system/EnterpriseManagement.vue'
 import {  computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh, Search } from '@element-plus/icons-vue'

@@ -10,7 +10,7 @@
 
       <section class="yuanyi-login__access" aria-labelledby="yuanyi-login-title">
         <div class="yuanyi-login__content">
-          <h1 id="yuanyi-login-title">登录</h1>
+          <h1 id="yuanyi-login-title">源绎AI系统</h1>
 
           <form class="yuanyi-login__form" novalidate @submit.prevent="handleSubmit">
             <div class="yuanyi-login__field">
@@ -21,6 +21,7 @@
                 v-model="form.username"
                 name="username"
                 autocomplete="username"
+                placeholder="用户名或企业代码/用户名"
                 autocapitalize="none"
                 spellcheck="false"
                 required

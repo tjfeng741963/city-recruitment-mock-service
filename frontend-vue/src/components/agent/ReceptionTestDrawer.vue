@@ -9,8 +9,8 @@
       </el-select>
 
       <div class="hint">仅生成模拟回答，不发给客户。</div>
-      <div id="reception-test-line-label" class="line-label">测试线路</div>
-      <el-radio-group v-model="engine" aria-labelledby="reception-test-line-label" :disabled="waitingForAccount">
+      <div v-if="!enterprise" id="reception-test-line-label" class="line-label">测试线路</div>
+      <el-radio-group v-if="!enterprise" v-model="engine" aria-labelledby="reception-test-line-label" :disabled="waitingForAccount">
         <el-radio-button label="系统 Agent" value="agent" />
         <el-radio-button label="Dify 工作流" value="dify" />
       </el-radio-group>
@@ -58,7 +58,7 @@
         当前是对比测试，此微信账号的回复来源仍为{{ confirmedEngine === 'agent' ? '系统 Agent' : 'Dify 工作流' }}。
       </p>
 
-      <details :open="!!initialDevice" class="account-settings">
+      <details v-if="!enterprise" :open="!!initialDevice" class="account-settings">
         <summary>账号回复来源</summary>
         <el-select v-model="deviceCode" aria-label="选择微信账号" placeholder="选择微信账号"
           filterable clearable :loading="accountsLoading">
@@ -83,6 +83,8 @@ import { describeFavoriteLocation, locationPointOptions } from './favorite-locat
 import { agentApi, devicesApi, type AgentDeviceItem } from '../../api/agent'
 import type { ServicePosition } from '../../api/types'
 
+import { useAuthStore } from '../../stores/auth'
+const enterprise = !!useAuthStore().user?.enterprise
 type Engine = 'agent' | 'dify'
 const visible = defineModel<boolean>({ required: true })
 const props = defineProps<{
@@ -93,7 +95,7 @@ const props = defineProps<{
   initialDevice: string
 }>()
 
-const engine = ref<Engine | undefined>(props.initialDevice ? undefined : props.initialEngine)
+const engine = ref<Engine | undefined>(enterprise ? 'agent' : props.initialDevice ? undefined : props.initialEngine)
 const testPosition = ref<number | undefined>(props.initialDevice ? undefined : props.positionId || undefined)
 const question = ref('')
 const testPoint = ref<string>()

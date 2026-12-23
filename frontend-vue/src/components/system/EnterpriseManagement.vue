@@ -1,0 +1,157 @@
+<template>
+  <section class="enterprises" aria-label="企业管理" v-loading="loading">
+    <div class="page-header">
+      <h3>企业管理</h3>
+      <div>
+        <el-button @click="load">刷新企业</el-button>
+        <el-button type="primary" plain @click="open()">开通企业</el-button>
+      </div>
+    </div>
+    <el-alert v-if="error" type="error" :title="error" :closable="false" />
+    <el-table :data="companies" empty-text="尚未开通企业" row-key="id">
+      <el-table-column label="企业" min-width="158">
+        <template #default="{row}">
+          <strong>{{ row.name }}</strong>
+          <div class="note">登录前缀 {{ row.slug }}/</div>
+        </template>
+      </el-table-column>
+      <el-table-column label="状态" width="88">
+        <template #default="{row}">
+          <el-tag :type="row.active ? 'success' : 'info'">{{ row.active ? '正常' : '已暂停' }}</el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column label="企微账号 · 包月到期日（北京时间）" min-width="310">
+        <template #default="{row}">
+          <span v-if="!row.accounts.length" class="note">待分配</span>
+          <div v-for="account in row.accounts" :key="account.device_code" class="account">
+            <span>{{ account.name }} · {{ account.device_code }}</span>
+            <span>{{ account.expires_on }}</span>
+            <el-button link type="primary" @click="open(row, account)">续费</el-button>
+          </div>
+        </template>
+      </el-table-column>
+      <el-table-column label="本月 Token" width="146">
+        <template #default="{row}">
+          {{ row.usage.tokens?.toLocaleString() ?? (row.usage.requests ? '待回报' : '0') }}
+          <div v-if="row.usage.missing" class="note">{{ row.usage.missing }} 次未回报</div>
+        </template>
+      </el-table-column>
+      <el-table-column label="操作" width="170">
+        <template #default="{row}">
+          <el-button link type="primary" :disabled="!row.active" @click="open(row)">分配企微</el-button>
+          <el-popconfirm :title="row.active ? '暂停后将停止企业登录和接待，确认暂停？' : '确定恢复企业服务？'" @confirm="toggle(row)">
+            <template #reference><el-button link>{{ row.active ? '暂停' : '恢复' }}</el-button></template>
+          </el-popconfirm>
+        </template>
+      </el-table-column>
+    </el-table>
+    <el-dialog v-model="visible" :title="!company ? '开通企业' : (renewing ? '续费 · ' : '分配企微 · ') + company.name"
+      width="min(460px, 94vw)" :close-on-click-modal="false" @closed="form.password = ''">
+      <el-form label-position="top" @submit.prevent="save">
+        <template v-if="!company">
+          <el-form-item label="企业名称"><el-input v-model.trim="form.name" maxlength="64" /></el-form-item>
+          <el-form-item label="企业代码"><el-input v-model.trim="form.slug" placeholder="2 至 32 位小写字母、数字或短横线" /></el-form-item>
+          <el-form-item label="管理员用户名">
+            <el-input v-model.trim="form.username"><template #prepend>{{ form.slug.toLowerCase() || '企业代码' }}/</template></el-input>
+          </el-form-item>
+          <el-form-item label="初始密码"><el-input v-model="form.password" type="password" autocomplete="new-password" placeholder="8 至 128 位" /></el-form-item>
+        </template>
+        <template v-else>
+          <el-form-item v-if="!renewing" label="空闲账号">
+            <el-select v-model="form.device_code" filterable no-data-text="暂无已配对且无业务记录的空闲账号">
+              <el-option v-for="item in available" :key="item.device_code" :value="item.device_code" :label="item.name + ' · ' + item.device_code" />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="!renewing" label="企业可见的账号名称"><el-input v-model.trim="form.name" /></el-form-item>
+          <p v-else>{{ form.name }} · {{ form.device_code }}</p>
+          <el-form-item label="包月到期日（含当天，北京时间）">
+            <el-date-picker v-model="form.expires_on" value-format="YYYY-MM-DD" :clearable="false" />
+          </el-form-item>
+          <p class="note" v-if="!renewing">分配后由该企业独占。接待默认暂停，请先设置岗位和报名群。</p>
+        </template>
+        <el-alert v-if="issue" :title="issue" type="error" :closable="false" />
+      </el-form>
+      <template #footer>
+        <el-button :disabled="saving" @click="visible = false">取消</el-button>
+        <el-button type="primary" :loading="saving" @click="save">{{ !company ? '确认开通' : renewing ? '保存到期日' : '确认分配' }}</el-button>
+      </template>
+    </el-dialog>
+  </section>
+</template>
+
+<script setup lang="ts">
+import { ref, reactive, onMounted } from 'vue'
+import { ElMessage } from 'element-plus'
+import http from '../../api/http'
+
+type Account = {device_code: string; name: string; expires_on: string}
+type Company = {id: number; slug: string; name: string; active: boolean; accounts: Account[]; usage: {tokens: number|null; requests: number; missing: number}}
+const base = '/api/v1/enterprises'
+const companies = ref<Company[]>([])
+const available = ref<Account[]>([])
+const company = ref<Company>()
+const loading = ref(false)
+const saving = ref(false)
+const visible = ref(false)
+const renewing = ref(false)
+const error = ref('')
+const issue = ref('')
+const form = reactive({name:'',slug:'',username:'',password:'',device_code:'',expires_on:''})
+
+async function load() {
+  loading.value = true
+  error.value = ''
+  try {
+    const {data} = await http.get(base)
+    companies.value = data.items
+    available.value = data.available
+  } catch { error.value = '无法读取企业，请刷新重试' }
+  finally { loading.value = false }
+}
+onMounted(load)
+
+function open(target?: Company, account?: Account) {
+  company.value = target
+  renewing.value = !!account
+  issue.value = ''
+  Object.assign(form, {name: account?.name || '', slug:'', username:'', password:'', device_code:account?.device_code || '', expires_on:account?.expires_on || ''})
+  visible.value = true
+}
+
+async function toggle(row: Company) {
+  try {
+    await http.put(base + '/' + row.id, {active: !row.active})
+    await load()
+  } catch { ElMessage.error('更新失败，请刷新企业状态') }
+}
+
+async function save() {
+  if (saving.value) return
+  saving.value = true
+  issue.value = ''
+  try {
+    if (!company.value) {
+      const {name,slug,username,password} = form
+      const {data} = await http.post(base,{name,slug,username,password})
+      ElMessage.success('已开通，管理员登录名为 ' + data.login)
+    } else {
+      const path = base + '/' + company.value.id + '/accounts'
+      const {device_code, name, expires_on} = form
+      if (renewing.value) await http.put(path + '/' + encodeURIComponent(device_code),{expires_on})
+      else await http.post(path,{device_code,name,expires_on})
+      ElMessage.success(renewing.value ? '已保存到期日' : '已分配企微')
+    }
+    visible.value = false
+    await load()
+  } catch (err: any) {
+    issue.value = err.response?.data?.detail || '操作失败，请刷新确认'
+  } finally { saving.value = false }
+}
+</script>
+
+<style scoped>
+.enterprises { margin-bottom: 22px; padding: 18px 22px; border: 1px solid var(--el-border-color-lighter); border-radius: 10px; background: var(--el-bg-color); }
+h3 { margin: 0; font-size: 16px; }
+.account { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 12px; padding: 4px 0; }
+.note { font-size: 13px; color: var(--el-text-color-secondary); }
+</style>

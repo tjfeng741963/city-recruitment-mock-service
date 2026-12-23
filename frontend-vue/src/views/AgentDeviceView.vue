@@ -6,7 +6,7 @@
       </div>
       <div class="header-actions">
         <el-button :icon="Refresh" :loading="loading" @click="load()">刷新</el-button>
-        <el-button type="primary" :icon="Plus" @click="openCreate">连接新账号</el-button>
+        <el-button v-if="!enterprise" type="primary" :icon="Plus" @click="openCreate">连接新账号</el-button>
       </div>
     </div>
 
@@ -17,11 +17,11 @@
       </div>
       <div class="stat-card">
         <div class="stat-value">{{ onlineCount }}</div>
-        <div class="stat-label">客户端在线</div>
+        <div class="stat-label">{{ enterprise ? '账号在线' : '客户端在线' }}</div>
       </div>
       <div class="stat-card">
         <div class="stat-value">{{ receptionDevices.length - onlineCount }}</div>
-        <div class="stat-label">客户端离线</div>
+        <div class="stat-label">{{ enterprise ? '账号离线' : '客户端离线' }}</div>
       </div>
       <div class="stat-card">
         <div class="stat-value">{{ testCount }}</div>
@@ -33,11 +33,11 @@
       <el-input
         v-model="keyword"
         class="search-input"
-        placeholder="搜索账号备注 / 客户端标识 / 负责人"
+        :placeholder="enterprise ? '搜索账号备注 / 负责人' : '搜索账号备注 / 客户端标识 / 负责人'"
         clearable
         :prefix-icon="Search"
       />
-      <el-select v-model="providerFilter" class="status-select" placeholder="回复来源" clearable>
+      <el-select v-if="!enterprise" v-model="providerFilter" class="status-select" placeholder="回复来源" clearable>
         <el-option label="系统 Agent" value="agent" />
         <el-option label="Dify 工作流" value="dify" />
       </el-select>
@@ -79,20 +79,28 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="客户端标识" min-width="150">
+        <el-table-column :label="enterprise ? '企微登录' : '客户端标识'" min-width="150">
           <template #default="{ row }">
-            <div class="device-code">{{ row.device_code || '-' }}</div>
+            <div v-if="!enterprise" class="device-code">{{ row.device_code || '-' }}</div>
             <el-button v-if="canOpenQr(row) && !isOnline(row)" link type="primary" size="small" @click="openQr(row)">
               扫码登录
             </el-button>
             <div v-else-if="canOpenQr(row)" class="login-state">
-              <span class="online-mark">客户端已连接</span>
+              <span class="online-mark">{{ enterprise ? '账号已连接' : '客户端已连接' }}</span>
               <el-button link type="primary" size="small" @click="openQr(row)">查看登录状态</el-button>
             </div>
           </template>
         </el-table-column>
 
-        <el-table-column label="回复来源" width="216">
+        <el-table-column v-if="enterprise" label="包月到期日" width="155">
+          <template #default="{ row }">
+            <div>{{ row.expires_on }}</div>
+            <el-tag v-if="row.expired" type="danger">已到期</el-tag>
+            <el-tag v-else-if="row.paused" type="info">已暂停接待</el-tag>
+            <span v-else class="muted">{{ row.reply_ready ? '自动回复就绪' : '自动回复待确认' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column v-else label="回复来源" width="216">
           <template #default="{ row }">
             <ReplyModeSwitch v-if="canSwitchMode && row.device_code && !isWebTestDevice(row)"
               :key="row.device_code" :device-code="row.device_code" :current-provider="row.reply_provider"
@@ -109,7 +117,7 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="客户端连接" min-width="164">
+        <el-table-column v-if="!enterprise" label="客户端连接" min-width="164">
           <template #default="{ row }">
             <template v-if="!isWebTestDevice(row) && row.cloud_assignment?.state === 'available'">
               <el-button link type="primary" :loading="cloudRequestCode === row.device_code"
@@ -139,7 +147,7 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="最近心跳" width="180">
+        <el-table-column v-if="!enterprise" label="最近心跳" width="180">
           <template #default="{ row }">
             <span class="muted">{{ row.last_heartbeat_at ? formatDateTime(row.last_heartbeat_at) : row.last_online ? formatDateTime(row.last_online) : '-' }}</span>
             <div v-if="row.client_commit" class="queue-note">
@@ -164,7 +172,7 @@
               <template #dropdown>
                 <el-dropdown-menu>
                   <el-dropdown-item command="groups">查看群组</el-dropdown-item>
-                  <el-dropdown-item command="delete" divided>删除账号配置</el-dropdown-item>
+                  <el-dropdown-item v-if="!enterprise" command="delete" divided>删除账号配置</el-dropdown-item>
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
@@ -211,7 +219,7 @@
         </div>
       </el-alert>
       <el-form label-width="110px">
-        <el-form-item label="客户端标识" required>
+        <el-form-item v-if="!enterprise" label="客户端标识" required>
           <div class="code-row">
             <el-input
               v-model="form.device_code"
@@ -276,6 +284,10 @@
             <NotificationGroupSelect :device-code="editingId ? form.device_code : undefined" v-model="form.group_chat" />
           </el-form-item>
         </div>
+        <el-form-item v-if="formats" label="岗位模板">
+          <el-button plain @click="applyFormats">填入面试和报名群格式</el-button>
+          <span class="form-hint">保存前可在下方核对和编辑</span>
+        </el-form-item>
         <el-form-item label="预约后改备注并通知群">
           <el-switch v-model="form.appointment_dispatch_enabled" />
           <div class="form-hint">开启后，确认面试且姓名手机号齐全时，先修改并核验企微备注，再向上方报名群发送该备注。替代原报名通知，不补发历史登记。</div>
@@ -339,10 +351,10 @@
           @click="requestQrRefresh"
           @keydown.enter="requestQrRefresh"
         >
-          <span>二维码已过期 · 点这里让客户端换一张</span>
+          <span>二维码已过期 · 点击刷新</span>
         </div>
         <p
-          v-if="qrLastRefresh"
+          v-if="qrLastRefresh && !enterprise"
           class="qr-refresh-note"
           :class="`is-${qrLastRefresh.tone}`"
         >{{ qrLastRefresh.text }}</p>
@@ -353,7 +365,7 @@
             @click="requestQrRefresh"
             size="small"
           >刷新二维码</el-button>
-          <span class="qr-refresh-hint">{{ qrRefreshHint }}</span>
+          <span v-if="!enterprise" class="qr-refresh-hint">{{ qrRefreshHint }}</span>
         </div>
         <p v-if="qrCloudTrial && qrFeedback.key === 'expired'" class="dialog-hint">请在云电脑的企微登录窗口刷新二维码，网页会自动更新。</p>
         <div v-if="canSubmitVerifyCode" class="verify-row">
@@ -371,10 +383,10 @@
             提交验证码
           </el-button>
         </div>
-        <p v-if="canSubmitVerifyCode && !verificationInProgress" class="dialog-hint">
+        <p v-if="!enterprise && canSubmitVerifyCode && !verificationInProgress" class="dialog-hint">
           Win 弹出验证码窗口时，输入手机企业微信显示的验证码。若企微要求短信验证，请输入短信中的验证码。
         </p>
-        <p v-if="qrFeedback.key !== 'disabled'" class="dialog-hint">
+        <p v-if="!enterprise && qrFeedback.key !== 'disabled'" class="dialog-hint">
           如果 Win 弹出带倒计时的「设备环境异常」安全验证，请在 Windows 上打开企微验证窗口，
           用手机企业微信扫窗口内的码，并按屏幕提示完成。超时退出后，请在 Win 重新登录，再完成验证。
         </p>
@@ -384,7 +396,7 @@
     </el-dialog>
 
     <!-- 群组抽屉 -->
-    <el-drawer v-model="groupsVisible" :title="`设备群组 · ${groupDevice?.device_code || ''}`" size="420px">
+    <el-drawer v-model="groupsVisible" :title="`账号群组 · ${groupDevice?.name || groupDevice?.device_code || ''}`" size="420px">
       <div v-loading="groupLoading" class="drawer-body">
         <el-alert
           v-if="groupError"
@@ -430,6 +442,7 @@
 
 <script setup lang="ts">
 import { useRoute, useRouter } from 'vue-router'
+import http from '../api/http'
 import { useAuthStore } from '../stores/auth'
 import ReplyModeSwitch from '../components/agent/ReplyModeSwitch.vue'
 import OldCustomerDrawer from '../components/OldCustomerDrawer.vue'
@@ -452,7 +465,8 @@ import {
 } from '../components/basic/city-reception'
 
 const auth = useAuthStore()
-const canSwitchMode = computed(() => auth.user?.role === 'admin')
+const enterprise = computed(() => !!auth.user?.enterprise)
+const canSwitchMode = computed(() => !enterprise.value && auth.user?.role === 'admin')
 const canManageOldCustomers = computed(() => auth.user?.role === 'admin' || auth.user?.role === 'recruiter')
 const oldCustomersVisible = ref(false)
 const oldCustomerDevice = ref<AgentDeviceItem | null>(null)
@@ -590,7 +604,7 @@ function isOnline(device: AgentDeviceItem): boolean {
 
 function canOpenQr(device: AgentDeviceItem): boolean {
   const state = device.cloud_assignment?.state
-  return !isWebTestDevice(device) && (!state || state === 'unavailable' || state === 'connected')
+  return !device.expired && !isWebTestDevice(device) && (!state || state === 'unavailable' || state === 'connected')
 }
 
 let devicePoll: ReturnType<typeof setInterval> | undefined
@@ -740,6 +754,25 @@ function generateDeviceCode(): string {
   return `AG-${out}`
 }
 const form = reactive<DeviceForm>(emptyForm())
+const formats = ref<{notice:string;group_format:string}>()
+watch([() => form.position_id, formVisible], async ([id,visible], _, onCleanup) => {
+  formats.value = undefined
+  if (!id || !visible || auth.user?.role !== 'admin') return
+  let current = true
+  onCleanup(() => { current = false })
+  try {
+    const {data} = await http.get('/api/v1/templates/installed/'+id)
+    if (current) formats.value = data.formats
+  } catch {
+    if (current) ElMessage.warning('岗位通知模板读取失败，请重新打开接待设置')
+  }
+})
+function applyFormats() {
+  if (!formats.value) return
+  form.appointment_notice_template = formats.value.notice
+  form.appointment_group_template = formats.value.group_format
+  ElMessage.success('已填入格式，开启预约通知后可核对')
+}
 const receptionFactoryConflict = computed(() => Boolean(
   form.provider === 'dify' && receptionPosition.value && !positionMatchesFactories(receptionPosition.value, form.factory_ids),
 ))
@@ -985,9 +1018,19 @@ const loginWasConfirmed = ref(false)
 let qrRequest: AbortController | undefined
 let qrTimer: ReturnType<typeof setInterval> | null = null
 
+function accountFeedback(key: string, type: 'success' | 'warning' | 'info' | 'error') {
+  const messages: Record<string,string> = {
+    error:'登录状态读取失败，请重试', loading:'正在确认登录状态', success:'企微登录成功',
+    failed:'登录失败，请联系管理员', disabled:'账号已停用', disconnected:'登录连接已中断',
+    verification: verificationInProgress.value ? '已提交验证码，等待企微确认' : '请按手机企微提示完成验证',
+    expired:'二维码已过期', scan:'请用手机企业微信扫码并确认登录', waiting:'等待企微登录二维码',
+  }
+  return {key, type, title: messages[key] || '请刷新登录状态', detail: ''}
+}
+
 const qrFeedback = computed(() => {
   const feedback = (key: string, title: string, detail: string, type: 'success' | 'warning' | 'info' | 'error' = 'info') =>
-    ({ key, title, detail, type })
+    enterprise.value ? accountFeedback(key, type) : ({ key, title, detail, type })
   if (qrError.value) return feedback('error', '登录状态读取失败', qrError.value, 'error')
   if (!qrResult.value) return feedback('loading', '正在确认登录状态', '等待 Windows 客户端上报。')
   switch (qrResult.value.login_status) {
@@ -1091,9 +1134,9 @@ async function requestQrRefresh(): Promise<void> {
     const { data } = await devicesApi.refreshLoginQr(code)
     qrRefreshAt.value = Date.now()
     if (data.deduped) {
-      ElMessage.info('刚刚已经请求过，客户端正在刷新，请等 3-5 秒')
+      ElMessage.info(enterprise.value ? '正在刷新，请稍候' : '刚刚已经请求过，客户端正在刷新，请等 3-5 秒')
     } else {
-      ElMessage.success('已通知客户端刷新二维码，正在获取新码…')
+      ElMessage.success(enterprise.value ? '正在获取新码…' : '已通知客户端刷新二维码，正在获取新码…')
     }
     // 指令落地有延迟：3 秒后主动拉一次，比干等轮询更早看到新码
     setTimeout(() => { void fetchQr() }, 3000)

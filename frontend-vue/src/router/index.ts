@@ -1,5 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { hasToken } from '../api/auth'
+import { hasToken, readStoredUser } from '../api/auth'
 
 /** 业务页面按路由懒加载。 */
 const router = createRouter({
@@ -59,6 +59,12 @@ const router = createRouter({
           name: 'service-positions',
           component: () => import('../views/ServicePositionView.vue'),
           meta: { title: '招聘岗位', group: '招聘资料' },
+        },
+        {
+          path: 'templates',
+          name: 'templates',
+          component: () => import('../views/TemplateMarketView.vue'),
+          meta: { title: '模板市场', group: '招聘资料' },
         },
         {
           path: 'city-links',
@@ -208,6 +214,9 @@ const router = createRouter({
 
 router.beforeEach((to) => {
   if (!to.meta.public && !hasToken()) return { path: '/login', query: { redirect: to.fullPath } }
+  const user = readStoredUser()
+  if (to.name === 'settings' && user?.enterprise) return '/dashboard'
+  if (to.name === 'templates' && user?.role !== 'admin') return '/dashboard'
   if (to.path === '/login' && hasToken()) return '/dashboard'
   return true
 })
@@ -215,7 +224,7 @@ router.beforeEach((to) => {
 router.afterEach((to, _from, failure) => {
   if (failure) return
   const title = (to.meta.title as string) || ''
-  document.title = to.name === 'login' ? '登录 · 源绎招聘' : title ? `${title} · 城市配置管理` : '城市配置管理'
+  document.title = to.name === 'login' ? '登录 · 源绎AI系统' : title ? `${title} · 源绎AI系统` : '源绎AI系统'
 })
 
 export default router

@@ -4,6 +4,23 @@
 > 和 `src/modules/agent/agent-persona.routes.ts`、`agent-chat.routes.ts` 里
 > 实际注册的路由做双向比对，少一个或多一个都会失败，CI 也会跑这一项。
 
+## 源绎AI系统 · 企业和模板
+
+平台沿用原用户名登录。企业用户调用 `POST /api/v1/auth/login` 时填写 `企业代码/用户名`，`GET /api/v1/auth/me` 在企业空间返回 `enterprise: {slug,name}`。服务端按已签名身份或已绑定的企微凭据选择业务库。企业网页的 `device_code` 为独立业务标识，`GET /api/v1/agent/devices` 附带 `expires_on`、`expired`、`paused` 和 `reply_ready`。包月含到期当日，按北京时间判断。
+
+| 方法 | 路径 | 操作与权限 |
+|---|---|---|
+| GET | `/api/v1/enterprises` | 平台管理员读取企业、账号、本月用量及可分配账号 |
+| POST | `/api/v1/enterprises` | 平台管理员以 name、slug、username、password 开通企业和首位管理员 |
+| PUT | `/api/v1/enterprises/:id` | 平台管理员用 active 暂停或恢复 |
+| POST | `/api/v1/enterprises/:id/accounts` | 平台管理员用 device_code、name、expires_on 分配空闲账号，初始暂停接待 |
+| PUT | `/api/v1/enterprises/:id/accounts/:code` | 平台管理员设置 expires_on，格式 YYYY-MM-DD |
+| GET | `/api/v1/templates` | 企业管理员读取上架模板，平台管理员可看所有版本 |
+| POST | `/api/v1/templates` | 平台管理员提交 name、persona、opening、question、answer、notice、group_format、followup、reviewed=true 及可选 media_id，同名递增版本 |
+| PUT | `/api/v1/templates/:id` | 平台管理员通过 published 上下架指定版本 |
+| POST | `/api/v1/templates/:id/install` | 管理员提供本空间 position_id，复制至未绑定、无接待配置的启用岗位，已有配置返回 409 |
+| GET | `/api/v1/templates/installed/:position` | 管理员读取已复制岗位的私聊通知和群名单格式，供接待设置选用 |
+
 ## 基础地址
 
 | 环境 | Base URL |

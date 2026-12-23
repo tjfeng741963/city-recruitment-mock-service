@@ -93,8 +93,8 @@ export function buildRuntimeFlow(saved: AgentFlow, openings: LegacyOpening[], ai
       edges.push({ from_key: node.node_key, to_key: AI_KEY, trigger: 'any_reply', runtime_label: '只复聊一次；客户后续回复进入 AI' })
     }
   }
-  nodes.unshift({ node_key: START_KEY, node_type: 'system_start', title: '客户进入', body: 'Windows 检测到客户入站消息；仅指定测试目标还支持无消息的加好友触发。已有客户与新客户分开处理。', parts: [], status: 'enabled' })
-  nodes.push({ node_key: AI_KEY, node_type: 'system_ai', title: 'AI 按客户问题答疑', body: '岗位事实 + 人设与话术 + 历史对话 + 已发送流程摘要 → 生成回复；Windows 负责实际发送。', parts: [], status: 'enabled' })
+  nodes.unshift({ node_key: START_KEY, node_type: 'system_start', title: '客户进入', body: '收到客户消息后，按会话历史判断是否需要发送开场。', parts: [], status: 'enabled' })
+  nodes.push({ node_key: AI_KEY, node_type: 'system_ai', title: 'AI 按客户问题答疑', body: '结合岗位资料、人设、历史对话和已发送内容生成回复。', parts: [], status: 'enabled' })
 
   for (const [index, media] of aiMedia.entries()) {
     const key = `__runtime_media_${index}`
@@ -164,10 +164,19 @@ export function compareOpeningContents(saved: AgentFlow, openings: LegacyOpening
       : part.media_name === old[index].media_name))
 }
 
-export function describeRuntimeNode(node: AgentFlowNode, graph: AgentFlow, legacy: boolean): string[] {
+export function describeRuntimeNode(node: AgentFlowNode, graph: AgentFlow, legacy: boolean, enterprise = false): string[] {
+  if (enterprise && node.node_type === 'system_start') return [
+    '首次收到新客户来信时，先核对开场发送记录。',
+    '已有会话继续之前的流程，已完成开场的客户进入 AI 答疑。',
+    '请确认企微在线且已开启自动接待。实际发送情况可在对话管理查看。',
+  ]
+  if (enterprise && node.node_type === 'system_ai') return [
+    'AI 结合当前岗位、话术和这个客户的对话记录答疑。开场和通知按设定顺序发送。',
+    '请在对话管理中核对文字、图片和视频的发送结果。',
+  ]
   if (node.node_type === 'system_media') return [
     `${node.media_source || '素材库'}；${node.media_condition || '客户问相关内容时，AI选择素材'}。不是开场必发，也不会按图上顺序依次发送所有素材。`,
-    '这是当前 AI 上下文中可选择的真实素材。AI 根据客户问题、人设话术和历史记录生成 image/video 消息，Windows 再下载并发送。',
+    'AI 根据客户问题、人设话术和历史记录选择图片或视频。',
     '画布不把“素材可用”当成“已经发送”。如需每位新客户固定收到此素材，应在启用的节点流程中配置媒体消息。',
   ]
   if (node.node_type === 'system_start') return [
@@ -191,12 +200,13 @@ export function describeRuntimeNode(node: AgentFlowNode, graph: AgentFlow, legac
   else {
     for (const [index, part] of (node.parts || []).entries()) {
       const seconds = Number(part.delay_ms ?? node.delay_ms ?? 2000) / 1000
-      const timing = legacy ? `发送后至少间隔 ${seconds} 秒；Windows 客户端安全冷却配置可能增加额外等待，失败会增加退避。` : `完成后间隔 ${seconds} 秒。`
+      const timing = legacy && !enterprise ? `发送后至少间隔 ${seconds} 秒；Windows 客户端安全冷却配置可能增加额外等待，失败会增加退避。` : `完成后间隔 ${seconds} 秒。`
       if (part.kind === 'text') result.push(`第 ${index + 1} 条：发送下面的原文，确认目标会话与文本发送结果。${timing}`)
       else if (part.kind === 'favorite_location') result.push(`第 ${index + 1} 条地址和导航链接：${flowLocationLabel(part.interview_point || '未选地点')}。轮到此条后等待 ${Number(part.delay_before_ms ?? 0) / 1000} 秒发送。`)
       else if (part.kind === 'location') result.push(`第 ${index + 1} 条：${legacy ? '原生位置卡' : '地址＋导航链接'}。${timing}`)
       else {
-        result.push(`第 ${index + 1} 条${part.kind === 'video' ? '视频' : '图片'}：先查 Windows 本地素材，缺失时从服务器预取「${part.media_name || '未选择素材'}」，再通过现有企微媒体发送动作处理。${timing}`)
+        if (enterprise) result.push(`第 ${index+1} 条发送「${part.media_name || '未选择素材'}」。${timing}`)
+        else result.push(`第 ${index + 1} 条${part.kind === 'video' ? '视频' : '图片'}：先查 Windows 本地素材，缺失时从服务器预取「${part.media_name || '未选择素材'}」，再通过现有企微媒体发送动作处理。${timing}`)
         if (!legacy) result.push('媒体需要本轮先成功发送文本并确认目标会话；跨过等待闸门后会重新开始本轮校验。独立媒体节点若没有这个前提，会暂停待人工核对。')
         else result.push('旧开场与节点流程是两条运行路径。旧开场媒体失败会记录失败并继续后续项，不会像节点流程一样暂停整条流程；页面显示素材配置不等于媒体已送达。')
       }

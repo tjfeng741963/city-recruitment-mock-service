@@ -5,7 +5,7 @@
         <YuanyiMark label="源绎" class="sidebar-brand" />
         <div v-if="!collapsed" class="sidebar-brand-copy">
           <span class="sidebar-brand-account" :title="auth.user?.username">{{ auth.user?.username }}</span>
-          <span class="sidebar-brand-name">源绎 AI 系统</span>
+          <span class="sidebar-brand-name">源绎AI系统</span>
         </div>
       </div>
 
@@ -48,7 +48,7 @@
           <button v-if="guideKey && steps.length" ref="guideTrigger" class="guide-trigger" type="button"
             data-onboarding="guide-trigger" aria-haspopup="dialog" @click="startGuide">新手引导</button>
           <el-avatar :size="32" class="user-avatar">{{ initial }}</el-avatar>
-          <span class="user-name">{{ auth.user?.username || 'local-admin' }}</span>
+          <span class="user-name">{{ auth.user?.enterprise?.name }} {{ auth.user?.username || 'local-admin' }}</span>
           <el-button link class="logout-btn" @click="handleLogout">退出</el-button>
         </div>
       </header>
@@ -81,7 +81,7 @@ import { readPositionContext } from '../utils/position-context'
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
-const navigation = computed(() => navigationForRole(auth.user?.role || 'customer'))
+const navigation = computed(() => navigationForRole(auth.user?.role || 'customer', !!auth.user?.enterprise))
 const pendingMenu = ref('')
 const positionPages = ['/recruitment-flow', '/knowledge', '/media']
 let navigationAttempt = 0
@@ -89,7 +89,7 @@ function groupIcon(key: string): string {
   return ({operations:'ChatDotRound',basic:'Briefcase',knowledge:'ChatLineRound',system:'Tools'} as Record<string,string>)[key] || 'Grid'
 }
 function itemIcon(path: string): string {
-  return ({'/conversations':'ChatLineRound','/recontact':'ChatDotSquare','/candidates':'User','/archive':'Tickets','/agent-devices':'Monitor','/cities':'Location','/service-positions':'Briefcase','/recruitment-flow':'Share','/knowledge':'Reading','/media':'Picture','/users':'Lock','/settings':'Setting','/recruiters':'Avatar'} as Record<string,string>)[path] || 'Star'
+  return ({'/conversations':'ChatLineRound','/recontact':'ChatDotSquare','/candidates':'User','/archive':'Tickets','/agent-devices':'Monitor','/cities':'Location','/service-positions':'Briefcase','/templates':'Collection','/recruitment-flow':'Share','/knowledge':'Reading','/media':'Picture','/users':'Lock','/settings':'Setting','/recruiters':'Avatar'} as Record<string,string>)[path] || 'Star'
 }
 function menuTarget(path: string): string {
   if (path === route.path) return route.fullPath

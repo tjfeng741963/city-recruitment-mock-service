@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import path from "node:path";
+import { enterpriseContext } from "../enterprise-context.js";
 
 /**
  * 岗位话术 + 媒体资源库的共享读取层（迁移 030 / 031）。
@@ -54,6 +55,8 @@ const MEDIA_NAME_MAX = 200;
  * 否则会把夹具图片写进仓库的 data/）。
  */
 export function mediaDir(): string {
+  const enterprise = enterpriseContext.getStore();
+  if (enterprise) return path.join(enterprise.root, "media");
   const explicit = (process.env.REA_MEDIA_DIR ?? "").trim();
   if (explicit) return path.resolve(explicit);
   const dbPath = (process.env.REA_DATABASE_PATH ?? "").trim();
