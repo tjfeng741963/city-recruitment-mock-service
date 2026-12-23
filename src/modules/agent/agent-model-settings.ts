@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { rolePreHandler } from "../../auth/rbac.js";
 import { complete, parseJsonObject } from "./agent-llm.js";
+import { tokenUsage } from "./token-usage.js";
 import { ModelProviderError, modelBaseUrl, providerRequest } from "./agent-model-transport.js";
 import {
   configSecret, encryptKey, MODEL_PROTOCOLS, MODEL_SLOTS, modelChannels, modelPriority, storedModelRow,
@@ -150,11 +151,11 @@ async function readCatalog(urls: string[], apiKey: string, protocol: ProtocolCho
   throw failure;
 }
 
-async function testReply(config: ModelConfig) {
+async function testReply(db: DatabaseSync, config: ModelConfig) {
   const result = await complete([
     { role: "system", content: '你是招聘客服。应聘者确认可以来面试，尚未提供姓名和手机号。只用一句简短中文请他提供姓名和手机号以便登记。只输出 JSON 对象，格式为 {"messages":[{"type":"text","content":"你的回复"}]}。' },
     { role: "user", content: testQuestion },
-  ], { dialogue: true, config });
+  ], { db, dialogue: true, config });
   const answer = recruitmentReply(result.content, config.apiKey);
   if (!answer) throw new ModelProviderError("invalid_reply", "模型可连接，但没有返回 Agent 所需的 JSON 格式");
   if (!/姓名|名字|称呼/.test(answer) || !/手机|电话|联系方式|联系号码/.test(answer)) {
@@ -188,7 +189,7 @@ type ProbeAttempt = {
   http_status?: number; detail?: string; trace_id?: string;
 };
 
-async function probeModel(params: ModelConfig, urls: string[], choice: ProtocolChoice, stream?: boolean) {
+async function probeModel(db: DatabaseSync, params: ModelConfig, urls: string[], choice: ProtocolChoice, stream?: boolean) {
   const routes = urls.flatMap(baseUrl => protocolOrder(choice, params.model).flatMap(protocol => {
     const modes = protocol !== "responses" ? [false] : stream === undefined ? [false, true] : [stream];
     return modes.map(mode => ({ baseUrl, protocol, stream: mode }));
@@ -202,7 +203,7 @@ async function probeModel(params: ModelConfig, urls: string[], choice: ProtocolC
     const draft = { ...params, ...route, timeoutMs };
     const attempt = { base_url: route.baseUrl, protocol: route.protocol, stream: route.stream };
     try {
-      const result = await testReply(draft);
+      const result = await testReply(db, draft);
       attempts.push({ ...attempt, code: "ok" });
       return { attempts, draft, result };
     } catch (error) {
@@ -219,6 +220,7 @@ async function probeModel(params: ModelConfig, urls: string[], choice: ProtocolC
 export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSync) {
   const admin = { preHandler: rolePreHandler("admin") };
   app.get(route, admin, (_request, reply) => reply.header("Cache-Control", "no-store").send(agentModelStatus(db)));
+  app.get(route + "/usage", admin, (_request, reply) => reply.header("Cache-Control", "no-store").send(tokenUsage(db)));
 
   for (const action of ["models", "test", "save", "priority"] as const) {
     app.route<{ Body: Record<string, unknown> }>({
@@ -278,7 +280,7 @@ export function registerAgentModelSettings(app: FastifyInstance, db: DatabaseSyn
           }
           if (action === "test") {
             const paths = body.protocol === undefined ? [credentials.baseUrl] : urls;
-            const { draft, result, attempts, error } = await probeModel(params, paths, protocol, stream);
+            const { draft, result, attempts, error } = await probeModel(db, params, paths, protocol, stream);
             if (!draft) {
               const last = attempts.at(-1);
               const detail = last?.detail ?? "探测超时，请稍后再试";

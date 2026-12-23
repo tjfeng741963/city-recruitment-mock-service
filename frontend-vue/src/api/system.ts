@@ -246,6 +246,24 @@ export interface ProtocolAttempt {
   detail?: string
 }
 
+export interface AgentTokenRow {
+  slots: ModelSlot[]
+  legacy?: boolean
+  number?: number
+  input_tokens: number | null
+  output_tokens: number | null
+  total_tokens: number | null
+  requests: number
+  missing: number
+}
+
+export interface AgentTokenUsage {
+  today: AgentTokenRow[]
+  month: AgentTokenRow[]
+  all: AgentTokenRow[]
+  unreadable: ModelSlot[]
+}
+
 export interface AgentModelChannel {
   protocol: ModelProtocol
   stream: boolean
@@ -298,6 +316,7 @@ export const settingsApi = {
   agentSave: (agentBaseUrl: string) =>
     http.put<AgentSettings>('/api/v1/settings/agent', { agent_base_url: agentBaseUrl }),
   agentModel: () => http.get<AgentModelSettings>(agentModelPath),
+  agentTokenUsage: () => http.get<AgentTokenUsage>(agentModelPath + '/usage'),
   saveAgentModelPriority: (priority: ModelSlot[], priority_revision: number) =>
     http.put<AgentModelPriority>(agentModelPath + '/priority', { priority, priority_revision }),
   discoverAgentModels: (payload: ModelCredentials) =>

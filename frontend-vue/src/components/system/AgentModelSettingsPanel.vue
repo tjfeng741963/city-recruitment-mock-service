@@ -12,6 +12,7 @@
         <small :title="item.model">{{ item.key_configured ? item.model : '未配置' }}</small>
       </button>
     </div>
+    <AgentTokenUsagePanel ref="usagePanel" :names="names" />
     <el-dialog v-if="settings" v-model="priorityOpen" title="调整优先级" width="min(460px, 92vw)"
       :close-on-click-modal="false" :close-on-press-escape="!busy" :show-close="!busy" append-to-body>
       <p class="model-hint">保存后，新的模型请求从上到下尝试，跳过未配置的渠道。</p>
@@ -129,6 +130,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowDown, ArrowUp } from '@element-plus/icons-vue'
+import AgentTokenUsagePanel from './AgentTokenUsagePanel.vue'
 import {
   apiErrorMessage, settingsApi, type AgentModelSettings, type AgentModelTest, type ModelSlot,
   type ProtocolAttempt, type ProtocolChoice,
@@ -136,6 +138,7 @@ import {
 
 const secure = window.location.protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
 const names = ['主渠道', '备用 1', '备用 2']
+const usagePanel = ref<InstanceType<typeof AgentTokenUsagePanel>>()
 const slot = ref<ModelSlot>(0)
 const settings = ref<AgentModelSettings>()
 const orderedChannels = computed(() => {
@@ -232,6 +235,7 @@ async function run(action: NonNullable<typeof busy.value>, work: () => Promise<v
     notice.value = { type: 'error', text: prefix + apiErrorMessage(error, fallback) + (trace ? ' · 追踪编号 ' + trace : '') }
   } finally {
     busy.value = undefined
+    if (action !== 'discover') void usagePanel.value?.load()
   }
 }
 
@@ -262,6 +266,7 @@ async function savePriority() {
     const { data } = await settingsApi.saveAgentModelPriority(priorityDraft.value, current.priority_revision)
     current.priority = data.priority
     current.priority_revision = data.priority_revision
+    void usagePanel.value?.load()
     priorityOpen.value = false
     ElMessage.success('调用顺序已保存')
   } catch (error) {
