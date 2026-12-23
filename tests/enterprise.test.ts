@@ -109,13 +109,16 @@ it("routes paired accounts and enforces Beijing expiry and renewal", async () =>
     .prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES (?,'enabled',?)")
     .run(code, JSON.stringify({ device_code: code, observe_only: true }));
   const device = new DeviceBridgeStore(app.db).pair(code);
-  const account = { device_code: code, name: "招聘一号", expires_on: "2099-01-01" };
+  const account = { device_code: code, name: "招聘一号" };
+  for (const invalid of [false, null, "2099-02-30", " "]) {
+    await call(platform, "enterprises/" + alpha.id + "/accounts", "POST", { ...account, expires_on: invalid }, 422);
+  }
   await call(platform, "enterprises/" + alpha.id + "/accounts", "POST", account);
   await call(platform, "enterprises/" + beta.id + "/accounts", "POST", account, 409);
   const route = "bridge/devices/" + code + "/config";
   await call(device, route);
   const devices = await call(alpha.token, "agent/devices");
-  expect(devices.items[0].expires_on).toBe(account.expires_on);
+  expect(devices.items[0]).toMatchObject({ expires_on: "", expired: false, paused: true });
   expect(devices.server_commit).toBeUndefined();
   expect(JSON.stringify(devices)).not.toContain(code);
   const alias = devices.items[0].device_code;
@@ -185,8 +188,16 @@ it("routes paired accounts and enforces Beijing expiry and renewal", async () =>
   app.db.exec("UPDATE enterprise_account SET expires_on='2000-01-01'");
   await call(device, route, "GET", undefined, 403);
   await call(alpha.token, "agent/devices/" + alias + "/ai-control", "PUT", { paused: false }, 403);
-  await call(platform, "enterprises/" + alpha.id + "/accounts/" + code, "PUT", account);
+  const renewal = "enterprises/" + alpha.id + "/accounts/" + code;
+  await call(platform, renewal, "PUT", {}, 422);
+  await call(platform, renewal, "PUT", { expires_on: "2099-01-01" });
   await call(device, route);
+  expect((await call(alpha.token, "agent/devices")).items[0].expires_on).toBe("2099-01-01");
+  await call(platform, renewal, "PUT", { expires_on: "" });
+  await app.close();
+  app = buildServer();
+  await call(device, route);
+  expect((await call(alpha.token, "agent/devices")).items[0].expired).toBe(false);
 });
 
 it("uses the centrally configured AI while attributing usage to the calling enterprise", async () => {
@@ -273,6 +284,67 @@ it("keeps same-name uploads separate and grants only the explicitly published pu
   } finally {
     db.close();
   }
+});
+
+it("grants publishing explicitly, snapshots only reviewed business media and enforces ownership on every request", async () => {
+  const created = await call(platform, "enterprises", "POST", {
+    name: "内部测试", slug: "test-owner", username: "admin", password, can_publish_templates: true,
+  });
+  const author = await login(created.login);
+  const reader = await company("yongcheng");
+  const upload = (token: string, text: string) =>
+    call(token, "media", "POST", {
+      name: "work.jpg", kind: "image", data_base64: Buffer.from(text).toString("base64"),
+    });
+  await upload(platform, "platform-private");
+  const asset = await upload(author, "reviewed");
+  const draft = {
+    name: "工厂", persona: "招聘老师", opening: "{岗位}，{工资}", question: "报名", answer: "请提供名字电话",
+    notice: "{姓名}面试通知", group_format: "{姓名} {手机号}", followup: "方便来吗", reviewed: true,
+  };
+  const original = await call(platform, "templates", "POST", draft);
+  await call(author, "templates", "POST", draft, 409);
+  await call(author, "templates/" + original.id, "PUT", { published: false }, 404);
+  const own = { ...draft, name: "流水线", media_id: asset.id, media_sha256: asset.sha256 };
+  await call(author, "templates", "POST", { ...own, reviewed: false }, 422);
+  const first = await call(author, "templates", "POST", own);
+  expect((await call(author, "templates", "POST", own)).version).toBe(2);
+  await upload(author, "later-private-replacement");
+  await call(author, "templates", "POST", own, 409);
+  await app.close();
+  app = buildServer();
+  const catalog = await call(reader.token, "templates");
+  expect(catalog.can_publish).toBe(false);
+  expect(catalog.items[0]).toMatchObject({ can_version: false, can_manage: false });
+  expect(JSON.stringify(catalog)).not.toMatch(/publisher_enterprise_id|media_snapshot|storage_path|test-owner/);
+  await call(reader.token, "templates", "POST", own, 403);
+  const route = "templates/" + first.id;
+  await call(reader.token, route, "PUT", { published: false }, 403);
+  const db = business(reader.id);
+  const id = db
+    .prepare("INSERT INTO service_positions(position_name,status,data_json) VALUES ('甲岗','enabled',?)")
+    .run(JSON.stringify({ wage_text: "20元", interview_points: [{ name: "南门", address: "南路", lat: 23, lng: 113 }] }))
+    .lastInsertRowid;
+  db.close();
+  await call(reader.token, route + "/install", "POST", { position_id: id });
+  const file = await app.inject({
+    url: "/api/v1/agent/media/" + encodeURIComponent("模板-" + id + "-work.jpg"),
+    headers: { authorization: "Bearer " + reader.token },
+  });
+  expect(file.body).toBe("reviewed");
+  await call(author, route, "PUT", { published: false });
+  expect((await call(reader.token, "templates")).items).toHaveLength(2);
+  expect((await call(author, "templates")).items).toHaveLength(3);
+  const setting = "enterprises/" + created.id;
+  await call(author, setting, "PUT", { can_publish_templates: true }, 403);
+  await call(platform, setting, "PUT", { can_publish_templates: false });
+  expect((await call(author, "templates")).can_publish).toBe(false);
+  expect((await call(author, "templates")).items).toHaveLength(2);
+  await call(author, "templates", "POST", own, 403);
+  await call(author, route, "PUT", { published: true }, 403);
+  await call(platform, route, "PUT", { published: true });
+  await call(platform, setting, "PUT", { can_publish_templates: true });
+  expect((await call(author, "templates")).can_publish).toBe(true);
 });
 
 it("installs a reviewed public version once into a blank position and preserves local edits after delisting", async () => {

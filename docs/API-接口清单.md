@@ -6,18 +6,18 @@
 
 ## 源绎AI系统 · 企业和模板
 
-平台沿用原用户名登录。企业用户调用 `POST /api/v1/auth/login` 时填写 `企业代码/用户名`，`GET /api/v1/auth/me` 在企业空间返回 `enterprise: {slug,name}`。服务端按已签名身份或已绑定的企微凭据选择业务库。企业网页的 `device_code` 为独立业务标识，`GET /api/v1/agent/devices` 附带 `expires_on`、`expired`、`paused` 和 `reply_ready`。包月含到期当日，按北京时间判断。
+平台沿用原用户名登录。企业用户调用 `POST /api/v1/auth/login` 时填写 `企业代码/用户名`，`GET /api/v1/auth/me` 在企业空间返回 `enterprise: {slug,name}`。服务端按已签名身份或已绑定的企微凭据选择业务库。企业网页的 `device_code` 为独立业务标识，`GET /api/v1/agent/devices` 附带 `expires_on`、`expired`、`paused` 和 `reply_ready`。内测账号的 `expires_on` 为空字符串，长期有效。指定日期的账号按北京时间判断，含到期当日。
 
 | 方法 | 路径 | 操作与权限 |
 |---|---|---|
-| GET | `/api/v1/enterprises` | 平台管理员读取企业、账号、本月用量及可分配账号 |
-| POST | `/api/v1/enterprises` | 平台管理员以 name、slug、username、password 开通企业和首位管理员 |
-| PUT | `/api/v1/enterprises/:id` | 平台管理员用 active 暂停或恢复 |
-| POST | `/api/v1/enterprises/:id/accounts` | 平台管理员用 device_code、name、expires_on 分配空闲账号，初始暂停接待 |
-| PUT | `/api/v1/enterprises/:id/accounts/:code` | 平台管理员设置 expires_on，格式 YYYY-MM-DD |
-| GET | `/api/v1/templates` | 企业管理员读取上架模板，平台管理员可看所有版本 |
-| POST | `/api/v1/templates` | 平台管理员提交 name、persona、opening、question、answer、notice、group_format、followup、reviewed=true 及可选 media_id，同名递增版本 |
-| PUT | `/api/v1/templates/:id` | 平台管理员通过 published 上下架指定版本 |
+| GET | `/api/v1/enterprises` | 平台管理员读取企业、账号、模板发布权限 can_publish_templates、本月用量及可分配账号 |
+| POST | `/api/v1/enterprises` | 平台管理员以 name、slug、username、password 开通企业和首位管理员，可选布尔值 can_publish_templates，默认关闭 |
+| PUT | `/api/v1/enterprises/:id` | 平台管理员设置 active 或 can_publish_templates，未传字段保留原值，权限变更在下一次请求生效 |
+| POST | `/api/v1/enterprises/:id/accounts` | 平台管理员用 device_code、name 分配空闲账号，expires_on 可省略，默认内测长期有效，初始暂停接待 |
+| PUT | `/api/v1/enterprises/:id/accounts/:code` | 平台管理员设置 expires_on，格式 YYYY-MM-DD，传空字符串恢复内测长期有效 |
+| GET | `/api/v1/templates` | 企业管理员读取上架模板，获授权者还可看自己下架的版本，平台管理员可看全部。返回 can_publish 和各版本的 can_version、can_manage |
+| POST | `/api/v1/templates` | 平台及获授权企业管理员提交 name、persona、opening、question、answer、notice、group_format、followup、reviewed=true 及可选 media_id，同一发布者同名递增版本，跨发布者同名返回 409。企业发布带素材的模板时须传所选文件的 media_sha256，限本企业已启用的通用素材，确认公开后保存独立快照 |
+| PUT | `/api/v1/templates/:id` | 平台管理员通过 published 上下架任意版本，获授权企业管理员限本企业版本 |
 | POST | `/api/v1/templates/:id/install` | 管理员提供本空间 position_id，复制至未绑定、无接待配置的启用岗位，已有配置返回 409 |
 | GET | `/api/v1/templates/installed/:position` | 管理员读取已复制岗位的私聊通知和群名单格式，供接待设置选用 |
 

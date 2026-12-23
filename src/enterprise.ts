@@ -11,14 +11,20 @@ import { config } from "./config.js";
 import { difyDashboard } from "./modules/dify/dify-context.js";
 import { enterpriseContext, type EnterpriseContext } from "./enterprise-context.js";
 
-type Company = { id: number; name: string; slug: string; directory: string; active: number };
+type Company = { id: number; name: string; slug: string; directory: string; active: number; can_publish_templates: number };
 type Workspace = { app: FastifyInstance; context: EnterpriseContext; auth: AuthService };
 type Account = { enterprise_id: number; device_code: string; account_code: string; expires_on: string };
 export const deviceBindings = new WeakMap<FastifyRequest["raw"], Account>();
 
 export const today = () => new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 10);
-function validDate(value: string) {
+export function accountExpired(value: unknown) {
+  return typeof value !== "string" || (value !== "" && value < today());
+}
+
+function validDate(value: unknown): value is string {
+  if (value === "") return true;
   return (
+    typeof value === "string" &&
     /^\d{4}-\d\d-\d\d$/.test(value) &&
     Number.isFinite(Date.parse(value)) &&
     new Date(value).toISOString().slice(0, 10) === value &&
@@ -107,6 +113,8 @@ export class EnterpriseDirectory {
       "登录名已存在，请更换企业代码或管理员用户名",
       409,
     );
+    const publish = body.can_publish_templates === undefined ? false : body.can_publish_templates;
+    requireInput(typeof publish === "boolean", "请指定模板发布权限");
     const directory = randomUUID();
     const passwordHash = hashPassword(password);
     this.platform.exec("BEGIN IMMEDIATE");
@@ -114,10 +122,10 @@ export class EnterpriseDirectory {
     try {
       id = Number(
         this.platform
-          .prepare("INSERT INTO enterprise(name,slug,directory) VALUES (?,?,?)")
-          .run(name, slug, directory).lastInsertRowid,
+          .prepare("INSERT INTO enterprise(name,slug,directory,can_publish_templates) VALUES (?,?,?,?)")
+          .run(name, slug, directory, Number(publish)).lastInsertRowid,
       );
-      const space = this.open({ name, slug, id, directory, active: 1 }, true);
+      const space = this.open(this.company(id)!, true);
       // Legacy schema migrations populate demo recruitment scripts. A new space starts empty.
       space.app.db.exec(`DELETE FROM kb_faq;
         DELETE FROM kb_template_item;
@@ -176,7 +184,7 @@ export class EnterpriseDirectory {
     if (id === undefined) return;
     const company = this.company(id);
     requireInput(company?.active, "企业服务已暂停", 403);
-    if (account && account.expires_on < today()) {
+    if (account && accountExpired(account.expires_on)) {
       const route = request.routeOptions.url;
       const reporting =
         route === "/api/v1/bridge/devices/:code/receipts" ||
@@ -219,6 +227,7 @@ export class EnterpriseDirectory {
         name,
         slug,
         active: Boolean(active),
+        can_publish_templates: Boolean(company.can_publish_templates),
         usage,
         service: { pending: Number(pending?.total ?? 0), dify_failed: dify.failed, ai_abnormal: dify.abnormal },
         accounts: accounts.map((account) => {
@@ -235,15 +244,19 @@ export class EnterpriseDirectory {
     });
   }
 
-  setActive(id: number, active: boolean) {
-    requireInput(typeof active === "boolean", "请指定启停状态");
-    requireInput(
-      this.platform.prepare("UPDATE enterprise SET active=? WHERE id=?").run(Number(active), id).changes,
-      "企业不存在",
-      404,
-    );
-    if (!active) this.spaces.get(id)?.app.events.closeAll();
-    return { active };
+  update(id: number, body: Record<string, unknown>) {
+    const { active, can_publish_templates: publish } = body;
+    requireInput(active !== undefined || publish !== undefined, "请选择要更新的企业设置");
+    requireInput(active === undefined || typeof active === "boolean", "请指定启停状态");
+    requireInput(publish === undefined || typeof publish === "boolean", "请指定模板发布权限");
+    const result = this.platform
+      .prepare(`UPDATE enterprise SET active=coalesce(?,active),
+        can_publish_templates=coalesce(?,can_publish_templates) WHERE id=?
+        RETURNING active,can_publish_templates`)
+      .get(active === undefined ? null : Number(active), publish === undefined ? null : Number(publish), id);
+    requireInput(result, "企业不存在", 404);
+    if (active === false) this.spaces.get(id)?.app.events.closeAll();
+    return { active: Boolean(result.active), can_publish_templates: Boolean(result.can_publish_templates) };
   }
 
   renew(id: number, code: string, expires: string) {
@@ -258,8 +271,8 @@ export class EnterpriseDirectory {
   assign(id: number, body: Record<string, unknown>) {
     const code = field(body.device_code);
     const name = field(body.name);
-    const expires = field(body.expires_on);
-    requireInput(validDate(expires) && name && name.length <= 64, "请填写微信账号名称和有效到期日");
+    const expires = body.expires_on === undefined ? "" : body.expires_on;
+    requireInput(validDate(expires) && name && name.length <= 64, "请检查微信账号名称或到期日");
     const company = this.company(id);
     requireInput(company?.active, "企业不存在或已暂停", 409);
     const workspace = this.open(company);

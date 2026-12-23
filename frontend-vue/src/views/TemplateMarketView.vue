@@ -4,7 +4,7 @@
       <h2 class="page-title">模板市场</h2>
       <div>
         <el-button @click="load">刷新</el-button>
-        <el-button v-if="platform" type="primary" @click="edit()">发布模板</el-button>
+        <el-button v-if="canPublish" type="primary" @click="edit()">发布模板</el-button>
       </div>
     </div>
     <el-alert v-if="error" type="error" :title="error" :closable="false" />
@@ -19,8 +19,8 @@
         <div class="sequence">招聘正文 → 面试定位卡{{ item.content.media ? ' → ' + item.content.media.name : '' }}</div>
         <footer>
           <el-button type="primary" plain @click="preview(item)">预览</el-button>
-          <el-button v-if="platform" link @click="edit(item)">新版本</el-button>
-          <el-button v-if="platform" link :disabled="busy" @click="toggle(item)">{{ item.published ? '下架' : '上架' }}</el-button>
+          <el-button v-if="item.can_version" link @click="edit(item)">新版本</el-button>
+          <el-button v-if="item.can_manage" link :disabled="busy" @click="toggle(item)">{{ item.published ? '下架' : '上架' }}</el-button>
         </footer>
       </article>
     </div>
@@ -50,14 +50,14 @@
         <el-button type="primary" :disabled="!position || !selected?.published" :loading="busy" @click="install">使用模板</el-button>
       </template>
     </el-drawer>
-    <el-drawer v-if="platform" v-model="editing" title="发布招聘模板" size="min(560px, 96vw)">
+    <el-drawer v-if="canPublish" v-model="editing" title="发布招聘模板" size="min(560px, 96vw)">
       <el-form label-position="top">
         <el-form-item label="模板名称"><el-input v-model.trim="name" maxlength="64" placeholder="同名发布将新增版本" /></el-form-item>
         <el-form-item v-for="field in fields" :key="field.key" :label="field.label">
           <el-input type="textarea" :autosize="{minRows:2,maxRows:6}" v-model="draft[field.key]" />
         </el-form-item>
         <el-form-item label="定位卡后发送的公共素材（可选）">
-          <el-select clearable filterable v-model="mediaId" placeholder="选择已授权公开的通用素材">
+          <el-select clearable filterable v-model="mediaId" @change="reviewed = false" placeholder="选择已授权公开的通用素材">
             <el-option v-for="file in media" :key="file.id" :value="file.id" :label="file.name" />
           </el-select>
         </el-form-item>
@@ -73,12 +73,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useRouter } from 'vue-router'
 import http from '../api/http'
 import { positionsApi, type ServicePosition } from '../api/core'
-import { useAuthStore } from '../stores/auth'
 
 const fields = [
   {key:'persona',label:'接待人设'},
@@ -97,10 +96,9 @@ const defaults = {
   group_format:'{姓名} {手机号} · {岗位} · {面试日期} {面试时间}',
   followup:'你好，之前聊的岗位还考虑吗？方便的话可以安排面试。',
 }
-type Template = { id:number; name:string; version:number; published:number; content:typeof defaults & {media?:{name:string}} }
-type Media = {id:number; name:string; position_id:number}
-const auth = useAuthStore()
-const platform = computed(() => auth.user?.role === 'admin' && !auth.user.enterprise)
+type Template = { can_manage:boolean; can_version:boolean; id:number; name:string; version:number; published:number; content:typeof defaults & {media?:{name:string;sha256:string}} }
+type Media = {id:number; name:string; position_id:number; sha256:string}
+const canPublish = ref(false)
 const router = useRouter()
 const base = '/api/v1/templates'
 const items = ref<Template[]>([])
@@ -123,7 +121,9 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    items.value = (await http.get(base)).data.items
+    const {data} = await http.get(base)
+    canPublish.value = data.can_publish === true
+    items.value = data.items
   } catch { error.value = '模板加载失败，请刷新重试' }
   finally { loading.value = false }
 }
@@ -150,7 +150,11 @@ async function edit(item?:Template) {
   try {
     const {data} = await http.get<{items:Media[]}>('/api/v1/media')
     media.value = data.items.filter(file => !file.position_id)
-    mediaId.value = media.value.find(file => file.name === item?.content.media?.name)?.id
+    const previous = item?.content.media
+    if (previous) {
+      mediaId.value = media.value.find(file => file.name === previous.name && file.sha256 === previous.sha256)?.id
+      if (!mediaId.value) issue.value = '原素材已变更，请重新选择公开素材或确认仅发布话术。'
+    }
   } catch { issue.value = '素材列表加载失败，请检查后再发布' }
 }
 
@@ -165,7 +169,14 @@ async function submit(operation:()=>Promise<void>) {
 
 function publish() {
   return submit(async () => {
-    await http.post(base,{name:name.value,...draft.value,media_id:mediaId.value,reviewed:reviewed.value})
+    const selectedMedia = media.value.find(file => file.id === mediaId.value)
+    await http.post(base, {
+      name: name.value,
+      ...draft.value,
+      media_id: mediaId.value,
+      media_sha256: selectedMedia?.sha256,
+      reviewed: reviewed.value,
+    })
     editing.value = false
     ElMessage.success('模板已发布')
     await load()
