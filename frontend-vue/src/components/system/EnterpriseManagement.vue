@@ -26,9 +26,13 @@
         <template #default="{row}">
           <span v-if="!row.accounts.length" class="note">待分配</span>
           <div v-for="account in row.accounts" :key="account.device_code" class="account">
-            <span>{{ account.name || '企微账号' }} · {{ account.device_code }}</span>
+            <strong>{{ account.name || '企微账号' }} · {{ account.detached ? '已解绑' : account.device_code }}</strong>
             <span v-if="row.available">{{ account.expires_on || '内测 · 长期有效' }} · {{ account.connection === 'online' ? '已连接' : account.connection === 'scanning' ? '待扫码' : account.connection === 'offline' ? '掉线' : '未连接' }} · {{ receptionLabels[account.reception] }}</span>
-            <el-button link type="primary" @click="open(row, account)">设置期限</el-button>
+            <div>
+              <el-button link type="primary" @click="open(row, account)">设置期限</el-button>
+              <el-button link type="primary" :disabled="!row.available || (account.detached && !row.active)"
+                @click="openHandover(row, account)">{{ account.detached ? '换机' : '解绑 / 换机' }}</el-button>
+            </div>
           </div>
         </template>
       </el-table-column>
@@ -68,6 +72,24 @@
         </template>
       </el-table-column>
     </el-table>
+    <el-dialog v-model="changing" title="解绑 / 换机" width="min(460px, 94vw)" :close-on-click-modal="false">
+      <p>{{ company?.name }} · {{ current?.name }} · {{ current?.detached ? '已解绑' : current?.device_code }}</p>
+      <el-radio-group v-model="action">
+        <el-radio value="replace" :disabled="!company?.active">换机</el-radio>
+        <el-radio value="detach" :disabled="!!current?.detached">仅解绑</el-radio>
+      </el-radio-group>
+      <el-select v-if="action === 'replace'" v-model="replacement" filterable placeholder="选择已配对的空闲设备" no-data-text="暂无已配对的空闲设备">
+        <el-option v-for="item in available" :key="item.device_code" :value="item.device_code" :label="item.name + ' · ' + item.device_code" />
+      </el-select>
+      <p>旧设备凭据将失效，保留历史会话和岗位。接待会暂停，已领取的指令需核对，排队中的指令将取消。</p>
+      <p v-if="action === 'replace'">请在新设备登录原企微账号，核对后恢复接待。</p>
+      <el-alert v-if="issue" :title="issue" type="error" :closable="false" />
+      <template #footer>
+        <el-button :disabled="saving" @click="changing = false">取消</el-button>
+        <el-button :type="action === 'detach' ? 'danger' : 'primary'" :loading="saving"
+          :disabled="action === 'replace' && !replacement" @click="handover">{{ action === 'detach' ? '确认解绑' : '确认换机' }}</el-button>
+      </template>
+    </el-dialog>
     <el-dialog v-model="visible" :title="!company ? '开通企业' : (renewing ? '设置期限 · ' : '分配企微 · ') + company.name"
       width="min(460px, 94vw)" :close-on-click-modal="false" @closed="form.password = ''">
       <el-form label-position="top" @submit.prevent="save">
@@ -109,7 +131,7 @@ import { ElMessage } from 'element-plus'
 import http from '../../api/http'
 
 const receptionLabels: Record<string, string> = { paused: '接待暂停', unavailable: '接待不可用', unknown: '接待待核实', ready: '接待就绪' }
-type Account = {device_code: string; name: string; expires_on: string; connection: string; reception: string}
+type Account = {account_code: string; detached: number; binding_version: number; device_code: string; name: string; expires_on: string; connection: string; reception: string}
 type Company = {id: number; available: boolean; can_publish_templates: boolean; slug: string; name: string; active: boolean; accounts: Account[]; service: null | {pending: number; replies: number; incomplete: number; failed: number; uncertain: number; dify_failed: number; ai_abnormal: number}; usage: null | {tokens: number|null; requests: number; missing: number}}
 const base = '/api/v1/enterprises'
 const companies = ref<Company[]>([])
@@ -119,6 +141,10 @@ const loading = ref(false)
 const saving = ref(false)
 const visible = ref(false)
 const renewing = ref(false)
+const changing = ref(false)
+const action = ref<'detach' | 'replace'>('replace')
+const current = ref<Account>()
+const replacement = ref('')
 const error = ref('')
 const issue = ref('')
 const form = reactive({can_publish_templates:false,name:'',slug:'',username:'',password:'',device_code:'',expires_on:''})
@@ -141,6 +167,33 @@ function open(target?: Company, account?: Account) {
   issue.value = ''
   Object.assign(form, {can_publish_templates:false, name: account?.name || '', slug:'', username:'', password:'', device_code:account?.device_code || '', expires_on:account?.expires_on || ''})
   visible.value = true
+}
+
+function openHandover(target: Company, account: Account) {
+  company.value = target
+  current.value = account
+  replacement.value = ''
+  action.value = target.active ? 'replace' : 'detach'
+  issue.value = ''
+  changing.value = true
+}
+
+async function handover() {
+  if (saving.value || !company.value || !current.value) return
+  saving.value = true
+  issue.value = ''
+  try {
+    const path = base + '/' + company.value.id + '/accounts/' + encodeURIComponent(current.value.account_code)
+    const { data } = await http.put(path + '/handover', {
+      action: action.value, binding_version: current.value.binding_version,
+      device_code: action.value === 'replace' ? replacement.value : undefined,
+    })
+    changing.value = false
+    ElMessage.success((data.detached ? '已解绑' : '已换机') + '，接待已暂停，' + data.stopped + ' 条原指令已标记待核对或取消')
+    await load()
+  } catch (err: any) {
+    issue.value = err.response?.data?.detail || '操作失败，请刷新企业列表'
+  } finally { saving.value = false }
 }
 
 async function toggle(row: Company) {
@@ -185,6 +238,6 @@ async function save() {
 .workbench-link { color: var(--el-color-primary); margin-right: 12px; }
 .enterprises { margin-bottom: 22px; padding: 18px 22px; border: 1px solid var(--el-border-color-lighter); border-radius: 10px; background: var(--el-bg-color); }
 h3 { margin: 0; font-size: 16px; }
-.account { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 12px; padding: 4px 0; }
+.account { display: grid; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; gap: 4px; padding: 4px 0; }
 .note { font-size: 13px; color: var(--el-text-color-secondary); }
 </style>

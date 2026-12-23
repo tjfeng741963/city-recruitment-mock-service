@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -302,6 +302,7 @@ it("grants publishing explicitly, snapshots only reviewed business media and enf
   const created = await call(platform, "enterprises", "POST", {
     name: "内部测试", slug: "test-owner", username: "admin", password, can_publish_templates: true,
   });
+  app.db.prepare("UPDATE enterprise SET direct_publish=1 WHERE id=?").run(created.id);
   const author = await login(created.login);
   const reader = await company("yongcheng");
   const upload = (token: string, text: string) =>
@@ -529,4 +530,124 @@ it("isolates the recruitment home, queue totals and archive links by enterprise 
   expect((await call(worker, "agent/archive/list")).items).toEqual([
     expect.objectContaining({ session_key: session, position_id: 500 }),
   ]);
+});
+
+it("rotates device credentials atomically, preserves the original chat and requires the original login", async () => {
+  const alpha = await company("alpha");
+  const beta = await company("beta");
+  const pair = (code: string) => {
+    app.db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES (?,'enabled',?)")
+      .run(code, JSON.stringify({ device_code: code, observe_only: true }));
+    return new DeviceBridgeStore(app.db).pair(code);
+  };
+  const old = pair("FIRST-PC");
+  const fresh = pair("NEXT-PC");
+  const oldPath = "bridge/devices/FIRST-PC/";
+  const nextPath = "bridge/devices/NEXT-PC/";
+  const base = "enterprises/" + alpha.id + "/accounts";
+  await call(platform, base, "POST", { device_code: "FIRST-PC", name: "招聘一号" });
+  const alias = (await call(alpha.token, "agent/devices")).items[0].device_code;
+  const path = base + "/" + alias + "/handover";
+  const online = { state: "online", account_id: "123" };
+  await call(old, oldPath + "heartbeat", "POST", online);
+  await call(old, oldPath + "inbound", "POST", { event_id: "first", contact_id: "S:123_456", nickname: "。", content: "我要报名" });
+  const businessDb = business(alpha.id);
+  businessDb.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,status,created_at)
+    VALUES ('inflight',?,1,'S:123_456','test','inflight','claimed',?),('waiting',?,1,'S:123_456','test','waiting','queued',?)`)
+    .run(alias, Date.now(), alias, Date.now());
+  businessDb.close();
+  const detach = { action: "detach", binding_version: 0 };
+  const replace = { action: "replace", device_code: "NEXT-PC", binding_version: 1 };
+  await call(alpha.token, path, "PUT", detach, 403);
+  await call(platform, path.replace("enterprises/" + alpha.id, "enterprises/" + beta.id), "PUT", detach, 409);
+  await call(platform, path, "PUT", { ...replace, device_code: "missing", binding_version: 0 }, 409);
+  await call(old, oldPath + "config");
+  expect(await call(platform, path, "PUT", detach)).toMatchObject({ paused: true, detached: true, stopped: 2 });
+  await call(old, oldPath + "config", "GET", undefined, 401);
+  await call(platform, path, "PUT", detach, 409);
+  const ai = "agent/devices/" + alias + "/ai-control";
+  await call(alpha.token, ai, "PUT", { paused: false }, 409);
+  const snapshot = business(alpha.id);
+  expect(snapshot.prepare("SELECT status FROM bridge_commands WHERE id='inflight'").get()?.status).toBe("unknown");
+  expect(snapshot.prepare("SELECT status FROM bridge_commands WHERE id='waiting'").get()?.status).toBe("failed");
+  snapshot.close();
+  await call(platform, path, "PUT", replace);
+  await call(platform, path, "PUT", replace, 409);
+  expect(await call(fresh, "agent/devices/NEXT-PC/verify-code")).toEqual({ available: false });
+  await app.close();
+  app = buildServer();
+  await call(old, oldPath + "config", "GET", undefined, 401);
+  await call(fresh, nextPath + "config");
+  await call(fresh, nextPath + "heartbeat", "POST", { state: "scanning" });
+  await call(fresh, nextPath + "heartbeat", "POST", { state: "online" }, 409);
+  await call(fresh, nextPath + "heartbeat", "POST", { state: "online", account_id: "456" }, 409);
+  await call(fresh, nextPath + "claim", "POST", {}, 403);
+  await call(alpha.token, ai, "PUT", { paused: false }, 409);
+  await call(fresh, nextPath + "heartbeat", "POST", online);
+  expect((await call(fresh, nextPath + "claim", "POST", {})).command).toBeNull();
+  expect((await call(alpha.token, "agent/devices")).items).toMatchObject([{ device_code: alias, paused: true }]);
+  expect(JSON.stringify(await call(alpha.token, "agent/conversations?device_code=" + alias))).toContain("我要报名");
+  expect((await call(platform, "enterprises")).available).toHaveLength(0);
+  const direct = pair("THIRD-PC");
+  await call(platform, path, "PUT", { action: "replace", device_code: "THIRD-PC", binding_version: 2 });
+  await call(fresh, nextPath + "config", "GET", undefined, 401);
+  await call(direct, "bridge/devices/THIRD-PC/heartbeat", "POST", online);
+  await call(alpha.token, ai, "PUT", { paused: false });
+  await call(direct, "bridge/devices/THIRD-PC/heartbeat", "POST", { ...online, account_id: "456" }, 409);
+  expect((await call(direct, "bridge/devices/THIRD-PC/config")).ai_paused).toBe(true);
+});
+
+it("grants direct publication only to the existing internal enterprise during upgrade", () => {
+  const db = new DatabaseSync(":memory:");
+  const apply = (file: string) => db.exec(readFileSync(path.join("src/db/migrations", file), "utf8"));
+  try {
+    apply("097_enterprises.sql");
+    apply("098_template_publishers.sql");
+    db.exec(`INSERT INTO enterprise(slug,name,directory,can_publish_templates)
+      VALUES ('yongcheng','永城','first',1),('another','永城','second',1);
+      INSERT INTO published_template(name,version,content,publisher_enterprise_id)
+      VALUES ('internal',1,'{}',1),('external',1,'{}',2),('platform',1,'{}',NULL);`);
+    apply("100_enterprise_handover_review.sql");
+    expect(db.prepare("SELECT id FROM enterprise WHERE direct_publish=1").all()).toEqual([{ id: 1 }]);
+    expect(db.prepare("SELECT published,review_status FROM published_template ORDER BY id").all()).toEqual([
+      { published: 1, review_status: "approved" },
+      { published: 0, review_status: "pending" },
+      { published: 1, review_status: "approved" },
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
+it("requires platform approval for external publishers and binds the decision to one immutable version", async () => {
+  const author = await company("yongcheng");
+  const reader = await company("reader");
+  await call(platform, "enterprises/" + author.id, "PUT", { can_publish_templates: true });
+  const media = await call(author.token, "media", "POST", {
+    name: "demo.jpg", kind: "image", data_base64: Buffer.from("original").toString("base64"),
+  });
+  const draft = {
+    name: "招聘示范", persona: "招聘老师", opening: "{岗位}，{工资}", question: "报名", answer: "姓名电话",
+    notice: "{姓名}面试通知", group_format: "{姓名} {手机号}", followup: "方便来吗", reviewed: true,
+    media_id: media.id, media_sha256: media.sha256, direct_publish: true, review_status: "approved",
+  };
+  const first = await call(author.token, "templates", "POST", draft);
+  const route = "templates/" + first.id;
+  expect(first.review_status).toBe("pending");
+  expect((await call(reader.token, "templates")).items).toHaveLength(0);
+  await call(author.token, route, "PUT", { published: true }, 404);
+  await call(author.token, route + "/review", "PUT", { decision: "approved" }, 403);
+  await call(reader.token, route + "/review-media", "GET", undefined, 403);
+  const mediaResponse = await app.inject({ url: "/api/v1/" + route + "/review-media", headers: { authorization: "Bearer " + platform } });
+  expect(mediaResponse.body).toBe("original");
+  await call(reader.token, route + "/install", "POST", { position_id: 1 }, 404);
+  await call(platform, route + "/review", "PUT", { decision: "returned" });
+  await call(platform, route + "/review", "PUT", { decision: "approved" }, 409);
+  expect((await call(author.token, "templates")).items[0].review_status).toBe("returned");
+  const second = await call(author.token, "templates", "POST", draft);
+  await call(platform, "templates/" + second.id + "/review", "PUT", { decision: "approved" });
+  const catalog = await call(reader.token, "templates");
+  expect(catalog.items).toMatchObject([{ id: second.id, can_install: true, review_status: "approved" }]);
+  expect(catalog.items[0]).not.toHaveProperty("publisher");
+  expect(app.db.prepare("SELECT count(*) n FROM admin_audit_logs WHERE action='template.reviewed'").get()?.n).toBe(2);
 });

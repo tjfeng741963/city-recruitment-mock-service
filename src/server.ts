@@ -49,7 +49,7 @@ import { registerAgentFlowRoutes } from "./modules/agent/agent-flow.routes.js";
 import { EventBus, createStreamNotifier } from "./modules/messaging/stream-events.js";
 
 declare module "fastify" {
-  interface FastifyInstance { db: DatabaseSync; events: EventBus }
+  interface FastifyInstance { db: DatabaseSync; events: EventBus; clearLoginVerification: (code: string) => void }
   interface FastifyRequest { authToken: string }
 }
 
@@ -320,6 +320,7 @@ function createApplication(options: { logger?: FastifyServerOptions["logger"] },
   registerResourceRoutes(app, db);
   registerFileRoutes(app, db);
   const { clearLoginVerification } = registerAgentRoutes(app, db, notifier);
+  app.decorate("clearLoginVerification", clearLoginVerification);
   registerRecontactRoutes(app, db);
   const bridgeStore = registerDeviceBridgeRoutes(app, db, notifier, clearLoginVerification);
   registerOldCustomerRoutes(app, db, bridgeStore);

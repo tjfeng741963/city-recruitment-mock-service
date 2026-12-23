@@ -1,12 +1,13 @@
 import type { FastifyInstance } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
+import { withTransaction, writeAdminAudit } from "./auth/admin-users.js";
 import { rolePreHandler } from "./auth/rbac.js";
 import type { EnterpriseContext } from "./enterprise-context.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { normalizePositionFacts } from "./shared/position-facts.js";
-import { mediaAbsolutePath, mediaDir } from "./shared/media-assets.js";
+import { mediaAbsolutePath, mediaDir, mimeOfName } from "./shared/media-assets.js";
 import { enterpriseContext } from "./enterprise-context.js";
 import { validGroupTemplate, validNoticeTemplate } from "./modules/agent/appointment-dispatch.js";
 import { sharedOpeningParts, validateSharedOpening } from "./modules/agent/shared-opening.js";
@@ -29,6 +30,7 @@ type Published = {
   version: number;
   content: string;
   published: number;
+  review_status: "approved" | "pending" | "returned";
   created_at: string;
   publisher_enterprise_id: number | null;
   media_snapshot: string | null;
@@ -200,9 +202,12 @@ function install(db: DatabaseSync, platform: DatabaseSync, template: Published, 
 export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?: EnterpriseContext) {
   const platform = company?.platform ?? db;
   const owner = company?.id ?? null;
-  const available = `published=1 AND (publisher_enterprise_id IS NULL OR publisher_enterprise_id IN (
+  const available = `review_status='approved' AND published=1 AND (publisher_enterprise_id IS NULL OR publisher_enterprise_id IN (
     SELECT id FROM enterprise WHERE active=1 AND can_publish_templates=1
   ))`;
+  function directPublish() {
+    return !company || Boolean(platform.prepare("SELECT direct_publish FROM enterprise WHERE id=?").get(owner)?.direct_publish);
+  }
   function canPublish() {
     return !company || !!platform
       .prepare("SELECT 1 FROM enterprise WHERE id=? AND active=1 AND can_publish_templates=1")
@@ -217,16 +222,22 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
       .all(company ? 0 : 1, allowed ? owner : null) as (Published & { can_install: number })[];
     return {
       can_publish: allowed,
+      direct_publish: allowed && directPublish(),
+      can_review: !company,
       items: rows.map((row) => ({
         id: row.id,
         name: row.name,
         version: row.version,
         published: row.published,
         can_install: Boolean(row.can_install),
+        review_status: row.review_status,
+        ...(!company && row.publisher_enterprise_id !== null && {
+          publisher: platform.prepare("SELECT name FROM enterprise WHERE id=?").get(row.publisher_enterprise_id)?.name,
+        }),
         created_at: row.created_at,
         content: JSON.parse(row.content),
         can_version: allowed && row.publisher_enterprise_id === owner,
-        can_manage: !company || (allowed && row.publisher_enterprise_id === owner),
+        can_manage: row.review_status === "approved" && (!company || (allowed && row.publisher_enterprise_id === owner)),
       })),
     };
   });
@@ -302,10 +313,11 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
         throw Object.assign(new Error("模板名称已被使用，请更换名称"), { statusCode: 409 });
       }
       const snapshot = company && draft.media ? snapshotMedia(storagePath, draft.media) : null;
+      const direct = directPublish();
       const created = platform
-        .prepare(`INSERT INTO published_template(name,version,content,publisher_enterprise_id,media_snapshot)
-          VALUES (?,?,?,?,?) RETURNING id,version`)
-        .get(name, Number(last?.version ?? 0) + 1, JSON.stringify(draft), owner, snapshot);
+        .prepare(`INSERT INTO published_template(name,version,content,publisher_enterprise_id,media_snapshot,published,review_status)
+          VALUES (?,?,?,?,?,?,?) RETURNING id,version,review_status`)
+        .get(name, Number(last?.version ?? 0) + 1, JSON.stringify(draft), owner, snapshot, Number(direct), direct ? "approved" : "pending");
       platform.exec("COMMIT");
       return created;
     } catch (error) {
@@ -313,6 +325,37 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
       throw error;
     }
   });
+  app.get<{ Params: { id: string } }>(base + "/:id/review-media", admin, async (request, reply) => {
+    if (company) return reply.code(403).send({ detail: "仅平台可审核模板" });
+    const row = platform.prepare("SELECT * FROM published_template WHERE id=? AND review_status='pending'")
+      .get(Number(request.params.id)) as Published | undefined;
+    const media = row && (JSON.parse(row.content) as Draft).media;
+    if (!row || !media) return reply.code(404).send({ detail: "未找到待审素材" });
+    const bytes = readAsset(publicSource(platform, row, media), media);
+    return reply.header("Cache-Control", "private, no-store").header("X-Content-Type-Options", "nosniff")
+      .type(mimeOfName(row.media_snapshot ?? media.name)).send(bytes);
+  });
+  app.put<{ Params: { id: string }; Body: { decision: string } }>(base + "/:id/review", admin, async (request, reply) => {
+    if (company) return reply.code(403).send({ detail: "仅平台可审核模板" });
+    const decision = request.body?.decision;
+    if (decision !== "approved" && decision !== "returned") return reply.code(422).send({ detail: "请选择通过或退回" });
+    const id = Number(request.params.id);
+    return withTransaction(platform, () => {
+      const row = platform.prepare(`SELECT * FROM published_template WHERE id=? AND review_status='pending'
+        AND publisher_enterprise_id IN (SELECT id FROM enterprise WHERE active=1 AND can_publish_templates=1)`)
+        .get(id) as Published | undefined;
+      if (!row) throw Object.assign(new Error("状态或发布权限已变化，请刷新"), { statusCode: 409 });
+      const media = (JSON.parse(row.content) as Draft).media;
+      if (decision === "approved" && media) readAsset(publicSource(platform, row, media), media);
+      platform.prepare("UPDATE published_template SET published=?,review_status=? WHERE id=?")
+        .run(Number(decision === "approved"), decision, id);
+      writeAdminAudit(platform, request.auth!.id, "template.reviewed", "template", String(id), {
+        decision, enterprise_id: row.publisher_enterprise_id, version: row.version,
+      });
+      return { review_status: decision };
+    });
+  });
+
   app.put<{ Params: { id: string }; Body: { published: boolean } }>(
     base + "/:id",
     admin,
@@ -321,7 +364,7 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
       if (typeof request.body?.published !== "boolean")
         return reply.code(422).send({ detail: "请选择上下架状态" });
       const result = platform
-        .prepare("UPDATE published_template SET published=? WHERE id=? AND (?=1 OR publisher_enterprise_id=?)")
+        .prepare("UPDATE published_template SET published=? WHERE id=? AND review_status='approved' AND (?=1 OR publisher_enterprise_id=?)")
         .run(Number(request.body.published), Number(request.params.id), company ? 0 : 1, owner);
       if (!result.changes) return reply.code(404).send({ detail: "模板不存在" });
       return { success: true };
