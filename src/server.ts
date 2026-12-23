@@ -60,6 +60,8 @@ declare module "fastify" {
  */
 const DEVICE_TOKEN_ROUTES = new Set(["heartbeat", "claim", "receipts", "inbound", "outbound"].map(action => `POST /api/v1/bridge/devices/:code/${action}`)
   .concat([
+    "PUT /api/v1/agent/conversations/:id/restart",
+    "PUT /api/v1/agent/conversations/:id/reset-disqualified",
     "GET /api/v1/bridge/devices/:code/config",
     "POST /api/v1/bridge/devices/:code/reply-mode",
     "POST /api/v1/bridge/devices/:code/recipient-binding",
@@ -113,11 +115,6 @@ const PUBLIC_ROUTES = new Set([
   ...DEVICE_TOKEN_ROUTES,
   "GET /api/v1/channels/wecom-kf/callback",
   "POST /api/v1/channels/wecom-kf/callback",
-  // Device-called endpoints: device_code is a required query parameter, not a
-  // secret. The target answers 422 when it is absent and 404 for an unknown
-  // conversation even when the value is fake, with or without a bearer token.
-  "PUT /api/v1/agent/conversations/:id/restart",
-  "PUT /api/v1/agent/conversations/:id/reset-disqualified",
   // 候选人档案：8090 服务间调用没有用户 JWT，改为路由内校验 X-Profile-Token
   // （与 REA_PROFILE_TOKEN 常数时间比较）；带合法 Bearer 时仍按用户 token 放行。
   "POST /api/v1/agent/profile",
@@ -169,9 +166,14 @@ function createApplication(options: { logger?: FastifyServerOptions["logger"] },
   const db = openDatabase(company
     ? path.join(company.root, "business.sqlite")
     : process.env.REA_DATABASE_PATH ?? config.databasePath);
-  migrateDatabase(db);
-  if (company) usePlatformModels(db, company.platform);
-  else seedDatabase(db);
+  try {
+    migrateDatabase(db);
+    if (company) usePlatformModels(db, company.platform);
+    else seedDatabase(db);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   const directory = company ? undefined : new EnterpriseDirectory(db, context => createApplication(options, context));
   // 回填必须在种子之后：迁移在种子前跑，那时 cities/factories 还是空的。
   // 幂等（NOT EXISTS），每次启动重跑不会产生重复行。

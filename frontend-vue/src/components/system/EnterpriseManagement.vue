@@ -18,23 +18,27 @@
       </el-table-column>
       <el-table-column label="状态" width="88">
         <template #default="{row}">
-          <el-tag :type="row.active ? 'success' : 'info'">{{ row.active ? '正常' : '已暂停' }}</el-tag>
+          <el-tag v-if="!row.available" type="danger">库异常</el-tag>
+          <el-tag v-else :type="row.active ? 'success' : 'info'">{{ row.active ? '正常' : '已暂停' }}</el-tag>
         </template>
       </el-table-column>
       <el-table-column label="企微账号 · 服务期限" min-width="310">
         <template #default="{row}">
           <span v-if="!row.accounts.length" class="note">待分配</span>
           <div v-for="account in row.accounts" :key="account.device_code" class="account">
-            <span>{{ account.name }} · {{ account.device_code }}</span>
-            <span>{{ account.expires_on || '内测 · 长期有效' }} · {{ account.connection === 'online' ? '已连接' : account.connection === 'scanning' ? '待扫码' : account.connection === 'offline' ? '掉线' : '未连接' }}</span>
+            <span>{{ account.name || '企微账号' }} · {{ account.device_code }}</span>
+            <span v-if="row.available">{{ account.expires_on || '内测 · 长期有效' }} · {{ account.connection === 'online' ? '已连接' : account.connection === 'scanning' ? '待扫码' : account.connection === 'offline' ? '掉线' : '未连接' }} · {{ receptionLabels[account.reception] }}</span>
             <el-button link type="primary" @click="open(row, account)">设置期限</el-button>
           </div>
         </template>
       </el-table-column>
       <el-table-column label="接待状态" min-width="146">
         <template #default="{row}">
-          <template v-if="row.accounts.length">
-            <div>发送队列 {{ row.service.pending }}</div>
+          <span v-if="!row.available" class="note">业务库暂不可用</span>
+          <template v-else-if="row.accounts.length">
+            <div>发送队列 {{ row.service.pending }} · 待回复 {{ row.service.incomplete && !row.service.replies ? '—' : row.service.replies + (row.service.incomplete ? '+' : '') }}</div>
+            <div v-if="row.service.incomplete" class="note">{{ row.service.incomplete }} 个账号队列不完整</div>
+            <div class="note">历史失败 {{ row.service.failed }} · 结果待核对 {{ row.service.uncertain }}</div>
             <div class="note">今日 Dify 失败 {{ row.service.dify_failed }} · AI 异常 {{ row.service.ai_abnormal }}</div>
           </template>
           <span v-else class="note">暂无企微账号</span>
@@ -51,13 +55,13 @@
       </el-table-column>
       <el-table-column label="本月 Token" width="146">
         <template #default="{row}">
-          {{ row.usage.tokens?.toLocaleString() ?? (row.usage.requests ? '待回报' : '0') }}
-          <div v-if="row.usage.missing" class="note">{{ row.usage.missing }} 次未回报</div>
+          {{ !row.usage ? '—' : row.usage.tokens?.toLocaleString() ?? (row.usage.requests ? '待回报' : '0') }}
+          <div v-if="row.usage?.missing" class="note">{{ row.usage.missing }} 次未回报</div>
         </template>
       </el-table-column>
       <el-table-column label="操作" width="170">
         <template #default="{row}">
-          <el-button link type="primary" :disabled="!row.active" @click="open(row)">分配企微</el-button>
+          <el-button link type="primary" :disabled="!row.active || !row.available" @click="open(row)">分配企微</el-button>
           <el-popconfirm :title="row.active ? '暂停后将停止企业登录和接待，确认暂停？' : '确定恢复企业服务？'" @confirm="toggle(row)">
             <template #reference><el-button link>{{ row.active ? '暂停' : '恢复' }}</el-button></template>
           </el-popconfirm>
@@ -104,8 +108,9 @@ import { ref, reactive, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import http from '../../api/http'
 
-type Account = {device_code: string; name: string; expires_on: string; connection: string}
-type Company = {id: number; can_publish_templates: boolean; slug: string; name: string; active: boolean; accounts: Account[]; service: {pending: number; dify_failed: number; ai_abnormal: number}; usage: {tokens: number|null; requests: number; missing: number}}
+const receptionLabels: Record<string, string> = { paused: '接待暂停', unavailable: '接待不可用', unknown: '接待待核实', ready: '接待就绪' }
+type Account = {device_code: string; name: string; expires_on: string; connection: string; reception: string}
+type Company = {id: number; available: boolean; can_publish_templates: boolean; slug: string; name: string; active: boolean; accounts: Account[]; service: null | {pending: number; replies: number; incomplete: number; failed: number; uncertain: number; dify_failed: number; ai_abnormal: number}; usage: null | {tokens: number|null; requests: number; missing: number}}
 const base = '/api/v1/enterprises'
 const companies = ref<Company[]>([])
 const available = ref<Account[]>([])

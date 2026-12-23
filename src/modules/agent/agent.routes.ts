@@ -1,3 +1,5 @@
+import { enterpriseContext } from "../../enterprise-context.js";
+import { accountExpired } from "../../enterprise.js";
 import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js";
 import type { FastifyInstance } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
@@ -183,8 +185,21 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
     if (!options.batch) publish();
     return { command, message: message as Record<string, unknown>, publish };
   };
-  const canAccessDeviceForRequest = (request: import("fastify").FastifyRequest, deviceCode: string) =>
-    !request.auth || canAccessDevice(getUserScope(db, request.auth), deviceCode);
+  const canControlConversation = (request: import("fastify").FastifyRequest<{ Params: { id: string } }>, deviceCode: string) => {
+    const company = enterpriseContext.getStore();
+    if (company) {
+      const account = company.platform.prepare("SELECT expires_on FROM enterprise_account WHERE enterprise_id=? AND account_code=?")
+        .get(company.id, deviceCode);
+      if (!account || accountExpired(account.expires_on)) return false;
+    }
+    if (request.auth) return canAccessDevice(getUserScope(db, request.auth), deviceCode);
+    const header = request.headers.authorization;
+    if (!header?.startsWith("Bearer ") || !bridgeStore.authenticate(deviceCode, header.slice(7))) return false;
+    return Boolean(db.prepare(`SELECT 1 FROM agent_conversations c JOIN bridge_devices b
+      ON b.device_code=c.device_code AND b.account_id=c.account_id AND b.account_id<>''
+      JOIN agent_devices d ON d.data_json->>'device_code'=c.device_code AND d.status='enabled'
+      WHERE c.device_code=? AND c.customer_id=?`).get(deviceCode, Number(request.params.id)));
+  };
   // Target envelope has no `total`; each item carries the Dify config fields:
   // id, device_code, name, dify_url, dify_key, recruiter_id, status, online,
   // mode, config, last_online, created_at, last_offline, queue_depth, queue_stale
@@ -963,7 +978,7 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
    */
   app.put<{ Params: { id: string }; Querystring: { device_code: string } }>("/api/v1/agent/conversations/:id/restart", { schema: deviceQuerySchema }, async (request, reply) => {
     const deviceCode = request.query.device_code;
-    if (!canAccessDeviceForRequest(request, deviceCode)) return reply.code(403).send({ detail: "Device scope required" });
+    if (!canControlConversation(request, deviceCode)) return reply.code(403).send({ detail: "Device scope required" });
     const customerId = Number(request.params.id);
     const conversation = db.prepare("SELECT external_conversation_id,unread FROM agent_conversations WHERE customer_id=? AND device_code=?")
       .get(customerId, deviceCode) as { external_conversation_id: string | null; unread: number } | undefined;
@@ -1000,7 +1015,13 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
       throw error;
     }
   });
-  app.put<{ Params: { id: string }; Querystring: { device_code: string } }>("/api/v1/agent/conversations/:id/reset-disqualified", { schema: deviceQuerySchema }, async (request, reply) => { const deviceCode = request.query.device_code; if (!canAccessDeviceForRequest(request, deviceCode)) return reply.code(403).send({ detail: "Device scope required" }); const result = db.prepare("UPDATE agent_conversations SET state='active',recruit_status='none',updated_at=CURRENT_TIMESTAMP WHERE customer_id=? AND device_code=?").run(Number(request.params.id), deviceCode); return result.changes ? { success: true } : reply.code(404).send({ detail: "Conversation not found" }); });
+  app.put<{ Params: { id: string }; Querystring: { device_code: string } }>("/api/v1/agent/conversations/:id/reset-disqualified", { schema: deviceQuerySchema }, async (request, reply) => {
+    const deviceCode = request.query.device_code;
+    if (!canControlConversation(request, deviceCode)) return reply.code(403).send({ detail: "Device scope required" });
+    const result = db.prepare("UPDATE agent_conversations SET state='active',recruit_status='none',updated_at=CURRENT_TIMESTAMP WHERE customer_id=? AND device_code=?")
+      .run(Number(request.params.id), deviceCode);
+    return result.changes ? { success: true } : reply.code(404).send({ detail: "Conversation not found" });
+  });
   // Target 404s "Device not found" when the device row is missing.
   app.post<{ Params: { id: string } }>("/api/v1/agent/device/:id/clear-unread", async (request, reply) => {
     const deviceId = Number(request.params.id);

@@ -18,6 +18,7 @@ const item = (state: string) => ({
 describe("重启会话：清未读 + 下发重跑指令", () => {
   let app: FastifyInstance;
   let sequence = 0;
+  let token: string;
 
   const sync = (state: string) => {
     sequence += 1;
@@ -28,6 +29,7 @@ describe("重启会话：清未读 + 下发重跑指令", () => {
     });
   };
   const restart = () => app.inject({
+    headers: { authorization: `Bearer ${token}` },
     method: "PUT", url: `/api/v1/agent/conversations/${customer}/restart?device_code=${device}`,
   });
   const setPhase = (phase: string, lastError: string) => {
@@ -40,14 +42,34 @@ describe("重启会话：清未读 + 下发重跑指令", () => {
     process.env.REA_DATABASE_PATH = ":memory:";
     app = buildServer();
     await app.ready();
-    app.db.prepare("UPDATE agent_conversations SET external_conversation_id=? WHERE device_code=? AND customer_id=?")
+    app.db.prepare("UPDATE agent_conversations SET account_id='owner',external_conversation_id=? WHERE device_code=? AND customer_id=?")
       .run(conv, device, customer);
     const bridge = new DeviceBridgeStore(app.db);
-    bridge.pair(device);
+    token = bridge.pair(device);
     bridge.heartbeat(device, "online", "owner");
   });
 
   afterAll(async () => { await app.close(); });
+
+  it.each(["restart", "reset-disqualified"])("拒绝无凭据、其他设备和已换号的 %s，保留会话及未读", async action => {
+    const url = `/api/v1/agent/conversations/${customer}/${action}?device_code=${device}`;
+    const bridge = new DeviceBridgeStore(app.db);
+    app.db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES (?,'enabled',?)")
+      .run(action, JSON.stringify({ device_code: "another-" + action }));
+    const other = bridge.pair("another-" + action);
+    app.db.prepare("UPDATE agent_conversations SET unread=5,recruit_status='disqualified' WHERE customer_id=?").run(customer);
+    for (const headers of [{}, { authorization: "Bearer " + other }]) {
+      expect((await app.inject({ method: "PUT", url, headers })).statusCode).toBe(403);
+    }
+    app.db.prepare("UPDATE agent_conversations SET account_id='old' WHERE customer_id=?").run(customer);
+    const headers = { authorization: "Bearer " + token };
+    expect((await app.inject({ method: "PUT", url, headers })).statusCode).toBe(403);
+    expect(app.db.prepare("SELECT unread,recruit_status FROM agent_conversations WHERE customer_id=?").get(customer))
+      .toMatchObject({ unread: 5, recruit_status: "disqualified" });
+    expect(app.db.prepare("SELECT COUNT(*) AS n FROM client_reply_controls").get()?.n).toBe(0);
+    app.db.prepare("UPDATE agent_conversations SET account_id='owner' WHERE customer_id=?").run(customer);
+    expect((await app.inject({ method: "PUT", url, headers })).statusCode).toBe(200);
+  });
 
   it("held 轮次：清未读、下发 resume 指令、解除发送失败导致的 held", async () => {
     sync("held");

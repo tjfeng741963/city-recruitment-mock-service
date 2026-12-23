@@ -1,10 +1,15 @@
 import { enterpriseContext } from "./enterprise-context.js";
 import path from "node:path";
 
+const jwtSecret = process.env.REA_LOCAL_JWT_SECRET ?? "local-development-secret";
+if (process.env.NODE_ENV === "production" && (jwtSecret.trim().length < 32 || jwtSecret.trim() === "local-development-secret")) {
+  throw new Error("生产环境需要独立的 REA_LOCAL_JWT_SECRET，至少 32 个字符");
+}
+
 export const config = {
   host: process.env.REA_HOST ?? "127.0.0.1",
   port: Number(process.env.REA_PORT ?? 8080),
-  jwtSecret: process.env.REA_LOCAL_JWT_SECRET ?? "local-development-secret",
+  jwtSecret,
   databasePath: process.env.REA_DATABASE_PATH ?? undefined,
   // 前端固定为 public/ 下的 Vue 版本；REA_FRONTEND_DIR 仅保留作覆盖入口，无需设置。
   frontendDir: () => path.resolve(process.cwd(), process.env.REA_FRONTEND_DIR ?? "public"),

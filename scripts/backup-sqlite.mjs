@@ -8,9 +8,12 @@
 //
 // 用法：node backup-sqlite.mjs <源库> <目标备份>
 import { DatabaseSync } from "node:sqlite";
-import { chownSync, existsSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  chownSync, copyFileSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync,
+  readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
+} from "node:fs";
 import { dirname, join, basename } from "node:path";
-import { planRetention } from "./prune-sqlite-backups.mjs";
 
 const [src, dst] = process.argv.slice(2);
 if (!src || !dst) {
@@ -23,7 +26,7 @@ if (!existsSync(src)) {
 }
 function backup(src, dst) {
   // VACUUM INTO 要求目标不存在
-  if (existsSync(dst)) unlinkSync(dst);
+  if (existsSync(dst)) throw new Error("Backup already exists");
 
   const db = new DatabaseSync(src, { readOnly: true });
   let expected;
@@ -53,33 +56,105 @@ function backup(src, dst) {
     console.error(
       `backup verification failed: tables=${actual}/${expected} pages=${pages} integrity=${integrity}`,
     );
-    process.exit(1);
+    throw new Error("Incomplete database backup");
   }
 }
 
-backup(src, dst);
+async function digest(file) {
+  const hash = createHash("sha256");
+  for await (const part of createReadStream(file)) hash.update(part);
+  return hash.digest("hex");
+}
 
-// The deployment stops writers before this snapshot. Back up every registered
-// enterprise (including suspended ones) against the same release and timestamp.
-if (basename(src) === "app.sqlite" && basename(dst).startsWith("app.sqlite.pre-")) {
-  const snapshot = new DatabaseSync(dst, { readOnly: true });
+// Reuse identical files only between backups. Never link to live uploads.
+async function copyAssets(root, target, previous, relative, manifest) {
+  const source = join(root, relative);
+  const stat = lstatSync(source, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (!stat.isDirectory()) throw new Error("Invalid asset directory");
+  const folder = join(target, relative);
+  mkdirSync(folder, { recursive: true });
+  for (const entry of readdirSync(source, { withFileTypes: true })) {
+    const file = join(relative, entry.name);
+    if (entry.isDirectory()) {
+      await copyAssets(root, target, previous, file, manifest);
+      continue;
+    }
+    if (!entry.isFile()) throw new Error("Unsupported asset type");
+    const original = join(root, file);
+    const dest = join(target, file);
+    const old = previous && join(previous, file);
+    const hash = await digest(original);
+    if (old && lstatSync(old, { throwIfNoEntry: false })?.isFile() && await digest(old) === hash) {
+      linkSync(old, dest);
+    } else {
+      copyFileSync(original, dest);
+      if (await digest(dest) !== hash) throw new Error("Asset verification failed");
+    }
+    manifest.push({ file, sha256: hash });
+  }
+}
+
+async function deploymentBackup() {
+  const root = dirname(src);
+  const assets = dst + ".assets";
+  const previous = readdirSync(root, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && /^app\.sqlite\.pre-.+\.bak\.assets$/.test(entry.name))
+    .map(entry => join(root, entry.name))
+    .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+  const folders = [""];
+  const outputs = [];
+  const staged = [];
+  const manifest = [];
+  if (existsSync(assets) || existsSync(dst)) throw new Error("Backup already exists");
+  mkdirSync(assets, { mode: 0o700 });
   try {
-    if (snapshot.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='enterprise'").get()) {
-      for (const { directory } of snapshot.prepare("SELECT directory FROM enterprise").all()) {
-        if (!/^[a-f0-9-]{36}$/.test(directory)) throw new Error("Invalid enterprise directory");
-        const root = join(dirname(src), "enterprises", directory);
-        const source = join(root, "business.sqlite");
-        const target = join(root, basename(dst).replace(/^app\./, "business."));
-        const owner = statSync(source);
-        backup(source, target);
-        if (process.getuid?.() === 0) chownSync(target, owner.uid, owner.gid);
-        const entries = readdirSync(root)
-          .filter((name) => /^business\.sqlite\.pre-.+\.bak$/.test(name))
-          .map((name) => ({ name, mtimeMs: statSync(join(root, name)).mtimeMs }));
-        for (const name of planRetention(entries).drop) unlinkSync(join(root, name));
+    function stage(source, target) {
+      if (existsSync(target)) throw new Error("Backup already exists");
+      const temporary = target + ".tmp-" + randomUUID();
+      staged.push({ temporary, target });
+      backup(source, temporary);
+      const owner = statSync(source);
+      if (process.getuid?.() === 0) chownSync(temporary, owner.uid, owner.gid);
+      return temporary;
+    }
+    const snapshot = new DatabaseSync(stage(src, dst), { readOnly: true });
+    try {
+      if (snapshot.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='enterprise'").get()) {
+        for (const { directory } of snapshot.prepare("SELECT directory FROM enterprise").all()) {
+          if (!/^[a-f0-9-]{36}$/.test(directory)) throw new Error("Invalid enterprise directory");
+          folders.push(join("enterprises", directory));
+        }
+      }
+    } finally {
+      snapshot.close();
+    }
+    for (const folder of folders) {
+      if (folder) {
+        const dir = join(root, folder);
+        stage(join(dir, "business.sqlite"), join(dir, basename(dst).replace(/^app\./, "business.")));
+      }
+      for (const kind of ["media", "uploads"]) {
+        await copyAssets(root, assets, previous, join(folder, kind), manifest);
       }
     }
-  } finally {
-    snapshot.close();
+    writeFileSync(join(assets, "manifest.json"), JSON.stringify(manifest));
+    // Publish the platform backup last. Its presence marks a complete release snapshot.
+    for (const { temporary, target } of staged.reverse()) {
+      renameSync(temporary, target);
+      outputs.push(target);
+    }
+    console.log(JSON.stringify({ databases: folders.length, assets: manifest.length, verified: true }));
+  } catch (error) {
+    for (const { temporary } of staged) rmSync(temporary, { force: true });
+    for (const file of outputs) unlinkSync(file);
+    rmSync(assets, { recursive: true, force: true });
+    throw error;
   }
+}
+
+if (basename(src) === "app.sqlite" && /^app\.sqlite\.pre-.+\.bak$/.test(basename(dst))) {
+  await deploymentBackup();
+} else {
+  backup(src, dst);
 }

@@ -13,7 +13,7 @@
       <article v-for="item in items" :key="item.id">
         <header>
           <h3>{{ item.name }}</h3>
-          <el-tag :type="item.published ? 'info' : 'warning'">v{{ item.version }}{{ item.published ? '' : ' · 已下架' }}</el-tag>
+          <el-tag :type="item.can_install ? 'info' : 'warning'">v{{ item.version }}{{ item.can_install ? '' : item.published ? ' · 暂停安装' : ' · 已下架' }}</el-tag>
         </header>
         <p>{{ item.content.opening }}</p>
         <div class="sequence">招聘正文 → 面试定位卡{{ item.content.media ? ' → ' + item.content.media.name : '' }}</div>
@@ -34,7 +34,7 @@
           <dd>招聘正文 → 岗位面试定位卡{{ selected.content.media ? ' → ' + selected.content.media.name : '' }}</dd>
         </dl>
         <el-alert type="info" :closable="false" title="复制到未绑定账号的空白岗位。工资和定位取自岗位，复聊默认关闭。绑定企微时可在接待设置中使用通知格式并选择报名群。" />
-        <el-form label-position="top" class="destination" v-if="selected.published">
+        <el-form label-position="top" class="destination" v-if="selected.can_install">
           <el-form-item label="复制到招聘岗位">
             <el-select v-model="position" filterable placeholder="选择已填薪资和一个面试点的岗位">
               <el-option v-for="job in positions" :key="job.id" :value="job.id"
@@ -47,7 +47,7 @@
       <template #footer>
         <el-alert v-if="issue" :title="issue" type="error" :closable="false" />
         <el-button @click="showPreview = false">关闭</el-button>
-        <el-button type="primary" :disabled="!position || !selected?.published" :loading="busy" @click="install">使用模板</el-button>
+        <el-button type="primary" :disabled="!position || !selected?.can_install" :loading="busy" @click="install">使用模板</el-button>
       </template>
     </el-drawer>
     <el-drawer v-if="canPublish" v-model="editing" title="发布招聘模板" size="min(560px, 96vw)">
@@ -96,7 +96,7 @@ const defaults = {
   group_format:'{姓名} {手机号} · {岗位} · {面试日期} {面试时间}',
   followup:'你好，之前聊的岗位还考虑吗？方便的话可以安排面试。',
 }
-type Template = { can_manage:boolean; can_version:boolean; id:number; name:string; version:number; published:number; content:typeof defaults & {media?:{name:string;sha256:string}} }
+type Template = { can_install:boolean; can_manage:boolean; can_version:boolean; id:number; name:string; version:number; published:number; content:typeof defaults & {media?:{name:string;sha256:string}} }
 type Media = {id:number; name:string; position_id:number; sha256:string}
 const canPublish = ref(false)
 const router = useRouter()

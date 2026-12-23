@@ -6,6 +6,8 @@
 
 ## 源绎AI系统 · 企业和模板
 
+重置密码 `POST /api/v1/auth/users/:id/reset-password` 或停用用户后，该用户的旧令牌立即失效，已有事件流关闭。平台管理员开通企业、更新状态和模板权限、分配账号及设置期限均记入管理审计，记录操作人和企业编号。
+
 平台沿用原用户名登录。企业用户调用 `POST /api/v1/auth/login` 时填写 `企业代码/用户名`，`GET /api/v1/auth/me` 在企业空间返回 `enterprise: {slug,name}`。服务端按已签名身份或已绑定的企微凭据选择业务库。企业网页的 `device_code` 为独立业务标识，`GET /api/v1/agent/devices` 附带 `expires_on`、`expired`、`paused` 和 `reply_ready`。内测账号的 `expires_on` 为空字符串，长期有效。指定日期的账号按北京时间判断，含到期当日。
 
 | 方法 | 路径 | 操作与权限 |
@@ -15,7 +17,7 @@
 | PUT | `/api/v1/enterprises/:id` | 平台管理员设置 active 或 can_publish_templates，未传字段保留原值，权限变更在下一次请求生效 |
 | POST | `/api/v1/enterprises/:id/accounts` | 平台管理员用 device_code、name 分配空闲账号，expires_on 可省略，默认内测长期有效，初始暂停接待 |
 | PUT | `/api/v1/enterprises/:id/accounts/:code` | 平台管理员设置 expires_on，格式 YYYY-MM-DD，传空字符串恢复内测长期有效 |
-| GET | `/api/v1/templates` | 企业管理员读取上架模板，获授权者还可看自己下架的版本，平台管理员可看全部。返回 can_publish 和各版本的 can_version、can_manage |
+| GET | `/api/v1/templates` | 企业管理员读取上架模板，发布企业暂停或失去发布权时，其版本暂停展示和安装，已安装副本可继续使用，获授权者还可看自己下架的版本，平台管理员可看全部。返回 can_publish 和各版本的 can_version、can_manage、can_install |
 | POST | `/api/v1/templates` | 平台及获授权企业管理员提交 name、persona、opening、question、answer、notice、group_format、followup、reviewed=true 及可选 media_id，同一发布者同名递增版本，跨发布者同名返回 409。企业发布带素材的模板时须传所选文件的 media_sha256，限本企业已启用的通用素材，确认公开后保存独立快照 |
 | PUT | `/api/v1/templates/:id` | 平台管理员通过 published 上下架任意版本，获授权企业管理员限本企业版本 |
 | POST | `/api/v1/templates/:id/install` | 管理员提供本空间 position_id，复制至未绑定、无接待配置的启用岗位，已有配置返回 409 |
@@ -312,9 +314,11 @@ Dify 的 `city_materials` 保留原接口名称，内容含当前生效的岗位
 | PUT | `/api/v1/dify/cities/:id/materials` | 城市访问权限 | 合并保存城市默认资料。支持 `salary`、`work_hours`、`requirements`、`interview`、`prompt_sections`、`prompt_section_labels`、`social_insurances`、`interview_site_name` 和 `available_lines`，保留未提交字段和原嵌套键，写入城市历史 |
 | POST | `/api/v1/dify/preview` | admin | `{position_id,text,dry:true}` 查看实际城市/岗位回退来源与适用知识；非 dry 需独立 `session_key:dify-preview:...`，生成模拟回答，不发送消息、不切换设备 |
 
-招聘工作台 `GET /api/v1/agent/recruitment-home` 从当前登录企业读取授权账号、接待待办、近期面试（含 14 天内临时加场）和招聘趋势。可按 `device_code` 筛选，越权返回 403。队列未同步或截断时标记覆盖不完整。面试登记 `GET /api/v1/agent/archive/list` 允许招聘员只读本人授权设备的登记，响应包含岗位 ID 供首页带条件跳转。
+会话操作 `PUT /api/v1/agent/conversations/:id/restart` 和 `PUT /api/v1/agent/conversations/:id/reset-disqualified` 要求 `device_code` 及授权用户 Bearer 或对应设备 Bearer。设备调用还须匹配当前企微账号和会话。未获权限返回 403，保留未读和恢复队列。
 
-企业管理 `GET /api/v1/enterprises` 新增企业级 `service`（待发命令数、当日 Dify 失败与异常）和账号连接状态，仍为平台管理员专用。
+招聘工作台 `GET /api/v1/agent/recruitment-home` 从当前登录企业读取授权账号、接待待办、近期面试（含 14 天内临时加场）和招聘趋势。可按 `device_code` 筛选，越权返回 403。队列未同步或截断时标记覆盖不完整。今日确认和场次人数包含已登记同行人。当前待转群按有效私聊报名人核对主报名和同行人的独立群消息，包含未入队、失败及结果待核对，模拟回执不销账。已核验的面试任务如缺通知、缺指令标记应发的定位卡或登记信息已变更，也会列入待办。面试登记 `GET /api/v1/agent/archive/list` 允许招聘员只读本人授权设备的登记，响应包含岗位 ID 供首页带条件跳转。
+
+企业管理 `GET /api/v1/enterprises` 仅供平台管理员查看。企业 `available=false` 表示业务库暂不可用，此时 `usage` 和 `service` 均为 null。`service` 包含待发 `pending`、历史失败 `failed`、结果待核对 `uncertain`、待回复 `replies`、队列不完整账号数 `incomplete` 和当日 Dify 失败与异常。账号 `connection` 显示连接状态，`reception` 显示接待状态（paused、ready、unavailable 或 unknown）。
 
 设备报表 `/api/v1/agent/status/dashboard` 的 `errors.failed_today/ai_abnormal/dify_health/degraded` 读取北京时间当天真实 Dify 调用记录，按设备权限过滤；`queue.pending` 读取实际待发/已领取桥接命令。普通发送失败不计为 Dify 调用失败。
 

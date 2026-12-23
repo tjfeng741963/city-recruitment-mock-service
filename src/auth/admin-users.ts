@@ -65,7 +65,7 @@ function normalizeScope(db: DatabaseSync, scope: ScopeInput): ScopeInput {
   throw new AdminUserError(422, "Unsupported user scope type");
 }
 
-function withTransaction<T>(db: DatabaseSync, operation: () => T): T {
+export function withTransaction<T>(db: DatabaseSync, operation: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try {
     const result = operation();
