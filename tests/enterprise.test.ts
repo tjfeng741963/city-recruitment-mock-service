@@ -77,6 +77,9 @@ it("isolates logins, users, platform functions and data even with the same local
     await call(alpha.token, route, "GET", undefined, 403);
   }
   await call(platform, "enterprises/" + alpha.id, "PUT", { active: false });
+  const audits = app.db.prepare("SELECT action,summary_json FROM admin_audit_logs WHERE resource_type='enterprise' AND resource_id=? ORDER BY id").all(String(alpha.id));
+  expect(audits.map(row => row.action)).toEqual(["enterprise.created","enterprise.updated"]);
+  expect(JSON.stringify(audits)).not.toContain(password);
   await call(alpha.token, "auth/me", "GET", undefined, 403);
   await call("", "auth/login", "POST", { username: "alpha/owner", password }, 401);
   await call(platform, "enterprises/" + alpha.id, "PUT", { active: true });
@@ -99,6 +102,15 @@ it("isolates logins, users, platform functions and data even with the same local
   const result = await fetch(url + "/api/v1/auth/users", { headers: { authorization: "Bearer " + alpha.token } });
   expect(await result.text()).toContain("unique");
   expect((await call(beta.token, "auth/me")).enterprise.slug).toBe("beta");
+});
+
+it("keeps other enterprises usable when one registered database is missing", async () => {
+  const good = await company("good");
+  app.db.prepare("INSERT INTO enterprise(name,slug,directory) VALUES (?,?,?)").run("缺失库","missing","a".repeat(36));
+  const list = await call(platform, "enterprises");
+  expect(list.items).toContainEqual(expect.objectContaining({ slug: "missing", available: false, usage: null, service: null }));
+  expect(list.items).toContainEqual(expect.objectContaining({ id: good.id, available: true }));
+  expect((await call(good.token, "auth/me")).enterprise.slug).toBe("good");
 });
 
 it("routes paired accounts and enforces Beijing expiry and renewal", async () => {
@@ -339,11 +351,19 @@ it("grants publishing explicitly, snapshots only reviewed business media and enf
   await call(author, setting, "PUT", { can_publish_templates: true }, 403);
   await call(platform, setting, "PUT", { can_publish_templates: false });
   expect((await call(author, "templates")).can_publish).toBe(false);
-  expect((await call(author, "templates")).items).toHaveLength(2);
+  expect((await call(author, "templates")).items).toHaveLength(1);
   await call(author, "templates", "POST", own, 403);
   await call(author, route, "PUT", { published: true }, 403);
   await call(platform, route, "PUT", { published: true });
+  expect((await call(reader.token, "templates")).items).toHaveLength(1);
+  expect((await call(platform, "templates")).items).toContainEqual(expect.objectContaining({ id: first.id, published: 1, can_install: false }));
+  await call(reader.token, route + "/install", "POST", { position_id: id }, 404);
   await call(platform, setting, "PUT", { can_publish_templates: true });
+  expect((await call(reader.token, "templates")).items).toHaveLength(3);
+  await call(platform, setting, "PUT", { active: false });
+  await call(reader.token, route + "/install", "POST", { position_id: id }, 404);
+  expect((await call(reader.token, "templates/installed/" + id)).formats.notice).toBe(draft.notice);
+  await call(platform, setting, "PUT", { active: true });
   expect((await call(author, "templates")).can_publish).toBe(true);
 });
 
@@ -436,7 +456,7 @@ it("isolates the recruitment home, queue totals and archive links by enterprise 
   } finally { alphaDb.close(); }
 
   const result = await call(alpha.token, endpoint);
-  expect(result).toMatchObject({ incomplete: 0, pending: 1, group: 2, interviews_today: 1, new_today: 1 });
+  expect(result).toMatchObject({ incomplete: 0, pending: 1, group: 2, interviews_today: 2, new_today: 1 });
   expect(result.tasks).toEqual(expect.arrayContaining([
     expect.objectContaining({ name: "。", device_code: alias, customer_id: expect.any(Number), label: "等待回复" }),
     expect.objectContaining({ name: "测试候选人", registration: session, label: "报名群名单待发送" }),
@@ -449,8 +469,51 @@ it("isolates the recruitment home, queue totals and archive links by enterprise 
   await call(beta.token, endpoint + "?device_code=" + alias, "GET", undefined, 403);
   expect((await call(platform, endpoint)).accounts.map((row: {code:string}) => row.code)).not.toContain(alias);
   const listing = await call(platform, "enterprises");
-  expect(listing.items.find((row: {id:number}) => row.id === alpha.id)).toMatchObject({ service: { pending: 1 } });
+  expect(listing.items.find((row: {id:number}) => row.id === alpha.id)).toMatchObject({ available: true, service: { pending: 1, replies: 1, incomplete: 0 },
+    accounts: [expect.objectContaining({ connection: "online", reception: "paused" })] });
   expect(JSON.stringify(listing)).not.toContain("测试候选人");
+  expect(result.slots).toContainEqual(expect.objectContaining({ date: earlier.date, count: 2 }));
+  const ledger = business(alpha.id);
+  try {
+    const customer = ledger.prepare("SELECT customer_id FROM agent_conversations WHERE device_code=?").get(alias)!.customer_id;
+    const control = "agent/conversations/" + customer + "/reset-disqualified?device_code=";
+    await call(device, control + code, "PUT");
+    await call(device, control + alias, "PUT", undefined, 403);
+    await call(beta.token, control + alias, "PUT", undefined, 403);
+    ledger.exec("DELETE FROM bridge_commands WHERE id='workbench-group'");
+    ledger.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,
+      kind,created_at,status,message_id,receipt_at)
+      SELECT 'companion',device_code,1,'R:fixture','','applicant-group-notify:'||id,'group-notify',?,'succeeded','R:fixture:1',?
+      FROM agent_multi_applicants`).run(now,now);
+    ledger.exec("UPDATE agent_multi_applicants SET command_id='companion'");
+    const missing = await call(alpha.token, endpoint);
+    expect(missing).toMatchObject({ group: 1, interviews_today: 2 });
+    expect(missing.tasks).toContainEqual(expect.objectContaining({ name: "测试候选人", label: "报名群名单未入队" }));
+    ledger.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,created_at,status)
+      VALUES ('legacy',?,1,'R:fixture','','group-notify:'||?,?,'failed')`).run(alias,session,now);
+    expect((await call(alpha.token, endpoint)).tasks).toContainEqual(expect.objectContaining({ label: "报名群名单发送失败" }));
+    ledger.exec("UPDATE bridge_commands SET status='succeeded',simulated=1,receipt_at=1,message_id='R:fixture:2' WHERE id='legacy'");
+    expect((await call(alpha.token, endpoint)).group).toBe(1);
+    ledger.exec("UPDATE bridge_commands SET simulated=0,message_id='R:other:2' WHERE id='legacy'");
+    expect((await call(alpha.token, endpoint)).group).toBe(1);
+    ledger.exec("UPDATE bridge_commands SET message_id='R:fixture:2' WHERE id='legacy'");
+    expect((await call(alpha.token, endpoint)).group).toBe(0);
+    ledger.prepare(`INSERT INTO appointment_dispatch(id,device_code,account_id,archive_key,conversation_id,group_id,remark,
+      source_json,config_json,remark_command_id,verified_at,created_at)
+      VALUES ('dispatch',?,'123',?,?,'R:fixture','',?,'{}','remark',?,?)`)
+      .run(alias,session,session,JSON.stringify({ position: 500, date: earlier.date, time: "12:00", phone: "13800000000" }),now,now);
+    expect((await call(alpha.token, endpoint)).tasks).toContainEqual(expect.objectContaining({ label: "面试通知未入队" }));
+    ledger.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,kind,
+      created_at,status,attachment_json,message_id,receipt_at)
+      VALUES ('notice',?,?,?,'','appointment-notice:dispatch','appointment_notice',?,'succeeded',?,?,?)`)
+      .run(alias,customer,session,now,JSON.stringify({location_card:"missing"}),session + ":1",now);
+    ledger.exec("UPDATE appointment_dispatch SET notice_command_id='notice'");
+    expect((await call(alpha.token, endpoint)).tasks).toContainEqual(expect.objectContaining({ label: "面试定位卡未入队" }));
+    ledger.exec("UPDATE agent_archive SET interview_time='13:30'");
+    expect(await call(alpha.token, endpoint)).toMatchObject({ group: 1, interviews_today: 1 });
+    ledger.exec("UPDATE agent_archive SET interview_confirmed=0");
+    expect(await call(alpha.token, endpoint)).toMatchObject({ group: 0, interviews_today: 0 });
+  } finally { ledger.close(); }
 
   const recruiter = await call(alpha.token, "auth/users", "POST", {
     username: "worker", password, role: "recruiter", scopes: [{ type: "city", id: "1" }],

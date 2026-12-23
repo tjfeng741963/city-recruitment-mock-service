@@ -13,6 +13,7 @@ export function serializeEvent(event: StreamEvent): string {
 }
 
 interface StreamClient {
+  userId?: number;
   id: string;
   deviceCode: string;
   write: (chunk: string) => void;
@@ -32,9 +33,9 @@ export class EventBus {
 
   get size(): number { return this.clients.size; }
 
-  subscribe(deviceCode: string, write: (chunk: string) => void, end: () => void): string {
+  subscribe(deviceCode: string, write: (chunk: string) => void, end: () => void, userId?: number): string {
     const id = `sse-${++this.seq}`;
-    this.clients.set(id, { id, deviceCode, write, end });
+    this.clients.set(id, { id, deviceCode, write, end, userId });
     return id;
   }
 
@@ -54,6 +55,14 @@ export class EventBus {
       }
     }
     return delivered;
+  }
+
+  closeUser(userId: number): void {
+    for (const client of this.clients.values()) {
+      if (client.userId !== userId) continue;
+      this.clients.delete(client.id);
+      try { client.end(); } catch { /* socket already gone */ }
+    }
   }
 
   /** Graceful shutdown: tell every browser to reconnect, then end the response. */

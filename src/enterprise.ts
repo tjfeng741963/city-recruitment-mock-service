@@ -5,9 +5,14 @@ import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import jwt from "jsonwebtoken";
+import { withTransaction, writeAdminAudit } from "./auth/admin-users.js";
 import { AuthService } from "./auth/auth.service.js";
 import { hashPassword } from "./db/seed.js";
 import { config } from "./config.js";
+import { readReplyQueue } from "./modules/agent/client-reply-queue.js";
+import { accountPaused } from "./modules/agent/reply-owner.js";
+import { DeviceBridgeStore } from "./modules/messaging/device-bridge.js";
+import { devicePositionId } from "./shared/device-factories.js";
 import { difyDashboard } from "./modules/dify/dify-context.js";
 import { enterpriseContext, type EnterpriseContext } from "./enterprise-context.js";
 
@@ -76,13 +81,13 @@ export class EnterpriseDirectory {
   }
 
   private open(company: Company, initializing = false) {
-    const existing = this.spaces.get(company.id);
-    if (existing) return existing;
     const root = path.join(this.directory, company.directory);
     requireInput(/^[a-f0-9-]{36}$/.test(company.directory), "企业目录无效", 503);
     if (!initializing) {
       requireInput(existsSync(path.join(root, "business.sqlite")), "企业数据库暂不可用", 503);
     }
+    const existing = this.spaces.get(company.id);
+    if (existing) return existing;
     const context = { platform: this.platform, id: company.id, name: company.name, slug: company.slug, root };
     const app = enterpriseContext.run(context, () => this.build(context));
     const space = { app, context, auth: new AuthService(app.db, config.jwtSecret, context) };
@@ -90,7 +95,7 @@ export class EnterpriseDirectory {
     return space;
   }
 
-  create(body: Record<string, unknown>) {
+  create(actor: number, body: Record<string, unknown>) {
     const name = field(body.name);
     const slug = field(body.slug).toLowerCase();
     const username = field(body.username);
@@ -137,6 +142,7 @@ export class EnterpriseDirectory {
       space.app.db
         .prepare("INSERT INTO users(username,password_hash,role) VALUES (?,?,'admin')")
         .run(username, passwordHash);
+      writeAdminAudit(this.platform, actor, "enterprise.created", "enterprise", String(id), { slug, can_publish_templates: publish });
       this.platform.exec("COMMIT");
       return { id, name, slug, login: slug + "/" + username };
     } catch (error) {
@@ -206,69 +212,83 @@ export class EnterpriseDirectory {
     const companies = this.platform.prepare("SELECT * FROM enterprise ORDER BY id DESC").all() as Company[];
     return companies.map((company) => {
       const { id, name, slug, active } = company;
-      const db = this.open(company).app.db;
       const accounts = this.platform
         .prepare("SELECT device_code,account_code,expires_on FROM enterprise_account WHERE enterprise_id=?")
         .all(id);
-      const usage = db
-        .prepare(
-          `SELECT sum(total_tokens) AS tokens, sum(requests) AS requests, sum(missing) AS missing
-        FROM agent_token_usage WHERE day>=date('now','+8 hours','start of month')`,
-        )
-        .get();
-      const codes = accounts.map(account => String(account.account_code));
-      const dify = codes.length ? difyDashboard(db, codes) : { failed: 0, abnormal: 0 };
-      const pending = db.prepare(`SELECT COUNT(*) total FROM bridge_commands c
-        WHERE c.status IN ('queued','claimed') AND c.device_code IN (SELECT value FROM json_each(?))`)
-        .get(JSON.stringify(codes));
-      const now = Date.now();
-      return {
-        id,
-        name,
-        slug,
-        active: Boolean(active),
-        can_publish_templates: Boolean(company.can_publish_templates),
-        usage,
-        service: { pending: Number(pending?.total ?? 0), dify_failed: dify.failed, ai_abnormal: dify.abnormal },
-        accounts: accounts.map((account) => {
-          const state = db
-            .prepare(
-              "SELECT state,heartbeat_at,client_commit, d.device_name AS name FROM bridge_devices b JOIN agent_devices d ON d.data_json->>'device_code'=b.device_code WHERE b.device_code=?",
-            )
-            .get(account.account_code);
-          const heartbeat = Number(state?.heartbeat_at);
-          const connection = !heartbeat ? "unseen" : now - heartbeat > 60_000 ? "offline" : String(state?.state);
-          return { ...account, ...state, connection };
-        }),
-      };
+      const base = { id, name, slug, active: Boolean(active), can_publish_templates: Boolean(company.can_publish_templates) };
+      try {
+        const db = this.open(company).app.db;
+        const usage = db.prepare(`SELECT sum(total_tokens) AS tokens, sum(requests) AS requests, sum(missing) AS missing
+          FROM agent_token_usage WHERE day>=date('now','+8 hours','start of month')`).get();
+        const codes = accounts.map(account => String(account.account_code));
+        const dify = codes.length ? difyDashboard(db, codes) : { failed: 0, abnormal: 0 };
+        const now = Date.now();
+        const commands = db.prepare(`SELECT
+          count(*) FILTER (WHERE status='queued' OR (status='claimed' AND lease_until>?)) pending,
+          count(*) FILTER (WHERE status='failed') failed,
+          count(*) FILTER (WHERE status='unknown' OR (status='claimed' AND lease_until<=?)) uncertain
+          FROM bridge_commands WHERE device_code IN (SELECT value FROM json_each(?))
+          AND status IN ('queued','claimed','failed','unknown')`).get(now, now, JSON.stringify(codes));
+        const service = { ...commands, dify_failed: dify.failed, ai_abnormal: dify.abnormal, replies: 0, incomplete: 0 };
+        const bridge = new DeviceBridgeStore(db);
+        const details = accounts.map(account => {
+          const code = String(account.account_code);
+          const state = bridge.status(code);
+          const health = bridge.runtimeHealth(code);
+          const device = db.prepare("SELECT device_name AS name,status FROM agent_devices WHERE data_json->>'device_code'=?")
+            .get(code);
+          const queue = readReplyQueue(db, code, now);
+          if (queue.stale || queue.truncated) service.incomplete++;
+          if (!queue.stale) service.replies += queue.items.filter(item => item.state !== "paused" && !db.prepare(
+            "SELECT 1 FROM agent_conversations WHERE device_code=? AND account_id=? AND customer_id=? AND takeover=1"
+          ).get(code, queue.account_id, item.customer_id)).length;
+          const paused = !active || accountExpired(account.expires_on) || device?.status !== "enabled" || accountPaused(db, code);
+          const connection = state?.heartbeat_at ? state.state : "unseen";
+          const reception = paused ? "paused" : connection !== "online" || !devicePositionId(db, code) ? "unavailable"
+            : !health?.connected ? "unknown" : health.reply_ready && health.wecom_available ? "ready" : "unavailable";
+          return { ...account, name: device?.name, state: state?.state, heartbeat_at: state?.heartbeat_at,
+            client_commit: state?.client_commit, connection, reception };
+        });
+        return { ...base, available: true, usage, service, accounts: details };
+      } catch {
+        // Keep the platform directory usable without leaking database errors or reporting false zeros.
+        return { ...base, available: false, usage: null, service: null, accounts };
+      }
     });
   }
 
-  update(id: number, body: Record<string, unknown>) {
+  update(actor: number, id: number, body: Record<string, unknown>) {
     const { active, can_publish_templates: publish } = body;
     requireInput(active !== undefined || publish !== undefined, "请选择要更新的企业设置");
     requireInput(active === undefined || typeof active === "boolean", "请指定启停状态");
     requireInput(publish === undefined || typeof publish === "boolean", "请指定模板发布权限");
-    const result = this.platform
-      .prepare(`UPDATE enterprise SET active=coalesce(?,active),
-        can_publish_templates=coalesce(?,can_publish_templates) WHERE id=?
-        RETURNING active,can_publish_templates`)
-      .get(active === undefined ? null : Number(active), publish === undefined ? null : Number(publish), id);
-    requireInput(result, "企业不存在", 404);
+    const result = withTransaction(this.platform, () => {
+      const row = this.platform
+        .prepare(`UPDATE enterprise SET active=coalesce(?,active),
+          can_publish_templates=coalesce(?,can_publish_templates) WHERE id=?
+          RETURNING active,can_publish_templates`)
+        .get(active === undefined ? null : Number(active), publish === undefined ? null : Number(publish), id);
+      requireInput(row, "企业不存在", 404);
+      writeAdminAudit(this.platform, actor, "enterprise.updated", "enterprise", String(id), { active, can_publish_templates: publish });
+      return row;
+    });
     if (active === false) this.spaces.get(id)?.app.events.closeAll();
     return { active: Boolean(result.active), can_publish_templates: Boolean(result.can_publish_templates) };
   }
 
-  renew(id: number, code: string, expires: string) {
+  renew(actor: number, id: number, code: string, expires: string) {
     requireInput(validDate(expires), "请填写有效到期日");
-    const result = this.platform
-      .prepare("UPDATE enterprise_account SET expires_on=? WHERE enterprise_id=? AND device_code=?")
-      .run(expires, id, code);
-    requireInput(result.changes, "企业账号不存在", 404);
+    withTransaction(this.platform, () => {
+      const result = this.platform
+        .prepare("UPDATE enterprise_account SET expires_on=? WHERE enterprise_id=? AND device_code=?")
+        .run(expires, id, code);
+      requireInput(result.changes, "企业账号不存在", 404);
+      writeAdminAudit(this.platform, actor, "enterprise.renewed", "enterprise", String(id), { device_code: code, expires_on: expires });
+    });
     return { expires_on: expires };
   }
 
-  assign(id: number, body: Record<string, unknown>) {
+  assign(actor: number, id: number, body: Record<string, unknown>) {
     const code = field(body.device_code);
     const name = field(body.name);
     const expires = body.expires_on === undefined ? "" : body.expires_on;
@@ -325,6 +345,7 @@ export class EnterpriseDirectory {
         .run(code);
       this.platform.prepare("DELETE FROM bridge_devices WHERE device_code=?").run(code);
       this.platform.prepare("DELETE FROM agent_devices WHERE id=?").run(source.id);
+      writeAdminAudit(this.platform, actor, "enterprise.assigned", "enterprise", String(id), { device_code: code, expires_on: expires });
       this.platform.exec("COMMIT");
     } catch (error) {
       if (this.platform.isTransaction) this.platform.exec("ROLLBACK");

@@ -64,7 +64,11 @@ export async function registerAuthRoutes(app: FastifyInstance, service: AuthServ
   });
 
   app.put<{ Params: { id: string }; Body: Record<string, unknown> }>("/api/v1/auth/users/:id", { preHandler: adminOnly(service) }, (request, reply) => {
-    try { return updateAdminUser(request.server.db, request.auth!.id, Number(request.params.id), request.body ?? {}); }
+    try {
+      const user = updateAdminUser(request.server.db, request.auth!.id, Number(request.params.id), request.body ?? {});
+      request.server.events.closeUser(Number(request.params.id));
+      return user;
+    }
     catch (error) { return sendAdminUserError(error, reply); }
   });
 
@@ -74,7 +78,11 @@ export async function registerAuthRoutes(app: FastifyInstance, service: AuthServ
   });
 
   app.put<{ Params: { id: string }; Body: { scopes?: Array<{ type: "recruiter" | "city" | "device"; id: string }> } }>("/api/v1/auth/users/:id/scopes", { preHandler: adminOnly(service) }, (request, reply) => {
-    try { return { scopes: replaceUserScopes(request.server.db, Number(request.params.id), request.body?.scopes ?? []) }; }
+    try {
+      const scopes = replaceUserScopes(request.server.db, Number(request.params.id), request.body?.scopes ?? []);
+      request.server.events.closeUser(Number(request.params.id));
+      return { scopes };
+    }
     catch (error) { return sendAdminUserError(error, reply); }
   });
 
@@ -82,6 +90,7 @@ export async function registerAuthRoutes(app: FastifyInstance, service: AuthServ
     try {
       if (typeof request.body?.password !== "string") throw new AdminUserError(422, "password is required");
       resetAdminUserPassword(request.server.db, request.auth!.id, Number(request.params.id), request.body.password);
+      request.server.events.closeUser(Number(request.params.id));
       return { success: true };
     } catch (error) { return sendAdminUserError(error, reply); }
   });
@@ -89,6 +98,7 @@ export async function registerAuthRoutes(app: FastifyInstance, service: AuthServ
   app.delete<{ Params: { id: string } }>("/api/v1/auth/users/:id", { preHandler: adminOnly(service) }, (request, reply) => {
     try {
       disableAdminUser(request.server.db, request.auth!.id, Number(request.params.id));
+      request.server.events.closeUser(Number(request.params.id));
       return { success: true };
     } catch (error) { return sendAdminUserError(error, reply); }
   });

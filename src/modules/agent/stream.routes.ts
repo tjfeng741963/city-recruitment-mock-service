@@ -53,6 +53,7 @@ export function registerStreamRoutes(app: FastifyInstance, db: DatabaseSync, bus
       deviceCode,
       (chunk) => raw.write(chunk),
       () => raw.end(),
+      user.id,
     );
     // Comment frames keep proxies from reaping an idle connection.
     const ping = setInterval(() => {

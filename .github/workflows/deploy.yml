@@ -248,26 +248,28 @@ jobs:
           # 备份用 VACUUM INTO 并校验表数：之前用 node:sqlite 的 backup() 产出过
           # 只有文件头、0 页的空壳，而 PRAGMA integrity_check 对空库仍返回 ok，
           # 部署脚本据此以为备份成功。现在用独立脚本，校验不过直接让部署失败。
-          bak="data/app.sqlite.pre-$revision-$stamp.bak"
           # data/ 归容器内应用用户（uid 1000）所有、权限 700，deploy 用户进不去，
           # 所以备份容器必须用 root 才能读到 app.sqlite。
           # 但产物会变成 root 属主，导致下次部署清理/轮转失败，
           # 因此备份完把它 chown 回 app.sqlite 的属主（不硬编码 uid，随实际而定）。
           # 先短暂停止持有 SQLite 写锁的 app/api 容器；读库备份不能和迁移/写入并发，
           # 否则 VACUUM INTO 会稳定报 database is locked。后面的 compose up 会一起恢复。
-          docker compose -f docker-compose.production.yml stop app api >/dev/null 2>&1 || true
+          # 备份失败时启动停机前的原容器，避免误用刚构建的新镜像。
+          restore_before_cutover() {
+            status=$?
+            trap - EXIT
+            if [ "$status" -ne 0 ]; then
+              echo "Pre-deployment step failed, restarting original services" >&2
+              docker compose -f docker-compose.production.yml start app api >&2
+              curl --retry 15 --retry-delay 2 --retry-connrefused --max-time 5 -fsS -o /dev/null http://127.0.0.1:4222/login
+            fi
+            exit "$status"
+          }
+          trap restore_before_cutover EXIT
+          docker compose -f docker-compose.production.yml stop app api
           docker run --rm -v "$PWD/data:/data" -v "$PWD/scripts:/scripts:ro" \
             node:22.21.1-bookworm-slim \
             node /scripts/backup-sqlite.mjs /data/app.sqlite "/data/app.sqlite.pre-$revision-$stamp.bak"
-          # 用通配匹配刚生成的备份，不在 sh -c 里拼 $revision/$stamp——
-          # 单引号会阻止外层展开，内层又没有这两个变量，拼出来是 pre--.bak。
-          # 备份刚生成且文件名带 revision，通配只会命中它一个。
-          # 没有命中就显式失败：宁可部署报错，也不要留下 root 属主的备份文件。
-          docker run --rm -v "$PWD/data:/data" node:22.21.1-bookworm-slim \
-            sh -c 'set -- /data/app.sqlite.pre-'"$revision"'*.bak
-                   [ -e "$1" ] || { echo "backup file not found for $0" >&2; exit 1; }
-                   chown --reference=/data/app.sqlite "$1"
-                   echo "backup owner aligned: $(stat -c %U:%G "$1")"'
           # 备份保留：每次部署都新增一份（约 6MB），一天部署几次、几个月下来就是
           # 几百份几百 MB（2026-12-06 实测 321 份 / 625MB，磁盘被打到 85%）。
           # 规则是「最近 20 份全留 + 更早的按 ISO 周各留一份」，刚生成的这份必然
@@ -296,6 +298,7 @@ jobs:
           docker run --rm --user root --entrypoint sh \
             -v source_kb-token:/run/kb city-recruitment-backend:latest \
             -c '[ "$(stat -c %u /run/kb)" = "1000" ] || chown 1000:1000 /run/kb'
+          trap - EXIT
           docker compose -f docker-compose.production.yml up -d --no-build --remove-orphans
           for i in $(seq 1 30); do
             if curl -fsS -o /dev/null http://127.0.0.1:4222/login; then

@@ -235,16 +235,16 @@ export function registerEnterpriseRoutes(
   if (!directory) return;
   const base = "/api/v1/enterprises";
   app.get(base, admin, async () => ({ items: directory.list(), available: directory.available() }));
-  app.post<{ Body: Input }>(base, admin, async (request) => directory.create(request.body ?? {}));
+  app.post<{ Body: Input }>(base, admin, async (request) => directory.create(request.auth!.id, request.body ?? {}));
   app.put<{ Params: { id: string }; Body: Input }>(base + "/:id", admin, async (request) =>
-    directory.update(Number(request.params.id), request.body ?? {}),
+    directory.update(request.auth!.id, Number(request.params.id), request.body ?? {}),
   );
   app.post<{ Params: { id: string }; Body: Input }>(base + "/:id/accounts", admin, async (request) =>
-    directory.assign(Number(request.params.id), request.body ?? {}),
+    directory.assign(request.auth!.id, Number(request.params.id), request.body ?? {}),
   );
   app.put<{ Params: { id: string; code: string }; Body: { expires_on: string } }>(
     base + "/:id/accounts/:code",
     admin,
-    async (request) => directory.renew(Number(request.params.id), request.params.code, request.body?.expires_on),
+    async (request) => directory.renew(request.auth!.id, Number(request.params.id), request.params.code, request.body?.expires_on),
   );
 }

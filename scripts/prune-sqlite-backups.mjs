@@ -10,7 +10,7 @@
  *
  * 用法：node scripts/prune-sqlite-backups.mjs <dataDir> [--keep 20] [--apply]
  */
-import { readdirSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, readdirSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
 const PATTERN = /^app\.sqlite\.pre-.+\.bak$/;
@@ -65,10 +65,17 @@ function main(argv) {
     console.log("[prune-backups] dry run; pass --apply to delete");
     return 0;
   }
+  const companies = join(dir, "enterprises");
+  const folders = existsSync(companies) ? readdirSync(companies, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && /^[a-f0-9-]{36}$/.test(entry.name)) : [];
   let removed = 0;
   for (const name of drop) {
     try {
       unlinkSync(join(dir, name));
+      rmSync(join(dir, name + ".assets"), { recursive: true, force: true });
+      for (const folder of folders) {
+        rmSync(join(companies, folder.name, name.replace(/^app\./, "business.")), { force: true });
+      }
       removed += 1;
     } catch (error) {
       console.error(`[prune-backups] failed to remove ${name}: ${error.message}`);

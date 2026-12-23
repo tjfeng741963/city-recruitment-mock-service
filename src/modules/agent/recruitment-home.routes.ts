@@ -4,6 +4,8 @@ import { canAccessCity, canAccessDevice, getUserScope } from "../../auth/user-sc
 import { enterpriseContext } from "../../enterprise-context.js";
 import { devicePositionId, parseDeviceData } from "../../shared/device-factories.js";
 import { activeInterviewExtraSlots } from "../../shared/interview-extra-slots.js";
+import { monthDayOf } from "./archive-notify.js";
+import { APPLICANT_GROUP_PREFIX } from "./multi-applicant-registration.js";
 import { archiveCandidates } from "./archive-candidates.js";
 import { readReplyQueue } from "./client-reply-queue.js";
 import { readStatusDashboard } from "./status-dashboard.js";
@@ -12,6 +14,96 @@ type Task = {
   id: string; device_code: string; name: string; label: string; at: number;
   customer_id?: number; registration?: string; warning?: boolean;
 };
+
+const deliveryLabels: Record<string, string> = {
+  absent: "未入队", queued: "待发送", claimed: "发送中", failed: "发送失败", unknown: "结果待核对",
+};
+
+function deliveryState(command: Record<string, unknown>, now: number) {
+  if (command.status === "claimed" && Number(command.lease_until) <= now) return "unknown";
+  return String(command.status);
+}
+
+type Booking = ReturnType<typeof archiveCandidates>[number];
+
+// Legacy Agent and Dify notifications may have kind=message. Only exact keys
+// identify the registrant. A simulated or unrelated group receipt proves nothing.
+function groupStatus(commands: Record<string, unknown>[], booking: Booking, now: number, expectedGroup: string) {
+  for (const cmd of commands) {
+    if (cmd.status !== "succeeded" || cmd.simulated || !cmd.receipt_at) continue;
+    if (expectedGroup.startsWith("R:") && expectedGroup !== cmd.contact_id) continue;
+    const prefix = String(cmd.contact_id) + ":";
+    const message = String(cmd.message_id);
+    if (!prefix.startsWith("R:") || !message.startsWith(prefix) || !message.slice(prefix.length).trim()) continue;
+    const content = String(cmd.content);
+    const slot = content.match(/\b(\d{1,2}\/\d{1,2})\s+(\d{2}:\d{2})\b/);
+    if (slot && (slot[1] !== monthDayOf(booking.interview_date) || slot[2] !== booking.interview_time.padStart(5, "0"))) continue;
+    if (/1[3-9]\d{9}/.test(content) && !content.includes(booking.phone)) continue;
+    return "sent";
+  }
+  if (!commands.length) return "absent";
+  const status = deliveryState(commands[0], now);
+  return status === "succeeded" ? "unknown" : status;
+}
+
+function registrationSummary(db: DatabaseSync, records: Booking[], date: string, now: number) {
+  const booked: Booking[] = [];
+  const tasks: Task[] = [];
+  const companions = db.prepare(`SELECT p.id,p.name,p.phone,p.admitted_at,p.command_id
+    FROM agent_multi_applicants p JOIN bridge_devices b ON b.device_code=p.device_code AND b.account_id=p.account_id
+    WHERE p.device_code=? AND p.session_key=? AND p.position_id=? AND p.interview_date=? AND p.interview_time=?
+      AND p.phone<>? AND p.phone<>'' AND p.name<>''`);
+  const currentChat = db.prepare(`SELECT 1 FROM agent_conversations c JOIN bridge_devices b
+    ON c.device_code=b.device_code AND c.account_id=b.account_id
+    WHERE c.device_code=? AND c.customer_id=? AND b.account_id<>''`);
+  const dispatch = db.prepare(`SELECT a.created_at, a.group_id, a.source_json, n.id notice_id,
+      CASE WHEN json_valid(n.attachment_json) THEN n.attachment_json->>'location_card' END card,
+      l.id location_id
+    FROM appointment_dispatch a JOIN bridge_devices b ON b.device_code=a.device_code AND b.account_id=a.account_id
+    LEFT JOIN bridge_commands n ON n.device_code=a.device_code AND n.id=a.notice_command_id AND n.kind='appointment_notice'
+    LEFT JOIN bridge_commands l ON l.device_code=n.device_code AND l.after_command_id=n.id AND l.kind='appointment_location'
+    WHERE a.device_code=? AND a.archive_key=? AND a.verified_at IS NOT NULL`);
+  const notifications = db.prepare(`SELECT status,lease_until,simulated,receipt_at,message_id,contact_id,content,created_at
+    FROM bridge_commands WHERE device_code=? AND idempotency_key IN (?,?) AND (? IS NULL OR id=?)
+    ORDER BY created_at DESC,id DESC`);
+  const missingPrivate: Task[] = [];
+  for (const row of records) {
+    if (row.interview_state !== "confirmed" || row.status === "disqualified" || row.interview_date < date) continue;
+    if (row.has_conversation && !currentChat.get(row.device_code, row.customer_id)) continue;
+    booked.push(row);
+    if (!row.has_conversation) continue;
+    const session = row.session_key;
+    const attempt = dispatch.get(row.device_code, session);
+    const source = parseDeviceData(attempt?.source_json);
+    const current = !attempt || (source.date === row.interview_date && source.time === row.interview_time
+      && source.phone === row.phone && source.position === row.position_id);
+    if (attempt && row.status !== "checked_in") {
+      if (!current || !attempt.notice_id || (attempt.card && !attempt.location_id)) {
+        const label = !current ? "面试安排有变，待核对" : !attempt.notice_id ? "面试通知未入队" : "面试定位卡未入队";
+        missingPrivate.push({ id: "dispatch:" + session, device_code: row.device_code, name: row.name,
+          registration: session, at: Number(attempt.created_at), warning: true, label });
+      }
+    }
+    const addTask = (person: Booking, keys: [string, string], id: string, at: number, commandId: string | null) => {
+      if (row.status === "checked_in") return;
+      const commands = notifications.all(row.device_code, keys[0], keys[1], commandId, commandId);
+      const status = current ? groupStatus(commands, person, now, String(attempt?.group_id ?? "")) : "unknown";
+      if (status === "sent") return;
+      tasks.push({ id, device_code: row.device_code, name: person.name, registration: session,
+        label: "报名群名单" + deliveryLabels[status], at: Number(commands[0]?.created_at ?? at),
+        warning: ["unknown", "failed", "absent"].includes(status) });
+    };
+    addTask(row, ["group-notify:" + session, "dify-group-notify:" + session], "primary:" + session,
+      Date.parse(row.event_at.replace(" ", "T") + (row.event_at.endsWith("Z") ? "" : "Z")), null);
+    for (const extra of companions.all(row.device_code, session, row.position_id, row.interview_date, row.interview_time, row.phone)) {
+      const person = { ...row, name: String(extra.name), phone: String(extra.phone) };
+      booked.push(person);
+      const key = APPLICANT_GROUP_PREFIX + extra.id;
+      addTask(person, [key, key], "applicant:" + extra.id, Number(extra.admitted_at), extra.command_id ? String(extra.command_id) : null);
+    }
+  }
+  return { booked, group: tasks.length, tasks: tasks.concat(missingPrivate) };
+}
 
 export function registerRecruitmentHomeRoutes(app: FastifyInstance, db: DatabaseSync) {
   app.get<{ Querystring: { device_code?: string } }>("/api/v1/agent/recruitment-home", {
@@ -37,11 +129,8 @@ export function registerRecruitmentHomeRoutes(app: FastifyInstance, db: Database
     const devices = new Set(selected.map(account => account.code));
     const positions = new Set(selected.flatMap(account => [devicePositionId(db, account.code, "agent"), devicePositionId(db, account.code, "dify")]));
     const records = archiveCandidates(db).filter(row => devices.has(row.device_code) || (!requested && scope.isAdmin && !row.device_code));
-    const recordsBySession = new Map(records.map(row => [row.session_key, row]));
-    const booked = records.filter(row => row.interview_state === "confirmed" && row.status !== "disqualified");
-    const tasks: Task[] = [];
+    const { booked, tasks, group } = registrationSummary(db, records, date, now.getTime());
     let pending = 0;
-    let group = 0;
     let incomplete = 0;
     const replyLabels: Record<string, string> = {
       pending: "等待回复", failed: "回复发送失败", waiting: "等待恢复",
@@ -65,47 +154,23 @@ export function registerRecruitmentHomeRoutes(app: FastifyInstance, db: Database
             warning: ["held", "unknown", "failed"].includes(item.state) });
         }
       }
-      const commands = db.prepare(`SELECT id, customer_id, idempotency_key, kind, status, lease_until, created_at
-        FROM bridge_commands WHERE device_code=? AND kind IN ('group-notify','appointment_notice','appointment_location')
+      const commands = db.prepare(`SELECT id, customer_id, kind, status, lease_until, created_at
+        FROM bridge_commands WHERE device_code=? AND kind IN ('appointment_notice','appointment_location')
           AND status IN ('queued','claimed','failed','unknown')
           AND NOT EXISTS (SELECT 1 FROM bridge_commands newer WHERE newer.device_code=bridge_commands.device_code
             AND newer.kind=bridge_commands.kind AND newer.customer_id=bridge_commands.customer_id
-            AND bridge_commands.kind<>'group-notify' AND newer.created_at>bridge_commands.created_at AND newer.status='succeeded')
+            AND newer.created_at>bridge_commands.created_at AND newer.status='succeeded' AND newer.simulated=0
+            AND newer.receipt_at IS NOT NULL AND newer.message_id<>'')
         ORDER BY created_at,id`).all(code);
       for (const cmd of commands) {
-        const status = cmd.status === "claimed" && Number(cmd.lease_until) <= now.getTime() ? "unknown" : String(cmd.status);
-        const suffix = ({ queued: "待发送", claimed: "发送中", failed: "发送失败", unknown: "结果待核对" } as Record<string, string>)[status];
-        const isGroup = cmd.kind === "group-notify";
-        const key = String(cmd.idempotency_key);
-        const match = /^(?:dify-)?group-notify:(.+)$/.exec(key)?.[1];
-        const direct = match ? recordsBySession.get(match) : undefined;
-        const variants = !direct && match ? records.filter(row => row.device_code === code && match.startsWith(row.session_key + ":")) : [];
-        const registration = direct?.device_code === code ? direct : variants.length === 1 ? variants[0] : undefined;
-        const additional = isGroup ? db.prepare(`SELECT p.name,p.session_key
-          FROM agent_multi_applicants p JOIN bridge_devices b ON b.device_code=p.device_code AND b.account_id=p.account_id
-          WHERE p.device_code=? AND p.command_id=?`).get(code, cmd.id) : undefined;
-        const parent = additional && recordsBySession.get(String(additional.session_key));
-        const groupRecord = registration ?? (parent?.device_code === code ? parent : undefined);
-        const chat = isGroup ? undefined : db.prepare(
-          "SELECT nickname FROM agent_conversations WHERE device_code=? AND customer_id=?"
-        ).get(code, cmd.customer_id);
-        if (isGroup) group++;
-        const title = isGroup ? "报名群名单" : cmd.kind === "appointment_location" ? "面试定位卡" : "面试通知";
-        tasks.push({ id: String(cmd.id), device_code: code, name: String(additional?.name ?? registration?.name ?? chat?.nickname ?? ""),
-          label: title + suffix, at: Number(cmd.created_at),
-          customer_id: chat ? Number(cmd.customer_id) : undefined, registration: groupRecord?.session_key,
+        const status = deliveryState(cmd, now.getTime());
+        const chat = db.prepare("SELECT nickname FROM agent_conversations WHERE device_code=? AND customer_id=?")
+          .get(code, cmd.customer_id);
+        const title = cmd.kind === "appointment_location" ? "面试定位卡" : "面试通知";
+        tasks.push({ id: String(cmd.id), device_code: code, name: String(chat?.nickname ?? ""),
+          label: title + deliveryLabels[status], at: Number(cmd.created_at),
+          customer_id: chat ? Number(cmd.customer_id) : undefined,
           warning: status === "unknown" || status === "failed" });
-      }
-      const unqueued = db.prepare(`SELECT p.id,p.name,p.session_key,p.admitted_at FROM agent_multi_applicants p
-        JOIN bridge_devices b ON b.device_code=p.device_code AND b.account_id=p.account_id
-        JOIN agent_archive a ON a.session_key=p.session_key AND a.position_id=p.position_id
-          AND a.interview_confirmed=1 AND a.interview_date=p.interview_date AND a.interview_time=p.interview_time
-        WHERE p.device_code=? AND p.command_id IS NULL AND p.interview_date>=?`).all(code,date);
-      for (const applicant of unqueued) {
-        if (recordsBySession.get(String(applicant.session_key))?.device_code !== code) continue;
-        group++;
-        tasks.push({ id: "applicant:" + applicant.id, device_code: code, name: String(applicant.name),
-          label: "报名群名单未入队", at: Number(applicant.admitted_at), registration: String(applicant.session_key), warning: true });
       }
       const openings = db.prepare(`SELECT log.id,log.kind,log.created_at,c.customer_id,c.nickname
         FROM opening_log log JOIN agent_conversations c ON c.device_code=log.device_code AND c.external_conversation_id=log.session_key

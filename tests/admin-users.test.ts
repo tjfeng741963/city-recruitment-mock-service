@@ -63,9 +63,17 @@ describe("admin user lifecycle", () => {
   it("resets a user's password and writes a redacted audit record", async () => {
     const created = await createUser("password-reset-user");
     const id = created.json().id as number;
+    const session = await app.inject({ method: "POST", url: "/api/v1/auth/login", payload: { username: "password-reset-user", password: "initial-password" } });
+    const headers = { authorization: "Bearer " + session.json().access_token };
+    expect((await app.inject({ url: "/api/v1/auth/me", headers })).statusCode).toBe(200);
+    let closed = false;
+    app.events.subscribe("any", () => {}, () => { closed = true; }, id);
     const reset = await app.inject({ method: "POST", url: `/api/v1/auth/users/${id}/reset-password`, headers: adminHeaders(), payload: { password: "new-password-value" } });
     expect(reset.statusCode).toBe(200);
     expect(reset.json()).toEqual({ success: true });
+    expect(closed).toBe(true);
+    expect((await app.inject({ url: "/api/v1/auth/me", headers })).statusCode).toBe(401);
+    expect((await app.inject({ url: "/api/v1/auth/me", headers: adminHeaders() })).statusCode).toBe(200);
 
     const oldLogin = await app.inject({ method: "POST", url: "/api/v1/auth/login", payload: { username: "password-reset-user", password: "initial-password" } });
     const newLogin = await app.inject({ method: "POST", url: "/api/v1/auth/login", payload: { username: "password-reset-user", password: "new-password-value" } });

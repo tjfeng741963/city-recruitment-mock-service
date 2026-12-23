@@ -58,8 +58,8 @@ describe("local agent conversation flow", () => {
     expect(response.json().detail).toEqual(expect.arrayContaining([expect.objectContaining({ loc: ["query", "device_code"] })]));
   });
 
-  it("keeps device restart callable without a bearer token", async () => {
-    const response = await app.inject({ method: "PUT", url: "/api/v1/agent/conversations/700001/restart?device_code=local-device-001" });
+  it("allows the authorized operator to restart a conversation", async () => {
+    const response = await app.inject({ method: "PUT", url: "/api/v1/agent/conversations/700001/restart?device_code=local-device-001", headers: headers() });
     expect(response.statusCode).toBe(200);
     // success 是老字段；新增字段只做加法，老调用方不受影响。
     // unread_cleared 如实反映重启前的未读，不能写死 true（前面用例已把未读清零）。

@@ -12,6 +12,10 @@ test("production builds the application image while the existing services still 
 
   expect(build).toBeGreaterThanOrEqual(0);
   expect(stop).toBeGreaterThan(build);
+  expect(commands.slice(build, stop)).toContain("trap restore_before_cutover EXIT");
+  expect(commands.slice(build, stop)).toContain("docker compose -f docker-compose.production.yml start app api >&2");
+  expect(commands[stop]).not.toContain("|| true");
+  expect(commands.slice(backup, start)).toContain("trap - EXIT");
   expect(backup).toBeGreaterThan(stop);
   expect(start).toBeGreaterThan(backup);
 });

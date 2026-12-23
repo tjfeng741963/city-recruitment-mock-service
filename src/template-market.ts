@@ -200,6 +200,9 @@ function install(db: DatabaseSync, platform: DatabaseSync, template: Published, 
 export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?: EnterpriseContext) {
   const platform = company?.platform ?? db;
   const owner = company?.id ?? null;
+  const available = `published=1 AND (publisher_enterprise_id IS NULL OR publisher_enterprise_id IN (
+    SELECT id FROM enterprise WHERE active=1 AND can_publish_templates=1
+  ))`;
   function canPublish() {
     return !company || !!platform
       .prepare("SELECT 1 FROM enterprise WHERE id=? AND active=1 AND can_publish_templates=1")
@@ -209,9 +212,9 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
   app.get(base, admin, async () => {
     const allowed = canPublish();
     const rows = platform
-      .prepare(`SELECT * FROM published_template
-        WHERE published=1 OR ?=1 OR publisher_enterprise_id=? ORDER BY id DESC`)
-      .all(company ? 0 : 1, allowed ? owner : null) as Published[];
+      .prepare(`SELECT *, (${available}) AS can_install FROM published_template
+        WHERE (${available}) OR ?=1 OR publisher_enterprise_id=? ORDER BY id DESC`)
+      .all(company ? 0 : 1, allowed ? owner : null) as (Published & { can_install: number })[];
     return {
       can_publish: allowed,
       items: rows.map((row) => ({
@@ -219,6 +222,7 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
         name: row.name,
         version: row.version,
         published: row.published,
+        can_install: Boolean(row.can_install),
         created_at: row.created_at,
         content: JSON.parse(row.content),
         can_version: allowed && row.publisher_enterprise_id === owner,
@@ -231,7 +235,7 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
     admin,
     async (request, reply) => {
       const row = platform
-        .prepare("SELECT * FROM published_template WHERE id=? AND published=1")
+        .prepare(`SELECT * FROM published_template WHERE id=? AND ${available}`)
         .get(Number(request.params.id)) as Published | undefined;
       if (!row) return reply.code(404).send({ detail: "模板未上架" });
       return install(db, platform, row, Number(request.body?.position_id));
