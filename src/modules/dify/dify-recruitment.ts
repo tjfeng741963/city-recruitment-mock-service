@@ -5,6 +5,7 @@ import { queueDifyGroupNotification } from "./dify-group-notification.js";
 import { appointmentSettings, noteAppointmentConfirmation } from "../agent/appointment-dispatch.js";
 import { oldCustomerPolicy } from "../agent/old-customers.js";
 import { appointmentConsentSignal, deliveredAppointmentPrompt, interpretAppointmentConsent } from "../agent/appointment-consent.js";
+import { extraInterviewLabel, matchesInterviewExtraSlot } from "../../shared/interview-extra-slots.js";
 import { bookableInterviewPoints, describeInterviewPoint, interviewDate, interviewSchedule, scheduleForPoint, validateInterview } from "./dify-interview.js";
 import { invitationStage, setInvitationStage } from "./dify-invitation.js";
 import { invitationMedia, type DifyMessage } from "./dify-material-reply.js";
@@ -33,7 +34,7 @@ function naturalContact(query: string, previous: Draft): Draft | undefined {
 function naturalAppointment(query: string, previousDate: string | undefined) {
   const choice = query.replace(/^(?:(?:我)?(?:可以|想约|想|能不能|能|就|约|定|选|那就))\s*/, "")
     .replace(/\s*(?:去|来)?(?:面试)?(?:行|可以|方便|吧|怎么样|吗)*[？?]?$/, "").trim();
-  const datePart = /^(?:今天|明天|后天|(?:本|下)?(?:周|星期)[日一二三四五六天]|\d{1,2}月\d{1,2}[日号]|\d{4}-\d\d-\d\d)/.exec(choice)?.[0];
+  const datePart = /^(?:今天|明天|后天|(?:本|下)?(?:周|星期)[日一二三四五六天]|\d{1,2}月\d{1,2}[日号]|\d{4}-\d\d-\d\d|\d{1,2}\/\d{1,2})/.exec(choice)?.[0];
   if (!datePart && !previousDate) return;
   const tail = choice.slice(datePart?.length ?? 0).replace(/^的/, "").trim();
   const clock = /^(?:(上午|下午|晚上)\s*)?(\d{1,2}|[一二两三四五六七八九十]{1,3})(?:点(半)?|[:：](\d\d))$/.exec(tail);
@@ -131,7 +132,7 @@ export function selectedRecruitmentPosition(db:DatabaseSync,identity:string,init
 export async function recruitmentTurn(db:DatabaseSync, input:{
   identity:string; device:string; account:string; session:string; initial:number; query:string;
   preview:boolean; canWrite:boolean; ordered?:boolean;
-}):Promise<{positionId:number;message?:string;selected?:boolean;followups?:DifyMessage[]}> {
+}):Promise<{positionId:number;message?:string;selected?:boolean;followups?:DifyMessage[];locationPoint?:string}> {
   const archiveKey = `dify:${input.identity}`;
   const state = db.prepare("SELECT position_id,draft_json,updated_at FROM dify_recruitment_state WHERE identity=?").get(input.identity) as State | undefined;
   const booking = () => db.prepare(`SELECT a.position_id,p.position_name,a.interview_date,a.interview_time,a.interview_point,a.interview_address
@@ -284,15 +285,17 @@ export async function recruitmentTurn(db:DatabaseSync, input:{
   const schedule = interviewSchedule(db,current.id,context,true);
   const defaultTime = schedule.timeText || (schedule.dayLabels.length ? `面试日 ${schedule.dayLabels.join("、")}` : "");
   const hasPointTimes = schedule.points.some(point => point.interview_time);
+  const extra = extraInterviewLabel(schedule.extraSlots);
   const availability = [
     current.title,
     defaultTime && (hasPointTimes ? `未单独设置的面试点沿用 ${defaultTime}` : defaultTime),
+    extra ? `临时加场 ${extra}` : "",
     schedule.points.length ? `面试地点 ${schedule.points.map(describeInterviewPoint).join("、")}` : "",
   ].filter(Boolean).join("\n");
   if (timeQuestion) {
     const selected = schedule.points.find(point => point.name === (saved?.interview_point || draft.point));
     const timeText = selected ? scheduleForPoint(schedule, selected).timeText : schedule.timeText;
-    const times = hasPointTimes && !selected ? `${availability}\n` : timeText ? `可面试时段是${timeText}。` : "";
+    const times = extra || (hasPointTimes && !selected) ? `${availability}\n` : timeText ? `可面试时段是${timeText}。` : "";
     return respond(`${times}${saved ? `你原来约的是${saved.interview_date} ${saved.interview_time}。` : ""}你大概哪天几点能到？`);
   }
   if (scheduleRequest) return respond(availability);
@@ -332,7 +335,7 @@ export async function recruitmentTurn(db:DatabaseSync, input:{
       if (!draft.date || !draft.time) {
         const selected = schedule.points.find(point => point.name === draft.point);
         const times = selected ? scheduleForPoint(schedule, selected).timeText : schedule.timeText;
-        return respond(!draft.date || (hasPointTimes && !selected) ? `${availability}\n想约哪天几点？`
+        return respond(!draft.date || extra || (hasPointTimes && !selected) ? `${availability}\n想约哪天几点？`
           : `你想约${draft.date}几点？${times ? `可面试时段是${times}。` : ""}`);
       }
       if (!draft.point) return respond(`你想去哪个面试点？\n${availability}`);
@@ -380,6 +383,10 @@ export async function recruitmentTurn(db:DatabaseSync, input:{
   } catch(error) {
     db.exec("ROLLBACK");
     throw error;
+  }
+  if (schedule.extraSlots.some(slot => slot.point === valid.point.name && matchesInterviewExtraSlot(slot, valid.date, valid.time))
+      && valid.point.lng && valid.point.lat) {
+    return { ...respond(`已登记面试。\n${appointment}`), locationPoint: valid.point.name };
   }
   if (!offered) return respond(`已登记面试。\n${appointment}`);
   const address = valid.point.address;

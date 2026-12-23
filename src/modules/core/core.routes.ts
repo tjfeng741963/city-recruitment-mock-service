@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { parsePagination } from "../../shared/pagination.js";
 import { serializeCity, serializeFactory, serializeServicePosition } from "../../shared/response-serializers.js";
 import { applyCityDefaultsToPosition, normalizePositionFacts } from "../../shared/position-facts.js";
+import { validateInterviewExtraSlots } from "../../shared/interview-extra-slots.js";
 import { prepareFavoriteTitles } from "../../shared/favorite-location.js";
 import { parseDeviceData, resolveDevicePosition } from "../../shared/device-factories.js";
 import { replyModeRow } from "../dify/reply-mode-transition.js";
@@ -238,6 +239,8 @@ export async function registerCoreRoutes(app: FastifyInstance, db: DatabaseSync)
     if (!String(positionData.store_name ?? "").trim() && assignment.name) positionData.store_name = assignment.name;
     const favoriteError = prepareFavoriteTitles(positionData);
     if (favoriteError) return reply.code(422).send({ detail: favoriteError });
+    const extraSlotError = validateInterviewExtraSlots(positionData);
+    if (extraSlotError) return reply.code(422).send({ detail: extraSlotError });
     const status = positionData.is_active === false ? "disabled" : "enabled";
     const row = db.prepare("INSERT INTO service_positions(position_name,factory_id,city_id,status,data_json) VALUES (?,?,?,?,?) RETURNING *")
       .get(String(positionData.position_name ?? positionData.name ?? "本地岗位"), assignment.id, cityId, status, JSON.stringify(positionData)) as Record<string, unknown>;
@@ -268,6 +271,8 @@ export async function registerCoreRoutes(app: FastifyInstance, db: DatabaseSync)
       || (nested !== null && typeof nested === "object" && Object.hasOwn(nested, "interview_points"));
     const favoriteError = updatesPoints ? prepareFavoriteTitles(positionData) : undefined;
     if (favoriteError) return reply.code(422).send({ detail: favoriteError });
+    const extraSlotError = validateInterviewExtraSlots(positionData);
+    if (extraSlotError) return reply.code(422).send({ detail: extraSlotError });
     const status = typeof body.is_active === "boolean" ? (body.is_active ? "enabled" : "disabled")
       : typeof body.status === "string" ? body.status : null;
     const result = db.prepare("UPDATE service_positions SET position_name=COALESCE(?,position_name),factory_id=?,city_id=COALESCE(?,city_id),status=COALESCE(?,status),data_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").run(

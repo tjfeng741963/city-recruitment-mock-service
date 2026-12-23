@@ -128,6 +128,7 @@ export function serializeServicePosition(row: Row): Row {
   result.sort_order = Number(result.sort_order) || 0;
   result.interview_days = Array.isArray(result.interview_days) ? result.interview_days : [];
   result.interview_points = Array.isArray(result.interview_points) ? result.interview_points : [];
+  if (Array.isArray(source.interview_extra_slots)) result.interview_extra_slots = source.interview_extra_slots;
   if (typeof row.city_id === "number") result.city_id = row.city_id;
   if (typeof source.interview_address === "string" || typeof source.work_address === "string") {
     result.interview_address = fact("interview_address");

@@ -1,4 +1,6 @@
 import { normalizeInterviewPoints, normalizePositionFacts, type InterviewPoint } from "../../shared/position-facts.js";
+import { activeInterviewExtraSlots, matchesInterviewExtraSlot } from "../../shared/interview-extra-slots.js";
+import { pointToMinutes } from "../agent/interview-time-guard.js";
 import type { DatabaseSync } from "node:sqlite";
 import { parseDeviceData } from "../../shared/device-factories.js";
 
@@ -36,6 +38,14 @@ function windows(value: string):{start:string;end:string}[] {
     const slot = `${String(hour).padStart(2, '0')}:${spoken[3] ? '30' : '00'}`;
     return [{ start:slot, end:slot }];
   }
+  const spokenRange = /^(.*?)\s*[-–—~～至到]\s*(.*?)$/.exec(sections[0] ?? "");
+  if (spokenRange && /点/.test(sections[0])) {
+    const [start, end] = spokenRange.slice(1).map(pointToMinutes);
+    if (start !== null && end !== null && start < end && end < 1440) {
+      const clock = (value: number) => [Math.floor(value / 60), value % 60].map(part => String(part).padStart(2, "0")).join(":");
+      return [{ start: clock(start), end: clock(end) }];
+    }
+  }
   const matches = [...value.matchAll(/(?<!\d)\d{1,2}[:：]\d\d(?!\d)/g)].map(m => m[0]);
   if (matches.length === 1 && /^(?:(?:每天|每日)\s*)?(?:上午|下午|晚上)?\s*\d{1,2}[:：]\d\d\s*$/.test(value)) {
     const slot = time(matches[0]);
@@ -61,7 +71,7 @@ function parseSchedule(rawTime: string, explicitDays: number[], overrideDays = f
       }
     }
   }
-  const singleDay = overrideDays && !rule ? /^(?:周|星期)([一二三四五六日天])\s+(.+)$/.exec(rawTime) : null;
+  const singleDay = !rule ? /^(?:周|星期)([一二三四五六日天])\s+(.+)$/.exec(rawTime) : null;
   if (singleDay) byText.push(...weekdays([singleDay[1]]));
   const days = overrideDays && byText.length ? byText
     : explicitDays.length && byText.length ? explicitDays.filter(day => byText.includes(day))
@@ -96,6 +106,7 @@ export function interviewSchedule(db: DatabaseSync, positionId: number, facts: {
   return {
     ...defaults,
     points: uniquePoints,
+    extraSlots: activeInterviewExtraSlots(position),
     cityId: row?.city_id ?? null,
   };
 }
@@ -109,7 +120,7 @@ export function scheduleForPoint(schedule: InterviewSchedule, point: InterviewPo
 export function bookableInterviewPoints(schedule: InterviewSchedule) {
   return schedule.points.filter(point => {
     const times = scheduleForPoint(schedule, point);
-    return point.address && times.days.length && times.slots.length;
+    return point.address && ((times.days.length && times.slots.length) || schedule.extraSlots.some(slot => slot.point === point.name));
   });
 }
 
@@ -125,7 +136,12 @@ export function interviewDate(value: string, now = new Date()) {
   const relative = ["今天", "明天", "后天"].indexOf(date);
   if (relative >= 0) date = new Date(start + relative * 86400000).toISOString().slice(0, 10);
   const chinese = /^(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]$/.exec(date);
-  if (chinese) date = `${chinese[1] || today.slice(0, 4)}-${chinese[2].padStart(2,"0")}-${chinese[3].padStart(2,"0")}`;
+  const short = /^(\d{1,2})\/(\d{1,2})$/.exec(date);
+  if (chinese || short) {
+    const [,year,month,day] = chinese ?? [short![0], "", short![1], short![2]];
+    const january = today.slice(5, 7) === "12" && Number(month) === 1;
+    date = (year || String(Number(today.slice(0, 4)) + Number(january))) + "-" + month.padStart(2, "0") + "-" + day.padStart(2, "0");
+  }
   if (!/^\d{4}-\d\d-\d\d$/.test(date)) return "";
   const stamp = Date.parse(`${date}T00:00:00Z`);
   return Number.isFinite(stamp) && new Date(stamp).toISOString().slice(0,10) === date
@@ -137,10 +153,13 @@ export function validateInterview(db: DatabaseSync, positionId: number, schedule
   const point = schedule.points.find(item => item.name === pointName);
   if (!point?.address) return { error: "这个面试点暂未开放预约。" };
   const times = scheduleForPoint(schedule, point);
-  if (!times.days.length || !times.slots.length) return { error: "这个面试点暂未开放预约。" };
   const validDate = interviewDate(date, now);
   const validTime = time(slot);
   if (!validDate || !validTime || Date.parse(`${validDate}T${validTime}:00+08:00`) <= now.getTime()) return { error: "请选择未来的面试日期和时间。" };
+  if (schedule.extraSlots.some(slot => slot.point === point.name && matchesInterviewExtraSlot(slot, validDate, validTime, now.getTime()))) {
+    return { date: validDate, time: validTime, point } as const;
+  }
+  if (!times.days.length || !times.slots.length) return { error: "这个日期和时段没有可预约的面试场次。" };
   const weekday = new Date(`${validDate}T00:00:00Z`).getUTCDay();
   if (!times.days.includes(weekday)) return { error: "该日期不在已配置的面试星期内，请另选一天。" };
   if (!times.slots.some(window => validTime >= window.start && validTime <= window.end)) return { error: "该时间不在可面试时段内，请另选时间。" };

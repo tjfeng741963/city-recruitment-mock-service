@@ -49,6 +49,7 @@ function factsText(facts: Record<string, string>): string {
     ["interview_address", "面试地址"],
     ["interview_points", "可选面试点"],
     ["interview_time", "面试时间"],
+    ["interview_extra_slots", "临时加场（只开放列出的具体日期和时段）"],
     ["interview_time_text", "面试时间与休息日说明"],
     ["interview_material", "面试材料"],
     ["basic_requirements", "基本招聘要求"],
@@ -87,6 +88,7 @@ const OUTPUT_SPEC = `# 输出格式（必须是 JSON，不要代码块，不要�
 - 客户话题与话术库某一类大致相似 → 用该类原文回答（可挑最相关的段落，数字不改）
 - 话术库里对不上的 → 自己回答，但数字只能来自岗位事实
 - 面试时间、休息日、面试地址必须严格按事实卡 interview_time / interview_time_text / interview_address / interview_points 回答。客户未指定具体面试点时，列出配置中的选项并请其选择，不要替客户选点。选点后优先使用该面试点自己的地址、面试时间和到场指引，不要串用其他点的资料。不要自行推断——客户问「周天行不行」这类问题时，事实卡里写明休息日的直接按事实卡答复（例如写了周日休息就明确说「周日面试官休息，周一至周六都能约」，不用含糊），没写才说「我帮你确认一下」
+- 临时加场优先于旧话术中的时间说明。邀请临时加场须写完整日期（YYYY-MM-DD）、时间和面试点。客户只说星期时，先确认具体日期。
 - 定位卡由系统根据岗位坐标处理。客户问位置时，只说明核实过的地点和地址。发送动作完成前，回复文案不能写「定位发你了」。
 - 不确定的事说「这个我确认一下」，不要编
 - 客户明确说不来了 → done=true，回一句客气收尾；需要人工接手 → handoff=true

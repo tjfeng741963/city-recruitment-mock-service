@@ -2,7 +2,8 @@ import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js
 import { archiveCandidates, type InterviewState } from './archive-candidates.js';
 import { buildArchiveNoticeLine, groupNoticeAlreadyQueued, markGroupNoticeQueued } from './archive-notify.js';
 import { appointmentSettings, appointmentDispatchState, noteAppointmentConfirmation, privateAppointmentNotice, queueAppointmentDispatch } from './appointment-dispatch.js';
-import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, deliveredReminderForDraft, hasDeliveredArrivalForDraft, isAppointmentConfirmationPrompt, isEmojiOnly, isUnrelatedAppointmentQuestion, latestRecruitmentOutbound, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
+import { activeInterviewExtraSlots, extraInterviewLabel, matchesInterviewExtraSlot } from "../../shared/interview-extra-slots.js";
+import { appointmentConsentSignal, dateCandidates, type AppointmentHours, appointmentSlotFromPrompt, appointmentTime, deliveredReminderForDraft, hasDeliveredArrivalForDraft, isAppointmentConfirmationPrompt, isEmojiOnly, isUnrelatedAppointmentQuestion, latestRecruitmentOutbound, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
 import { followupChatLines, generateFollowupSummary } from "./archive-followup-summary.js";
 import { recruitmentCandidates, candidateConversation } from './recruitment-candidates.js';
 import { randomUUID } from "node:crypto";
@@ -27,7 +28,7 @@ import { normalizeInterviewPoints, normalizePositionFacts } from "../../shared/p
 import { flowLocationOptions, WORK_LOCATION_KEY } from "../../shared/flow-location.js";
 import { locationReplyText } from "../../shared/interview-location.js";
 import { interviewLocationRequest, locationSendRefused, otherLocationRequest, workLocationRequest } from "../../shared/location-query.js";
-import { enforceInterviewTime } from "./interview-time-guard.js";
+import { pointToMinutes, enforceInterviewTime } from "./interview-time-guard.js";
 import { previewFavoriteLocation } from "../../shared/favorite-location.js";
 import { positionKnowledge } from './position-knowledge.js';
 import { faqMediaForQuestion, normalizeFaqUtterance, outageFaqAnswer } from "./faq-media.js";
@@ -273,6 +274,7 @@ function buildFacts(db: DatabaseSync, row: PositionRow | undefined): Record<stri
     welfare_text: text(data.welfare_text),
     place: text(data.place),
     interview_time: text(data.interview_time),
+    interview_extra_slots: extraInterviewLabel(activeInterviewExtraSlots(data)),
     // 面试时间说明与地址（2026-11-17 新岗位）：进 prompt 让 Agent 自然应答
     // 「几点面试 / 怎么走」，不硬提取、不硬编码。
     interview_time_text: text(data.interview_time_text),
@@ -1619,13 +1621,28 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         }
       }
     }
-    const interviewHours = facts.interview_time || facts.interview_time_text;
+    const recurringHours = facts.interview_time || facts.interview_time_text || "";
+    const positionSchedule = safeJson(row?.data_json || "");
+    const managedCalendar = Array.isArray(positionSchedule.interview_extra_slots);
+    const configuredWeekdays = Array.isArray(positionSchedule.interview_days)
+      ? positionSchedule.interview_days.map(day => "日一二三四五六".indexOf(String(day).replace(/^(?:周|星期)/, "").replace("天", "日"))).filter(day => day >= 0) : [];
+    const regularWeekday = /^(?:每)?(?:周|星期)([日天一二三四五六])\s*(?=上午|下午|中午|晚上|早上|\d)/u.exec(recurringHours)?.[1];
+    const recurringDays = configuredWeekdays.length ? configuredWeekdays
+      : regularWeekday ? ["日一二三四五六".indexOf(regularWeekday.replace("天", "日"))] : [];
+    const extraSlots = () => activeInterviewExtraSlots(safeJson(positionRow(db, positionId)?.data_json ?? ""));
+    const interviewHours: AppointmentHours = managedCalendar ? (date, minutes) => {
+      const extra = extraSlots().find(slot => slot.date === date && minutes.every(minute =>
+        minute >= pointToMinutes(slot.start)! && minute <= pointToMinutes(slot.end)!));
+      if (extra) return extra.start + "–" + extra.end;
+      const day = new Date(date + "T00:00:00Z").getUTCDay();
+      return !recurringDays.length || recurringDays.includes(day) ? recurringHours : "";
+    } : recurringHours;
     const draftSlot = consentDraft && !consentDraft.interview_confirmed
       && appointmentTime(String(consentDraft.interview_date || ""), String(consentDraft.interview_time || "")) > Date.now()
       ? { date: String(consentDraft.interview_date), time: String(consentDraft.interview_time) } : undefined;
     if (confirmationIdentity && draftSlot && deliveredRecruitment?.text) {
       const reminder = deliveredReminderForDraft(db, deviceCode, sessionKey, confirmationIdentity.account_id,
-        turnId, input, draftSlot, interviewHours || "", deliveredRecruitment.text);
+        turnId, input, draftSlot, interviewHours, deliveredRecruitment.text);
       if (reminder === "pending") {
         return { ok: false, code: "reply_mode_pending", error: "appointment_inbound_pending", detail: "等待原私聊的面试答复同步" };
       }
@@ -1880,7 +1897,58 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         // 面试时间护栏：模型回传的 interview.time 与文案里的时间点都必须落在
         // 事实卡 interview_time 内，越界就按配置改写（见 interview-time-guard）。
         const declaredTime = replyPayload.interview?.time || "";
-        const timeGuard = confirmedShiftAnswer ? { changed: false, reason: "" } : enforceInterviewTime(replyPayload, facts);
+        const slots = managedCalendar ? extraSlots() : [];
+        const mentionedDates = dateCandidates(input, today);
+        const asksAboutDate = /面试|看车间|场次|到厂|能去|能来|能过去|可以去|可以来|过去吗|过来吗|可以吗|行吗|几点|哪天/u.test(input);
+        const offers = managedCalendar ? replyPayload.messages.flatMap(message => {
+          const slot = message.type === "text" && message.content
+            ? appointmentSlotFromPrompt(message.content, today, interviewHours) : undefined;
+          return slot ? [{ ...slot, content: message.content! }] : [];
+        }) : [];
+        const signal = appointmentConsentSignal(input);
+        const selectedWeekday = !mentionedDates.size && /(?:本|这|下)?(?:周|星期)([日天一二三四五六])/u.exec(input);
+        const requested = slots.filter(slot => mentionedDates.has(slot.date));
+        if (selectedWeekday && asksAboutDate && !requested.length) {
+          const base = new Date(today + "T00:00:00Z");
+          const day = "日一二三四五六".indexOf(selectedWeekday[1].replace("天", "日"));
+          const withinWeek = ((day + 6) % 7) - ((base.getUTCDay() + 6) % 7);
+          const prefix = selectedWeekday[0][0];
+          const offset = prefix === "下" ? withinWeek + 7 : prefix === "本" || prefix === "这" ? withinWeek : (withinWeek + 7) % 7;
+          base.setUTCDate(base.getUTCDate() + offset);
+          mentionedDates.add(base.toISOString().slice(0, 10));
+          requested.push(...slots.filter(slot => mentionedDates.has(slot.date)));
+        }
+        const offered = slots.filter(slot => offers.some(offer =>
+          matchesInterviewExtraSlot(slot, offer.date, offer.time)));
+        const choice = asksAboutDate && mentionedDates.size ? (signal !== "decline" && signal !== "tentative" ? requested : []) : offered;
+        const unavailableDate = managedCalendar && asksAboutDate && signal !== "decline" && signal !== "tentative"
+          && mentionedDates.size === 1 && !choice.length && recurringDays.length > 0
+          && [...mentionedDates].every(date => !recurringDays.includes(new Date(date + "T00:00:00Z").getUTCDay()));
+        const uniquePoint = choice.length === 1 ? choice[0] : choice.find(slot =>
+          choice.filter(other => other.point === slot.point).length === 1
+          && (input.includes(slot.point) || offers.some(offer => offer.content.includes(slot.point))));
+        const confirmsExtra = (signal === "ack" || signal === "accept")
+          && activeInvitation && slots.some(slot => matchesInterviewExtraSlot(slot, activeInvitation.date, activeInvitation.time));
+        if (unavailableDate && !confirmsExtra && !replyPayload.done && !replyPayload.handoff) {
+          replyPayload.interview = { date: "", time: "", confirmed: false };
+          replyPayload.skip = false;
+          const available = [recurringHours, extraInterviewLabel(slots)].filter(Boolean).join("。");
+          replyPayload.messages = [{ type: "text", content: `这天没有开放面试。可约安排是${available}。你哪天方便？` }];
+        } else if (choice.length && !confirmsExtra && !replyPayload.done && !replyPayload.handoff) {
+          replyPayload.interview = uniquePoint
+            ? { date: uniquePoint.date, time: uniquePoint.start, confirmed: false }
+            : { date: "", time: "", confirmed: false };
+          const missing = registrationContact ? [!registrationContact.name && "姓名", !registrationContact.phone_received && "手机号"].filter(Boolean) : [];
+          const contactPrompt = missing.length ? "如果方便过来，麻烦发一下你的" + missing.join("和") + "。" : "";
+          const text = uniquePoint
+            ? "面试安排是 " + uniquePoint.date + " " + uniquePoint.start + "–" + uniquePoint.end
+              + "，地点是" + uniquePoint.point + "。你能来面试吗？" + contactPrompt
+            : "有这些临时面试场次：" + extraInterviewLabel(choice) + "。你想约哪一场？";
+          replyPayload.skip = false;
+          replyPayload.messages = [{ type: "text", content: text }];
+        }
+        const timeGuard = confirmedShiftAnswer || confirmsExtra || choice.length || unavailableDate
+          ? { changed: false, reason: "" } : enforceInterviewTime(replyPayload, facts);
         interviewTimeChanged = timeGuard.changed;
         if (interviewTimeChanged) {
           request.log.warn({
@@ -2037,6 +2105,15 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           archive.interview_date = invitation.date;
           archive.interview_time = invitation.time;
         }
+        if (managedCalendar && !previousConfirmed && archive.interview_date && archive.interview_time) {
+          const minutes = pointToMinutes(archive.interview_time);
+          const validHours = minutes !== null && typeof interviewHours === "function" && interviewHours(archive.interview_date, [minutes]);
+          if (!validHours) {
+            archive.interview_date = "";
+            archive.interview_time = "";
+            interviewTimeChanged = true;
+          }
+        }
         const stamp = appointmentTime(archive.interview_date, archive.interview_time);
         if (!Number.isFinite(stamp) && !previousConfirmed && !interviewTimeChanged) {
           if (archive.interview_date && !Number.isFinite(appointmentTime(archive.interview_date, "00:00"))) archive.interview_date = "";
@@ -2058,7 +2135,11 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           const points = normalizeInterviewPoints(normalizePositionFacts(safeJson(row?.data_json)).interview_points);
           const matched = points.filter(point => offered.includes(point.name.normalize("NFKC"))
             || (point.address && offered.includes(point.address.normalize("NFKC"))));
-          if (matched.length === 1) confirmedPoint = matched[0];
+          const extra = managedCalendar ? extraSlots().filter(slot => matchesInterviewExtraSlot(slot, invitation.date, invitation.time)) : [];
+          const matchedExtraNames = new Set(extra.map(slot => slot.point));
+          const atExtra = extra.length ? matched.filter(point => matchedExtraNames.has(point.name)) : matched;
+          if (atExtra.length === 1) confirmedPoint = atExtra[0];
+          else if (extra.length) archive.interview_confirmed = false;
         }
         const recheck = Boolean(!directRegistration && directAppointment && !pending && !previousConfirmed && invitation && (signal === "ack" || signal === "accept")
           && (!replyPayload.interview.date && !replyPayload.interview.time || stamp === appointmentTime(invitation.date, invitation.time)));
