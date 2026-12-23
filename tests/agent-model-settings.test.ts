@@ -42,6 +42,7 @@ afterEach(async () => {
 const testDraft = () => app.inject({ method: "POST", url: endpoint + "/test", headers, payload: draft });
 const save = (payload: Record<string, unknown>) => app.inject({ method: "PUT", url: endpoint, headers, payload });
 const readSettings = async () => (await app.inject({ method: "GET", url: endpoint, headers })).json();
+const readUsage = async () => (await app.inject({ method: "GET", url: endpoint + "/usage", headers })).json();
 const reorder = (priority: unknown, priority_revision = 0) => app.inject({
   method: "PUT", url: endpoint + "/priority", headers, payload: { priority, priority_revision },
 });
@@ -59,6 +60,82 @@ async function activate(...channels: typeof draft[]) {
   }
   vi.mocked(providerRequest).mockClear();
 }
+
+it("meters each upstream attempt including rejected text, retries and switching to another key", async () => {
+  await activate(draft, backup);
+  app.db.exec("DELETE FROM agent_token_usage");
+  vi.mocked(providerRequest)
+    .mockResolvedValueOnce({ choices: [{ message: { content: "" } }], usage: { prompt_tokens: 11, completion_tokens: 3 } })
+    .mockRejectedValueOnce(providerHttpError(402))
+    .mockResolvedValueOnce({ choices: [{ message }], usage: { prompt_tokens: 7, completion_tokens: 2, total_tokens: 9 } });
+  await complete(messages, { db: app.db });
+  const result = await readUsage();
+  expect(result.today).toEqual([
+    { slots: [0], requests: 2, missing: 1, input_tokens: 11, output_tokens: 3, total_tokens: 14 },
+    { slots: [1], requests: 1, missing: 0, input_tokens: 7, output_tokens: 2, total_tokens: 9 },
+  ]);
+  expect(result.month).toEqual(result.today);
+  expect(result.all).toEqual(result.today);
+  expect(JSON.stringify(result)).not.toMatch(/key_id|salt|fixture-key|synthetic-provider/);
+  expect((await app.inject({ method: "GET", url: endpoint + "/usage" })).statusCode).toBe(403);
+  await reorder([1, 0, 2]);
+  expect((await readUsage()).today[0]).toEqual(result.today[1]);
+});
+
+it("meters model tests before saving and keeps the same key together across models, slots and rotation", async () => {
+  const call = vi.mocked(providerRequest);
+  call.mockResolvedValueOnce({ ...responsesReply, usage: { input_tokens: 17, output_tokens: 9, output_tokens_details: { reasoning_tokens: 5 } } });
+  const response = await check({ ...draft, protocol: "responses" });
+  expect(response.statusCode).toBe(200);
+  const saved = await save({ ...draft, protocol: "responses", test_id: response.json().test_id });
+  expect(saved.statusCode).toBe(200);
+  call.mockResolvedValueOnce({ ...nativeReply, usage: { input_tokens: 4, output_tokens: 1 } });
+  const second = { ...backup, api_key: draft.api_key, protocol: "messages" };
+  const checked = await check(second);
+  expect((await save({ ...second, test_id: checked.json().test_id })).statusCode).toBe(200);
+  expect((await readUsage()).today).toEqual([
+    { slots: [0, 1], requests: 2, missing: 0, input_tokens: 21, output_tokens: 10, total_tokens: 31 },
+  ]);
+  await activate({ ...draft, revision: 1, api_key: "replacement-key" });
+  expect((await readUsage()).today).toMatchObject([
+    { slots: [0], requests: 1, missing: 1, total_tokens: null },
+    { slots: [1], requests: 2, total_tokens: 31 },
+  ]);
+  await save({ slot: 1, revision: 1, disable: true });
+  expect((await readUsage()).today[1]).toMatchObject({ slots: [], total_tokens: 31, legacy: false });
+});
+
+it("keeps environment key usage distinct, respects Beijing periods and records absent totals", async () => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+    choices: [{ message }], usage: { total_tokens: 19 },
+  }) }));
+  await complete(messages, { db: app.db });
+  app.db.exec(`INSERT INTO agent_token_usage(key_id,day,total_tokens,requests,missing)
+    SELECT key_id,date('now','+8 hours','start of month','-1 day'),13,1,0 FROM agent_token_usage`);
+  const result = await readUsage();
+  expect(result.today[0]).toMatchObject({ total_tokens: 19, input_tokens: null, output_tokens: null, missing: 0 });
+  expect(result.month).toEqual(result.today);
+  expect(result.all[0].total_tokens).toBe(32);
+  vi.stubEnv("AGENT_LLM_API_KEY", "rotated-fixture");
+  expect((await readUsage()).all).toMatchObject([{ slots: [0], total_tokens: 0 }, { slots: [], total_tokens: 32 }]);
+});
+
+it("snapshots legacy calls by Beijing day without assigning them to a current key", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE agent_execution_trace(engine,created_at,usage_json,model_channels_json);
+      INSERT INTO agent_execution_trace VALUES
+        ('agent','2026-12-22 15:59:59','{"total_tokens":23}','[]'),
+        ('agent','2026-12-22 16:00:00','{"prompt_tokens":7,"completion_tokens":2}','[{"count":2},{"count":1}]'),
+        ('agent','2026-12-22 16:01:00','bad','bad'),
+        ('dify','2026-12-22 16:01:00','{"total_tokens":10}','[]')`);
+    db.exec(readFileSync("src/db/migrations/096_agent_token_usage.sql", "utf8"));
+    expect(db.prepare("SELECT key_id,day,total_tokens,missing FROM agent_token_usage ORDER BY day").all()).toEqual([
+      { key_id: "legacy", day: "2026-12-22", total_tokens: 23, missing: 0 },
+      { key_id: "legacy", day: "2026-12-23", total_tokens: 9, missing: 2 },
+    ]);
+  } finally { db.close(); }
+});
 
 it("requests light reasoning and exposes only the final recruitment answer across protocols", async () => {
   const call = vi.mocked(providerRequest);

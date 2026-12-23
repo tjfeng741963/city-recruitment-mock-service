@@ -13,6 +13,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { ModelProviderError, providerHttpError, providerRequest } from "./agent-model-transport.js";
 import { completionRequest, normalizeCompletion } from "./model-protocol.js";
+import { recordTokenUsage } from "./token-usage.js";
 import type { RecontactStage } from "../recontact/recontact.js";
 import { environmentModel, orderedModelChannels, needsThinkingDisabled, type ModelConfig, type ModelSlot } from "./model-config.js";
 
@@ -106,7 +107,7 @@ async function completeOnChannel(
     if (timeoutMs <= 0) throw new ModelProviderError("provider_timeout", "请求模型服务超时");
     try {
       if (record) record.count++;
-      return await requestCompletion(request, { ...config, timeoutMs }, started, light);
+      return await requestCompletion(request, { ...config, timeoutMs }, started, light, opts.db);
     } catch (error) {
       if (!(error instanceof ModelProviderError)) throw error;
       // Only downgrade a rejected option, never retry a completed generation for compatibility.
@@ -150,11 +151,20 @@ async function requestCompletion(
   config: ModelConfig,
   started: number,
   light: boolean,
+  db?: DatabaseSync,
 ): Promise<LlmResult> {
-  if (config.managed || endpoint !== "chat/completions") {
-    const data = await providerRequest(config.baseUrl, config.apiKey, endpoint, config.timeoutMs, payload);
-    return completionResult(normalizeCompletion(config.protocol, data, light), config, started, light);
+  let data: unknown;
+  try {
+    data = config.managed || endpoint !== "chat/completions"
+      ? await providerRequest(config.baseUrl, config.apiKey, endpoint, config.timeoutMs, payload)
+      : await environmentRequest(config, payload, light);
+  } finally {
+    if (db) recordTokenUsage(db, config.apiKey, data);
   }
+  return completionResult(normalizeCompletion(config.protocol, data, light), config, started, light);
+}
+
+async function environmentRequest(config: ModelConfig, payload: unknown, light: boolean) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
 
@@ -176,7 +186,7 @@ async function requestCompletion(
       await response.body?.cancel();
       throw providerHttpError(response.status);
     }
-    return completionResult(await response.json(), config, started, light);
+    return await response.json();
   } catch (error) {
     if (error instanceof ModelProviderError) throw error;
     if (controller.signal.aborted) throw new ModelProviderError("provider_timeout", "请求模型服务超时");
