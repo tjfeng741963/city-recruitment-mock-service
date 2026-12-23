@@ -8,7 +8,9 @@
 //
 // 用法：node backup-sqlite.mjs <源库> <目标备份>
 import { DatabaseSync } from "node:sqlite";
-import { existsSync, statSync, unlinkSync } from "node:fs";
+import { chownSync, existsSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { dirname, join, basename } from "node:path";
+import { planRetention } from "./prune-sqlite-backups.mjs";
 
 const [src, dst] = process.argv.slice(2);
 if (!src || !dst) {
@@ -19,36 +21,65 @@ if (!existsSync(src)) {
   console.error(`source not found: ${src}`);
   process.exit(2);
 }
-// VACUUM INTO 要求目标不存在
-if (existsSync(dst)) unlinkSync(dst);
+function backup(src, dst) {
+  // VACUUM INTO 要求目标不存在
+  if (existsSync(dst)) unlinkSync(dst);
 
-const db = new DatabaseSync(src, { readOnly: true });
-let expected;
-try {
-  expected = db.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table'").get().c;
-  db.exec(`VACUUM INTO '${dst.replace(/'/g, "''")}'`);
-} finally {
-  db.close();
+  const db = new DatabaseSync(src, { readOnly: true });
+  let expected;
+  try {
+    expected = db.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table'").get().c;
+    db.exec(`VACUUM INTO '${dst.replace(/'/g, "''")}'`);
+  } finally {
+    db.close();
+  }
+
+  const check = new DatabaseSync(dst, { readOnly: true });
+  let actual, integrity, pages;
+  try {
+    actual = check.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table'").get().c;
+    integrity = check.prepare("PRAGMA integrity_check").get().integrity_check;
+    pages = check.prepare("PRAGMA page_count").get().page_count;
+  } finally {
+    check.close();
+  }
+
+  const size = statSync(dst).size;
+  const ok = actual === expected && actual > 0 && integrity === "ok" && pages > 0;
+
+  console.log(JSON.stringify({ dst, size, pages, integrity, tables: actual, expected, ok }));
+
+  if (!ok) {
+    console.error(
+      `backup verification failed: tables=${actual}/${expected} pages=${pages} integrity=${integrity}`,
+    );
+    process.exit(1);
+  }
 }
 
-const check = new DatabaseSync(dst, { readOnly: true });
-let actual, integrity, pages;
-try {
-  actual = check.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table'").get().c;
-  integrity = check.prepare("PRAGMA integrity_check").get().integrity_check;
-  pages = check.prepare("PRAGMA page_count").get().page_count;
-} finally {
-  check.close();
-}
+backup(src, dst);
 
-const size = statSync(dst).size;
-const ok = actual === expected && actual > 0 && integrity === "ok" && pages > 0;
-
-console.log(JSON.stringify({ dst, size, pages, integrity, tables: actual, expected, ok }));
-
-if (!ok) {
-  console.error(
-    `backup verification failed: tables=${actual}/${expected} pages=${pages} integrity=${integrity}`,
-  );
-  process.exit(1);
+// The deployment stops writers before this snapshot. Back up every registered
+// enterprise (including suspended ones) against the same release and timestamp.
+if (basename(src) === "app.sqlite" && basename(dst).startsWith("app.sqlite.pre-")) {
+  const snapshot = new DatabaseSync(dst, { readOnly: true });
+  try {
+    if (snapshot.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='enterprise'").get()) {
+      for (const { directory } of snapshot.prepare("SELECT directory FROM enterprise").all()) {
+        if (!/^[a-f0-9-]{36}$/.test(directory)) throw new Error("Invalid enterprise directory");
+        const root = join(dirname(src), "enterprises", directory);
+        const source = join(root, "business.sqlite");
+        const target = join(root, basename(dst).replace(/^app\./, "business."));
+        const owner = statSync(source);
+        backup(source, target);
+        if (process.getuid?.() === 0) chownSync(target, owner.uid, owner.gid);
+        const entries = readdirSync(root)
+          .filter((name) => /^business\.sqlite\.pre-.+\.bak$/.test(name))
+          .map((name) => ({ name, mtimeMs: statSync(join(root, name)).mtimeMs }));
+        for (const name of planRetention(entries).drop) unlinkSync(join(root, name));
+      }
+    }
+  } finally {
+    snapshot.close();
+  }
 }

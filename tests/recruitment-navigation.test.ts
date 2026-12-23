@@ -31,6 +31,13 @@ describe('招聘导航', () => {
     expect(new Set(items.map(item => item.path)).size).toBe(items.length);
     expect(items.some(item => item.path === '/city-links')).toBe(false);
   });
+  it('places the market in recruitment materials and keeps platform settings out of enterprise navigation', () => {
+    const groups = navigationForRole('admin', true);
+    expect(groups.find(group => group.label === '招聘资料')?.items).toContainEqual({path:'/templates',label:'模板市场'});
+    const paths = groups.flatMap(group => group.items.map(item => item.path));
+    expect(paths).toContain('/users');
+    expect(paths).not.toContain('/settings');
+  });
   it('keeps knowledge and media independently discoverable for each existing role', () => {
     for (const role of ['admin','customer','recruiter']) {
       const group = navigationForRole(role).find(group => group.key === 'knowledge');

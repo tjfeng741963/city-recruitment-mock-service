@@ -1,3 +1,4 @@
+import { readStoredUser } from '../api/auth'
 import http from '../api/http'
 
 /**
@@ -17,21 +18,23 @@ export function isDirectMediaUrl(value: string): boolean {
 export async function resolveAuthMedia(name: string): Promise<string | null> {
   if (!name) return null
   if (isDirectMediaUrl(name)) return name
-  const cached = blobCache.get(name)
+  const user = readStoredUser()
+  const cacheKey = JSON.stringify([user?.enterprise?.slug,user?.username,name])
+  const cached = blobCache.get(cacheKey)
   if (cached) return cached
-  if (pending.has(name)) return null
-  pending.add(name)
+  if (pending.has(cacheKey)) return null
+  pending.add(cacheKey)
   try {
     const { data } = await http.get<Blob>(`/api/v1/agent/media/${encodeURIComponent(name)}`, {
       responseType: 'blob',
     })
     const url = URL.createObjectURL(data)
-    blobCache.set(name, url)
+    blobCache.set(cacheKey, url)
     return url
   } catch {
     return null
   } finally {
-    pending.delete(name)
+    pending.delete(cacheKey)
   }
 }
 

@@ -10,6 +10,11 @@ export const USER_KEY = 'cr_user'
  */
 export const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
 
+// Another tab may sign in to a different enterprise while this tab has an open editor.
+window.addEventListener('storage', event => {
+  if (event.key === TOKEN_KEY && event.oldValue !== event.newValue) location.reload()
+})
+
 const http = axios.create({
   baseURL: API_BASE,
   timeout: 20000,

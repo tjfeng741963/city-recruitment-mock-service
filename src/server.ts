@@ -1,10 +1,13 @@
-import Fastify, { LogController, type FastifyError, type FastifyServerOptions } from "fastify";
+import Fastify, { LogController, type FastifyInstance, type FastifyError, type FastifyServerOptions } from "fastify";
 import fastifyStatic from "@fastify/static";
 import { createServer } from "node:http";
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DatabaseSync } from "node:sqlite";
+import { EnterpriseDirectory } from "./enterprise.js";
+import { enterpriseContext, usePlatformModels, type EnterpriseContext } from "./enterprise-context.js";
+import { registerEnterpriseRoutes, protectBusinessRoutes } from "./enterprise.routes.js";
 import { config } from "./config.js";
 import { openDatabase } from "./db/connection.js";
 import { migrateDatabase } from "./db/migrate.js";
@@ -152,27 +155,59 @@ export function shouldLogRequest(statusCode: number, elapsedMs: number): boolean
   return statusCode >= 500 || elapsedMs >= 2000;
 }
 
-export function buildServer(options: { logger?: FastifyServerOptions["logger"] } = {}) {
+export function buildServer(options: { logger?: FastifyServerOptions["logger"] } = {}): FastifyInstance {
+  return createApplication(options);
+}
+
+function createApplication(options: { logger?: FastifyServerOptions["logger"] }, company?: EnterpriseContext): FastifyInstance {
   const app = Fastify({
     logger: options.logger ?? false,
     // 关掉逐条请求日志，改由 onResponse 只记录 5xx 与慢请求。
     logController: new LogController({ disableRequestLogging: true }),
   });
-  const db = openDatabase(process.env.REA_DATABASE_PATH ?? config.databasePath);
+  const db = openDatabase(company
+    ? path.join(company.root, "business.sqlite")
+    : process.env.REA_DATABASE_PATH ?? config.databasePath);
   migrateDatabase(db);
-  seedDatabase(db);
+  if (company) usePlatformModels(db, company.platform);
+  else seedDatabase(db);
+  const directory = company ? undefined : new EnterpriseDirectory(db, context => createApplication(options, context));
   // 回填必须在种子之后：迁移在种子前跑，那时 cities/factories 还是空的。
   // 幂等（NOT EXISTS），每次启动重跑不会产生重复行。
   // This deployment uses one app process per SQLite database. Keep bridge command
   // leases intact; retrying a recovered delivery reuses its durable command id.
   db.prepare("UPDATE message_deliveries SET status='failed',last_error='Application restarted before delivery was finalized' WHERE status='sending'").run();
-  const auth = new AuthService(db, config.jwtSecret);
+  const auth = new AuthService(db, config.jwtSecret, company);
   // One bus per app instance so tests that build several servers stay isolated.
   const events = new EventBus();
   const notifier = createStreamNotifier(db, events);
   app.decorate("db", db);
   app.decorate("events", events);
   app.decorateRequest("authToken", "");
+
+  if (directory) {
+    app.addHook("onRequest", async (request, reply) => {
+      const route = request.routeOptions.url;
+      if (!route?.startsWith("/api/") || route === "/api/v1/auth/login") return;
+      const bearer = request.headers.authorization?.match(/^Bearer (.+)$/)?.[1]?.trim();
+      const stream = route === "/api/v1/agent/stream" && (request.query as { token?: string }).token;
+      const token = typeof stream === "string" ? stream.trim() : bearer;
+      if (route.startsWith("/api/v1/bridge/devices/") && (route.endsWith("/register") || route.endsWith("/pair"))) {
+        const code = (request.params as {code:string}).code;
+        if (db.prepare("SELECT 1 FROM enterprise_account WHERE device_code=?").get(code)) {
+          return reply.code(409).send({detail:"账号已分配给企业"});
+        }
+      }
+      if (!token) return;
+      const space = await directory.route(request, token);
+      if (!space) return;
+      reply.hijack();
+      enterpriseContext.run(space.context, () => space.app.routing(request.raw, reply.raw));
+    });
+    app.addHook("preClose", () => directory.close());
+  } else if (company) {
+    protectBusinessRoutes(app, company, DEVICE_TOKEN_ROUTES);
+  }
 
   // Collect every registered API route so the not-found handler can tell a
   // wrong method (405) apart from an unknown path (404), as the target does.
@@ -200,7 +235,7 @@ export function buildServer(options: { logger?: FastifyServerOptions["logger"] }
     if (statusCode >= 500) {
       request.log.error({ err: error, url: redactUrl(request.url) }, "request failed");
     }
-    return reply.code(statusCode).send({ detail: error.message });
+    return reply.code(statusCode).send({ detail: company && statusCode >= 500 ? "企业服务暂时不可用" : error.message });
   });
 
   // 2026-12-15：单连接 SQLite 的事务泄漏会把服务端写死——01:10 起
@@ -273,7 +308,9 @@ export function buildServer(options: { logger?: FastifyServerOptions["logger"] }
     return reply.redirect("/recruitment-flow?" + query.toString());
   });
 
-  registerAuthRoutes(app, auth);  registerCoreRoutes(app, db);
+  registerAuthRoutes(app, auth, directory ? (name, password) => directory.login(name, password, auth) : undefined);
+  registerEnterpriseRoutes(app, db, directory, company);
+  registerCoreRoutes(app, db);
   // knowledge 的旧契约先由兼容层接管（读写 kb_faq，AI 实际回复用的表），
   // 这样 registerResourceRoutes 里的 knowledge 会跳过，不会重复注册。
   // 关掉兼容层（REA_KB_COMPAT=off）就回落到旧表 knowledge_items。
@@ -312,11 +349,11 @@ export function buildServer(options: { logger?: FastifyServerOptions["logger"] }
   registerAgentPersonaRoutes(app, db);
   // Agent 会话 + 调试台：开场清单、开场回执、一轮对话（人设 + 事实 + 历史）
   registerAgentChatRoutes(app, db);
-  registerAgentModelSettings(app, db);
+  if (!company) registerAgentModelSettings(app, db);
   registerReplyProviderRoutes(app, db);
   // 接口调试台的后端：把 onRoute 收集到的真实路由原样吐出来
   registerAgentFlowRoutes(app, db);
-  registerApiDebugRoutes(app, routeCatalog);
+  if (!company) registerApiDebugRoutes(app, routeCatalog);
   registerPositionFactoryRoutes(app, db);
   registerRelationRoutes(app, db);
   registerPermissionRoutes(app);
@@ -411,7 +448,7 @@ export function buildServer(options: { logger?: FastifyServerOptions["logger"] }
   // for live sockets) before user onClose hooks registered here would run.
   app.addHook("preClose", () => { events.closeAll(); });
   const agentSettingsPort = Number(process.env.REA_AGENT_SETTINGS_PORT ?? 0);
-  if (agentSettingsPort > 0) {
+  if (!company && agentSettingsPort > 0) {
     // Compose only publishes this listener to the production host's loopback.
     const settingsServer = createServer((request, response) => app.routing(request, response));
     app.addHook("onListen", () => {

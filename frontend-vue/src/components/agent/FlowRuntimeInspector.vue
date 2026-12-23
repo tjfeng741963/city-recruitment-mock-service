@@ -12,7 +12,7 @@
           <p v-if="part.kind === 'text'" class="verbatim">{{ part.body || '未填写文本' }}</p>
           <template v-else-if="part.kind === 'favorite_location'">
             <strong>{{ flowLocationLabel(part.interview_point || '未选地点') }}</strong>
-            <p>{{ part.location_link_enabled ? '新版 Windows 执行，发送结果以会话回执为准。' : '此条尚未启用。核对地点后，启用并保存流程。' }}</p>
+            <p>{{ part.location_link_enabled ? '发送结果以会话回执为准。' : '此条尚未启用。核对地点后，启用并保存流程。' }}</p>
           </template>
           <LocationCardPreview v-else-if="part.kind === 'location'" v-bind="part.location || {}" />
           <template v-else><strong>{{ part.media_name || '未选素材' }}</strong>
@@ -42,6 +42,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { AgentFlow, AgentFlowEdge, AgentFlowNode } from '../../api/agent'
+import { useAuthStore } from '../../stores/auth'
 import { describeRuntimeNode } from './flow-runtime'
 import { flowLocationLabel } from '../../../../src/shared/flow-location'
 import FlowMediaPreview from './FlowMediaPreview.vue'
@@ -50,7 +51,8 @@ const props = defineProps<{ graph: AgentFlow; node: AgentFlowNode | null; edge: 
 defineEmits<{
   (event: 'select-node', key: string): void
 }>()
-const explanations = computed(() => props.node ? describeRuntimeNode(props.node, props.graph, props.legacy) : [])
+const auth = useAuthStore()
+const explanations = computed(() => props.node ? describeRuntimeNode(props.node, props.graph, props.legacy, !!auth.user?.enterprise) : [])
 const outgoing = computed(() => props.graph.edges.filter(edge => edge.from_key === props.node?.node_key))
 function messageKind(kind: string): string {
   if (kind === 'location') return props.legacy ? '位置卡' : '地址＋导航链接'

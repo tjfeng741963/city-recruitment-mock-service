@@ -39,9 +39,9 @@ export const loginSchema = {
   },
 } as const;
 
-export async function registerAuthRoutes(app: FastifyInstance, service: AuthService) {
+export async function registerAuthRoutes(app: FastifyInstance, service: AuthService, login: (username: string, password: string) => ReturnType<AuthService['login']> | Promise<ReturnType<AuthService['login']>> = service.login.bind(service)) {
   app.post<{ Body: { username: string; password: string } }>("/api/v1/auth/login", { schema: loginSchema }, async (request, reply) => {
-    try { return service.login(request.body.username, request.body.password); }
+    try { return await login(request.body.username, request.body.password); }
     catch { return reply.code(401).send({ detail: "Invalid username or password" }); }
   });
 

@@ -1,0 +1,321 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { buildServer } from "../src/server.js";
+import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
+
+import { providerRequest } from "../src/modules/agent/agent-model-transport.js";
+
+vi.mock("../src/modules/agent/agent-model-transport.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/modules/agent/agent-model-transport.js")>()),
+  providerRequest: vi.fn(),
+}));
+
+let app: ReturnType<typeof buildServer>;
+let root: string;
+let platform: string;
+const password = "local-demo-only";
+
+async function call(
+  token: string,
+  route: string,
+  method: "POST" | "PUT" | "GET" = "GET",
+  payload?: Record<string, unknown>,
+  status = 200,
+) {
+  const reply = await app.inject({
+    method,
+    url: "/api/v1/" + route,
+    payload,
+    headers: token ? { authorization: "Bearer " + token } : {},
+  });
+  expect(reply.statusCode, route + (reply.statusCode >= 400 ? reply.body : "")).toBe(status);
+  return reply.json();
+}
+const login = async (username: string) =>
+  (await call("", "auth/login", "POST", { username, password })).access_token;
+async function company(slug: string) {
+  const result = await call(platform, "enterprises", "POST", {
+    slug,
+    name: slug + "公司",
+    username: "owner",
+    password,
+  });
+  const token = await login(result.login);
+  return { id: result.id, token };
+}
+function business(id: number) {
+  const row = app.db.prepare("SELECT directory FROM enterprise WHERE id=?").get(id)!;
+  return new DatabaseSync(path.join(root, "enterprises", String(row.directory), "business.sqlite"));
+}
+beforeEach(async () => {
+  root = mkdtempSync(path.join(tmpdir(), "enterprise-"));
+  vi.stubEnv("AGENT_LLM_CONFIG_SECRET", "test-enterprise-synthetic-config-secret");
+  vi.stubEnv("AGENT_LLM_API_KEY", "");
+  vi.mocked(providerRequest).mockReset();
+  vi.stubEnv("REA_DATABASE_PATH", path.join(root, "app.sqlite"));
+  app = buildServer();
+  platform = await login("local-admin");
+});
+afterEach(async () => {
+  await app.close();
+  vi.unstubAllEnvs();
+  rmSync(root, { recursive: true, force: true });
+});
+
+it("isolates logins, users, platform functions and data even with the same local IDs across restarts", async () => {
+  const alpha = await company("alpha");
+  const beta = await company("beta");
+  expect((await call(alpha.token, "auth/me")).enterprise.slug).toBe("alpha");
+  await call(alpha.token, "auth/users", "POST", { username: "unique", password, role: "admin" });
+  expect(JSON.stringify(await call(beta.token, "auth/users"))).not.toContain("unique");
+  expect(JSON.stringify(await call(platform, "auth/users"))).not.toContain("unique");
+  for (const route of ["enterprises", "settings/agent/model", "debug/routes"]) {
+    await call(alpha.token, route, "GET", undefined, 403);
+  }
+  await call(platform, "enterprises/" + alpha.id, "PUT", { active: false });
+  await call(alpha.token, "auth/me", "GET", undefined, 403);
+  await call("", "auth/login", "POST", { username: "alpha/owner", password }, 401);
+  await call(platform, "enterprises/" + alpha.id, "PUT", { active: true });
+  await app.close();
+  execFileSync(process.execPath, [
+    "scripts/backup-sqlite.mjs",
+    path.join(root, "app.sqlite"),
+    path.join(root, "app.sqlite.pre-test.bak"),
+  ]);
+  const snapshot = new DatabaseSync(path.join(root, "app.sqlite.pre-test.bak"), { readOnly: true });
+  const folder = snapshot.prepare("SELECT directory FROM enterprise WHERE id=?").get(alpha.id)!.directory;
+  snapshot.close();
+  const copy = new DatabaseSync(path.join(root, "enterprises", String(folder), "business.sqlite.pre-test.bak"), {
+    readOnly: true,
+  });
+  expect(copy.prepare("SELECT username FROM users WHERE username='unique'").get()?.username).toBe("unique");
+  copy.close();
+  app = buildServer();
+  const url = await app.listen({ host: "127.0.0.1", port: 0 });
+  const result = await fetch(url + "/api/v1/auth/users", { headers: { authorization: "Bearer " + alpha.token } });
+  expect(await result.text()).toContain("unique");
+  expect((await call(beta.token, "auth/me")).enterprise.slug).toBe("beta");
+});
+
+it("routes paired accounts and enforces Beijing expiry and renewal", async () => {
+  const alpha = await company("alpha");
+  const beta = await company("beta");
+  const code = "TEST-PC-01";
+  app.db
+    .prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES (?,'enabled',?)")
+    .run(code, JSON.stringify({ device_code: code, observe_only: true }));
+  const device = new DeviceBridgeStore(app.db).pair(code);
+  const account = { device_code: code, name: "招聘一号", expires_on: "2099-01-01" };
+  await call(platform, "enterprises/" + alpha.id + "/accounts", "POST", account);
+  await call(platform, "enterprises/" + beta.id + "/accounts", "POST", account, 409);
+  const route = "bridge/devices/" + code + "/config";
+  await call(device, route);
+  const devices = await call(alpha.token, "agent/devices");
+  expect(devices.items[0].expires_on).toBe(account.expires_on);
+  expect(devices.server_commit).toBeUndefined();
+  expect(JSON.stringify(devices)).not.toContain(code);
+  const alias = devices.items[0].device_code;
+  expect((await call(alpha.token, "agent/devices/" + alias + "/ai-control")).paused).toBe(true);
+  await call(device, "bridge/devices/other/config", "GET", undefined, 403);
+  await call(beta.token, "agent/devices/" + alias + "/login-qr", "GET", undefined, 403);
+  const bridge = "bridge/devices/" + code;
+  await call(device, bridge + "/login-qr", "POST", { image_b64: "ZmFrZQ==" });
+  const image = await call(alpha.token, "agent/devices/" + alias + "/login-qr");
+  expect(image.image).toBe("data:image/png;base64,ZmFrZQ==");
+  await call(device, bridge + "/heartbeat", "POST", {
+    state: "online",
+    account_id: "test-account",
+    commit: "fixture-version",
+  });
+  expect(JSON.stringify(await call(alpha.token, "agent/devices"))).not.toContain("fixture-version");
+  const inbound = { event_id: "one", contact_id: "S:123_456", nickname: "。", content: "企业私聊" };
+  await call(device, bridge + "/inbound", "POST", inbound);
+  const chat = "agent/conversations?device_code=" + alias;
+  expect(JSON.stringify(await call(alpha.token, chat))).toContain(inbound.content);
+  expect(JSON.stringify(await call(beta.token, chat))).not.toContain(inbound.content);
+  expect(JSON.stringify(await call(platform, chat))).not.toContain(inbound.content);
+  const blocked = await call(device, "agent/chat", "POST", { device_code: code, text: "你好" });
+  expect(blocked.code).toBe("reply_mode_pending");
+  await call(device, "agent/chat", "POST", { device_code: "other", text: "你好" }, 403);
+  await call(platform, bridge + "/pair", "POST", {}, 409);
+  const city = await call(alpha.token, "cities", "POST", { city_name: "广州", name: "广州", is_active: true });
+  const position = await call(alpha.token, "service-positions", "POST", {
+    city_id: city.id,
+    position_name: "装配工",
+    is_active: true,
+    base_sections: { salary_detail: "每小时二十元" },
+    interview_points: [{ name: "南门", address: "本企业南门", lng: 113, lat: 23 }],
+  });
+  const template = await call(platform, "templates", "POST", {
+    name: "装配",
+    persona: "招聘老师",
+    opening: "{岗位}，{工资}",
+    question: "怎么报名",
+    answer: "姓名和电话",
+    notice: "{姓名}请来面试",
+    group_format: "{姓名} {手机号}",
+    followup: "能来吗",
+    reviewed: true,
+  });
+  await call(alpha.token, "templates/" + template.id + "/install", "POST", { position_id: position.id });
+  await call(alpha.token, "agent/devices/" + devices.items[0].id, "PUT", {
+    position_id: position.id,
+    device_code: alias,
+  });
+  const opening = "agent/opening?device_code=" + code;
+  expect((await call(device, opening)).items).toEqual([]);
+  await call(alpha.token, "agent/devices/" + alias + "/ai-control", "PUT", { paused: false });
+  expect((await call(device, opening)).items).toMatchObject([
+    { kind: "text", content: "装配工，每小时二十元" },
+    { kind: "location", location: { name: "南门", lng: 113, lat: 23 } },
+  ]);
+  const base = await app.listen({ port: 0, host: "127.0.0.1" });
+  const stream = await fetch(base + "/api/v1/agent/stream?token=" + alpha.token + "&device_code=" + alias);
+  expect(stream.status).toBe(200);
+  const reader = stream.body!.getReader();
+  const ready = await reader.read();
+  expect(new TextDecoder().decode(ready.value)).toContain(alias);
+  await reader.cancel();
+  expect((await call(beta.token, "agent/devices")).items).toHaveLength(0);
+  expect((await call(platform, "enterprises")).items).toHaveLength(2);
+  app.db.exec("UPDATE enterprise_account SET expires_on='2000-01-01'");
+  await call(device, route, "GET", undefined, 403);
+  await call(alpha.token, "agent/devices/" + alias + "/ai-control", "PUT", { paused: false }, 403);
+  await call(platform, "enterprises/" + alpha.id + "/accounts/" + code, "PUT", account);
+  await call(device, route);
+});
+
+it("uses the centrally configured AI while attributing usage to the calling enterprise", async () => {
+  const alpha = await company("alpha");
+  const beta = await company("beta");
+  const content = JSON.stringify({
+    messages: [{ type: "text", content: "好的，麻烦提供一下姓名和手机号，方便我帮您登记。" }],
+  });
+  const transport = vi.mocked(providerRequest);
+  transport.mockResolvedValue({
+    choices: [{ message: { content } }],
+    usage: { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 },
+  });
+  const draft = {
+    base_url: "https://models.example/v1",
+    model: "test-model",
+    api_key: "synthetic-test-provider",
+    revision: 0,
+  };
+  const endpoint = "settings/agent/model";
+  const checked = await call(platform, endpoint + "/test", "POST", draft);
+  await call(platform, endpoint, "PUT", { ...draft, test_id: checked.test_id });
+  const db = business(alpha.id);
+  const id = db
+    .prepare("INSERT INTO service_positions(position_name,status,data_json) VALUES ('装配员','enabled','{}')")
+    .run().lastInsertRowid;
+  db.close();
+  const result = await call(alpha.token, "agent/chat", "POST", { position_id: id, text: "你好", preview: true });
+  expect(result.ok).toBe(true);
+  expect(result.usage).toBeUndefined();
+  expect(JSON.stringify(result)).not.toContain(draft.model);
+  const companies = (await call(platform, "enterprises")).items;
+  expect(companies.find((row: { id: number }) => row.id === alpha.id).usage.tokens).toBe(18);
+  expect(companies.find((row: { id: number }) => row.id === beta.id).usage.requests).toBeNull();
+  expect(transport).toHaveBeenCalledTimes(2);
+});
+
+it("keeps same-name uploads separate and grants only the explicitly published public asset", async () => {
+  const alpha = await company("alpha");
+  const beta = await company("beta");
+  const upload = async (token: string, value: string) =>
+    call(token, "media", "POST", {
+      name: "work.jpg",
+      kind: "image",
+      data_base64: Buffer.from(value).toString("base64"),
+    });
+  const media = await upload(platform, "authorized photo");
+  const download = async (token: string, name = "work.jpg") =>
+    app.inject({
+      url: "/api/v1/agent/media/" + encodeURIComponent(name),
+      headers: { authorization: "Bearer " + token },
+    });
+  expect((await download(alpha.token)).statusCode).toBe(404);
+  await Promise.all([upload(alpha.token, "alpha photo"), upload(beta.token, "beta photo")]);
+  expect((await download(alpha.token)).body).toBe("alpha photo");
+  expect((await download(beta.token)).body).toBe("beta photo");
+  const tpl = await call(platform, "templates", "POST", {
+    name: "招聘",
+    persona: "招聘老师",
+    opening: "{岗位}，{工资}",
+    question: "报名",
+    answer: "请提供名字电话",
+    notice: "{姓名}面试通知",
+    group_format: "{姓名} {手机号}",
+    followup: "方便来吗",
+    reviewed: true,
+    media_id: media.id,
+  });
+  const db = business(alpha.id);
+  try {
+    const data = {
+      base_sections: { salary_ask: "每小时25元" },
+      interview_points: [{ name: "门口", address: "广州", lat: 23, lng: 113 }],
+    };
+    const id = db
+      .prepare("INSERT INTO service_positions(position_name,status,data_json) VALUES ('甲','enabled',?)")
+      .run(JSON.stringify(data)).lastInsertRowid;
+    await call(alpha.token, "templates/" + tpl.id + "/install", "POST", { position_id: id });
+    const name = "模板-" + id + "-work.jpg";
+    expect((await download(alpha.token, name)).body).toBe("authorized photo");
+    expect((await download(beta.token, name)).statusCode).toBe(404);
+    expect((await call(alpha.token, "agent/context?position_id=" + id)).llm).toBeUndefined();
+    expect(db.prepare("SELECT count(*) n FROM kb_faq").get()?.n).toBe(1);
+  } finally {
+    db.close();
+  }
+});
+
+it("installs a reviewed public version once into a blank position and preserves local edits after delisting", async () => {
+  const alpha = await company("alpha");
+  const beta = await company("beta");
+  const draft = {
+    name: "工厂",
+    notice: "{姓名}请来面试",
+    group_format: "{姓名}{手机号}",
+    persona: "招聘老师",
+    opening: "{岗位}，{工资}",
+    question: "怎么报名",
+    answer: "请提供姓名和电话",
+    followup: "方便来面试吗",
+    reviewed: true,
+  };
+  await call(alpha.token, "templates", "POST", draft, 403);
+  const tpl = await call(platform, "templates", "POST", draft);
+  const db = business(alpha.id);
+  try {
+    const id = db
+      .prepare("INSERT INTO service_positions(position_name,status,data_json) VALUES ('甲岗','enabled',?)")
+      .run(
+        JSON.stringify({
+          wage_text: "20元",
+          interview_points: [{ name: "北门", address: "区一号", lat: 23, lng: 113 }],
+        }),
+      ).lastInsertRowid;
+    const route = "templates/" + tpl.id + "/install";
+    await call(beta.token, route, "POST", { position_id: id }, 422);
+    await call(alpha.token, route, "POST", { position_id: id });
+    await call(alpha.token, route, "POST", { position_id: id }, 409);
+    expect((await call(alpha.token, "templates/installed/" + id)).formats.notice).toBe(draft.notice);
+    const flow = await call(alpha.token, "agent-flow?position_id=" + id);
+    expect(flow.nodes[0].parts.map((part: { kind: string }) => part.kind)).toEqual(["text", "location"]);
+    expect(
+      db.prepare("SELECT kind,content FROM position_opening WHERE position_id=? ORDER BY seq").all(id),
+    ).toMatchObject([{ kind: "text", content: "甲岗，20元" }, { kind: "location" }]);
+    db.prepare("UPDATE agent_persona SET content='本地改动' WHERE position_id=?").run(id);
+    await call(platform, "templates/" + tpl.id, "PUT", { published: false });
+    expect((await call(alpha.token, "templates")).items).toHaveLength(0);
+    expect(db.prepare("SELECT content FROM agent_persona WHERE position_id=?").get(id)?.content).toBe("本地改动");
+  } finally {
+    db.close();
+  }
+});

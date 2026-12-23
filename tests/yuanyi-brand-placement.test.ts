@@ -10,7 +10,7 @@ describe('console brand placement', () => {
 
   it('shows the signed-in username above the system name when expanded', () => {
     expect(layout).toMatch(
-      /<div v-if="!collapsed" class="sidebar-brand-copy">\s*<span[^>]*class="sidebar-brand-account"[^>]*>\s*\{\{\s*auth\.user\?\.username\s*\}\}\s*<\/span>\s*<span class="sidebar-brand-name">源绎 AI 系统<\/span>/,
+      /<div v-if="!collapsed" class="sidebar-brand-copy">\s*<span[^>]*class="sidebar-brand-account"[^>]*>\s*\{\{\s*auth\.user\?\.username\s*\}\}\s*<\/span>\s*<span class="sidebar-brand-name">源绎AI系统<\/span>/,
     );
     expect(layout).not.toContain('城市配置管理');
   });

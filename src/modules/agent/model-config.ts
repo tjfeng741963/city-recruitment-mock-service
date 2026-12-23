@@ -6,6 +6,7 @@
  */
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { modelDatabase } from "../../enterprise-context.js";
 import { ModelProviderError } from "./agent-model-transport.js";
 
 export const MODEL_PROTOCOLS = ["chat", "messages", "responses"] as const;
@@ -25,7 +26,7 @@ export const MODEL_SLOTS = [0, 1, 2] as const;
 export type ModelSlot = typeof MODEL_SLOTS[number];
 
 export function modelPriority(db: DatabaseSync) {
-  const row = db.prepare("SELECT priority, revision FROM agent_model_priority WHERE id=1").get()!;
+  const row = modelDatabase(db).prepare("SELECT priority, revision FROM agent_model_priority WHERE id=1").get()!;
   return { priority: JSON.parse(String(row.priority)) as ModelSlot[], priority_revision: Number(row.revision) };
 }
 
@@ -105,7 +106,7 @@ function decryptKey(value: string): string {
 }
 
 export function storedModelRow(db: DatabaseSync, slot: ModelSlot = 0): StoredModel | undefined {
-  return db.prepare("SELECT base_url,encrypted_key,model,protocol,stream,revision,updated_at FROM agent_model_settings WHERE id=?")
+  return modelDatabase(db).prepare("SELECT base_url,encrypted_key,model,protocol,stream,revision,updated_at FROM agent_model_settings WHERE id=?")
     .get(slot + 1) as StoredModel | undefined;
 }
 

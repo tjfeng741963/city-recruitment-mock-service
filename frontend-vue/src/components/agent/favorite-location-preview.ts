@@ -11,7 +11,7 @@ export function describeFavoriteLocation(preview?: FavoriteLocationPreview): str
     case 'windows_unavailable': {
       const delay = preview.after_address_delay_ms
       const timing = delay === undefined ? '' : `索要定位并确定该点后，地址文字发出 ${delay / 1000} 秒后轮到位置卡。`
-      return `已选面试点「${preview.point_name}」，配置的收藏名称为「${preview.favorite_title}」。${timing}Windows 自动发送尚未启用。`
+      return `已选面试点「${preview.point_name}」，配置的收藏名称为「${preview.favorite_title}」。${timing}自动发送尚未启用。`
     }
     default: return ''
   }

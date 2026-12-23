@@ -1,7 +1,7 @@
 export interface NavigationItem { path: string; label: string; adminOnly?: boolean }
 export interface NavigationGroup { key: string; label: string; items: NavigationItem[] }
 
-export function navigationForRole(role: string): NavigationGroup[] {
+export function navigationForRole(role: string, enterprise = false): NavigationGroup[] {
   return [
     { key: 'home', label: '首页', items: [{ path: '/dashboard', label: '首页' }] },
     { key: 'operations', label: '日常招聘', items: [
@@ -12,6 +12,7 @@ export function navigationForRole(role: string): NavigationGroup[] {
     ] },
     { key: 'basic', label: '招聘资料', items: [
       { path: '/cities', label: '城市' }, { path: '/service-positions', label: '招聘岗位' },
+      ...(role === 'admin' ? [{ path: '/templates', label: '模板市场' }] : []),
       ...(role === 'recruiter' ? [{ path: '/recruiter-featured', label: '岗位推荐' }] : []),
     ] },
     { key: 'knowledge', label: 'AI 接待', items: [
@@ -21,7 +22,7 @@ export function navigationForRole(role: string): NavigationGroup[] {
     ] },
     ...(role === 'admin' ? [{ key: 'system', label: '账号与设置', items: [
       { path: '/recruiters', label: '招聘人员' }, { path: '/users', label: '账号权限' },
-      { path: '/settings', label: '系统设置' },
+      ...(enterprise ? [] : [{ path: '/settings', label: '系统设置' }]),
     ] }] : []),
   ];
 }

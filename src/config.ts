@@ -1,3 +1,4 @@
+import { enterpriseContext } from "./enterprise-context.js";
 import path from "node:path";
 
 export const config = {
@@ -10,6 +11,8 @@ export const config = {
   // 上传文件落盘目录。默认跟数据库同卷（线上 = /data/uploads），因为容器根文件
   // 系统只读，只有 ./data:/data 这个卷可写；本地开发退化为 ./data/uploads。
   uploadsDir: () => {
+    const enterprise = enterpriseContext.getStore();
+    if (enterprise) return path.join(enterprise.root, "uploads");
     const explicit = (process.env.REA_UPLOADS_DIR ?? "").trim();
     if (explicit) return path.resolve(explicit);
     const dbPath = (process.env.REA_DATABASE_PATH ?? "").trim();

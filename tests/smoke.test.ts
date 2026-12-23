@@ -19,7 +19,7 @@ describe("local static shell (legacy bundle)", () => {
     const response = await app.inject({ method: "GET", url: route });
     expect(response.statusCode).toBe(200);
     expect(response.headers["content-type"]).toContain("text/html");
-    expect(response.body).toContain("城市招聘配置管理");
+    expect(response.body).toContain("源绎AI系统");
   });
 
   it("serves the captured root JavaScript bundle", async () => {
