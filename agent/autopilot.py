@@ -798,6 +798,8 @@ class RuntimeHeartbeat:
         self.queue_epoch = uuid4().hex
         self.queue_sequence = 0
         self.queue_supported = True
+        self._resume_lock = threading.Lock()
+        self._generation_resumes = {}
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="bridge-heartbeat")
 
@@ -823,9 +825,19 @@ class RuntimeHeartbeat:
                        "receipts": rlog.queue_receipts(account, self.queue_epoch)}
             path = f"/api/v1/bridge/devices/{quote(self.bridge.device_code, safe='')}/reply-queue/sync"
             response = self.bridge._request("POST", path, payload)
+            held = {(item["conv_id"], item["version"]) for item in payload["items"]
+                    if item["state"] == "held" and _GENERATION_FAILURE.match(item.get("error") or "")}
             for command in response.get("controls") or []:
-                if isinstance(command, dict):
-                    rlog.apply_queue_control(command, account, self.queue_epoch)
+                if not isinstance(command, dict):
+                    continue
+                if (command.get("action") == "resume" and command.get("id")
+                        and (command.get("conv_id"), command.get("version")) in held):
+                    # Only the main loop may read the live message store. The server
+                    # repeats unacknowledged commands until it receives a receipt.
+                    with self._resume_lock:
+                        self._generation_resumes.setdefault(command["id"], command)
+                    continue
+                rlog.apply_queue_control(command, account, self.queue_epoch)
         except HTTPError as exc:
             if exc.code == 404:  # Older server: normal replies and heartbeat keep working.
                 self.queue_supported = False
@@ -833,6 +845,16 @@ class RuntimeHeartbeat:
                 log(f"[队列同步] HTTP {exc.code}，保留本地状态", level="warning")
         except Exception as exc:
             log(f"[队列同步] {type(exc).__name__}，保留本地状态", level="warning")
+
+    def resume_generation(self, store, cfg, account):
+        with self._resume_lock:
+            pending, self._generation_resumes = self._generation_resumes, {}
+        for command in pending.values():
+            try:
+                if not _restore_generation_failure(store, cfg, account, time.time() - 86400, command=command):
+                    rlog.apply_queue_control(command, account, self.queue_epoch)
+            except Exception as exc:
+                log("generation_resume_deferred", level="warning", exception_type=type(exc).__name__)
 
     def payload(self) -> dict:
         wecom, account, reason, observed, reporter = self.sample
@@ -4166,11 +4188,18 @@ def _opening_clock_pair(store, account, cid):
                     if (peer not in owners or len(events) != 1 or events[0][0] != cid
                             or not 0 <= start - _to_ts(events[0][1]) <= 5):
                         return declined("name_conflict")
-                rivals = database.execute("""SELECT content,content_type,CAST(sender_id AS TEXT) FROM message_table
-                    WHERE conversation_id<>? AND content_type IN (0,2,573)
+                # A second friend can arrive two seconds away across a clock
+                # boundary. Check both timestamp units before trusting the minute.
+                lower, upper = min(minute, start - 2), max(minute + 60, start + 3)
+                rivals = database.execute("""SELECT content,content_type,CAST(sender_id AS TEXT),send_time FROM message_table
+                    WHERE conversation_id<>? AND content_type IN (0,2,573,1011)
                     AND ((send_time>=? AND send_time<?) OR (send_time>=? AND send_time<?))""",
-                    (cid, minute, minute + 60, minute * 1000, (minute + 60) * 1000))
-                for raw, kind, sender in rivals:
+                    (cid, lower, upper, lower * 1000, upper * 1000))
+                for raw, kind, sender, stamp in rivals:
+                    if kind == 1011:
+                        if abs(_to_ts(stamp) - start) <= 2:
+                            return declined("another_contact_tip")
+                        continue
                     if sender in namesakes:
                         return declined("namesake_active")
                     text = _read_message_text(raw, kind).strip()
@@ -7926,7 +7955,25 @@ def _resume_reply_deliveries(store, cfg, account, *,
     return False
 
 
-def _catchup_still_unanswered(store, account, row, *, after_opening=False):
+def _confirmed_generation_opening(history, account, row):
+    """Only the original question's verified opening text and native card may intervene."""
+    if len(history) != 3 or not _JOB_QUESTION.search(row["in_text"] or ""):
+        return False
+    _, body, card = history
+    if body[2] != account or card[2] != account or body[3] not in (0, 2, 573) or card[3] not in (6, 48):
+        return False
+    cid = row["conv_id"]
+    with rlog._welcome_conn() as db:
+        receipt = db.execute("""SELECT body.reply_text FROM opening_cards c
+            JOIN reply_log body ON body.conv_id=c.conv_id AND body.message_id='opening:1:'||c.text_id
+            WHERE c.conv_id=? AND c.trigger_id=? AND c.seq=2 AND c.state='sent'
+              AND c.text_id=? AND c.message_id=? AND body.status='sent'
+              AND body.scene='开场' AND body.last_step='sent-confirmed'""",
+            (cid, row["message_id"], f"{cid}:{body[0]}", f"{cid}:{card[0]}")).fetchone()
+    return bool(receipt and receipt[0] and _opening_outbound_text(body[4]) == _normalize_outbound_text(receipt[0]))
+
+
+def _catchup_still_unanswered(store, account, row, *, after_opening=False, generation=False):
     cid = row["conv_id"]
     peer = _recipient_other(account, cid)
     if not peer:
@@ -7935,9 +7982,19 @@ def _catchup_still_unanswered(store, account, row, *, after_opening=False):
     if alternate != cid and rlog.recipient_recovery_other_order_uncertain(alternate, float(row["msg_time"] or 0)):
         return False
     history = _delivery_history(store, account, row["conv_id"], row["message_id"], row["msg_time"])
-    if after_opening:
+    if not history or _to_ts(history[0][1]) != _to_ts(row["msg_time"]):
+        return False
+    if generation:
+        with rlog._welcome_conn() as db:
+            opened = db.execute("SELECT 1 FROM opening_cards WHERE conv_id=? AND trigger_id=?",
+                                (cid, row["message_id"])).fetchone()
+        if opened and not _confirmed_generation_opening(history, account, row):
+            return False
+        if opened:
+            history = history[:1]
+    elif after_opening:
         history = _exclude_confirmed_opening(history, account, row["conv_id"])
-    if history is None or len(history) != 1:
+    if len(history) != 1:
         return False
     _, _, _, kind, raw = history[0]
     if kind == 38 and row["in_type"] == 38:
@@ -8369,41 +8426,98 @@ def _restore_expired_media(store, cfg, account, cutoff):
     return False
 
 
-def _restore_generation_failure(store, cfg, account, cutoff):
-    """Retry a transient model failure once, only before any delivery was attempted."""
-    if not account or account != rlog._queue_account or _reply_source_identity()[0] != "agent":
+_GENERATION_FAILURE = re.compile(
+    r"^Agent 暂停，待人工处理：ValueError: (?:模型返回 HTTP (?:402|429|50[0234])：|请求模型服务超时$|无法连接模型服务(?:，|$))"
+)
+
+
+def _generation_retry_due(db, row, store, account, source, command):
+    cid, mid = row["conv_id"], row["message_id"]
+    if not _GENERATION_FAILURE.match(row["error"] or ""):
+        return False
+    prior = db.execute("""SELECT operator,reason,outcome,outcome_error,finished_at FROM reply_recoveries
+        WHERE conv_id=? AND message_id=? ORDER BY id""", (cid, mid)).fetchall()
+    # A reissued opening may have completed before chat() failed in the same
+    # recovery. Only accept that history with both original receipts on disk.
+    if prior:
+        if not _GENERATION_FAILURE.match(prior[-1]["outcome_error"] or ""):
+            return False
+        opened = db.execute("""SELECT 1 FROM opening_cards WHERE conv_id=? AND trigger_id=?
+                               AND state='sent' AND seq=2""", (cid, mid)).fetchone()
+        for item in prior:
+            if item["operator"] != rlog._CATCHUP_OPERATOR or not item["finished_at"] or item["outcome"] != "held":
+                return False
+            if item["reason"] == _GENERATION_RETRY_REASON:
+                if not _GENERATION_FAILURE.match(item["outcome_error"] or ""):
+                    return False
+            elif not opened or (item["outcome_error"] not in (_STUCK_SEARCH, _AMBIGUOUS_RECIPIENT, _RECIPIENT_BLOCKED)
+                                and not _GENERATION_FAILURE.match(item["outcome_error"] or "")):
+                return False
+    if command is not None:
+        if (not command.get("id") or command.get("action") != "resume" or command.get("account_id") != account
+                or command.get("epoch") != rlog._queue_epoch or command.get("conv_id") != cid
+                or command.get("version") != rlog._queue_version(row)
+                or not 0 <= time.time() * 1000 - float(command.get("created_at") or 0) < 120_000
+                or db.execute("SELECT 1 FROM reply_queue_controls WHERE id=?", (command["id"],)).fetchone()):
+            return False
+        return any(target["id"] == row["id"] and target["state"] == "held"
+                   for target in rlog._queue_rounds(db, account))
+    # A restart cannot reset the delay. An actual fresh model answer on this
+    # account can shorten it. Idle probes also find newly configured job answers.
+    success = getattr(store, "_last_model_success", None)
+    recovered = success and success[:2] == (account, source) and success[2] > row["replied_at"]
+    delays = (60, 900, 3600, 14400)
+    attempts = sum(item["reason"] == _GENERATION_RETRY_REASON for item in prior)
+    delay = delays[0] if recovered else delays[min(attempts, len(delays) - 1)]
+    return time.time() - row["replied_at"] >= delay
+
+
+def _restore_generation_failure(store, cfg, account, cutoff, *, command=None):
+    """Requeue only an unanswered generation failure, never replay a delivery."""
+    source = _reply_source_identity()
+    if not account or account != rlog._queue_account or source[0] != "agent":
         return False
     eligible = f"""SELECT selected.* FROM reply_log selected
         WHERE selected.status='held' AND selected.last_step='held' AND selected.attempts=0
         AND selected.msg_time>=? AND selected.replied_at<=?
-        AND selected.error GLOB 'Agent 暂停，待人工处理：ValueError: 模型返回 HTTP 50[234]：*'
+        AND selected.error GLOB 'Agent 暂停，待人工处理：ValueError: *'
         AND {rlog._HAS_INBOUND_TEXT.format(row="selected")}
         AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE} AND NOT {rlog._UNCERTAIN_CONVERSATION_SEND}
         AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides WHERE account_id=? AND conv_id=selected.conv_id AND paused=1)
         AND NOT EXISTS (SELECT 1 FROM reply_plans WHERE conv_id=selected.conv_id AND message_id=selected.message_id)
         AND NOT EXISTS (SELECT 1 FROM reply_deliveries WHERE conv_id=selected.conv_id AND message_id=selected.message_id)
-        AND NOT EXISTS (SELECT 1 FROM reply_recoveries WHERE conv_id=selected.conv_id AND message_id=selected.message_id)
+        AND NOT EXISTS (SELECT 1 FROM opening_cards WHERE conv_id=selected.conv_id AND state<>'sent')
         AND NOT EXISTS (SELECT 1 FROM welcome_deliveries WHERE conv_id=selected.conv_id AND state NOT IN ('sent','cancelled'))"""
-    params = (cutoff, time.time() - 60, account)
+    params = (cutoff, time.time() - (60 if command is None else 0), account)
+    if command is not None:
+        eligible += " AND selected.conv_id=?"
+        params += (command.get("conv_id"),)
     with rlog._welcome_conn() as db:
-        rows = db.execute(eligible + " ORDER BY selected.msg_time DESC", params).fetchall()
-    for raw in rows:
-        row = dict(raw)
+        rows = [dict(raw) for raw in db.execute(eligible + " ORDER BY selected.msg_time DESC", params)
+                if _generation_retry_due(db, raw, store, account, source, command)]
+    for row in rows:
         cid, mid = row["conv_id"], row["message_id"]
         if (cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions()
                 or is_system_conv(cid, row["conv_name"]) or not match_target(row, cfg["target"])
-                or not _opening_account_matches(store, account) or not _catchup_still_unanswered(store, account, row)):
+                or not _catchup_still_unanswered(store, account, row, generation=True)):
             continue
         with rlog._welcome_conn() as db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute(eligible + " AND selected.id=? AND selected.replied_at=?",
-                              (*params, row["id"], row["replied_at"])).fetchone():
+            current = db.execute(eligible + " AND selected.id=? AND selected.replied_at=?",
+                                 (*params, row["id"], row["replied_at"])).fetchone()
+            if (not current or dict(current) != row or account != rlog._queue_account
+                    or source != _reply_source_identity() or cid in remote_cfg.takeover_sessions()
+                    or cid in remote_cfg.abandoned_sessions()
+                    or not _generation_retry_due(db, current, store, account, source, command)):
                 continue
             db.execute("UPDATE reply_log SET status='pending',last_step='catchup-queued',error=NULL WHERE id=?", (row["id"],))
             db.execute("""INSERT INTO reply_recoveries
                 (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)
                 VALUES (?,?,'自动补回',?,'held',?,?)""",
                        (cid, mid, _GENERATION_RETRY_REASON, row["error"], time.time()))
+            if command is not None:
+                db.execute("INSERT INTO reply_queue_controls VALUES (?,?,?,?,?,?)",
+                           (command["id"], account, command["epoch"], "applied", "已复核原来信，等待重新生成", time.time()))
         log("generation_retry_queued", scope="queue", message_id=mid)
         return True
     return False
@@ -8657,7 +8771,18 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         recovery_step = it.get("last_step")
         reopening = recovery_step == "catchup-after-opening"
         catchup = recovery_step == "catchup-queued"
-        if (catchup or reopening) and not _catchup_still_unanswered(store, account, it, after_opening=reopening):
+        generation_retry = False
+        if catchup or reopening:
+            with rlog._welcome_conn() as db:
+                generation_retry = bool(db.execute("""SELECT 1 FROM reply_recoveries WHERE conv_id=? AND message_id=?
+                    AND operator='自动补回' AND reason=? AND finished_at IS NULL""", (cid, mid, _GENERATION_RETRY_REASON)).fetchone())
+        if generation_retry and (rlog._queue_account != account or _reply_source_identity()[0] != "agent"
+                                 or time.time() - it["msg_time"] > 86400):
+            rlog.mark_held(mid, cid, "原账号、回复来源或补回时限已变化，保留待核对")
+            stats["blocked"] += 1
+            continue
+        if (catchup or reopening) and not _catchup_still_unanswered(
+                store, account, it, after_opening=reopening, generation=generation_retry):
             rlog.mark_held(mid, cid, "补发前无法确认最新来信及出站，保留待核对")
             stats["blocked"] += 1
             continue
@@ -8964,10 +9089,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             stats["skipped"] += 1
             continue
         # Old contacts stay in free conversation after the upgrade.
-        first_contact = (not guarded_opening_reply and flow_row is None and not dry and not recovering
+        first_contact = (not guarded_opening_reply and not generation_retry and flow_row is None and not dry and not recovering
                          and _opening_needed(cid, greeted))
         opening = None
-        if (not guarded_opening_reply and not dry and not recovering and flow is None
+        if (not guarded_opening_reply and not generation_retry and not dry and not recovering and flow is None
                 and flow_row is None and _brain is not None and _reader_can_reconcile_opening(store, account, cid)
                 and (first_contact or not rlog.opening_texts(cid))):
             opening = deepcopy(_brain.opening())
@@ -9470,6 +9595,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         if res is None:
                             sent_summary = _flow_summary(cid) if flow is not None else (rlog.opening_texts(cid) or None)
                             res = _brain.chat(hint, cid, sent_summary=sent_summary, **chat_kwargs)
+                            if (not dry and account and chat_source[0] == "agent" and res.get("ok")
+                                    and res.get("trace_id") and res.get("reply") and not res.get("skip")
+                                    and re.fullmatch(r"(?!None )\S+ [1-9]\d*ms", str(res.get("detail") or ""))):
+                                store._last_model_success = (account, chat_source, time.time())
                     finally:
                         rlog.queue_generated(cid)
                     agent_trace_id = str(res.get("trace_id") or "")
@@ -9503,6 +9632,12 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                 parts = [str(p).strip() for p in raw_parts if str(p).strip()]
                 if len(parts) < 2:
                     parts = [text]
+                if generation_retry:
+                    openings = {_normalize_outbound_text(body) for body in rlog.opening_texts(cid)}
+                    if any(_normalize_outbound_text(part) in openings for part in parts):
+                        rlog.mark_held(mid, cid, "生成内容重复已确认的开场，保留待核对")
+                        stats["blocked"] += 1
+                        continue
                 if plan_identity and not dry:
                     rlog.save_reply_plan(cid, mid, plan_identity, res)
                 log(f"    [brain] {res.get('detail', '')}",
@@ -9679,7 +9814,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     refresh_store(store)
                     if confirmed_parts and (recovered_name or catchup or reopening or opening_recovery):
                         history = _delivery_history(store, account, cid, mid, it["msg_time"])
-                        if reopening:
+                        if reopening or generation_retry:
                             history = _exclude_confirmed_opening(history, account, cid)
                         if (history is None or len(confirmed_outbounds) != confirmed_parts
                                 or {str(row[0]) for row in history[1:]} != confirmed_outbounds
@@ -9687,8 +9822,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                        for row in history[1:])):
                             return False
                     if not opening_claimed and not confirmed_parts:
-                        if reopening:
-                            if not _catchup_still_unanswered(store, account, it, after_opening=True):
+                        if reopening or generation_retry:
+                            if not _catchup_still_unanswered(store, account, it, after_opening=reopening,
+                                                             generation=generation_retry):
                                 return False
                         elif catchup and not _catchup_still_unanswered(store, account, it):
                             return False
@@ -11507,6 +11643,8 @@ def main() -> int:
             else:
                 reason = "reply_paused"
             runtime_heartbeat.observe(state, str(store.self_id() or ""), reason, reporter)
+            if allowed and state == "online" and not cfg.get("dry_run") and cfg.get("_reply_mode_enabled"):
+                runtime_heartbeat.resume_generation(store, cfg, str(store.self_id() or ""))
         return allowed
 
     # 远端配置（Node 4222 下发）：启动拉一次，成功则合并运行参数并缓存
