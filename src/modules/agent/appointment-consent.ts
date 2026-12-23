@@ -104,10 +104,12 @@ export function appointmentTime(date: string, time: string): number {
   return Date.parse(`${date}T${clockText(minutes)}:00+08:00`);
 }
 
-function dateCandidates(clause: string, day: string): Set<string> {
+export function dateCandidates(clause: string, day: string): Set<string> {
   const dates = new Set<string>();
-  for (const match of clause.matchAll(/(?:(\d{4})[-年])?(\d{1,2})[-月](\d{1,2})(?:[日号]|(?=[^\d]|$))/g)) {
-    dates.add(`${match[1] || day.slice(0, 4)}-${match[2].padStart(2, "0")}-${match[3].padStart(2, "0")}`);
+  for (const match of clause.matchAll(/(?:(\d{4})[-年/])?(\d{1,2})[-月/](\d{1,2})(?:[日号]|(?=[^\d]|$))/g)) {
+    const month = match[2].padStart(2, "0");
+    const year = match[1] || String(Number(day.slice(0, 4)) + Number(day.slice(5, 7) === "12" && month === "01"));
+    dates.add(`${year}-${month}-${match[3].padStart(2, "0")}`);
   }
   for (const match of clause.matchAll(/今天|明天|后天/g)) {
     const offset = ["今天", "明天", "后天"].indexOf(match[0]);
@@ -125,13 +127,18 @@ function rulesOutSlot(clause: string, day: string, date: string, minutes: number
   return excludedTimes.length !== 1 || excludedTimes[0].minutes === minutes || !afterDistinctReplacement;
 }
 
-function rangeStart(clause: string, configured: string, date: string): number | undefined {
-  const range = /^(?:每天|每日|(?:每)?(?:星期|周)([日一二三四五六天]))?\s*(.*?)\s*(?:准时到(?:场|厂)?)?[。！!]?$/u.exec(normalize(configured));
+export type AppointmentHours = string | ((date: string, minutes: number[]) => string);
+const hoursFor = (configured: AppointmentHours, date: string, points: number[]) =>
+  typeof configured === "string" ? configured : configured(date, points);
+
+function rangeStart(clause: string, configured: AppointmentHours, date: string): number | undefined {
+  const proposed = textPoints(clause);
+  const hours = hoursFor(configured, date, proposed.map(point => point.minutes));
+  const range = /^(?:每天|每日|(?:每)?(?:星期|周)([日一二三四五六天]))?\s*(.*?)\s*(?:准时到(?:场|厂)?)?[。！!]?$/u.exec(normalize(hours));
   if (!range) return;
   const weekdays = "日一二三四五六";
   if (range[1] && weekdays[new Date(date + "T00:00:00Z").getUTCDay()] !== range[1].replace("天", "日")) return;
   const separator = /\s*[-–—~至到]\s*/u;
-  const proposed = textPoints(clause);
   const ends = range[2].split(separator);
   const [start, end] = ends.map(part => pointToMinutes(part.replace(/\s+/g, "")));
   if (ends.length !== 2 || start == null || end == null || start >= end || end >= 1440
@@ -153,7 +160,7 @@ function offerSegments(text: string): { text: string; index: number }[] {
 }
 
 /** Only for the latest delivered Agent text: a dated arrival instruction can be an offer without a question. */
-function deliveredArrivalSlot(prompt: string, day: string, configured: string): AppointmentSlot | undefined {
+function deliveredArrivalSlot(prompt: string, day: string, configured: AppointmentHours): AppointmentSlot | undefined {
   const text = normalize(prompt);
   if (/[?？]|能不能|可不可以|是否|确认了吗|已(?:经)?(?:确认|约好|预约成功)/u.test(text)) return;
   const clauses = offerSegments(text).map(part => part.text.trim());
@@ -182,7 +189,7 @@ function deliveredArrivalSlot(prompt: string, day: string, configured: string): 
 }
 
 /** Read one concrete slot, including intervals that match the saved interview hours. */
-export function appointmentSlotFromPrompt(prompt: string, day: string, configured = ""): AppointmentSlot | undefined {
+export function appointmentSlotFromPrompt(prompt: string, day: string, configured: AppointmentHours = ""): AppointmentSlot | undefined {
   const attendance = attendanceClause(prompt);
   if (!attendance) return;
   let clause = attendance.offer;
@@ -217,7 +224,7 @@ export function appointmentSlotFromPrompt(prompt: string, day: string, configure
   const declaredWeekday = /(?:\d月\d{1,2}[日号]|\d{4}-\d\d-\d\d)\s*[(（]?\s*(?:周|星期)([日一二三四五六天])/u.exec(clause)?.[1];
   if (declaredWeekday && declaredWeekday.replace("天", "日") !== weekday) return;
   const minutes = times.size === 1 ? [...times][0] : rangeStart(clause, configured, date);
-  if (minutes === undefined) return;
+  if (minutes === undefined || (typeof configured !== "string" && !hoursFor(configured, date, [...times]))) return;
   // A cancellation may be in an earlier or later sentence. Don't let a bare
   // confirmation question after it revive that slot; a separately dated offer
   // or an explicit replacement with its own time can still stand on its own.
@@ -349,7 +356,7 @@ export function latestRecruitmentOutbound(db: DatabaseSync, code: string, sessio
 
 /** A reminder sent outside model history must be the actual question this customer answered. */
 export function deliveredReminderForDraft(db: DatabaseSync, code: string, session: string, account: string,
-  turnId: string, input: string, draft: AppointmentSlot, configured: string, prompt: string): boolean | "pending" {
+  turnId: string, input: string, draft: AppointmentSlot, configured: AppointmentHours, prompt: string): boolean | "pending" {
   if (!isAppointmentConfirmationPrompt(prompt)) return false;
   const latest = appointmentOutbounds(db, code, session, turnId)[0];
   const outboundId = latest && eventNumber(session, latest.eventId);
@@ -385,17 +392,18 @@ export function deliveredReminderForDraft(db: DatabaseSync, code: string, sessio
 
 /** A draft and an actual matching arrival message justify asking for consent again. */
 export function hasDeliveredArrivalForDraft(db: DatabaseSync, code: string, session: string, turnId: string,
-  draft: AppointmentSlot, configured: string, deliveredText: string | undefined): boolean {
+  draft: AppointmentSlot, configured: AppointmentHours, deliveredText: string | undefined): boolean {
   if (!deliveredText) return false;
   const row = appointmentOutbounds(db, code, session, turnId)
     .find(item => item.content && !/^\[(?:位置|图片|视频|链接|文件|视频号|引用|系统)\]$/u.test(item.content));
   const inboundId = eventNumber(session, session + ":" + turnId);
   const outboundId = row && eventNumber(session, row.eventId);
   const minutes = pointToMinutes(draft.time);
+  const hours = minutes === null ? "" : hoursFor(configured, draft.date, [minutes]);
   if (!row?.observed || inboundId === undefined || outboundId === undefined || outboundId >= inboundId
-    || minutes === null || !allowedPoints(configured).includes(minutes)
+    || minutes === null || !allowedPoints(hours).includes(minutes)
     || deliveredText !== row.content) return false;
-  const configuredWeekday = /^(?:每)?(?:星期|周)([日一二三四五六天])(?![、，,和至到-])/u.exec(normalize(configured))?.[1];
+  const configuredWeekday = /^(?:每)?(?:星期|周)([日一二三四五六天])(?![、，,和至到-])/u.exec(normalize(hours))?.[1];
   const weekday = "日一二三四五六"[new Date(draft.date + "T00:00:00Z").getUTCDay()];
   if (configuredWeekday && configuredWeekday.replace("天", "日") !== weekday) return false;
   const day = localDate(row.millis);
@@ -418,7 +426,7 @@ export function deliveredAppointmentPrompt(db: DatabaseSync, code: string, sessi
   return Boolean(latest && prompts.some(prompt => normalize(prompt) === latest.content));
 }
 
-function weekdayVisitSlot(prompt: string, day: string, configured: string, draft: AppointmentSlot) {
+function weekdayVisitSlot(prompt: string, day: string, configured: AppointmentHours, draft: AppointmentSlot) {
   // A bare weekday needs both the pending calendar date and the job's exact weekly interval.
   const fullText = normalize(prompt);
   const date = draft.date;
@@ -433,7 +441,8 @@ function weekdayVisitSlot(prompt: string, day: string, configured: string, draft
   const text = fullText.slice(recap?.[0].length ?? 0);
   if (text.includes("每周")) return;
   const days = [...text.matchAll(/(?:周|星期)([日天一二三四五六])/gu)];
-  const jobDay = /^(?:每)?(?:周|星期)([日天一二三四五六])/u.exec(normalize(configured))?.[1];
+  const hours = hoursFor(configured, date, textPoints(text).map(point => point.minutes));
+  const jobDay = /^(?:每)?(?:周|星期)([日天一二三四五六])/u.exec(normalize(hours))?.[1];
   if (days.length !== 1 || days[0][1].replace("天", "日") !== weekday || jobDay?.replace("天", "日") !== weekday) return;
   const questions = text.split(/(?<=[?。!;])/u).filter(part => /[?吗么]|能否|是否|能不能/.test(part));
   if (questions.length !== 1 || !questions[0].includes(days[0][0])
@@ -444,7 +453,7 @@ function weekdayVisitSlot(prompt: string, day: string, configured: string, draft
   return { date, time: clockText(start), configuredRange: true as const };
 }
 
-export function recentAgentAppointment(db: DatabaseSync, code: string, session: string, turnId: string, prompts: string[], configured = "", draft?: AppointmentSlot) {
+export function recentAgentAppointment(db: DatabaseSync, code: string, session: string, turnId: string, prompts: string[], configured: AppointmentHours = "", draft?: AppointmentSlot) {
   if (!prompts.length) return;
   const candidates = new Set(prompts.map(normalize));
   const outbounds = appointmentOutbounds(db, code, session, turnId);

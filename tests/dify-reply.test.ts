@@ -364,6 +364,31 @@ describe("Dify second reply route", () => {
       ok:true,reply:{messages:[{type:'text',content:'22元/小时'}]}});
     expect(fetchDify).toHaveBeenCalledOnce();
   });
+  it("books the dated extra slot through Dify and returns that point's native card", async () => {
+    vi.setSystemTime(new Date("2026-12-23T16:15:00+08:00"));
+    try {
+      const point = { name: "正大门", address: "验收集合处", lat: 23.2, lng: 113.5 };
+      app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
+        interview_time: "周一 下午12点-12点半准时到", interview_days: ["周一"], interview_points: [point],
+        interview_extra_slots: [{ date: "2027-01-03", start: "12:00", end: "12:30", point: point.name }],
+      }), position);
+      await select();
+      const session = "S:test-account_extra";
+      new DeviceBridgeStore(app.db).contact(code, session, "模拟联系人");
+      const availability = (await chat(session, "查看面试安排")).json();
+      expect(availability.reply.messages[0].content).toContain("2027-01-03 12:00–12:30");
+      const draft = "报名 姓名：小陈 电话：13800000000 日期：2027-01-03 时间：12:00 面试点：正大门";
+      expect((await chat(session, draft.replace("2027-01-03", "2027-01-10"))).json().reply.messages[0].content)
+        .toContain("不在已配置的面试星期");
+      expect((await chat(session, draft)).json().reply.messages[0].content).toContain("请核对报名资料");
+      expect((await chat(session, "确认报名")).json()).toMatchObject({ ok: true, location_card: point });
+      expect(app.db.prepare("SELECT interview_date,interview_time,interview_point,interview_confirmed FROM agent_archive").get())
+        .toMatchObject({ interview_date: "2027-01-03", interview_time: "12:00", interview_point: point.name, interview_confirmed: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("recommends a scoped job, keeps that choice, and records an explicitly confirmed interview once", async () => {
     const city = app.db.prepare("INSERT INTO cities(city_name,province,data_json) VALUES ('验收市','验收省',?) RETURNING id")
       .get(JSON.stringify({ districts: ["青竹区"] })) as { id: number };

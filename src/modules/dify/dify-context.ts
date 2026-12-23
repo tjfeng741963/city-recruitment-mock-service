@@ -111,6 +111,7 @@ export function difyContext(db:DatabaseSync,id:number){
   const knowledge=positionKnowledge(db,id,facts,verticalId);
   const schedule=interviewSchedule(db,id,facts,true);
   return {...facts,city_materials:materials,knowledge,interview_days:schedule.dayLabels,interview_points:schedule.points,
+    ...(schedule.extraSlots.length && { interview_extra_slots: schedule.extraSlots }),
     sources:{city_id:row.city_id,position_id:id,fields:sources,sections:sectionSources,knowledge_scope:'global_and_current_position',knowledge_vertical_id:verticalId}};
 }
 

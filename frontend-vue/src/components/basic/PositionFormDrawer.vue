@@ -182,6 +182,35 @@
                 <el-option v-for="day in form.interview_days" :key="day" :label="day" :value="day" />
               </el-select>
             </el-form-item>
+            <section class="interview-points" aria-label="临时面试场次">
+              <div class="section-title point-heading">
+                <span>临时面试场次</span>
+                <el-button type="primary" plain :disabled="!extraSlotPoints.length" @click="addExtraSlot">添加场次</el-button>
+              </div>
+              <p v-if="!extraSlotPoints.length" class="tab-tip">先在下方填写面试点和地址。</p>
+              <div v-for="(slot, index) in form.interview_extra_slots" :key="index" class="point-card">
+                <div class="point-heading">
+                  <strong>{{ slot.date || '新场次' }}</strong>
+                  <el-button link type="danger" @click="form.interview_extra_slots.splice(index, 1)">移除场次</el-button>
+                </div>
+                <div class="point-fields">
+                  <el-form-item label="日期">
+                    <el-date-picker v-model="slot.date" type="date" value-format="YYYY-MM-DD" placeholder="选择日期" />
+                  </el-form-item>
+                  <el-form-item label="面试点">
+                    <el-select v-model="slot.point" placeholder="选择面试点">
+                      <el-option v-for="name in extraSlotPoints" :key="name" :label="name" :value="name" />
+                    </el-select>
+                  </el-form-item>
+                  <el-form-item label="开始时间">
+                    <el-time-picker v-model="slot.start" format="HH:mm" value-format="HH:mm" placeholder="选择开始时间" />
+                  </el-form-item>
+                  <el-form-item label="结束时间">
+                    <el-time-picker v-model="slot.end" format="HH:mm" value-format="HH:mm" placeholder="选择结束时间" />
+                  </el-form-item>
+                </div>
+              </div>
+            </section>
             <section ref="interviewPointsSection" class="interview-points" aria-label="面试点" tabindex="-1">
               <div class="section-title point-heading">
                 <span>面试点</span>
@@ -293,6 +322,7 @@ import { LOCATION_MESSAGE_LIMIT } from '../../../../src/shared/interview-locatio
 
 const PositionMapPicker = defineAsyncComponent(() => import('./PositionMapPicker.vue'))
 
+type ExtraSlot = { date: string; start: string; end: string; point: string }
 type FormPoint = { name: string; address: string; lng: string; lat: string; interview_time: string; checkin_guide: string;
   location_message: string; favorite_title: string; favorite_delay_seconds: number; location_card_sha: string; original?: unknown }
 type MapPoint = { name: string; address: string; lng: number; lat: number }
@@ -412,6 +442,7 @@ const form = reactive({
   store_address: '',
   store_coordinates: '',
   interview_days: [] as string[],
+  interview_extra_slots: [] as ExtraSlot[],
   interview_points: [] as FormPoint[],
   sections: { ...SECTION_LABELS } as Record<string, string>,
 })
@@ -527,6 +558,8 @@ function fill(source: ServicePosition): void {
   form.store_address = String(source.store_address ?? '')
   form.store_coordinates = String(source.store_coordinates ?? '')
   form.interview_days = readStrings(source.interview_days)
+  form.interview_extra_slots = props.mode !== "copy" && Array.isArray(source.interview_extra_slots)
+    ? source.interview_extra_slots.map(slot => ({ ...slot })) : []
   form.interview_points = Array.isArray(source.interview_points) ? source.interview_points.flatMap(point => {
     if (typeof point === 'string' && point.trim()) {
       return [{ ...emptyPoint(), name: point, original: point }]
@@ -593,6 +626,7 @@ async function reset(): Promise<void> {
   form.store_address = ''
   form.store_coordinates = ''
   form.interview_days = []
+  form.interview_extra_slots = []
   form.interview_points = []
   for (const key of Object.keys(form.sections)) form.sections[key] = ''
 
@@ -665,6 +699,8 @@ function buildPayload(): Record<string, unknown> {
     store_address: form.store_address,
     store_coordinates: form.store_coordinates,
     interview_days: [...form.interview_days],
+    ...(form.interview_extra_slots.length || (props.mode === "edit" && Array.isArray(base.value?.interview_extra_slots))
+      ? { interview_extra_slots: form.interview_extra_slots.map(slot => ({ ...slot })) } : {}),
     interview_points: form.interview_points.map(point => {
       const name = point.name.trim()
       const address = point.address.trim()
@@ -695,6 +731,13 @@ function buildPayload(): Record<string, unknown> {
   return payload
 }
 
+const extraSlotPoints = computed(() => [...new Set(form.interview_points
+  .filter(point => point.name.trim() && point.address.trim()).map(point => point.name.trim()))])
+
+function addExtraSlot() {
+  form.interview_extra_slots.push({ date: '', start: '', end: '', point: extraSlotPoints.value.length === 1 ? extraSlotPoints.value[0] : '' })
+}
+
 async function submit(): Promise<void> {
   if (!formRef.value || saving.value) return
   if (props.mode !== 'create' && !original.value) return
@@ -702,6 +745,12 @@ async function submit(): Promise<void> {
   if (names.some(name => !name) || new Set(names).size !== names.length) {
     activeTab.value = 'interview'
     ElMessage.warning('请为每个面试点填写不同的名称。')
+    return
+  }
+  if (form.interview_extra_slots.some(slot => !slot.date || !slot.start || !slot.end || slot.start >= slot.end
+      || !extraSlotPoints.value.includes(slot.point))) {
+    activeTab.value = 'interview'
+    ElMessage.warning('请填写临时场次的日期、面试点和有效起止时间。')
     return
   }
   const invalidPoint = form.interview_points.find(point =>

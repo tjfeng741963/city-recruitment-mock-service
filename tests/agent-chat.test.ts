@@ -1164,6 +1164,36 @@ describe("agent chat routes", () => {
     expect(groupNotice()).toMatchObject({ contact_id: "R:registration", status: "queued", content: expect.stringContaining("张小明 13800138000") });
   });
 
+  it.each([false, true])("routes an observed one-time invitation through the real Agent confirmation path (removed=%s)", async removed => {
+    vi.setSystemTime(new Date("2026-12-23T16:15:00+08:00"));
+    const fixture = recontactFixture("1月3日能去面试吗？");
+    const bridge = new DeviceBridgeStore(app.db);
+    const point = { name: "万宝正大门", address: "面试集合地址", lat: 23.2, lng: 113.5 };
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
+      interview_time: "周一 下午12点-12点半准时到", interview_days: ["周一"], interview_points: [point],
+      interview_extra_slots: [{ date: "2027-01-03", start: "12:00", end: "12:30", point: point.name }],
+    }), positionId);
+    bridge.saveGroups(fixture.code, [{ name: "面试预约群", conv_id: "R:registration" }]);
+    app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.group_chat','R:registration') WHERE json_extract(data_json,'$.device_code')=?")
+      .run(fixture.code);
+    mockAgentReply({ messages: [{ type: "text", content: "目前只在周一面试。" }] });
+    const offer = (await fixture.chat()).json();
+    expect(offer.reply.messages[0].content).toContain("2027-01-03 12:00–12:30");
+    expect(offer.archive).toMatchObject({ interview_date: "2027-01-03", interview_time: "12:00", interview_confirmed: false });
+    observeRecruitmentText(fixture, offer.reply.messages[0].content, "457");
+    if (removed) app.db.exec("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_extra_slots',json('[]'))");
+    const input = "好的\n张小明\n13800138000";
+    fixture.recordInbound("458", input);
+    mockAgentReply({ skip: true, capture: { name: "张小明", phone: "13800138000" } });
+    const response = (await fixture.chat({ text: input, turn_id: "458", ordered_reply: true, durable_appointment_delivery: true })).json();
+    expect(response.archive.interview_confirmed).toBe(!removed);
+    if (!removed) {
+      expect(response).toMatchObject({ appointment_confirmation: true, location_card: point });
+      expect(app.db.prepare("SELECT content FROM bridge_commands WHERE contact_id='R:registration'").get())
+        .toMatchObject({ content: expect.stringContaining("张小明") });
+    }
+  });
+
   it("prefers the available work card for a bare location request when both cards exist", async () => {
     const fixture = recontactFixture("发个位置");
     app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({

@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { difyContext, difyContextConflict } from "./dify-context.js";
+import { extraInterviewLabel } from "../../shared/interview-extra-slots.js";
 import { bookableInterviewPoints, describeInterviewPoint, interviewSchedule } from "./dify-interview.js";
 import { invitationMedia, type DifyMessage } from "./dify-material-reply.js";
 
@@ -44,6 +45,8 @@ export function invitationTurn(db: DatabaseSync, input: {
   const accepts = stage === "invited" && /^(?:可以(?:接受)?|能接受|好(?:的|啊|呀|呀可以)?|行(?:的)?|没问题|有兴趣)(?:[，,\s]*(?:我)?(?:想|要|可以)(?:去|来)?面试)?$/.test(query);
   if ((stage === "invited" && accepts) || (stage !== "offered" && appointmentIntent)) {
     setInvitationStage(db,identity,positionId,"offered");
+    const extra = extraInterviewLabel(schedule.extraSlots);
+    if (extra) return [text(`临时加场 ${extra}。常规安排 ${schedule.timeText || schedule.dayLabels.join("、")}。你想约哪天几点？`)];
     if (available.some(point => point.interview_time)) {
       const points = available.map(point => describeInterviewPoint({
         ...point, interview_time: point.interview_time || schedule.timeText,

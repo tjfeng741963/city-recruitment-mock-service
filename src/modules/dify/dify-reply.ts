@@ -357,7 +357,10 @@ export async function generateDifyReply(db: DatabaseSync, input:{deviceCode:stri
         }
         if(action.message){
           clearMaterialFollowup(db,scope);
-          return result([{type:"text",content:action.message.replace(/[【】]/g,c=>c==="【"?"〔":"〕").slice(0,4000)}, ...(action.followups ?? [])]);
+          const location = action.locationPoint
+            ? savedLocations(positionId).find(point => point.name === action.locationPoint) : undefined;
+          return result([{type:"text",content:action.message.replace(/[【】]/g,c=>c==="【"?"〔":"〕").slice(0,4000)}, ...(action.followups ?? [])],
+            undefined, 0, undefined, location);
         }
       }catch{
         return failure("dify_registration_error","这次报名还没提交成功，请稍后再试。");

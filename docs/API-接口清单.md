@@ -35,7 +35,7 @@
 
 岗位列表和详情的 `is_active` 反映已保存的岗位启用状态，旧数据同样适用。
 
-岗位创建 `POST /api/v1/service-positions` 会将所属城市的工资、工时、招聘要求、社保及面试时间/地址复制到空白岗位字段；只在创建时执行，修改城市不会覆盖已有岗位。岗位更新 `PUT /api/v1/service-positions/:id` 将表单资料映射为当前 Agent 事实，`is_active` 同步 SQL 状态；停用后停止下发开场并拒绝真实回复。
+岗位创建 `POST /api/v1/service-positions` 会将所属城市的工资、工时、招聘要求、社保及面试时间/地址复制到空白岗位字段；只在创建时执行，修改城市不会覆盖已有岗位。岗位更新 `PUT /api/v1/service-positions/:id` 将表单资料映射为当前 Agent 事实，`is_active` 同步 SQL 状态；停用后停止下发开场并拒绝真实回复。新建与更新支持 `interview_extra_slots`，每项包含 `date`（`YYYY-MM-DD`）、`start` 和 `end`（北京时间 `HH:mm`）及 `point`（已有面试点名称）。只开放指定日期和时段，保存空数组可移除加场，已过期场次不再对外邀约。
 
 登录示例：
 
