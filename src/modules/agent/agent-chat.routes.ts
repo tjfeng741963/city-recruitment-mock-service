@@ -307,7 +307,7 @@ function buildFacts(db: DatabaseSync, row: PositionRow | undefined): Record<stri
     )
     .all(row.id) as Array<{ name: string; kind: string }>;
   for (const media of boundMedia) {
-    if (media.kind === "image" && !merged.interview_address_image) {
+    if (media.kind === "image" && !/^模板-\d+-.+-m\d+\./u.test(media.name) && !merged.interview_address_image) {
       merged.interview_address_image = String(media.name);
     } else if (media.kind === "video" && /面试|interview/i.test(media.name) && !merged.interview_video) {
       merged.interview_video = String(media.name);

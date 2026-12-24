@@ -1,3 +1,4 @@
+import { activationIssues } from "../../template-checks.js";
 import { replyModeRow } from "../dify/reply-mode-transition.js";
 import type { FastifyInstance } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
@@ -104,7 +105,7 @@ function normalizeParts(raw: unknown, nodeType: string, shared: boolean): FlowPa
   });
 }
 
-function normalizeNodes(raw: unknown, sharedKeys: Set<string>): FlowNode[] {
+export function normalizeNodes(raw: unknown, sharedKeys: Set<string>): FlowNode[] {
   const values = parseArray(raw);
   if (values.length < 1 || values.length > 500) throw new Error("nodes 必须有 1 到 500 个节点");
   const keys = new Set<string>();
@@ -144,7 +145,7 @@ function normalizeNodes(raw: unknown, sharedKeys: Set<string>): FlowNode[] {
   });
 }
 
-function normalizeEdges(raw: unknown, nodes: FlowNode[]): FlowEdge[] {
+export function normalizeEdges(raw: unknown, nodes: FlowNode[]): FlowEdge[] {
   const keys = new Set(nodes.map((node) => node.node_key));
   const values = parseArray(raw);
   if (values.length > 2_000) throw new Error("edges 不能超过 2000 条");
@@ -177,7 +178,7 @@ function normalizeEdges(raw: unknown, nodes: FlowNode[]): FlowEdge[] {
   }).sort((a, b) => b.priority - a.priority);
 }
 
-function validateGraph(nodes: FlowNode[], edges: FlowEdge[], entryKey: string): void {
+export function validateGraph(nodes: FlowNode[], edges: FlowEdge[], entryKey: string): void {
   const enabled = nodes.filter(n => n.status === "enabled");
   const allByKey = new Map(nodes.map(n => [n.node_key,n]));
   const enabledByKey = new Map(enabled.map(n => [n.node_key,n]));
@@ -228,6 +229,20 @@ function validateGraph(nodes: FlowNode[], edges: FlowEdge[], entryKey: string): 
   }
   visit(entryKey);
   if (enabled.some(n => !reached.has(n.node_key))) throw new Error("存在从入口不可达的孤儿节点");
+}
+
+export function insertFlowGraph(db: DatabaseSync, flowId: number, nodes: FlowNode[], edges: FlowEdge[], sharedKeys: Set<string>) {
+  const insertNode = db.prepare(`INSERT INTO agent_flow_node
+    (flow_id,node_key,node_type,title,body,media_name,parts_json,delay_ms,await_reply,wait_minutes,max_times,x,y,status)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+  for (const node of nodes) {
+    const shared = sharedKeys.has(node.node_key);
+    insertNode.run(flowId, node.node_key, node.node_type, node.title, shared ? "" : node.body,
+      shared ? "" : node.media_name, JSON.stringify(shared ? [] : node.parts), shared ? 2000 : node.delay_ms, node.await_reply ? 1 : 0,
+      node.wait_minutes, node.max_times, node.x, node.y, node.status);
+  }
+  const insertEdge = db.prepare(`INSERT INTO agent_flow_edge(flow_id,from_key,to_key,trigger,condition_value,priority) VALUES (?,?,?,?,?,?)`);
+  for (const edge of edges) insertEdge.run(flowId, edge.from_key, edge.to_key, edge.trigger, edge.condition_value, edge.priority);
 }
 
 function jsonObject(raw: unknown): Json {
@@ -519,6 +534,10 @@ export async function registerAgentFlowRoutes(app: FastifyInstance, db: Database
       validateGraph(nodes, edges, entryKey);
       const path = openingNodes(entryKey, nodes, edges, priorLayout.length > 0);
       const published = body.status !== "disabled";
+      if (published && existing?.status !== "enabled") {
+        const issues = activationIssues(db, positionId);
+        if (issues.length) return reply.code(422).send({ detail: issues.map(item => item.detail).join("。"), checks: issues });
+      }
       const list = sharedOpeningParts(db, positionId);
       const matching = matchingOpeningLayout(path, list, published);
       let layout = [] as ReturnType<typeof openingLayout>;
@@ -633,17 +652,7 @@ export async function registerAgentFlowRoutes(app: FastifyInstance, db: Database
             .run(positionId, JSON.stringify(canvas), str(body.status, "enabled") === "disabled" ? "disabled" : "enabled");
           flowId = Number(inserted.lastInsertRowid);
         }
-        const insertNode = db.prepare(`INSERT INTO agent_flow_node
-          (flow_id,node_key,node_type,title,body,media_name,parts_json,delay_ms,await_reply,wait_minutes,max_times,x,y,status)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
-        for (const node of nodes) {
-          const shared = sharedKeys.has(node.node_key);
-          insertNode.run(flowId, node.node_key, node.node_type, node.title, shared ? "" : node.body,
-            shared ? "" : node.media_name, JSON.stringify(shared ? [] : node.parts), shared ? 2000 : node.delay_ms, node.await_reply ? 1 : 0,
-            node.wait_minutes, node.max_times, node.x, node.y, node.status);
-        }
-        const insertEdge = db.prepare(`INSERT INTO agent_flow_edge(flow_id,from_key,to_key,trigger,condition_value,priority) VALUES (?,?,?,?,?,?)`);
-        for (const edge of edges) insertEdge.run(flowId, edge.from_key, edge.to_key, edge.trigger, edge.condition_value, edge.priority);
+        insertFlowGraph(db, flowId, nodes, edges, sharedKeys);
         db.exec("COMMIT");
         return readFlow(db, positionId);
       } catch (error) { db.exec("ROLLBACK"); throw error; }

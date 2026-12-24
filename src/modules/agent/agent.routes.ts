@@ -18,9 +18,10 @@ import { listReminderTasks } from "./followup.js";
 import { cancelInvalidRecontacts, conversationRecontactStatus } from "../recontact/recontact.js";
 import { devicePositionId, loadFactories, parseDeviceData, readDeviceFactoryIds, receptionFactoryIds, resolveDevicePosition } from "../../shared/device-factories.js";
 import { resolveDeviceInviteGroup, selectableDeviceInviteGroups } from "../../shared/invite-group.js";
+import { activationIssues } from "../../template-checks.js";
 import { validateAppointmentSettings } from "./appointment-dispatch.js";
 import { readStatusDashboard } from "./status-dashboard.js";
-import { replyOwner } from "./reply-owner.js";
+import { accountPaused, replyOwner } from "./reply-owner.js";
 import { conversationAttachments, type AttachmentChoice } from "./conversation-attachments.js";
 import { requestRestartResume } from "./client-reply-queue.js";
 
@@ -385,6 +386,12 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
     delete merged.merge_delay_seconds;
     const appointmentError = validateAppointmentSettings(db, merged, data);
     if (appointmentError) return reply.code(422).send({ detail: appointmentError });
+    if (provider === "agent" && (hasPosition || hasFactories || body.status === "enabled" || Object.hasOwn(body, "group_chat"))
+      && body.status !== "disabled" && !accountPaused(db, String(merged.device_code ?? ""))) {
+      const position = resolveDevicePosition(db, merged, provider);
+      const issues = activationIssues(db, position, String(merged.device_code ?? ""), merged);
+      if (issues.length) return reply.code(422).send({ detail: issues.map(item => item.detail).join("。"), checks: issues });
+    }
     const result = db.prepare("UPDATE agent_devices SET device_name=COALESCE(?,device_name),status=COALESCE(?,status),data_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
       .run(typeof request.body?.device_name === "string" ? request.body.device_name : null, typeof request.body?.status === "string" ? request.body.status : null, JSON.stringify(merged), id);
     // Re-selecting the same saved Dify group upgrades the reference, not the recipient.
