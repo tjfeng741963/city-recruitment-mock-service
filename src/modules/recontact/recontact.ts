@@ -508,8 +508,17 @@ type RecontactAnchorContext = {
   question?: string;
 };
 
+// A timing objection ends this invitation only. It must not mark the candidate as declined.
+function objectsToInterviewTime(text: string): boolean {
+  const normalized = text.normalize("NFKC").replace(/\s+/gu, "");
+  return /(?:周[一二三四五六日天]|星期[一二三四五六日天]|今天|明天|后天|这(?:个)?时间|面试时间|\d{1,2}[号日])(?:去|来|面试|去面试|来面试)?(?:也|就|要等)?(?:太久|太晚|太迟|不行|来不了|没空|没时间|不方便|等不了)/u.test(normalized)
+    || /(?:等不了|等不到|等不及)(?:那么久|这么久|周[一二三四五六日天]|星期[一二三四五六日天]|明天|后天|下周|了|[。!?,]|$)/u.test(normalized)
+    || /^(?:这也|时间|要等)?太久了?[。!?,]*$/u.test(normalized);
+}
+
 function interviewDecided(text:string):boolean {
   const normalized=text.normalize("NFKC").trim();
+  if (objectsToInterviewTime(text)) return true;
   // The shared consent classifier treats any mention of “考虑” as tentative.
   // An explicit refusal in that sentence must still stop this optional timer.
   if (lowIntent.test(normalized) && !/^(?:我)?(?:再考虑一下|再想想)[。!\s]*$/u.test(normalized)) return true;
@@ -865,6 +874,7 @@ function currentReason(db:DatabaseSync,job:Job,now:number): string {
     if (!cycle || cycle.state!=="pending" || now-Number(cycle.created_at)>INTERVIEW_CYCLE_MS) return "本次面试跟进已结束";
     if (!rule?.schedule_json || rule.enabled_at>job.created_at) return "面试跟进规则已切换";
     const last=db.prepare("SELECT content,created_at FROM agent_messages WHERE id=?").get(target?.baseline_inbound_id??0);
+    if (objectsToInterviewTime(String(last?.content ?? ""))) return "候选人对面试时间有异议";
     if (interviewResolved(db,job.device_code,job.contact_id,String(last?.content??""),String(last?.created_at??""))) return "候选人已明确决定";
   }
   if (job.source==="auto" && !schedule.secondEnabled) {
@@ -953,24 +963,27 @@ function advance(db:DatabaseSync,job:Job,seq:number,now:number) {
 export function reconcileRecontact(db:DatabaseSync,device?:string,now=Date.now()): void {
   db.prepare("UPDATE bridge_commands SET status='unknown' WHERE kind='recontact' AND status='claimed' AND lease_until<=? AND (?='' OR device_code=?)")
     .run(now,device??"",device??"");
-  const rows = db.prepare(`SELECT j.id,s.seq,b.status,b.simulated,b.message_id,b.error,b.receipt_at,j.contact_id
+  const rows = db.prepare(`SELECT j.id,s.seq,s.recipient_retries,b.status,b.simulated,b.message_id,b.error,b.receipt_at,j.contact_id
     FROM recontact_jobs j JOIN recontact_steps s ON s.job_id=j.id AND s.status IN ('queued','unknown')
     JOIN bridge_commands b ON b.id=s.command_id
     WHERE (?='' OR j.device_code=?) AND
       ((j.status IN ('sending','unknown') AND b.status IN ('succeeded','failed','unknown'))
         OR (j.status='cancelled' AND s.status='unknown' AND b.status IN ('succeeded','failed')))`)
-    .all(device ?? "",device ?? "") as Array<{id:number;seq:number;status:string;simulated:number;message_id:string;error:string;receipt_at:number|null;contact_id:string}>;
+    .all(device ?? "",device ?? "") as Array<{id:number;seq:number;recipient_retries:number;status:string;simulated:number;message_id:string;error:string;receipt_at:number|null;contact_id:string}>;
   for (const row of rows) {
     const job=getJob(db,row.id)!;
+    const recipientVeto = row.error === "recontact-deferred:recipient_unverified";
+    const retryRecipient = recipientVeto && row.recipient_retries === 0 && job.status === "sending";
     const reminderVeto = job.stage === 'interview_reminder' && [
       '候选人已回复，复聊停止', '候选人最近一条来信已变化，复聊停止', '面试预约或提醒设置已变更',
     ].includes(row.error);
     if (job.status !== "cancelled" && row.status === "failed" && !row.message_id && !row.simulated
-      && (reminderVeto || ["recontact-deferred:normal_reply","recontact-deferred:source_unavailable"].includes(row.error))) {
+      && (retryRecipient || reminderVeto || ["recontact-deferred:normal_reply","recontact-deferred:source_unavailable"].includes(row.error))) {
       // An authenticated client reported a definite pre-send veto. Retire this
       // command, retain the original deadline/wording, and refund its reservation.
       if (job.cycle_id) db.prepare("UPDATE recontact_interview_cycles SET attempts=MAX(0,attempts-1) WHERE id=?").run(job.cycle_id);
-      db.prepare("UPDATE recontact_steps SET status='pending',command_id=NULL,reason='' WHERE job_id=? AND seq=?").run(job.id,row.seq);
+      db.prepare(`UPDATE recontact_steps SET status='pending',command_id=NULL,reason='',
+        recipient_retries=recipient_retries+? WHERE job_id=? AND seq=?`).run(Number(retryRecipient),job.id,row.seq);
       if (reminderVeto) {
         const booking = interviewReminderBooking(db,job.device_code,job.account_id,job.contact_id,job.position_id,now);
         const saved = job.reminder_json && JSON.parse(job.reminder_json);
@@ -984,13 +997,18 @@ export function reconcileRecontact(db:DatabaseSync,device?:string,now=Date.now()
       }
       const invalid=currentReason(db,job,now);
       if (invalid && invalid !== WAITING_ON_REPLY) cancelJob(db,job,invalid);
-      else db.prepare("UPDATE recontact_jobs SET status='scheduled',next_check_at=?,reason=? WHERE id=?")
-        .run(now+RECHECK_DELAY_MS,row.error.endsWith("normal_reply")?"正常回复优先，等待发送":"等待客户端读取最新来信",job.id);
+      else {
+        const reason = retryRecipient ? "原私聊核验未通过，稍后复核一次"
+          : row.error.endsWith("normal_reply") ? "正常回复优先，等待发送" : "等待客户端读取最新来信";
+        db.prepare("UPDATE recontact_jobs SET status='scheduled',next_check_at=?,reason=? WHERE id=?")
+          .run(now + (retryRecipient ? 120_000 : RECHECK_DELAY_MS),reason,job.id);
+      }
       continue;
     }
     const sent = row.status === "succeeded" && !row.simulated && row.message_id.startsWith(row.contact_id+":") && row.message_id.length>row.contact_id.length+1;
     const status = sent ? "sent" : row.status === "failed" ? "failed" : "unknown";
-    const reason = sent ? "" : row.error || (status === "failed" ? "客户端报告发送失败" : "发送结果待核对");
+    const error = recipientVeto && status === "failed" ? "原私聊核验失败，已停止自动重试" : row.error;
+    const reason = sent ? "" : error || (status === "failed" ? "客户端报告发送失败" : "发送结果待核对");
     const confirmedAt = row.receipt_at ?? now;
     db.prepare("UPDATE recontact_steps SET status=?,reason=?,confirmed_at=? WHERE job_id=? AND seq=?")
       .run(status,reason,sent ? confirmedAt : null,row.id,row.seq);
