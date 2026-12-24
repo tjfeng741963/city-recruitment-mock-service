@@ -1,3 +1,5 @@
+import { activationIssues } from "../../template-checks.js";
+import { devicePositionId } from "../../shared/device-factories.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { canAccessDevice, getUserScope } from "../../auth/user-scopes.js";
@@ -74,6 +76,10 @@ export function registerAiControlRoutes(app: FastifyInstance, db: DatabaseSync) 
     const user = request.auth!;
     const tenant = db.prepare("SELECT tenant_id FROM users WHERE id=?").get(user.id)?.tenant_id ?? 1;
     const existing = read(code);
+    if (!paused && existing.paused) {
+      const issues = activationIssues(db, devicePositionId(db, code), code);
+      if (issues.length) return reply.code(422).send({ detail: issues.map(item => item.detail).join("。"), checks: issues });
+    }
     const now = Date.now();
     // 恢复急停时带出「还有几个客户没回」：前端拿它提示运营。必须用**恢复前**的
     // paused_at 作为 since——写库会把 paused_at 清空，之后再算就永远是 0。

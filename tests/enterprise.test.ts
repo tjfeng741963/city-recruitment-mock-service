@@ -966,3 +966,123 @@ it("requires a matching private dispatch receipt and never infers lost contact f
   expect((await evidence("会话档案")).progress).toEqual(["已放弃"]);
   expect((await evidence("面试档案")).notice).toBeUndefined();
 });
+
+it("copies a reviewed graph, selected knowledge, media dependencies and timed followups into another tenant", async () => {
+  const author = await company("snapshot-source");
+  const recipient = await company("snapshot-target");
+  await call(platform, "enterprises/" + author.id, "PUT", { can_publish_templates: true });
+  const source = business(author.id);
+  const db = business(recipient.id);
+  const upload = (name: string, kind: string) => call(author.token, "media", "POST", {
+    name, kind, data_base64: Buffer.from(name).toString("base64"),
+  });
+  try {
+    const dorm = await upload("宿舍.jpg", "image");
+    await upload("车间.mp4", "video");
+    await upload("食堂.jpg", "image");
+    const schedule = { min_gap_minutes: 90, expiry_minutes: 2800, rounds: [
+      { enabled: true, mode: "after", wait_minutes: 40, text: "还考虑吗" },
+      { enabled: false, mode: "after", wait_minutes: 150, text: "有空吗" },
+      { enabled: true, mode: "next_day", wait_minutes: 1440, text: "明天方便吗" },
+    ] };
+    source.exec(`INSERT INTO service_positions(id,position_name,status,data_json) VALUES (98765,'装配岗','enabled',
+      '{"factory_name":"源头工厂","wage_text":"32元/小时","interview_points":[{"name":"南门","address":"旧路18号","lat":23.12345,"lng":113.45678}]}');
+      INSERT INTO agent_persona(position_id,content) VALUES (98765,'源头工厂顾问，电话：13800000000');
+      INSERT INTO position_opening(position_id,seq,kind,content,media_name,delay_ms) VALUES
+      (98765,1,'text','装配岗，32元/小时，旧路18号','',3100),
+      (98765,2,'location','{"address":"旧路18号","lat":23.12345,"lng":113.45678}','',0),
+      (98765,3,'video','','车间.mp4',600);
+      INSERT INTO agent_flow(id,position_id,canvas_json) VALUES(98765,98765,
+        '{"entry_key":"a","viewport":{"x":10,"zoom":1.2,"secret":"不可见"},"opening_layout":[{"key":"a","count":3}]}');
+      INSERT INTO agent_flow_node(flow_id,node_key,node_type,parts_json,await_reply,x,y) VALUES
+      (98765,'a','text','[]',1,45,80),(98765,'b','branch','[]',0,240,80),
+      (98765,'c','text','[{"kind":"text","body":"源头工厂欢迎你","delay_ms":700},{"kind":"favorite_location","interview_point":"南门","delay_before_ms":900}]',0,400,80),
+      (98765,'d','end','[]',0,600,80);
+      INSERT INTO agent_flow_edge(flow_id,from_key,to_key,trigger,condition_value,priority) VALUES
+      (98765,'a','b','any_reply','',0),(98765,'b','c','keyword','面试',12),
+      (98765,'b','d','default','',0),(98765,'c','d','default','',0);
+      INSERT INTO kb_faq(scope_level,scope_position_id,question,answer,keywords,media,priority) VALUES
+      ('position',98765,'宿舍','看图','["住宿"]','["asset:${dorm.id}:${dorm.sha256}"]',8),
+      ('position',98765,'工价','32元/小时','[]','[]',7),
+      ('position',98765,'省略条目','东兴大道99号，示例有限公司，奖励500元','[]','[]',6);
+      INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json,schedule_json)
+        VALUES(98765,'interview_invite',1,40,580,1200,'[]','${JSON.stringify(schedule)}'),
+        (98765,'work_location',1,70,600,1100,'[{"kind":"image","value":"宿舍.jpg","delay_ms":800}]',NULL);
+      INSERT INTO recontact_templates(position_id,name,parts_json) VALUES (98765,'提醒','[{"kind":"text","value":"旧路18号","delay_ms":0}]');`);
+    const preview = await call(author.token, "templates/import/98765?full=1");
+    expect(preview.errors).toEqual([]);
+    expect(preview.warnings).toEqual(["疑似具体工价","疑似厂名","疑似具体地址或坐标"]);
+    expect(JSON.stringify(preview)).not.toMatch(/源头工厂|旧路18号|32元|138000|不可见|113\.45678|storage_path/);
+    expect(preview.snapshot.faqs).toHaveLength(3);
+    const body = { ...preview.draft, name: "普工流程", source_position: 98765, revision: preview.revision,
+      notice: "{姓名}到{面试地址}", group_format: "{姓名}{手机号}", reviewed: true,
+      faq_indices: [0,1], assets: preview.snapshot.assets };
+    await call(author.token, "templates", "POST", { ...body, assets: [] }, 422);
+    const tpl = await call(author.token, "templates", "POST", body);
+    const route = "templates/" + tpl.id;
+    const file = await app.inject({ url: "/api/v1/" + route + "/review-media?index=1", headers: {authorization: "Bearer " + platform} });
+    expect(file.body).toBe("车间.mp4");
+    await call(platform, route + "/review", "PUT", { decision: "approved" });
+    await upload("车间.mp4", "image");
+    await call(author.token, "templates", "POST", body, 409);
+    const published = (await call(recipient.token, "templates")).items[0];
+    expect(JSON.stringify(published)).not.toMatch(/源头工厂|旧路18号|32元|省略条目|asset:|storage_path/);
+    db.exec(`INSERT INTO service_positions(id,position_name,status,data_json) VALUES(98765,'新岗','enabled','{}')`);
+    const destination = { position_id: 98765 };
+    const failed = await call(recipient.token, route + "/install", "POST", destination, 422);
+    expect(failed.checks.filter((c: {ok:boolean}) => !c.ok).map((c: {key:string}) => c.key)).toEqual(["wage","location","wecom","group"]);
+    db.prepare("UPDATE service_positions SET data_json=? WHERE id=98765").run(JSON.stringify({
+      wage_text: "25元", factory_name: "新厂", interview_address: "新路22号",
+      interview_points: [{ name: "西门", address: "新路22号", lat: 24, lng: 114 }],
+    }));
+    const checked = await call(recipient.token, route + "/check", "POST", destination);
+    expect(checked).toMatchObject({ ok:true, ready:false });
+    expect(db.prepare("SELECT * FROM media_assets WHERE position_id=98765").all()).toHaveLength(0);
+    await call(recipient.token, route + "/install", "POST", destination);
+    await call(recipient.token, route + "/install", "POST", destination, 409);
+    const flow = await call(recipient.token, "agent-flow?position_id=98765");
+    expect(flow.canvas.viewport).toEqual({ x:10, zoom:1.2 });
+    expect(flow.nodes).toHaveLength(4);
+    expect(flow.nodes[0].parts).toMatchObject([{body:"新岗，25元，新路22号",delay_ms:3100},{location:{name:"西门",lat:24}},{media_name:expect.stringContaining("车间"),delay_ms:600}]);
+    expect(flow.nodes[2].parts).toMatchObject([{body:"新厂欢迎你"},{interview_point:"西门",delay_before_ms:900}]);
+    expect(flow.edges[0]).toMatchObject({trigger:"keyword",condition_value:"面试",priority:12});
+    const media = db.prepare("SELECT * FROM media_assets WHERE position_id=98765").all();
+    expect(media).toHaveLength(3);
+    const image = media.find(file => String(file.name).includes("宿舍"))!;
+    const answers = db.prepare("SELECT * FROM kb_faq WHERE scope_position_id=98765 ORDER BY priority DESC").all();
+    expect(answers).toHaveLength(2);
+    expect(answers[0]).toMatchObject({keywords:'["住宿"]',media:JSON.stringify(["asset:"+image.id+":"+image.sha256])});
+    expect(answers[1].answer).toBe("25元");
+    const rules = db.prepare("SELECT * FROM recontact_rules WHERE position_id=98765 ORDER BY stage").all();
+    expect(rules[0]).toMatchObject({enabled:0, start_minute:580, end_minute:1200});
+    expect(JSON.parse(String(rules[0].schedule_json))).toEqual(schedule);
+    expect(JSON.parse(String(rules[1].parts_json))[0].value).toEqual(image.name);
+    expect(db.prepare("SELECT parts_json FROM recontact_templates WHERE position_id=98765").get()?.parts_json).toContain("新路22号");
+    const activation = {...flow, status:"enabled"};
+    await call(recipient.token,"agent-flow","PUT",activation,422);
+    const code = "TEMPLATE-PC";
+    app.db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES ('测试设备','enabled',?)")
+      .run(JSON.stringify({device_code:code,observe_only:true}));
+    const token = new DeviceBridgeStore(app.db).pair(code);
+    await call(platform,"enterprises/"+recipient.id+"/accounts","POST",{device_code:code,name:"报名账号"});
+    await call(token,"bridge/devices/"+code+"/heartbeat","POST",{state:"online",account_id:"template-test"});
+    const account = (await call(recipient.token,"agent/devices")).items[0];
+    const control = "agent/devices/"+account.device_code+"/ai-control";
+    const edit = "agent/devices/"+account.id;
+    await call(recipient.token,edit,"PUT",{position_id:98765});
+    await call(recipient.token,"agent-flow","PUT",activation,422);
+    await call(recipient.token,control,"PUT",{paused:false},422);
+    db.prepare("INSERT INTO device_group_chats(device_code,name,conv_id,updated_at) VALUES (?,'报名群','R:10',?)")
+      .run(account.device_code,Date.now());
+    await call(recipient.token,edit,"PUT",{group_chat:"R:10"});
+    await call(recipient.token,control,"PUT",{paused:false});
+    await call(recipient.token,edit,"PUT",{group_chat:""},422);
+    db.prepare("UPDATE media_assets SET status='disabled' WHERE id=?").run(image.id);
+    await call(recipient.token,"agent-flow","PUT",activation,422);
+    db.prepare("UPDATE media_assets SET status='enabled' WHERE id=?").run(image.id);
+    expect((await call(recipient.token,"agent-flow","PUT",activation)).status).toBe("enabled");
+  } finally {
+    source.close();
+    db.close();
+  }
+});

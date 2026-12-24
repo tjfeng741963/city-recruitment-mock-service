@@ -9,7 +9,7 @@ import { normalizePositionFacts } from "./shared/position-facts.js";
 
 // Only return allowlisted text. Remove the whole clause for labelled contacts
 // so that a person's name is not left next to a redacted phone number.
-function stripPrivateText(text: string) {
+export function stripPrivateText(text: string) {
   return text
     .replace(/[\u200b-\u200f\ufeff]/g, "")
     .replace(/【(?:图片|视频|文件)[:：][^】\n]*】/g, "")
@@ -27,7 +27,7 @@ export function publicText(value: unknown, limit = 2000) {
   return stripPrivateText(normalized) === normalized ? value.trim() : "";
 }
 
-function privateBindings(db: DatabaseSync) {
+export function privateBindings(db: DatabaseSync) {
   const invite = readInviteGroupConfig(db);
   const values = new Set<string>([invite.groupName, invite.convId, invite.deviceCode]);
   for (const row of db.prepare("SELECT name FROM device_group_chats UNION SELECT account_id FROM bridge_devices").all()) {
@@ -43,7 +43,7 @@ function privateBindings(db: DatabaseSync) {
   return values;
 }
 
-function positionFormats(db: DatabaseSync, position: number, notes: string[]) {
+export function positionFormats(db: DatabaseSync, position: number, notes: string[]) {
   const stored = db.prepare("SELECT notice,group_format FROM template_installation WHERE position_id=?").get(position);
   const notices = new Set<string>();
   const groups = new Set<string>();
