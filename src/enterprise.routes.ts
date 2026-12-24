@@ -136,6 +136,37 @@ export function protectBusinessRoutes(
     const query = request.query as Input;
     const device = deviceBindings.get(request.raw);
     if (device) {
+      const binding = company.platform.prepare(`SELECT 1 FROM enterprise_account WHERE enterprise_id=? AND account_code=?
+        AND device_code=? AND binding_version=? AND detached=0`)
+        .get(company.id, device.account_code, device.device_code, device.binding_version);
+      if (!binding) return reply.code(403).send({ detail: "设备绑定已变化" });
+      if (device.binding_version > 0) {
+        const route = request.routeOptions.url ?? "";
+        const heartbeat = route.endsWith("/heartbeat");
+        const login = route.endsWith("/login-qr") || route.endsWith("/verify-code") ||
+          (route.endsWith("/claim") && query.only === "refresh_login_qr");
+        const qrReceipt = route.endsWith("/receipts") && app.db.prepare(
+          "SELECT 1 FROM bridge_commands WHERE device_code=? AND id=? AND kind='refresh_login_qr'"
+        ).get(device.account_code, String(body.command_id ?? ""));
+        const state = app.db.prepare("SELECT state,account_id,heartbeat_at FROM bridge_devices WHERE device_code=?")
+          .get(device.account_code);
+        const expected = device.expected_account || state?.account_id;
+        const reported = typeof body.account_id === "string" ? body.account_id : "";
+        if (heartbeat && ((body.state === "online" && !reported.trim()) || (expected && reported && reported !== expected))) {
+          app.db.prepare("UPDATE bridge_devices SET state='offline',heartbeat_at=0 WHERE device_code=?").run(device.account_code);
+          app.db.prepare("DELETE FROM windows_runtime_health WHERE device_code=?").run(device.account_code);
+          app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.online',json('false')) WHERE data_json->>'device_code'=?")
+            .run(device.account_code);
+          const now = Date.now();
+          app.db.prepare("UPDATE agent_account_controls SET paused=1,paused_at=coalesce(paused_at,?),updated_at=? WHERE device_code=?")
+            .run(now, now, device.account_code);
+          return reply.code(409).send({ detail: "请登录原企微账号" });
+        }
+        if (!heartbeat && !login && !qrReceipt && !route.endsWith("/config") &&
+            (state?.state !== "online" || !state.account_id || state.account_id !== expected || Date.now() - Number(state.heartbeat_at) > 60000)) {
+          return reply.code(403).send({ detail: "请先确认原企微账号已登录" });
+        }
+      }
       for (const target of [body, query]) {
         if (!target.device_code) continue;
         if (target.device_code !== device.device_code) return reply.code(403).send({ detail: "账号不匹配" });
@@ -147,8 +178,13 @@ export function protectBusinessRoutes(
       const code = (request.params as { code?: string }).code ?? body.device_code ?? query.device_code;
       if (typeof code === "string" && code) {
         const account = company.platform
-          .prepare("SELECT expires_on FROM enterprise_account WHERE enterprise_id=? AND account_code=?")
+          .prepare("SELECT expires_on,detached,binding_version FROM enterprise_account WHERE enterprise_id=? AND account_code=?")
           .get(company.id, code);
+        if (account?.detached) return reply.code(409).send({ detail: "该账号已解绑，请联系管理员" });
+        if (account?.binding_version && request.routeOptions.url?.endsWith("/ai-control") && body.paused === false &&
+            !app.db.prepare("SELECT 1 FROM bridge_devices WHERE device_code=? AND state='online' AND heartbeat_at>=?").get(code, Date.now()-60000)) {
+          return reply.code(409).send({ detail: "请先登录原企微账号" });
+        }
         if (account && accountExpired(account.expires_on))
           return reply.code(403).send({ detail: "账号已到期，请联系管理员续费" });
       }
@@ -241,6 +277,11 @@ export function registerEnterpriseRoutes(
   );
   app.post<{ Params: { id: string }; Body: Input }>(base + "/:id/accounts", admin, async (request) =>
     directory.assign(request.auth!.id, Number(request.params.id), request.body ?? {}),
+  );
+  app.put<{ Params: { id: string; account: string }; Body: Input }>(
+    base + "/:id/accounts/:account/handover",
+    admin,
+    async request => directory.handover(request.auth!.id, Number(request.params.id), request.params.account, request.body ?? {}),
   );
   app.put<{ Params: { id: string; code: string }; Body: { expires_on: string } }>(
     base + "/:id/accounts/:code",

@@ -31,7 +31,7 @@ export interface BridgeCommand {
   after_command_id: string | null;
   error: string;
 }
-const commandSource = (command: BridgeCommand) => command.idempotency_key.endsWith(":reply")
+export const commandSource = (command: Pick<BridgeCommand, "idempotency_key">) => command.idempotency_key.endsWith(":reply")
   ? command.idempotency_key.slice(0, -6) + ":outbound" : command.idempotency_key + ":outbound";
 const normalizedText = (text: string) => text.replace(/\r\n?/g, "\n").trim();
 const isDifyReminder = (command: BridgeCommand) => command.idempotency_key.startsWith("followup:") && command.idempotency_key.endsWith(":dify");

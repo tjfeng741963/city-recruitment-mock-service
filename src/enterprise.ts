@@ -11,14 +11,14 @@ import { hashPassword } from "./db/seed.js";
 import { config } from "./config.js";
 import { readReplyQueue } from "./modules/agent/client-reply-queue.js";
 import { accountPaused } from "./modules/agent/reply-owner.js";
-import { DeviceBridgeStore } from "./modules/messaging/device-bridge.js";
+import { commandSource, DeviceBridgeStore } from "./modules/messaging/device-bridge.js";
 import { devicePositionId } from "./shared/device-factories.js";
 import { difyDashboard } from "./modules/dify/dify-context.js";
 import { enterpriseContext, type EnterpriseContext } from "./enterprise-context.js";
 
 type Company = { id: number; name: string; slug: string; directory: string; active: number; can_publish_templates: number };
 type Workspace = { app: FastifyInstance; context: EnterpriseContext; auth: AuthService };
-type Account = { enterprise_id: number; device_code: string; account_code: string; expires_on: string };
+type Account = { binding_version: number; expected_account: string; enterprise_id: number; device_code: string; account_code: string; expires_on: string };
 export const deviceBindings = new WeakMap<FastifyRequest["raw"], Account>();
 
 export const today = () => new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 10);
@@ -182,7 +182,7 @@ export class EnterpriseDirectory {
       const digest = createHash("sha256").update(token).digest("hex");
       account = this.platform
         .prepare(
-          "SELECT enterprise_id, device_code, account_code, expires_on FROM enterprise_account WHERE token_hash=?",
+          "SELECT enterprise_id,device_code,account_code,expires_on,binding_version,expected_account FROM enterprise_account WHERE token_hash=? AND detached=0",
         )
         .get(digest) as Account | undefined;
       id = account?.enterprise_id;
@@ -213,7 +213,7 @@ export class EnterpriseDirectory {
     return companies.map((company) => {
       const { id, name, slug, active } = company;
       const accounts = this.platform
-        .prepare("SELECT device_code,account_code,expires_on FROM enterprise_account WHERE enterprise_id=?")
+        .prepare("SELECT device_code,account_code,expires_on,detached,binding_version FROM enterprise_account WHERE enterprise_id=?")
         .all(id);
       const base = { id, name, slug, active: Boolean(active), can_publish_templates: Boolean(company.can_publish_templates) };
       try {
@@ -242,7 +242,7 @@ export class EnterpriseDirectory {
           if (!queue.stale) service.replies += queue.items.filter(item => item.state !== "paused" && !db.prepare(
             "SELECT 1 FROM agent_conversations WHERE device_code=? AND account_id=? AND customer_id=? AND takeover=1"
           ).get(code, queue.account_id, item.customer_id)).length;
-          const paused = !active || accountExpired(account.expires_on) || device?.status !== "enabled" || accountPaused(db, code);
+          const paused = !active || Boolean(account.detached) || accountExpired(account.expires_on) || device?.status !== "enabled" || accountPaused(db, code);
           const connection = state?.heartbeat_at ? state.state : "unseen";
           const reception = paused ? "paused" : connection !== "online" || !devicePositionId(db, code) ? "unavailable"
             : !health?.connected ? "unknown" : health.reply_ready && health.wecom_available ? "ready" : "unavailable";
@@ -288,6 +288,32 @@ export class EnterpriseDirectory {
     return { expires_on: expires };
   }
 
+  private availableSource(code: string) {
+    const source = this.platform.prepare(availableAccounts + " AND b.device_code=?").get(code);
+    requireInput(source && /^[a-f0-9]{64}$/.test(String(source.token_hash)), "仅可选择已配对且无业务记录的空闲设备", 409);
+    requireInput(!this.platform.prepare("SELECT 1 FROM enterprise_account WHERE device_code=? OR token_hash=?")
+      .get(code, source.token_hash), "该设备已分配", 409);
+    return source;
+  }
+
+  private consumeSource(code: string, deviceId: number) {
+    this.platform.prepare("DELETE FROM device_login_qr WHERE device_code=?").run(code);
+    this.platform.prepare("DELETE FROM windows_runtime_health WHERE device_code=?").run(code);
+    this.platform.prepare("DELETE FROM user_scope_assignments WHERE scope_type='device' AND scope_id=?").run(code);
+    this.platform.prepare("DELETE FROM bridge_commands WHERE device_code=? AND kind='refresh_login_qr'").run(code);
+    this.platform.prepare("DELETE FROM bridge_devices WHERE device_code=?").run(code);
+    this.platform.prepare("DELETE FROM agent_devices WHERE id=?").run(deviceId);
+  }
+
+  private businessTransaction<T>(workspace: Workspace, operation: () => T) {
+    this.platform.prepare("ATTACH DATABASE ? AS business").run(path.join(workspace.context.root, "business.sqlite"));
+    try {
+      return withTransaction(this.platform, operation);
+    } finally {
+      this.platform.exec("DETACH DATABASE business");
+    }
+  }
+
   assign(actor: number, id: number, body: Record<string, unknown>) {
     const code = field(body.device_code);
     const name = field(body.name);
@@ -296,28 +322,10 @@ export class EnterpriseDirectory {
     const company = this.company(id);
     requireInput(company?.active, "企业不存在或已暂停", 409);
     const workspace = this.open(company);
-    // Only transfer unused, already paired accounts. Historical chats belong to their original owner.
-    const source = this.platform.prepare(availableAccounts + " AND b.device_code=?").get(code);
-    requireInput(
-      source && /^[a-f0-9]{64}$/.test(String(source.token_hash)),
-      "仅可分配已配对且无历史业务的空闲账号",
-      409,
-    );
-    requireInput(
-      !this.platform
-        .prepare("SELECT 1 FROM enterprise_account WHERE device_code=? OR token_hash=?")
-        .get(code, source.token_hash),
-      "该账号已分配",
-      409,
-    );
     const accountCode = "wx-" + randomUUID();
     const data = JSON.stringify({ device_code: accountCode, name, observe_only: true, reply_provider: "agent" });
-    // The directory and account must commit together, including on retry after a process restart.
-    this.platform
-      .prepare("ATTACH DATABASE ? AS business")
-      .run(path.join(workspace.context.root, "business.sqlite"));
-    try {
-      this.platform.exec("BEGIN IMMEDIATE");
+    this.businessTransaction(workspace, () => {
+      const source = this.availableSource(code);
       this.platform
         .prepare("INSERT INTO business.agent_devices(device_name,data_json) VALUES (?,?)")
         .run(name, data);
@@ -335,25 +343,72 @@ export class EnterpriseDirectory {
           "INSERT INTO enterprise_account(device_code,account_code,enterprise_id,token_hash,expires_on) VALUES (?,?,?,?,?)",
         )
         .run(code, accountCode, id, source.token_hash, expires);
-      this.platform.prepare("DELETE FROM device_login_qr WHERE device_code=?").run(code);
-      this.platform.prepare("DELETE FROM windows_runtime_health WHERE device_code=?").run(code);
-      this.platform
-        .prepare("DELETE FROM user_scope_assignments WHERE scope_type='device' AND scope_id=?")
-        .run(code);
-      this.platform
-        .prepare("DELETE FROM bridge_commands WHERE device_code=? AND kind='refresh_login_qr'")
-        .run(code);
-      this.platform.prepare("DELETE FROM bridge_devices WHERE device_code=?").run(code);
-      this.platform.prepare("DELETE FROM agent_devices WHERE id=?").run(source.id);
+      this.consumeSource(code, Number(source.id));
       writeAdminAudit(this.platform, actor, "enterprise.assigned", "enterprise", String(id), { device_code: code, expires_on: expires });
-      this.platform.exec("COMMIT");
-    } catch (error) {
-      if (this.platform.isTransaction) this.platform.exec("ROLLBACK");
-      throw error;
-    } finally {
-      this.platform.exec("DETACH DATABASE business");
-    }
+    });
     return { device_code: code, expires_on: expires };
+  }
+
+  handover(actor: number, id: number, account: string, body: Record<string, unknown>) {
+    const replacement = field(body.device_code);
+    const detach = body.action === "detach";
+    requireInput(Number.isSafeInteger(body.binding_version), "缺少设备绑定版本");
+    requireInput(detach ? body.device_code === undefined : body.action === "replace" && replacement, "请选择解绑或换机");
+    const company = this.company(id);
+    requireInput(company && (company.active || detach), "企业不存在或已暂停", 409);
+    const space = this.open(company);
+    const db = this.platform;
+    const result = this.businessTransaction(space, () => {
+      const current = db.prepare(`SELECT a.device_code,a.detached,b.account_id FROM enterprise_account a
+        JOIN business.bridge_devices b ON b.device_code=a.account_code AND b.token_hash=a.token_hash
+        WHERE a.enterprise_id=? AND a.account_code=? AND a.binding_version=?`)
+        .get(id, account, Number(body.binding_version));
+      requireInput(current && (!detach || !current.detached), "设备绑定已变化，请刷新企业列表", 409);
+      const source = detach ? null : this.availableSource(replacement);
+      const hash = source?.token_hash ?? createHash("sha256").update(randomUUID()).digest("hex");
+      const now = Date.now();
+      db.prepare(`UPDATE enterprise_account SET device_code=?,token_hash=?,detached=?,binding_version=binding_version+1,
+        expected_account=? WHERE account_code=? AND enterprise_id=?`)
+        .run(replacement || current.device_code, hash, Number(detach), current.account_id, account, id);
+      db.prepare(`UPDATE business.bridge_devices SET token_hash=?,state='offline',heartbeat_at=0,client_commit=''
+        WHERE device_code=?`).run(hash, account);
+      db.prepare(`UPDATE business.agent_devices SET data_json=json_set(data_json,'$.online',json('false'))
+        WHERE data_json->>'device_code'=?`).run(account);
+      db.prepare(`INSERT INTO business.agent_account_controls(device_code,paused,paused_at,updated_at) VALUES (?,1,?,?)
+        ON CONFLICT(device_code) DO UPDATE SET paused=1,paused_at=coalesce(paused_at,excluded.paused_at),updated_at=excluded.updated_at`)
+        .run(account, now, now);
+      db.prepare("UPDATE business.reply_mode_transition SET client_at=0,client_ready=0 WHERE device_code=?").run(account);
+      db.prepare("DELETE FROM business.device_login_qr WHERE device_code=?").run(account);
+      db.prepare("DELETE FROM business.windows_runtime_health WHERE device_code=?").run(account);
+      db.prepare("DELETE FROM business.device_pending_snapshot WHERE device_code=?").run(account);
+      db.prepare("DELETE FROM business.client_reply_queue WHERE device_code=?").run(account);
+      db.prepare("DELETE FROM business.recontact_capability WHERE device_code=?").run(account);
+      db.prepare("UPDATE business.recontact_anchors SET consumed=1 WHERE device_code=? AND consumed=0").run(account);
+      db.prepare("UPDATE business.recontact_interview_cycles SET state='closed' WHERE device_code=? AND state='pending'").run(account);
+      db.prepare("UPDATE business.device_group_snapshots SET synced_at=0 WHERE device_code=?").run(account);
+      db.prepare(`UPDATE business.client_reply_controls SET status='expired',reason='设备已解绑',completed_at=?
+        WHERE device_code=? AND status='pending'`).run(now, account);
+      // A claimed message may already be on its way. Never re-lease it to a replacement machine.
+      const pending = db.prepare(`SELECT id,idempotency_key,status FROM business.bridge_commands
+        WHERE device_code=? AND status IN ('queued','claimed')`).all(account);
+      for (const command of pending) {
+        const status = command.status === "claimed" ? "unknown" : "failed";
+        const reason = status === "unknown" ? "设备已解绑，发送结果待核对" : "设备已解绑，原指令已取消";
+        db.prepare("UPDATE business.bridge_commands SET status=?,error=?,lease_token='' WHERE id=?")
+          .run(status, reason, command.id);
+        db.prepare("UPDATE business.agent_messages SET status=? WHERE device_code=? AND source_event_id=? AND direction='outbound'")
+          .run(status, account, commandSource({ idempotency_key: String(command.idempotency_key) }));
+        db.prepare(`UPDATE business.message_deliveries SET status=?,last_error=?,next_retry_at=NULL,updated_at=CURRENT_TIMESTAMP
+          WHERE event_id=?`).run(status === "unknown" ? "sending" : "failed", reason, command.idempotency_key);
+      }
+      if (source) this.consumeSource(replacement, Number(source.id));
+      writeAdminAudit(db, actor, detach ? "enterprise.detached" : "enterprise.replaced", "enterprise", String(id),
+        { account_code: account, previous: current.device_code, replacement, stopped: pending.length });
+      return { detached: detach, paused: true, stopped: pending.length };
+    });
+    space.app.clearLoginVerification(account);
+    space.app.events.closeAll();
+    return result;
   }
 
   async close() {
