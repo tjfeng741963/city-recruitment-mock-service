@@ -32,7 +32,7 @@
       <template v-if="selected">
         <dl>
           <template v-for="field in fields" :key="field.key">
-            <dt>{{ field.label }}</dt><dd>{{ selected.content[field.key] }}</dd>
+            <dt>{{ field.label }}</dt><dd>{{ selected.content[field.key] || selected.content.followup }}</dd>
           </template>
           <dt>开场顺序</dt>
           <dd>招聘正文 → 岗位面试定位卡{{ selected.content.media ? ' → ' + selected.content.media.name : '' }}</dd>
@@ -65,23 +65,54 @@
         <el-button v-if="selected?.can_install" type="primary" :disabled="!position" :loading="busy" @click="install">使用模板</el-button>
       </template>
     </el-drawer>
-    <el-drawer v-if="canPublish" v-model="editing" title="发布招聘模板" size="min(560px, 96vw)">
-      <el-form label-position="top">
-        <el-form-item label="模板名称"><el-input v-model.trim="name" maxlength="64" placeholder="同名发布将新增版本" /></el-form-item>
-        <el-form-item v-for="field in fields" :key="field.key" :label="field.label">
-          <el-input type="textarea" :autosize="{minRows:2,maxRows:6}" v-model="draft[field.key]" />
-        </el-form-item>
-        <el-form-item label="定位卡后发送的公共素材（可选）">
-          <el-select clearable filterable v-model="mediaId" @change="reviewed = false" placeholder="选择已授权公开的通用素材">
-            <el-option v-for="file in media" :key="file.id" :value="file.id" :label="file.name" />
+    <el-drawer v-if="canPublish" v-model="editing" :title="confirming ? '预览招聘模板' : '发布招聘模板'"
+      :show-close="!busy" :close-on-click-modal="!busy" :close-on-press-escape="!busy" size="min(560px, 96vw)">
+      <el-form label-position="top" :disabled="busy">
+        <div ref="formTop"></div>
+        <el-radio-group v-if="!versioning && !confirming" v-model="source" class="source" aria-label="模板来源">
+          <el-radio-button value="position">从已有岗位导入</el-radio-button>
+          <el-radio-button value="manual">手动创建模板</el-radio-button>
+        </el-radio-group>
+        <el-form-item v-if="source === 'position' && !confirming" label="来源岗位">
+          <el-select v-model="sourceId" filterable :disabled="loadingOptions" :loading="loadingOptions"
+            placeholder="选择本企业岗位" no-data-text="本企业暂无启用岗位">
+            <el-option v-for="job in sources" :key="job.id" :value="job.id"
+              :label="[job.city_name, job.position_name, '#' + job.id].filter(Boolean).join(' · ')" />
           </el-select>
         </el-form-item>
-        <el-checkbox v-model="reviewed">已核对内容和素材授权，可公开给所有企业使用</el-checkbox>
+        <el-alert v-if="importing" title="正在读取岗位配置…" :closable="false" type="info" />
+        <el-alert v-if="notes.length && !confirming" title="请核对导入内容" :closable="false" type="warning">
+          <div v-for="note in notes" :key="note">{{ note }}</div>
+        </el-alert>
+        <dl v-if="confirming">
+          <dt>模板名称</dt><dd>{{ name }}</dd>
+          <template v-for="field in fields" :key="field.key">
+            <dt>{{ field.label }}</dt><dd>{{ draft[field.key] || draft.followup }}</dd>
+          </template>
+          <dt>开场顺序</dt>
+          <dd>招聘正文 → 使用方的面试定位卡{{ selectedMedia ? ' → ' + selectedMedia.name : '' }}</dd>
+        </dl>
+        <template v-else-if="ready">
+          <el-form-item label="模板名称"><el-input v-model.trim="name" maxlength="64" placeholder="同名发布将新增版本" /></el-form-item>
+          <el-form-item v-for="field in fields" :key="field.key" :label="field.label">
+            <el-input type="textarea" :autosize="{minRows:2,maxRows:6}" v-model="draft[field.key]"
+              :placeholder="field.key === 'followup_second' ? '留空沿用首轮话术' : '请填写'" />
+          </el-form-item>
+          <el-form-item label="定位卡后发送的公共素材（可选）">
+            <el-select clearable filterable v-model="mediaId" placeholder="选择已授权公开的通用素材">
+              <el-option v-for="file in media" :key="file.id" :value="file.id" :label="file.name" />
+            </el-select>
+          </el-form-item>
+        </template>
+        <el-checkbox v-if="confirming || source === 'manual'" v-model="reviewed">已核对内容和素材授权，可公开给所有企业使用</el-checkbox>
       </el-form>
       <template #footer>
         <el-alert v-if="issue" :title="issue" type="error" :closable="false" />
-        <el-button @click="editing = false">取消</el-button>
-        <el-button type="primary" :loading="busy" :disabled="!reviewed || !name" @click="publish">{{ directPublish ? '发布并上架' : '提交审核' }}</el-button>
+        <el-alert v-else-if="ready && validation" :title="validation" type="warning" :closable="false" />
+        <el-button v-if="confirming" :disabled="busy" @click="confirming = false">返回编辑</el-button>
+        <el-button v-else :disabled="busy" @click="editing = false">取消</el-button>
+        <el-button v-if="source === 'position' && !confirming" type="primary" :disabled="!ready || !!validation" @click="confirming = true">预览模板</el-button>
+        <el-button v-else type="primary" :loading="busy" :disabled="!reviewed || !!validation || loadingOptions" @click="publish">{{ directPublish ? '发布并上架' : '提交审核' }}</el-button>
       </template>
     </el-drawer>
   </section>
@@ -101,7 +132,8 @@ const fields = [
   {key:'answer',label:'报名答复'},
   {key:'notice',label:'面试通知（私聊附定位卡）'},
   {key:'group_format',label:'报名群名单格式'},
-  {key:'followup',label:'面试复聊（30 分钟后及次日）'},
+  {key:'followup',label:'面试复聊（30 分钟后）'},
+  {key:'followup_second',label:'面试复聊（次日，可选）'},
 ] as const
 const defaults = {
   persona:'你是招聘老师。依据岗位资料回答问题，确认面试后只补问缺少的姓名和手机号。',
@@ -110,6 +142,7 @@ const defaults = {
   notice:'{姓名}你好，请在{面试日期} {面试时间}到{面试地址}面试。',
   group_format:'{姓名} {手机号} · {岗位} · {面试日期} {面试时间}',
   followup:'你好，之前聊的岗位还考虑吗？方便的话可以安排面试。',
+  followup_second:'',
 }
 type Template = {
   can_install:boolean; can_manage:boolean; can_version:boolean
@@ -141,6 +174,78 @@ const reviewed = ref(false)
 const mediaId = ref<number>()
 const name = ref('')
 const draft = ref({...defaults})
+const source = ref<'position' | 'manual'>('position')
+const versioning = ref(false)
+const sources = ref<ServicePosition[]>([])
+const sourceId = ref<number>()
+const notes = ref<string[]>([])
+const loadingOptions = ref(false)
+const importing = ref(false)
+const imported = ref(false)
+const confirming = ref(false)
+const ready = computed(() => source.value === 'manual' || imported.value)
+const selectedMedia = computed(() => media.value.find(file => file.id === mediaId.value))
+const formTop = ref<HTMLElement>()
+const limits: Partial<Record<keyof typeof defaults, number>> = {persona: 20000, notice: 500, group_format: 200}
+const validation = computed(() => {
+  if (!name.value) return '请填写模板名称'
+  for (const {key, label} of fields) {
+    const text = draft.value[key]
+    if (key !== 'followup_second' && !text.trim()) return '请填写' + label
+    const limit = limits[key] ?? 2000
+    if (text.length > limit) return label + '超过 ' + limit + ' 字，请精简'
+  }
+  if (!draft.value.opening.includes('{岗位}') || !draft.value.opening.includes('{工资}')) return '开场正文需保留 {岗位} 和 {工资}'
+  if (!draft.value.notice.includes('{姓名}')) return '面试通知需包含 {姓名}'
+  if (!draft.value.group_format.includes('{姓名}') || !draft.value.group_format.includes('{手机号}')) return '名单格式需包含 {姓名} 和 {手机号}'
+  return ''
+})
+
+type PositionDraft = {
+  name: string
+  draft: typeof defaults
+  notes: string[]
+  media: Pick<Media, 'id' | 'name' | 'sha256'> | null
+}
+
+watch([name, draft, mediaId], () => { reviewed.value = false }, {deep:true})
+watch(confirming, () => {
+  reviewed.value = false
+  issue.value = ''
+  formTop.value?.scrollIntoView({block:'start'})
+}, {flush:'post'})
+
+watch([editing, source, sourceId], async ([open, mode, id], _, onCleanup) => {
+  imported.value = importing.value = confirming.value = reviewed.value = false
+  notes.value = []
+  if (!open || versioning.value) return
+  issue.value = ''
+  name.value = ''
+  draft.value = {...defaults}
+  mediaId.value = undefined
+  if (mode === 'manual' || !id) return
+  const controller = new AbortController()
+  const {signal} = controller
+  onCleanup(() => controller.abort())
+  importing.value = true
+  try {
+    const {data} = await http.get<PositionDraft>(base + '/import/' + id, {signal})
+    if (signal.aborted) return
+    name.value = data.name
+    draft.value = data.draft
+    notes.value = data.notes
+    if (data.media) {
+      const file = data.media
+      mediaId.value = media.value.find(item => item.id === file.id && item.sha256 === file.sha256 && item.name === file.name)?.id
+      if (!mediaId.value) notes.value.push('素材已变更，请重新打开发布模板核对。')
+    }
+    imported.value = true
+  } catch {
+    if (!signal.aborted) issue.value = '导入失败，请检查岗位状态和发布权限后重试'
+  } finally {
+    if (!signal.aborted) importing.value = false
+  }
+})
 
 async function load() {
   loading.value = true
@@ -189,8 +294,8 @@ watch([showPreview, selected], async ([open, item], _, onCleanup) => {
     } catch { if (!signal.aborted) mediaError() }
   } else if (item.can_install) {
     try {
-      const {data} = await positionsApi.list()
-      if (!signal.aborted) positions.value = data.items.filter(job => job.is_active !== false)
+      const jobs = await activePositions()
+      if (!signal.aborted) positions.value = jobs
     } catch { if (!signal.aborted) issue.value = '岗位加载失败，请重新打开预览' }
   }
 })
@@ -214,7 +319,23 @@ function review(decision: 'approved' | 'returned') {
   })
 }
 
+async function activePositions() {
+  const jobs: ServicePosition[] = []
+  for (let page = 1; ; page++) {
+    const {data} = await positionsApi.list({page, page_size:1000})
+    jobs.push(...data.items)
+    if (!data.items.length || jobs.length >= data.total) return jobs.filter(job => job.is_active !== false)
+  }
+}
+
+let editSession = 0
 async function edit(item?:Template) {
+  const session = ++editSession
+  versioning.value = !!item
+  source.value = item ? 'manual' : 'position'
+  sourceId.value = undefined
+  sources.value = []
+  loadingOptions.value = true
   issue.value = ''
   name.value = item?.name || ''
   draft.value = {...defaults, ...item?.content}
@@ -223,7 +344,15 @@ async function edit(item?:Template) {
   media.value = []
   editing.value = true
   try {
-    const {data} = await http.get<{items:Media[]}>('/api/v1/media')
+    const [files, jobs] = await Promise.allSettled([
+      http.get<{items:Media[]}>('/api/v1/media'),
+      item ? Promise.resolve([]) : activePositions(),
+    ])
+    if (session !== editSession) return
+    if (jobs.status === 'fulfilled') sources.value = jobs.value
+    else issue.value = '岗位加载失败，请重新打开发布模板'
+    if (files.status === 'rejected') throw files.reason
+    const {data} = files.value
     media.value = data.items.filter(file => !file.position_id)
     const previous = item?.content.media
     if (previous) {
@@ -231,6 +360,7 @@ async function edit(item?:Template) {
       if (!mediaId.value) issue.value = '原素材已变更，请重新选择公开素材或确认仅发布话术。'
     }
   } catch { issue.value = '素材列表加载失败，请检查后再发布' }
+  finally { if (session === editSession) loadingOptions.value = false }
 }
 
 async function submit(operation:()=>Promise<void>) {
@@ -243,13 +373,13 @@ async function submit(operation:()=>Promise<void>) {
 }
 
 function publish() {
+  if (!reviewed.value || validation.value || (source.value === 'position' && !confirming.value)) return
   return submit(async () => {
-    const selectedMedia = media.value.find(file => file.id === mediaId.value)
     const {data} = await http.post(base, {
       name: name.value,
       ...draft.value,
       media_id: mediaId.value,
-      media_sha256: selectedMedia?.sha256,
+      media_sha256: selectedMedia.value?.sha256,
       reviewed: reviewed.value,
     })
     editing.value = false
@@ -288,5 +418,7 @@ video, img { display:block; max-width:100%; max-height:45vh; margin:auto; }
 dt { font-weight:600; }
 dd { margin:6px 0 18px; }
 .destination { margin-top:20px; }
+.source { margin-bottom:18px; }
+.el-checkbox { white-space:normal; height:auto; }
 .el-alert { margin-bottom:12px; }
 </style>

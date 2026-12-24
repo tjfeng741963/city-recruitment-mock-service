@@ -298,6 +298,98 @@ it("keeps same-name uploads separate and grants only the explicitly published pu
   }
 });
 
+it("previews only local position text and public opening media, then installs the reviewed copy", async () => {
+  const author = await company("importer");
+  const reader = await company("recipient");
+  const permission = "enterprises/" + author.id;
+  const preview = "templates/import/98765";
+  await call(author.token, preview, "GET", undefined, 403);
+  await call(platform, permission, "PUT", { can_publish_templates: true });
+  await call(platform, preview, "GET", undefined, 404);
+  await call(await login("local-recruiter"), preview, "GET", undefined, 403);
+  const media = await call(author.token, "media", "POST", {
+    name: "车间.jpg", kind: "image", data_base64: Buffer.from("public").toString("base64"),
+  });
+  const db = business(author.id);
+  try {
+    db.prepare("INSERT INTO service_positions(id,position_name,status,data_json) VALUES (98765,'装配工','enabled',?)")
+      .run(JSON.stringify({ base_sections: { salary_detail: "22元/时" }, contact_name: "张老师", private_key: "secret" }));
+    db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES ('招聘专机','enabled',?)")
+      .run(JSON.stringify({ device_code: "device-private", agent_position_id: 98765, group_chat: "R:12345",
+        group_name: "南站内部群", appointment_notice_template: "{姓名}请到{面试地址}，联系张老师 138-1234-5678",
+        appointment_group_template: "南站内部群 {姓名} {手机号} {岗位}" }));
+    db.exec(`INSERT INTO agent_persona(position_id,content) VALUES (98765,'招聘顾问，企微：wxid_secret。device-private，加我微信是abcPRIVATE');
+      INSERT INTO position_opening(position_id,seq,kind,content,media_name) VALUES
+        (98765,1,'text','装配工，22元/时，微信：abc_123',''),
+        (98765,2,'location','{}',''),
+        (98765,3,'text','欢迎报名，https://example.org/private',''),
+        (98765,4,'video','','私有.mp4'),
+        (98765,5,'image','','车间.jpg');
+      INSERT INTO kb_faq(scope_level,scope_position_id,question,answer,priority) VALUES
+        ('position',98765,'宿舍在哪','错误问答',50),
+        ('position',98765,'怎么报名','发姓名和手机号，a@secret.org',1);
+      INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json,second_round_json)
+        VALUES (98765,'interview_invite',1,30,540,1260,'[{"kind":"text","value":"今天方便吗"}]',
+          '{"parts":[{"kind":"text","value":"明天方便吗"}]}')`);
+    db.prepare("INSERT INTO media_assets(name,kind,sha256,storage_path,bytes,status,position_id) VALUES ('私有.mp4','video',?,'private',1,'enabled',98765)")
+      .run("a".repeat(64));
+  } finally { db.close(); }
+  const result = await call(author.token, preview);
+  expect(result.name).toBe("装配工");
+  expect(result.draft).toMatchObject({
+    persona: expect.stringContaining("招聘顾问"), opening: expect.stringContaining("{岗位}，{工资}"),
+    question: "怎么报名", answer: expect.stringContaining("发姓名和手机号"),
+    notice: expect.stringContaining("{姓名}请到{面试地址}"), group_format: "{姓名} {手机号} {岗位}",
+    followup: "今天方便吗", followup_second: "明天方便吗",
+  });
+  expect(result.draft.opening).toContain("欢迎报名");
+  expect(result.media).toEqual({ id: media.id, name: media.name, sha256: media.sha256 });
+  expect(JSON.stringify(result)).not.toMatch(/张老师|138|secret|device-private|内部群|招聘专机|12345|abc_123|abcPRIVATE|私有|example|错误问答|storage_path/);
+  expect((await call(platform, "templates")).items).toHaveLength(0);
+  const body = { name: result.name, ...result.draft, media_id: media.id, media_sha256: media.sha256, reviewed: true };
+  await call(author.token, "templates", "POST", { ...body, followup_second: "微信号：secret" }, 422);
+  await call(author.token, "templates", "POST", { ...body, answer: "1 3 8 0 0 0 0 0 0 0 0" }, 422);
+  await call(author.token, "templates", "POST", { ...body, reviewed: false }, 422);
+  const template = await call(author.token, "templates", "POST", body);
+  expect(template.review_status).toBe("pending");
+  expect((await call(reader.token, "templates")).items).toHaveLength(0);
+  await call(platform, "templates/" + template.id + "/review", "PUT", { decision: "approved" });
+  const destination = business(reader.id);
+  try {
+    destination.prepare("INSERT INTO service_positions(id,position_name,status,data_json) VALUES (98765,'新岗','enabled',?)")
+      .run(JSON.stringify({ wage_text: "25元", interview_points: [{ name: "西门", address: "西路", lat: 23, lng: 113 }] }));
+    await call(platform, "enterprises/" + reader.id, "PUT", { can_publish_templates: true });
+    const empty = await call(reader.token, preview);
+    expect(empty).toMatchObject({ name: "新岗", draft: { persona: "", opening: "" }, media: null });
+    await call(reader.token, "templates/" + template.id + "/install", "POST", { position_id: 98765 });
+    expect(destination.prepare("SELECT content FROM position_opening WHERE position_id=98765 AND seq=1").get()?.content).toContain("新岗，25元");
+    expect(destination.prepare("SELECT second_round_json FROM recontact_rules WHERE position_id=98765").get()?.second_round_json).toContain("明天方便吗");
+  } finally { destination.close(); }
+  await call(platform, permission, "PUT", { can_publish_templates: false });
+  await call(author.token, preview, "GET", undefined, 403);
+  await call(author.token, "templates", "POST", body, 403);
+});
+
+it("flags conflicting account formats and reads only enabled scheduled interview text", async () => {
+  const db = app.db;
+  db.exec(`INSERT INTO service_positions(id,position_name,status,data_json) VALUES (98765,'检验员','enabled','{}');
+    INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json,schedule_json)
+    VALUES (98765,'interview_invite',1,30,540,1260,'[]','{"rounds":[
+      {"enabled":false,"mode":"after","wait_minutes":10,"text":"旧轮次"},
+      {"enabled":true,"mode":"after","wait_minutes":30,"text":"还考虑吗"},
+      {"enabled":true,"mode":"next_day","wait_minutes":1440,"text":"可以安排面试吗"}]}')`);
+  for (const code of ["device-one", "device-two"]) {
+    db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES (?,'enabled',?)").run(code,
+      JSON.stringify({ device_code: code, position_id: 98765, appointment_notice_template: "{姓名}" + code,
+        appointment_group_template: "{姓名} {手机号}" }));
+  }
+  const result = await call(platform, "templates/import/98765");
+  expect(result.draft).toMatchObject({ notice: "", group_format: "{姓名} {手机号}", followup: "还考虑吗", followup_second: "可以安排面试吗" });
+  expect(result.notes.join("")).toContain("多个账号");
+  db.exec("UPDATE service_positions SET status='disabled' WHERE id=98765");
+  await call(platform, "templates/import/98765", "GET", undefined, 404);
+});
+
 it("grants publishing explicitly, snapshots only reviewed business media and enforces ownership on every request", async () => {
   const created = await call(platform, "enterprises", "POST", {
     name: "内部测试", slug: "test-owner", username: "admin", password, can_publish_templates: true,

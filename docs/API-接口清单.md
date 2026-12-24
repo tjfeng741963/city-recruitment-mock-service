@@ -20,6 +20,7 @@
 | PUT | `/api/v1/enterprises/:id/accounts/:account/handover` | 仅平台管理员，account 传企业列表中的 account_code，提交当前 binding_version 和 action（detach 解绑，replace 换机并传空闲 device_code）。过期版本返回 409。原账号历史保留，旧凭据失效，暂停接待，已领取指令标为结果未知，排队指令取消，返回 detached、paused、stopped。换机后须登录原企微并确认在线方可恢复接待。操作写入管理审计 |
 | GET | `/api/v1/templates` | 企业管理员读取上架模板，发布企业暂停或失去发布权时，其版本暂停展示和安装，已安装副本可继续使用，获授权者还可看自己下架的版本，平台管理员可看全部。返回 can_publish、direct_publish、can_review 和各版本的 review_status、can_version、can_manage、can_install，仅平台可见发布企业名称 |
 | POST | `/api/v1/templates` | 平台及获授权企业管理员提交 name、persona、opening、question、answer、notice、group_format、followup、reviewed=true 及可选 media_id，同一发布者同名递增版本，跨发布者同名返回 409。企业发布带素材的模板时须传所选文件的 media_sha256，限本企业已启用的通用素材，确认公开后保存独立快照。平台和获授权的原永城内测企业可直发 approved，其他获授权企业提交后为 pending |
+| GET | `/api/v1/templates/import/:position` | 平台及获授权企业管理员在当前业务库按启用岗位生成只读脱敏预览，返回 name、draft、notes、media（首个合规开场通用素材的 id、name、sha256 或 null）。无发布权限返回 403，岗位不存在或停用返回 404。确认后使用 POST /api/v1/templates，followup_second 可选，省略时次日复用首轮文字 |
 | GET | `/api/v1/templates/:id/review-media` | 仅平台管理员读取待审版本的素材快照，核对文件摘要，禁止缓存 |
 | PUT | `/api/v1/templates/:id/review` | 仅平台管理员对仍有发布权限的企业待审版本提交 decision（approved 通过并上架，returned 退回），写入管理审计，状态已变更返回 409。退回后可提交新版本 |
 | PUT | `/api/v1/templates/:id` | 平台管理员通过 published 上下架已通过审核的版本，获授权企业管理员限本企业版本 |

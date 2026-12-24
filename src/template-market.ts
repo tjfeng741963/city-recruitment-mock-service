@@ -12,6 +12,7 @@ import { enterpriseContext } from "./enterprise-context.js";
 import { validGroupTemplate, validNoticeTemplate } from "./modules/agent/appointment-dispatch.js";
 import { sharedOpeningParts, validateSharedOpening } from "./modules/agent/shared-opening.js";
 import { interviewLocation } from "./shared/interview-location.js";
+import { importPosition, publicText } from "./template-import.js";
 
 type Asset = { name: string; kind: string; sha256: string };
 type Draft = {
@@ -21,6 +22,7 @@ type Draft = {
   persona: string;
   opening: string;
   followup: string;
+  followup_second?: string;
   question: string;
   answer: string;
 };
@@ -38,18 +40,6 @@ type Published = {
 type Body = Record<string, unknown>;
 const admin = { preHandler: rolePreHandler("admin") };
 const base = "/api/v1/templates";
-
-// A public template is deliberately authored separately from private job and conversation records.
-function publicText(value: unknown) {
-  if (
-    typeof value !== "string" ||
-    !value.trim() ||
-    value.length > 2000 ||
-    /(?:1[3-9]\d{9}|https?:\/\/|【(?:图片|视频):|sk-[a-z0-9]{8})/i.test(value)
-  )
-    return "";
-  return value.trim();
-}
 
 function readAsset(source: string | null, asset: Asset) {
   if (!source || !existsSync(source))
@@ -187,10 +177,11 @@ function install(db: DatabaseSync, platform: DatabaseSync, template: Published, 
       draft.answer,
     );
     const parts = [{ kind: "text", value: draft.followup, delay_ms: 0 }];
+    const secondParts = [{ kind: "text", value: draft.followup_second || draft.followup, delay_ms: 0 }];
     db.prepare(
       `INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json,second_round_json)
       VALUES (?,'interview_invite',0,30,540,1260,?,?)`,
-    ).run(position, JSON.stringify(parts), JSON.stringify({ wait_minutes: 1440, parts }));
+    ).run(position, JSON.stringify(parts), JSON.stringify({ wait_minutes: 1440, parts: secondParts }));
     db.exec("COMMIT");
     return { position_id: position, version: template.version };
   } catch (error) {
@@ -258,6 +249,13 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
       .get(Number(request.params.position));
     return { formats: row ?? null };
   });
+  app.get<{ Params: { position: string } }>(base + "/import/:position", admin, async (request, reply) => {
+    if (!canPublish()) return reply.code(403).send({ detail: "未授权发布模板" });
+    const position = Number(request.params.position);
+    const result = Number.isSafeInteger(position) && position > 0 && importPosition(db, position);
+    if (!result) return reply.code(404).send({ detail: "岗位不存在或已停用" });
+    return reply.header("Cache-Control", "private, no-store").send(result);
+  });
   app.post<{ Body: Body }>(base, admin, async (request, reply) => {
     if (!canPublish()) return reply.code(403).send({ detail: "未授权发布模板" });
     const body = request.body ?? {};
@@ -265,9 +263,10 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
     const draft: Draft = {
       notice: publicText(body.notice),
       group_format: publicText(body.group_format),
-      persona: publicText(body.persona),
+      persona: publicText(body.persona, 20_000),
       opening: publicText(body.opening),
       followup: publicText(body.followup),
+      ...(Boolean(body.followup_second) && { followup_second: publicText(body.followup_second) }),
       question: publicText(body.question),
       answer: publicText(body.answer),
     };
