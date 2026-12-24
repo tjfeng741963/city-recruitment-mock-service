@@ -103,7 +103,7 @@
           <div v-if="record.progress.length" class="progress">
             <el-tag v-for="step in record.progress" :key="step" effect="plain" round>{{ step }}</el-tag>
           </div>
-          <small v-else>暂无可核实的进度记录</small>
+          <small v-else-if="!record.notice && !record.group">暂无可核实的进度记录</small>
           <div v-for="item in receipts(record)" :key="item.title" class="receipt">
             <span :class="item.value?.status">{{ item.title }}</span>
             <small v-if="item.value?.at">{{ localTime(item.value.at) }}</small>
@@ -139,11 +139,11 @@ const deliveryLabels:Record<string,string> = {
   queued:'待发送', claimed:'发送中', failed:'发送失败', unknown:'回执待核实',
 }
 function receipts(record:Evidence) {
-  if (!record.progress.includes('已确认面试')) return []
+  const confirmed = record.progress.includes('已确认面试')
   return [
     { value:record.notice, label:'私聊面试通知', success:'面试通知已发至私聊' },
     { value:record.group, label:'报名群名单', success:'名单已发至报名群' },
-  ].map(({value,label,success}) => ({
+  ].filter(item => confirmed || item.value).map(({value,label,success}) => ({
     value, title:value?.status === 'sent' ? success : label + ' · ' + (deliveryLabels[value?.status || ''] || '暂无匹配回执'),
   }))
 }

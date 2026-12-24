@@ -15,8 +15,8 @@ type Search = {
 function scopedRecords(db: DatabaseSync, scope: UserScope) {
   const devices = deviceConstraint(scope, "device_code");
   return db.prepare(`WITH inputs AS MATERIALIZED (
-    SELECT * FROM talent_sources WHERE (valid_name OR phone<>'' OR confirmed OR interview_date<>''
-      OR (kind='candidate_events' AND outcome IN ('invited','checked_in'))) ${devices.sql}
+    SELECT * FROM talent_sources WHERE (valid_name OR phone<>'' OR confirmed OR outcome IN ('arrived','checked_in')
+      OR (kind='candidate_events' AND outcome='invited')) ${devices.sql}
   ), records AS (
     SELECT r.name,r.phone,r.factory,r.interview_date,r.device_code,r.collected_at,r.source_key,
       i.kind,i.source_row,i.position_id,i.session,i.account,i.conversation_row,i.interview_time,

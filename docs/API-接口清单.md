@@ -33,9 +33,9 @@
 - 企业管理员仅查本企业，其他人员按企微账号权限筛选。仅平台管理员可传 enterprise_id，省略时实时分企业汇总，0 表示原内测业务库。跨企业不合并人员，平台不另存企业名单。
 - 返回 items、total、factories。每项含 name、phone 和 history，按工厂及面试日期归并，含 factory、interview_date 及 collected_at（UTC）。工厂筛选时仅展示匹配的记录。同一企业内按姓名及完整手机号共同归并，完整资料自动入库，无需面试确认。缺工厂的岗位可在招聘岗位绑定单位后补入。
 - 仅平台管理员返回 sources（id、name、slug）、每项的 enterprise_id 及 unavailable（读取失败的企业名，数量只统计可用来源）。
-- 可选 view，默认 all（全部人才）。issues（资料异常）另查有报名资料或邀约证据的缺项记录，逐条保留，total 按列表条目计。issues 数组列出缺姓名、缺手机号、号码无效、缺工厂、同名不同手机号、同手机号多个姓名和企微账号待核实。冲突在本企业可见账号内判定，再应用关键词和工厂筛选。
+- 可选 view，默认 all（全部人才）。issues（资料异常）另查有姓名、号码、明确邀约或到场证据的缺项记录，仅有拟约日期和时间时排除，逐条保留，total 按列表条目计。issues 数组列出缺姓名、缺手机号、号码无效、缺工厂、同名不同手机号、同手机号多个姓名和企微账号待核实。冲突在本企业可见账号内判定，再应用关键词和工厂筛选。
 - 点击姓名打开只读详情。records 按来源列出 source、source_id、complete、factory、interview_date、interview_time、collected_at。完整资料显示收录时间，缺项显示来源时间。唯一匹配时附 account_id、session、chat_id，references.name / phone 是该私聊中匹配字段的来信编号和时间，省略消息正文。旧快照无法关联当前人、工厂及场次时仅展示历史资料。
-- progress 按原记录展示报名、确认面试、到场或明确放弃等进度。notice（私聊面试通知）和 group（报名群名单）分别提供 status，取值 queued、claimed、failed、unknown、sent，成功附 message_id 和 at（毫秒）。仅将核实的出站证据计为 sent，缺少记录时省略该项。同行人单独查名单回执。群名单回执仅表示名单发到群内。
+- progress 按原记录展示报名、确认面试、到场或明确放弃等进度。notice（私聊面试通知）和 group（报名群名单）分别提供 status，取值 queued、claimed、failed、unknown、sent，成功附 message_id 和 at（毫秒）。独立核对发送与面试确认，仅将核实的出站证据计为 sent，缺少记录时省略该项。同行人单独查名单回执。群名单回执仅表示名单发到群内。
 
 ## 基础地址
 

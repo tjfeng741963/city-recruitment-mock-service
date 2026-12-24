@@ -771,6 +771,11 @@ it("keeps incomplete sources distinct and computes conflicts inside the visible 
       .toEqual(["同手机号多个姓名","同名不同手机号"]);
     expect((await issues(staff,"测试甲")).total).toBe(0);
     expect((await issues(staff)).total).toBe(5);
+    db.exec(`INSERT INTO agent_archive(session_key,position_id,interview_date,interview_time,talent_device_code)
+      VALUES ('S:11_55',98765,'2027-02-02','09:00','a')`);
+    expect((await issues(staff)).total).toBe(5);
+    db.exec("UPDATE agent_archive SET interview_confirmed=1 WHERE session_key='S:11_55'");
+    expect((await issues(staff)).total).toBe(6);
     expect((await issues(staff,"缺号")).total).toBe(2);
     expect((await issues(staff,"0003")).items[0].issues).toEqual(["缺姓名"]);
     expect((await issues(staff,"号码有误")).items[0].issues).toEqual(["手机号无效"]);
@@ -815,6 +820,12 @@ it("credits private and group evidence per applicant, account and exact slot, wi
     progress:["已报名","已确认面试","已到场"],notice:{status:"sent",message_id:"S:11_22:2"},
     group:{status:"sent",message_id:"R:88:1"}});
   expect(one.references.name.id).toBe(one.references.phone.id);
+  db.exec("UPDATE agent_archive SET interview_confirmed=0 WHERE session_key='S:11_22'");
+  const [changed] = await search("示例甲");
+  expect(changed.progress).not.toContain("已确认面试");
+  expect(changed.notice.status).toBe("sent");
+  expect(changed.group.status).toBe("sent");
+  db.exec("UPDATE agent_archive SET interview_confirmed=1 WHERE session_key='S:11_22'");
   const [two] = await search("示例乙");
   expect(two).toMatchObject({source:"同行人报名",progress:["已报名","已确认面试"],group:{status:"queued"}});
   expect(two.notice).toBeUndefined();

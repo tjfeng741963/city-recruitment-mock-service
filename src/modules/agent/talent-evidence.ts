@@ -191,6 +191,6 @@ export function talentEvidence(db: DatabaseSync, row: TalentRow) {
     ...(row.chat_id && { account_id:row.account_id, session:row.session, chat_id:row.chat_id }),
     references: incomingReferences(db,row),
     progress,
-    ...(confirmed && deliveries(db,row)),
+    ...(row.interview_date && row.interview_time && deliveries(db,row)),
   };
 }
