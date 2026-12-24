@@ -1,5 +1,7 @@
-import { appointmentConsentSignal, isAppointmentConfirmationPrompt, isEmojiOnly } from "./appointment-consent.js";
+import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, isAppointmentConfirmationPrompt, isEmojiOnly } from "./appointment-consent.js";
 import type { OpeningItem } from "./agent-orchestrator.js";
+import type { DatabaseSync } from "node:sqlite";
+import { interviewSchedule, validateInterview } from "../dify/dify-interview.js";
 
 const registrationQuestion = "你有意向报名这个岗位吗？我可以帮你登记面试。";
 const clarifyRegistration = "你是想报名面试吗？有意向的话，我可以帮你登记。";
@@ -43,6 +45,45 @@ export function interviewRegistrationDetails(input: string, deliveredText: strin
 }
 
 export const pendingRegistrationText = "报名信息已收到，面试时间待安排。";
+export const registrationOfferPrefix = "报名信息已收到。面试安排是";
+
+export function offeredRegistrationStillOpen(db: DatabaseSync, positionId: number, facts: Record<string, unknown>,
+    offer: { date: string; time: string; deliveredText: string }) {
+  const schedule = interviewSchedule(db, positionId, {
+    interview_time: facts.interview_time || facts.interview_time_text, interview_address: facts.interview_address,
+  });
+  const matches = schedule.points.filter(point => schedule.points.length === 1 || offer.deliveredText.includes(point.name.normalize("NFKC")));
+  return matches.length === 1 && !("error" in validateInterview(db, positionId, schedule, offer.date, offer.time, matches[0].name));
+}
+
+/** Use the same booking calendar for immediate replies and missed registration questions. */
+export function registrationInvitation(db: DatabaseSync, positionId: number, facts: Record<string, unknown>, now: number) {
+  const hours = String(facts.interview_time || facts.interview_time_text || "");
+  const schedule = interviewSchedule(db, positionId, { interview_time: hours, interview_address: facts.interview_address });
+  const today = new Date(now).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+  const first = Date.parse(today + "T00:00:00Z");
+  const point = schedule.points.length === 1 ? schedule.points[0] : undefined;
+  const regular = point && (!point.interview_time || point.interview_time === hours)
+    ? schedule.slots.map(slot => ({ ...slot, point: point.name })) : [];
+  for (let offset = 0; offset <= 30; offset++) {
+    const day = new Date(first + offset * 86_400_000);
+    const date = day.toISOString().slice(0, 10);
+    const extras = schedule.extraSlots.filter(slot => slot.date === date);
+    const candidates = schedule.days.includes(day.getUTCDay()) ? [...extras, ...regular] : extras;
+    for (const slot of candidates.sort((a, b) => a.start.localeCompare(b.start))) {
+      if (appointmentTime(date, slot.start) <= now) continue;
+      const booking = validateInterview(db, positionId, schedule, date, slot.start, slot.point, new Date(now));
+      if ("error" in booking) continue;
+      const extra = extras.find(item => item.point === slot.point && item.start === slot.start);
+      const time = slot.start === slot.end ? slot.start : slot.start + "–" + slot.end;
+      const label = date + "（周" + "日一二三四五六"[day.getUTCDay()] + "）";
+      const place = extra ? "，地点是" + slot.point : "";
+      const question = (at: string) => `${registrationOfferPrefix}${label} ${at}${place}，你能来面试吗？`;
+      const prompt = question(time);
+      return appointmentSlotFromPrompt(prompt, today, extra ? time : hours) ? prompt : question(slot.start);
+    }
+  }
+}
 
 export function interviewRegistrationReply(name: string, phoneReceived: boolean): string {
   const missing = [!name && "姓名", !phoneReceived && "手机号"].filter(Boolean).join("和");

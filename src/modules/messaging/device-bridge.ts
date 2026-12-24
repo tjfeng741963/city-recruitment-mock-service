@@ -10,7 +10,7 @@ import { appointmentCommandValid, completeAppointmentRemark } from "../agent/app
 import { buildArchiveNoticeLine } from "../agent/archive-notify.js";
 import { isAssignedCloudAgent } from "../agent/cloud-agent-assignment.js";
 import { accountPaused } from "../agent/reply-owner.js";
-import { recoverMissingGroupNotices, recoveredGroupNoticeIsCurrent } from "../agent/appointment-group-recovery.js";
+import { nextSkippedConfirmation, recoverMissingGroupNotices, recoveredGroupNoticeIsCurrent } from "../agent/appointment-group-recovery.js";
 import { APPLICANT_GROUP_PREFIX, applicantNoticeIsCurrent } from "../agent/multi-applicant-registration.js";
 import { MANUAL_ATTACHMENT_ABANDONED, manualAttachmentCurrent } from "../agent/conversation-attachments.js";
 
@@ -774,18 +774,20 @@ export class DeviceBridgeStore {
     // when idle, and reserve the specific inbound in the same transaction.
     if (!next && !onlyKind && supportsManualAttachment && supportsRecontact && !deferRecontact) {
       return optionalRecontact(this.db, () => {
-        const recovery = nextRegistrationRecovery(this.db, code, now);
+        const held = nextRegistrationRecovery(this.db, code, now);
+        const skipped = held ? undefined : nextSkippedConfirmation(this.db, this, code, now);
+        const recovery = held ?? skipped;
         if (!recovery) return null;
         const { target, prompt, key } = recovery;
-        const attachment = { kind: "text", account_id: target.account_id };
+        const attachment = skipped?.attachment ?? { kind: "text", account_id: target.account_id };
         const id = randomUUID();
         const inserted = this.db.prepare(`INSERT OR IGNORE INTO bridge_commands
           (id,device_code,tenant_id,customer_id,contact_id,content,idempotency_key,created_at,kind,attachment_json,
-           status,lease_token,lease_until)
-          SELECT ?,?,?,?,?,?,?,?,'manual_attachment',?,'claimed',?,?
+           status,lease_token,lease_until,after_command_id)
+          SELECT ?,?,?,?,?,?,?,?,'manual_attachment',?,'claimed',?,?,?
           WHERE NOT EXISTS (SELECT 1 FROM bridge_commands WHERE device_code=? AND status IN ('claimed','queued'))`)
           .run(id, code, target.tenant_id, target.customer_id, target.contact_id, prompt, key, now,
-            JSON.stringify(attachment), randomBytes(24).toString("hex"), now + 60_000, code);
+            JSON.stringify(attachment), randomBytes(24).toString("hex"), now + 60_000, skipped?.after ?? null, code);
         if (!inserted.changes) return null;
         return { ...this.command(id)!, nickname: target.nickname, attachment };
       }) ?? null;
