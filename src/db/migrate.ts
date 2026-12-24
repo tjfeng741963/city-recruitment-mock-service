@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { installTalentIntake } from "./talent-intake.js";
 import { openDatabase } from "./connection.js";
 import { initializeSharedOpenings, restoreLegacyFlowOpenings } from "../modules/agent/shared-opening.js";
 import { reformatQueuedRegistrationNotices } from "../modules/agent/archive-notify.js";
@@ -35,6 +36,7 @@ export function migrateDatabase(db: DatabaseSync): void {
       const applied = db.prepare("SELECT 1 FROM schema_migrations WHERE version=?").get(version);
       if (!applied) {
         db.exec(fs.readFileSync(path.join(migrationDirectory, file), "utf8"));
+        if (file === "101_talent_pool.sql") installTalentIntake(db);
         if (file === "065_shared_agent_opening.sql") initializeSharedOpenings(db);
         if (file === "067_device_group_snapshots.sql") migrateLegacyAgentNotificationGroups(db);
         if (file === "082_registration_group_notice_format.sql") reformatQueuedRegistrationNotices(db);

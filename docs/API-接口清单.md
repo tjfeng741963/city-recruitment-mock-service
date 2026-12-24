@@ -26,6 +26,14 @@
 | POST | `/api/v1/templates/:id/install` | 管理员提供本空间 position_id，复制至未绑定、无接待配置的启用岗位，已有配置返回 409 |
 | GET | `/api/v1/templates/installed/:position` | 管理员读取已复制岗位的私聊通知和群名单格式，供接待设置选用 |
 
+## 人才库
+
+日常招聘 → 人才库，登录后调用 `POST /api/v1/agent/talent/search`。搜索条件放在 JSON 请求体中，响应禁止缓存。可选 keyword（姓名或手机号片段）、factory（面试工厂全名）、page（从 1 开始）、page_size（默认 30，最多 100）。
+
+- 企业管理员仅查本企业，其他人员按企微账号权限筛选。仅平台管理员可传 enterprise_id，省略时实时分企业汇总，0 表示原内测业务库。跨企业不合并人员，平台不另存企业名单。
+- 返回 items、total、factories。每项含 name、phone 和 history，按工厂及面试日期归并，含 factory、interview_date 及 collected_at（UTC）。工厂筛选时仅展示匹配的记录。同一企业内按姓名及完整手机号共同归并，完整资料自动入库，无需面试确认。缺工厂的岗位可在招聘岗位绑定单位后补入。
+- 仅平台管理员返回 sources（id、name、slug）、每项的 enterprise_id 及 unavailable（读取失败的企业名，数量只统计可用来源）。
+
 ## 基础地址
 
 | 环境 | Base URL |

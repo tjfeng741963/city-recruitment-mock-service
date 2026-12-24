@@ -8,6 +8,7 @@ export function navigationForRole(role: string, enterprise = false): NavigationG
       { path: '/conversations', label: '对话管理' },
       ...(role === 'admin' || role === 'recruiter' ? [{ path: '/recontact', label: '复聊板块' }] : []),
       { path: '/candidates', label: '候选人管理' },
+      { path: '/talent', label: '人才库' },
       { path: '/archive', label: '面试登记' }, { path: '/agent-devices', label: '微信账号' },
     ] },
     { key: 'basic', label: '招聘资料', items: [

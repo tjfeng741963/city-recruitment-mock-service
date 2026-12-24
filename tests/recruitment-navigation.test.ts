@@ -31,6 +31,13 @@ describe('招聘导航', () => {
     expect(new Set(items.map(item => item.path)).size).toBe(items.length);
     expect(items.some(item => item.path === '/city-links')).toBe(false);
   });
+  it('keeps the talent pool next to candidates for both platform and enterprise staff', () => {
+    for (const enterprise of [false, true]) {
+      const group = navigationForRole('recruiter', enterprise).find(item => item.key === 'operations')!;
+      expect(group.items[group.items.findIndex(item => item.path === '/candidates') + 1])
+        .toEqual({ path: '/talent', label: '人才库' });
+    }
+  });
   it('places the market in recruitment materials and keeps platform settings out of enterprise navigation', () => {
     const groups = navigationForRole('admin', true);
     expect(groups.find(group => group.label === '招聘资料')?.items).toContainEqual({path:'/templates',label:'模板市场'});

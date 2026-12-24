@@ -161,9 +161,11 @@ export async function recruitmentTurn(db:DatabaseSync, input:{
     return respond("你想在现在这个城市找工作，还是想看看其他城市？可以直接告诉我想去哪座城市。");
   }
   const save = (id:number, data:Draft) => {
-    db.prepare(`INSERT INTO dify_recruitment_state(identity,position_id,draft_json) VALUES (?,?,?)
-      ON CONFLICT(identity) DO UPDATE SET position_id=excluded.position_id,draft_json=excluded.draft_json,updated_at=CURRENT_TIMESTAMP`)
-      .run(input.identity,id,JSON.stringify(data));
+    const device = input.canWrite && !input.preview && input.session.startsWith("S:") ? input.device : "";
+    db.prepare(`INSERT INTO dify_recruitment_state(identity,position_id,draft_json,talent_device_code) VALUES (?,?,?,?)
+      ON CONFLICT(identity) DO UPDATE SET position_id=excluded.position_id,draft_json=excluded.draft_json,
+        talent_device_code=excluded.talent_device_code,updated_at=CURRENT_TIMESTAMP`)
+      .run(input.identity,id,JSON.stringify(data),device);
   };
   const listJobs = (options: Job[]) => {
     const list = options.slice(0, 8).map(job => `${job.id}．${[job.city,job.district,job.title,job.factory].filter(Boolean).join(" · ")}`);
