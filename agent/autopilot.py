@@ -4587,6 +4587,27 @@ def _preview_column(column, width, *, name):
     return bytes(pixels), marker_rows
 
 
+# In-memory fingerprints only. A historical card or a restarted process cannot
+# establish what was on screen at the moment of the original send.
+_opening_screens: dict[str, tuple] = {}
+
+
+def _remember_opening_screen(receipt, header):
+    if not receipt or not header:
+        return
+    try:
+        if _chat_header_frame() != header:
+            return
+        transcript = _chat_transcript(header[0])
+        if not transcript or _chat_header_frame() != header:
+            return
+        if len(_opening_screens) >= 128:
+            _opening_screens.pop(next(iter(_opening_screens)))
+        _opening_screens[receipt] = (header, sha256(transcript[1]).digest())
+    except (OSError, ValueError, AttributeError, TypeError, RuntimeError):
+        return
+
+
 def _completed_opening_anchor(store, account, cid, mid, opening):
     """Prove a read opening from the exact inbound and both local outbound receipts."""
     peer = _recipient_other(account, cid)
@@ -4623,24 +4644,44 @@ def _completed_opening_anchor(store, account, cid, mid, opening):
             if (not start or not start <= _to_ts(text[1]) <= end or end - start > 300
                     or _history_day(start) != 0 or not 0 <= time.time() - end < 86400):
                 return None
-            # Identical welcomes cannot distinguish peers. Rule out both absolute
-            # clock and relative-minute collisions, including other chats and groups.
-            low, high = start - 90, end + 90
-            if db.execute("""SELECT 1 FROM message_table WHERE conversation_id<>?
-                    AND (send_time BETWEEN ? AND ? OR send_time BETWEEN ? AND ?) LIMIT 1""",
-                    (cid, low, high, low * 1000, high * 1000)).fetchone():
-                return None
-            return str(mid), start, end, body, card["name"], receipt[1], "completed"
+            screen = _opening_screens.get(receipt[1])
+            # A long welcome pushes the original chat clock off screen. With a
+            # fresh receipt fingerprint, compare list times against *current*
+            # previews. A competing map in the same time window always vetoes.
+            if screen:
+                low, high = end - 60, end + 60
+                if db.execute("""SELECT 1 FROM message_table m WHERE m.conversation_id<>?
+                        AND (m.send_time BETWEEN ? AND ? OR m.send_time BETWEEN ? AND ?)
+                        AND (m.content_type IN (6,48) OR NOT EXISTS (
+                            SELECT 1 FROM message_table newer WHERE newer.conversation_id=m.conversation_id
+                            AND newer.content_type IS NOT 1011
+                            AND (CASE WHEN newer.send_time>=100000000000 THEN newer.send_time/1000
+                                      ELSE newer.send_time END)>?)) LIMIT 1""",
+                        (cid, low, high, low * 1000, high * 1000 + 999, high)).fetchone():
+                    return None
+            else:
+                low, high = start - 90, end + 90
+                if db.execute("""SELECT 1 FROM message_table WHERE conversation_id<>?
+                        AND (send_time BETWEEN ? AND ? OR send_time BETWEEN ? AND ?) LIMIT 1""",
+                        (cid, low, high, low * 1000, high * 1000 + 999)).fetchone():
+                    return None
+            return str(mid), start, end, body, card["name"], receipt[1], screen, "completed"
     except (AttributeError, OSError, KeyError, TypeError, ValueError, sqlite3.Error):
         return None
 
 
-def _visible_completed_opening(pair, visible):
+def _visible_completed_opening(pair, visible, header=None, frame=None):
     lines = ["".join(line.split()).replace("：", ":") for line in visible.splitlines()]
     clock = time.strftime("%H:%M", time.localtime(pair[1])).lstrip("0")
     clocks = [i for i, line in enumerate(lines) if line.lstrip("0") == clock]
+    if pair[6]:
+        if not frame or pair[6] != (header, sha256(frame).digest()):
+            return False
+        if not clocks and not any(re.fullmatch(r"\d{1,2}:\d{2}", line) for line in lines):
+            clocks = [-1]
     if len(clocks) != 1:
         return False
+
     def compact(value):
         return re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", value)
     suffix = compact(pair[3])[-16:]
@@ -5449,7 +5490,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     def verified_bubble(visible, frame):
         if completed_pair:
             return (_active_preview_row(header_frame[0], unread_row)
-                    and _visible_completed_opening(completed_pair, visible))
+                    and _visible_completed_opening(completed_pair, visible, header_frame, frame))
         if posted_opening:
             if not _active_preview_row(header_frame[0], unread_row):
                 event("history_verification_blocked", check="posted_row")
@@ -6600,6 +6641,8 @@ def _attempt_opening_card(store: Store, cid: str, seq: int, version: str, text_i
         status, detail, message_id = _send_opening_card(
             store, cid, card, before, text_id, authorize, authorize_enter, confirmed_frame=confirmed_frame)
     rlog.finish_opening_card(cid, seq, version, "ready" if status == "blocked" else status, detail, message_id)
+    if status == "sent" and not matches:
+        _remember_opening_screen(message_id, confirmed_frame)
     _report_opening_card(cid, seq, status, detail, message_id)
     return status
 
