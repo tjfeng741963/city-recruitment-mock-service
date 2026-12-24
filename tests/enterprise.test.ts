@@ -739,3 +739,127 @@ it("tracks manual and Dify entries and excludes test data", async () => {
   expect((await search("验收")).total).toBe(2);
   expect((await search("验收模拟")).total).toBe(0);
 });
+
+it("keeps incomplete sources distinct and computes conflicts inside the visible account scope before search", async () => {
+  const tenant = await company("scope");
+  const db = business(tenant.id);
+  const endpoint = "agent/talent/search";
+  const issues = (token: string, keyword = "") => call(token,endpoint,"POST",{view:"issues",keyword});
+  try {
+    db.exec(`INSERT INTO agent_devices(device_name,status,data_json) VALUES ('本账号','enabled','{"device_code":"a"}')`);
+    await call(tenant.token, "auth/users", "POST", {
+      username:"staff",password,role:"recruiter",scopes:[{type:"device",id:"a"}],
+    });
+    const staff = await login("scope/staff");
+    db.exec(`INSERT INTO agent_conversations(device_code,account_id,customer_id,external_conversation_id,name,phone,factory_name)
+        VALUES ('a','11',1,'S:11_1','测试甲','13691000001','甲厂'),
+          ('a','11',2,'S:11_2','','',''),
+          ('a','11',3,'S:11_3','','13800000003','甲厂'),
+          ('a','11',4,'S:11_4','缺号','','甲厂'),
+          ('a','11',5,'S:11_5','缺号','','甲厂'),
+          ('a','11',6,'S:11_6','号码有误','123','甲厂'),
+          ('b','22',1,'S:22_1','测试乙','13691000001','乙厂'),
+          ('b','22',2,'S:22_2','测试甲','13800000008','乙厂');
+      INSERT INTO agent_archive(session_key,position_id,name,phone,talent_device_code)
+        VALUES ('S:11_2',98765,'缺工厂','13800000002','a'),('S:11_9',98765,'模拟','13800000009','');
+      INSERT INTO candidate_events(device_code,customer_id,event_type,status) VALUES ('a','2','communicating','communicating');`);
+    app.db.exec(`INSERT INTO agent_conversations(device_code,account_id,customer_id,external_conversation_id,name,phone,factory_name)
+      VALUES ('a','11',1,'S:11_1','另一个库','13691000001','甲厂')`);
+    expect((await issues(platform,"另一个库")).items).toEqual([]);
+    expect((await issues(tenant.token,"0001")).items).toHaveLength(2);
+    expect((await issues(tenant.token,"测试甲")).items.find((p:{phone:string}) => p.phone.endsWith("1")).issues)
+      .toEqual(["同手机号多个姓名","同名不同手机号"]);
+    expect((await issues(staff,"测试甲")).total).toBe(0);
+    expect((await issues(staff)).total).toBe(5);
+    expect((await issues(staff,"缺号")).total).toBe(2);
+    expect((await issues(staff,"0003")).items[0].issues).toEqual(["缺姓名"]);
+    expect((await issues(staff,"号码有误")).items[0].issues).toEqual(["手机号无效"]);
+    expect((await issues(staff,"缺工厂")).items[0].issues).toEqual(["缺面试工厂"]);
+    expect((await issues(staff,"模拟")).total).toBe(0);
+    db.exec("UPDATE agent_conversations SET name='补齐' WHERE device_code='a' AND customer_id=3");
+    expect((await issues(staff,"0003")).total).toBe(0);
+    expect((await call(staff,endpoint,"POST",{keyword:"0003"})).total).toBe(1);
+    await call(staff,endpoint,"POST",{view:"issues",enterprise_id:0},403);
+  } finally {
+    db.close();
+  }
+});
+
+it("credits private and group evidence per applicant, account and exact slot, without replaying old evidence", async () => {
+  const db = app.db;
+  db.exec(`INSERT INTO factories(id,factory_name) VALUES(91001,'验收厂');
+    INSERT INTO service_positions(id,position_name,factory_id) VALUES(91001,'普工',91001);
+    INSERT INTO agent_devices(device_name,status,data_json) VALUES('招聘','enabled','{"device_code":"pc","group_chat":"R:88"}');
+    INSERT INTO agent_conversations(device_code,account_id,customer_id,external_conversation_id)
+      VALUES('pc','11',1,'S:11_22');
+    INSERT INTO agent_archive(session_key,position_id,name,phone,talent_device_code,interview_confirmed,interview_date,
+      interview_time,group_notified,arrival_status) VALUES('S:11_22',91001,'示例甲','13800000001','pc',1,'2027-02-02','09:00',1,'arrived');
+    INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,status,receipt_at,message_id,created_at)
+      VALUES ('one','pc',8,'R:88','示例甲 13800000001 · 2/2 09:00','group-notify:S:11_22','succeeded',123,'R:88:1',100),
+        ('two','pc',8,'R:88','示例乙 13800000002 · 2/2 09:00','applicant-group-notify:81','queued',NULL,'',100);
+    INSERT INTO agent_multi_applicants(id,device_code,account_id,session_key,position_id,name,phone,interview_date,interview_time,admitted_at,command_id)
+      VALUES(81,'pc','11','S:11_22',91001,'示例乙','13800000002','2027-02-02','09:00',1767225600000,'two');
+    INSERT INTO agent_messages(device_code,customer_id,direction,status,content,source_event_id,wecom_inbound_id)
+      VALUES ('pc',1,'inbound','received','示例甲 13800000001','in:1','1'),
+        ('pc',1,'outbound','sent','示例甲面试通知','out:2',NULL),('pc',1,'outbound','sent','[位置]','out:3',NULL);
+    INSERT INTO bridge_outbound(device_code,event_id,source_event_id,contact_id,content_hash)
+      VALUES ('pc','S:11_22:2','out:2','S:11_22',''),('pc','S:11_22:3','out:3','S:11_22','');
+    INSERT INTO bridge_inbound(device_code,event_id,content_hash) VALUES ('pc','S:11_22:1','');
+    INSERT INTO agent_execution_trace(trace_id,device_code,session_key,position_id,status,delivery_status,delivery_message_id,reply_json)
+      VALUES ('t','pc','S:11_22',91001,'succeeded','sent','S:11_22:3',
+        '{"appointment_delivery":{"account_id":"11","turn_id":"1","date":"2027-02-02","time":"09:00","text":"示例甲面试通知"}}');`);
+  const search = async (keyword: string) =>
+    (await call(platform,"agent/talent/search","POST",{enterprise_id:0,keyword})).items[0].records;
+  const [one] = await search("示例甲");
+  expect(one).toMatchObject({source:"面试档案",account_id:"11",session:"S:11_22",
+    progress:["已报名","已确认面试","已到场"],notice:{status:"sent",message_id:"S:11_22:2"},
+    group:{status:"sent",message_id:"R:88:1"}});
+  expect(one.references.name.id).toBe(one.references.phone.id);
+  const [two] = await search("示例乙");
+  expect(two).toMatchObject({source:"同行人报名",progress:["已报名","已确认面试"],group:{status:"queued"}});
+  expect(two.notice).toBeUndefined();
+  db.exec(`UPDATE bridge_commands SET status='succeeded',receipt_at=124,message_id='R:88:2',simulated=1 WHERE id='two';
+    UPDATE agent_messages SET content='其他消息' WHERE source_event_id='out:2'`);
+  expect((await search("示例乙"))[0].group.status).toBe("unknown");
+  expect((await search("示例甲"))[0].notice.status).toBe("unknown");
+  db.exec("UPDATE bridge_commands SET simulated=0,contact_id='R:99',message_id='R:99:2' WHERE id='two'");
+  expect((await search("示例乙"))[0].group.status).toBe("unknown");
+  db.exec("UPDATE bridge_commands SET contact_id='R:88',message_id='R:88:2' WHERE id='two'");
+  expect((await search("示例乙"))[0].group.status).toBe("sent");
+  db.exec("UPDATE agent_archive SET interview_date='2027-02-03',arrival_status='' WHERE session_key='S:11_22'");
+  const records = await search("示例甲");
+  expect(records).toHaveLength(2);
+  expect(records.some((r:typeof one) => r.group?.status === "sent" || r.notice || r.progress.includes("已到场"))).toBe(false);
+  expect(records.find((r:typeof one) => r.source==="历史收录").progress).toEqual([]);
+  db.exec("UPDATE agent_conversations SET account_id='99' WHERE device_code='pc'");
+  expect((await search("示例乙"))[0].group).toBeUndefined();
+  expect(db.prepare("SELECT count(*) n FROM bridge_commands WHERE device_code='pc'").get()?.n).toBe(2);
+});
+
+it("requires a matching private dispatch receipt and never infers lost contact from disqualification", async () => {
+  const db = app.db;
+  db.exec(`INSERT INTO service_positions(id,position_name,data_json) VALUES (92001,'验收岗位','{"factory_name":"验收厂"}');
+    INSERT INTO agent_conversations(device_code,account_id,customer_id,external_conversation_id,name,phone,factory_name,profile_json)
+      VALUES ('demo','11',42,'S:11_42','验收丙','13900000003','验收厂','{}');
+    INSERT INTO agent_archive(session_key,position_id,name,phone,talent_device_code,interview_confirmed,interview_date,
+      interview_time,group_notified) VALUES ('S:11_42',92001,'验收丙','13900000003','demo',1,'2027-02-02','09:00',1);
+    INSERT INTO appointment_dispatch(id,device_code,account_id,archive_key,conversation_id,group_id,remark,
+      notice,source_json,config_json,remark_command_id,notice_command_id,verified_at,created_at)
+      VALUES ('a','demo','11','S:11_42','S:11_42','R:7','','通知',
+        '{"name":"验收丙","phone":"13900000003","date":"2027-02-02","time":"09:00","conversation":"S:11_42","position":92001,"confirmed":true}',
+        '{}','r','p',10,10);
+    INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,status,receipt_at,message_id,created_at,kind)
+      VALUES ('p','demo',42,'S:11_42','通知','appointment-notice:a','succeeded',100,'S:11_42:1',20,'appointment_notice');`);
+  const evidence = async (source:string) => (await call(platform,"agent/talent/search","POST",
+    {enterprise_id:0,keyword:"验收丙"})).items[0].records.find((r:{source:string}) => r.source === source);
+  expect((await evidence("面试档案")).notice.status).toBe("sent");
+  expect((await evidence("面试档案")).group).toBeUndefined();
+  db.exec(`UPDATE bridge_commands SET customer_id=41 WHERE id='p';
+    UPDATE agent_conversations SET recruit_status='disqualified' WHERE device_code='demo'`);
+  expect((await evidence("面试档案")).notice.status).toBe("unknown");
+  expect((await evidence("会话档案")).progress).toEqual([]);
+  db.exec(`UPDATE agent_conversations SET profile_json='{"stage":"gave_up"}' WHERE device_code='demo';
+    UPDATE appointment_dispatch SET source_json=json_set(source_json,'$.phone','13900000004') WHERE id='a'`);
+  expect((await evidence("会话档案")).progress).toEqual(["已放弃"]);
+  expect((await evidence("面试档案")).notice).toBeUndefined();
+});
