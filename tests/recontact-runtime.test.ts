@@ -188,6 +188,29 @@ describe("recontact device delivery", () => {
       }],now) };
   }
 
+  it.each(["retry", "reply", "unknown"] as const)("rechecks a failed opening recipient before retry: %s", scenario => {
+    const {report, delivered_at} = openingRound();
+    report(delivered_at);
+    queueDueRecontact(db, code, now);
+    now = delivered_at + 30 * 60_000;
+    bridge.heartbeat(code, "online", "account");
+    const first = bridge.claim(code, "", true)!;
+    bridge.receipt(code, first.id, first.lease_token, scenario === "unknown" ? "unknown" : "failed", "", false,
+      "recontact-deferred:recipient_unverified");
+    if (scenario === "reply") {
+      const event = bridge.inboundEvent(code, cid + ":44", cid, "可以过去吗");
+      recordInboundMessage(db, {deviceCode:code, customerId, content:"可以过去吗", eventId:event,
+        sentAt:new Date(now).toISOString(), wecomInboundId:"44"});
+    }
+    now += 120_000;
+    bridge.heartbeat(code, "online", "account");
+    const second = bridge.claim(code, "", true);
+    if (scenario === "retry") {
+      expect(second).toMatchObject({contact_id:cid, content:first.content});
+      expect(second!.id).not.toBe(first.id);
+    } else expect(second).toBeNull();
+  });
+
   it("holds unconfirmed cards, then schedules one text follow-up from the confirmed card time", () => {
     const {report,delivered_at} = openingRound();
     report(null);

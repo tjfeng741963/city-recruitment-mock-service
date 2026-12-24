@@ -594,6 +594,20 @@ def _inbound_hint(item: dict) -> str:
     return _INBOUND_HINTS.get(kind, "")
 
 
+def _opening_needs_answer(hint: str) -> bool:
+    """A welcome covers only greetings. Keep short questions and merged customer turns."""
+    for line in hint.splitlines():
+        text = line.strip()
+        if not text or re.fullmatch(r"(?:你好|您好|哈喽|在吗)[啊呀嘛~～！!？?。\s]*", text):
+            continue
+        if re.fullmatch(r"(?:我已经添加了你|我已添加你为好友|你已添加了我)(?:[，,]?现在(?:我们)?可以开始聊天了)?[。！!]?", text):
+            continue
+        if text == "[系统]" or re.fullmatch(r"\[?(?:机智|微笑|握手|抱拳|玫瑰|呲牙|愉快|憨笑|强|OK)\]", text):
+            continue
+        return True
+    return False
+
+
 def _decode_unreadable_text(raw: object, kind: int) -> str:
     """Recover short messages only from known text types and complete text fields."""
     if kind not in (0, 2, 573):
@@ -1736,7 +1750,7 @@ def _short_job_pair(db, cid, peer, mid):
     return None
 
 
-_JOB_QUESTION = re.compile(r"岗位|工种|车间|坐着|站着|坐班|站班|上班|工资|工价|宿舍|工作|流水线")
+_JOB_QUESTION = re.compile(r"岗位|工种|兼职|普工|车间|坐着|站着|坐班|站班|上班|工资|工价|宿舍|工作|流水线")
 _GENERATION_RETRY_REASON = "模型暂时不可用，复核原来信后重新生成一次"
 
 
@@ -4573,6 +4587,110 @@ def _preview_column(column, width, *, name):
     return bytes(pixels), marker_rows
 
 
+# In-memory fingerprints only. A historical card or a restarted process cannot
+# establish what was on screen at the moment of the original send.
+_opening_screens: dict[str, tuple] = {}
+
+
+def _remember_opening_screen(receipt, header):
+    if not receipt or not header:
+        return
+    try:
+        if _chat_header_frame() != header:
+            return
+        transcript = _chat_transcript(header[0])
+        if not transcript or _chat_header_frame() != header:
+            return
+        if len(_opening_screens) >= 128:
+            _opening_screens.pop(next(iter(_opening_screens)))
+        _opening_screens[receipt] = (header, sha256(transcript[1]).digest())
+    except (OSError, ValueError, AttributeError, TypeError, RuntimeError):
+        return
+
+
+def _completed_opening_anchor(store, account, cid, mid, opening):
+    """Prove a read opening from the exact inbound and both local outbound receipts."""
+    peer = _recipient_other(account, cid)
+    if (not peer or not mid or rlog._queue_account != account or not _opening_account_matches(store, account)
+            or not isinstance(opening, dict) or not opening.get("version")):
+        return None
+    items = opening.get("items") or []
+    if len(items) != 2 or items[0].get("kind") != "text" or items[1].get("kind") != "location":
+        return None
+    card = _location_value(items[1].get("location"))
+    body = _normalize_outbound_text(str(items[0].get("content") or ""))
+    if not card or len(body) < 20:
+        return None
+    try:
+        with rlog._welcome_conn() as ledger:
+            receipt = ledger.execute("""SELECT text_id,message_id FROM opening_cards
+                WHERE conv_id=? AND version=? AND seq=? AND trigger_id=? AND state='sent'""",
+                (cid, opening["version"], items[1]["seq"], str(mid))).fetchone()
+        if not receipt:
+            return None
+        with closing(store._conn("message.db")) as db:
+            rows = db.execute("""SELECT message_id,send_time,CAST(sender_id AS TEXT),content_type,content
+                FROM message_table WHERE conversation_id=? AND content_type IS NOT 1011
+                ORDER BY send_time DESC,message_id DESC LIMIT 3""", (cid,)).fetchall()
+            if len(rows) != 3:
+                return None
+            location, text, inbound = rows
+            if (str(inbound[0]) != str(mid) or inbound[2] != peer or location[2] != account or text[2] != account
+                    or tuple(receipt) != (f"{cid}:{text[0]}", f"{cid}:{location[0]}")
+                    or text[3] not in (0, 2, 573) or _opening_outbound_text(text[4]) != body
+                    or location[3] not in (6, 48) or not _matching_historical_location(location[4], card)):
+                return None
+            start, end = _to_ts(inbound[1]), _to_ts(location[1])
+            if (not start or not start <= _to_ts(text[1]) <= end or end - start > 300
+                    or _history_day(start) != 0 or not 0 <= time.time() - end < 86400):
+                return None
+            screen = _opening_screens.get(receipt[1])
+            # A long welcome pushes the original chat clock off screen. With a
+            # fresh receipt fingerprint, compare list times against *current*
+            # previews. A competing map in the same time window always vetoes.
+            if screen:
+                low, high = end - 60, end + 60
+                if db.execute("""SELECT 1 FROM message_table m WHERE m.conversation_id<>?
+                        AND (m.send_time BETWEEN ? AND ? OR m.send_time BETWEEN ? AND ?)
+                        AND (m.content_type IN (6,48) OR NOT EXISTS (
+                            SELECT 1 FROM message_table newer WHERE newer.conversation_id=m.conversation_id
+                            AND newer.content_type IS NOT 1011
+                            AND (CASE WHEN newer.send_time>=100000000000 THEN newer.send_time/1000
+                                      ELSE newer.send_time END)>?)) LIMIT 1""",
+                        (cid, low, high, low * 1000, high * 1000 + 999, high)).fetchone():
+                    return None
+            else:
+                low, high = start - 90, end + 90
+                if db.execute("""SELECT 1 FROM message_table WHERE conversation_id<>?
+                        AND (send_time BETWEEN ? AND ? OR send_time BETWEEN ? AND ?) LIMIT 1""",
+                        (cid, low, high, low * 1000, high * 1000 + 999)).fetchone():
+                    return None
+            return str(mid), start, end, body, card["name"], receipt[1], screen, "completed"
+    except (AttributeError, OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+        return None
+
+
+def _visible_completed_opening(pair, visible, header=None, frame=None):
+    lines = ["".join(line.split()).replace("：", ":") for line in visible.splitlines()]
+    clock = time.strftime("%H:%M", time.localtime(pair[1])).lstrip("0")
+    clocks = [i for i, line in enumerate(lines) if line.lstrip("0") == clock]
+    if pair[6]:
+        if not frame or pair[6] != (header, sha256(frame).digest()):
+            return False
+        if not clocks and not any(re.fullmatch(r"\d{1,2}:\d{2}", line) for line in lines):
+            clocks = [-1]
+    if len(clocks) != 1:
+        return False
+
+    def compact(value):
+        return re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", value)
+    suffix = compact(pair[3])[-16:]
+    name = compact(pair[4])
+    transcript = compact("".join(lines[clocks[0] + 1:]))
+    return (len(suffix) == 16 and len(name) >= 4 and transcript.count(suffix) == 1
+            and name in transcript.partition(suffix)[2])
+
+
 def _opening_pair_row(pair, hwnd, draft=""):
     """A list preview can locate a row. Only the original chat can prove identity."""
     from screenshot import encode_png, grab
@@ -4580,6 +4698,8 @@ def _opening_pair_row(pair, hwnd, draft=""):
     divider = _chat_pane_left(pixels, width, height)
     if not divider or win.win32gui.GetForegroundWindow() != hwnd:
         return None
+    if pair[-1] == "completed":
+        return _unread_time_row([(False, pair[2], pair[0])], pair[0], [], hwnd, divider)
     timed_post = pair[-1] == "timed-posted"
     dated_post = pair[-1] == "dated-posted"
     posted = timed_post or dated_post or pair[-1] == "posted"
@@ -5154,6 +5274,18 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     managed = use_binding_cache and remote_cfg.recipient_binding_account_active(account)
     binding = remote_cfg.recipient_bindings(account).get(cid) if managed else None
     search_name = ""
+    completed_pair = None
+    completed_config = None
+
+    def completed_anchor():
+        nonlocal completed_config
+        if (route not in ("auto", "recontact") or not context.get("message_id")
+                or managed or binding or not _brain or (route == "recontact" and not recovery_dispatch)):
+            return None
+        if completed_config is None:
+            completed_config = _brain.opening()
+        return _completed_opening_anchor(store, account, cid, context["message_id"], completed_config)
+
     if use_binding_cache and guard and not managed:
         return "blocked", _RECIPIENT_BLOCKED, ""
     if guard and binding:
@@ -5170,6 +5302,10 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     elif use_native_search or guard:
         name, search_name, conflict = _recipient_search_choice(
             store, cid, allow_session=not managed, allow_cursor_hint=True)
+        if not name and not conflict:
+            completed_pair = completed_anchor()
+            if completed_pair:
+                name = search_name = _UNNAMED_CHAT
         if not name:
             if conflict and managed:
                 _queue_recipient_report(account, cid, "conflict")
@@ -5191,7 +5327,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     if recovery_term and name != recovery_term:
         return "blocked", _RECIPIENT_BLOCKED, ""
     original_search = search_name
-    recovery_mid = (context.get("message_id") if recovery_dispatch and route == "auto"
+    recovery_mid = (context.get("message_id") if recovery_dispatch and route in ("auto", "recontact")
                     and use_native_search and not managed and not binding else None)
     timed_recovery = _timed_job_question(store, account, cid, recovery_mid) if recovery_mid else None
     cursor_guard = use_native_search and (
@@ -5282,6 +5418,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     draft_hint = ""
 
     def same_anchor():
+        if completed_pair:
+            return completed_anchor() == completed_pair
         if posted_opening:
             return _posted_opening(store, account, cid, posted_opening[5], posted_opening[3]) == posted_opening
         if opening_pair and opening_pair[-1] == "job":
@@ -5350,6 +5488,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return not heading or _recipient_heading() == heading
 
     def verified_bubble(visible, frame):
+        if completed_pair:
+            return (_active_preview_row(header_frame[0], unread_row)
+                    and _visible_completed_opening(completed_pair, visible, header_frame, frame))
         if posted_opening:
             if not _active_preview_row(header_frame[0], unread_row):
                 event("history_verification_blocked", check="posted_row")
@@ -5381,7 +5522,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             return matches(reread)
         if _visible_inbound_matches(store, cid, inbound_anchor, visible):
             return True
-        if (route == "auto" and inbound_anchor and str(context.get("message_id")) == inbound_anchor[0]
+        if (route in ("auto", "recontact") and inbound_anchor and str(context.get("message_id")) == inbound_anchor[0]
                 and len(inbound_anchor[1]) >= 6):
             enlarged = _read_recipient_ocr((frame,), "zh-Hans-CN", enlarge_bubble=True)
             if enlarged and _visible_inbound_matches(store, cid, inbound_anchor, enlarged):
@@ -5442,7 +5583,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             if not search_guard:
                 dispatch_after = time.time()
                 return True
-            if recovery_dispatch and dispatch_guard is not None and not dispatch_guard():
+            if recovery_dispatch and route != "recontact" and dispatch_guard is not None and not dispatch_guard():
                 raise _ReplyRoundChanged()
             permitted = authorize is None or authorize()
             if not permitted and route == "recontact" and evidence is not None:
@@ -5500,7 +5641,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             return True
         if prepare_draft and phase != "search":
             return False
-        if phase == "chat" and recovery_dispatch and dispatch_guard is not None and not dispatch_guard():
+        if phase == "chat" and recovery_dispatch and route != "recontact" and dispatch_guard is not None and not dispatch_guard():
             raise _ReplyRoundChanged()
         if phase == "chat" and authorize_before_paste is not None and not authorize_before_paste():
             if route == "recontact" and evidence is not None:
@@ -5751,13 +5892,17 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if (not inbound_anchor and route == "opening" and not managed and cursors_before
                 and cursors_before.get(cid, (0, 0, 0))[2] == 0):
             opening_pair = _opening_clock_pair(store, account, cid)
-        if (route == "auto" and not managed and not binding and context.get("message_id")
+        if (route in ("auto", "recontact") and not managed and not binding and context.get("message_id")
                 and cid in cursors_before and cursors_before[cid][2] == 0
                 and (not inbound_anchor or inbound_anchor[0] != str(context["message_id"])
                      or (timed_recovery and timed_recovery[-2]))):
             opening_pair = timed_recovery or _timed_job_question(store, account, cid, context["message_id"])
             if opening_pair:
                 inbound_anchor = None
+        if (not inbound_anchor and not opening_pair and cid in cursors_before
+                and cursors_before[cid][2] == 0):
+            completed_pair = completed_pair or completed_anchor()
+            opening_pair = completed_pair
         if opening_pair:
             hint = getattr(store, "_recovery_draft_hint", None)
             draft_hint = hint[2] if hint and hint[:2] == (cid, opening_pair[0]) else body
@@ -6496,6 +6641,8 @@ def _attempt_opening_card(store: Store, cid: str, seq: int, version: str, text_i
         status, detail, message_id = _send_opening_card(
             store, cid, card, before, text_id, authorize, authorize_enter, confirmed_frame=confirmed_frame)
     rlog.finish_opening_card(cid, seq, version, "ready" if status == "blocked" else status, detail, message_id)
+    if status == "sent" and not matches:
+        _remember_opening_screen(message_id, confirmed_frame)
     _report_opening_card(cid, seq, status, detail, message_id)
     return status
 
@@ -9395,33 +9542,11 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                             rlog.mark_skipped(mid, cid, "首次接触只播开场，无正文不调用 chat")
                             stats["skipped"] += 1
                             continue
-                        # 开场播完就停：不再补一条针对首句的回复，等客户下一条消息
-                        # （2026-11-25 确认）。开场里已经包含岗位清单和位置卡，再补一条
-                        # 会连着刷屏；客户下一句再走正常问答。
-                        #
-                        # 2026-11-29 例外：补发的开场不能吞掉客户这句话。
-                        # 会话在本机账本里已有更早记录（人工/别处接过、或开场一直
-                        # 失败到今天才成功），说明客户早就在对话中，此时的开场是
-                        # 补发而不是欢迎语，必须继续走 Agent 回答，否则客户问的
-                        # 「明天带行李过去吗」会被直接标成 skipped。
-                        try:
-                            reissued = reviewed_opening or catchup or bool(rlog.has_history(cid, mid))
-                        except Exception as exc:  # noqa: BLE001 查库失败按首次接触处理
-                            reissued = False
-                            log("opening_history_check_failed", level="warning", scope="flow",
-                                message_id=mid, exception_type=type(exc).__name__)
-                        if not reissued:
-                            # 本机账本没记录时再看企微会话本身：人工直接聊过的
-                            # 会话账本里是空的，只看账本会把补发当首次接触。
-                            reissued = _conversation_had_reply(
-                                store, cid, float(it.get("msg_time") or 0))
-                            if reissued:
-                                log("opening_history_from_wecom", scope="flow", message_id=mid)
-                        if reissued and not re.fullmatch(r"[你您]好[！!。]?", str(it.get("in_text") or "").strip()):
-                            log(f"[开场] {name} 判定为补发开场（会话此前已有记录），继续回答客户这句",
-                                scope="flow", message_id=mid)
+                        # Opening receipts cover the welcome, not a question on the same inbound.
+                        if _opening_needs_answer(hint):
+                            log("opening_continue_question", scope="flow", message_id=mid)
                             if not dry and not rlog.reopen_for_reply(mid, cid, catchup=catchup):
-                                log("[开场] 补发后复位待回复失败，本条转人工核对",
+                                log("[开场] 复位待回复失败，本条转人工核对",
                                     level="warning", scope="flow", message_id=mid)
                                 stats["blocked"] += 1
                                 continue
@@ -10272,11 +10397,18 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
         previous_reply_at = _last_reply_at
         _last_reply_at = time.time()
         evidence = {}
+        # authorize() just matched the device-scoped inbound event to this local message.
+        verified_mid = last_inbound[1] if inbound_source and last_inbound else None
         status, detail, message_id = _send_text(
             store, name, cid, content, route="recontact", log_fn=log_fn,
+            message_id=verified_mid, recovery_dispatch=bool(verified_mid),
             require_recipient=True, authorize=authorize, authorize_before_paste=authorize,
             dispatch_guard=authorize, evidence=evidence, command_id=command["id"],
         )
+        if (status == "blocked" and not denial and not message_id and evidence.get("unsent")
+                and detail in (_RECIPIENT_BLOCKED, _RECIPIENT_ALIAS_MISSING)):
+            _last_reply_at = previous_reply_at
+            return "failed", "recontact-deferred:recipient_unverified", ""
         if status not in ("sent", "unknown") and denial.startswith("recontact-deferred:"):
             # Never turn a possibly dispatched attempt into an automatic retry.
             if evidence.get("unsent"):

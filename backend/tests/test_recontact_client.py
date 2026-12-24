@@ -79,6 +79,25 @@ def test_blank_recontact_requires_device_bound_latest_inbound(setup, evidence):
         assert_receipt(bridge, "failed")
 
 
+@pytest.mark.parametrize("unsent", [True, False])
+def test_recontact_only_defers_proven_pre_send_recipient_failure(setup, unsent):
+    agent, store, bridge, command = setup
+    identity = json.dumps([bridge.device_code, CID + ":1"], separators=(",", ":"))
+    command.update(recontact_kind="text", content="方便来面试吗？",
+                   recontact_inbound_source="bridge-inbound:" + sha256(identity.encode()).hexdigest())
+
+    def blocked(*args, **kw):
+        assert kw["message_id"] == "1"
+        assert kw["recovery_dispatch"]
+        kw["evidence"]["unsent"] = unsent
+        return "blocked", agent._RECIPIENT_ALIAS_MISSING, ""
+
+    agent._send_text.side_effect = blocked
+    agent.pump_commands(store, {"cooldown": 0}, bridge=bridge)
+    assert_receipt(bridge, "failed", reason="recontact-deferred:recipient_unverified" if unsent
+                   else agent._RECIPIENT_ALIAS_MISSING)
+
+
 def test_location_uses_text_sender_and_confirmed_target_receipt(setup):
     agent, store, bridge, command = setup
     assert agent.pump_commands(store, {"cooldown": 0}, bridge=bridge)["sent"] == 1

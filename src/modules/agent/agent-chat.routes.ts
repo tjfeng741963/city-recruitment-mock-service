@@ -163,6 +163,31 @@ type AgentLocation = {
   direct?: boolean;
 };
 
+function recentlySentPoint(db: DatabaseSync, device: string, session: string, position: number,
+  point: { lat: number; lng: number }): boolean {
+  // Legacy opening receipts carry position 0 and the sequence, but no coordinates.
+  // Only resolve them against an opening that has not changed since delivery.
+  const deliveries = db.prepare(`SELECT t.reply_json, t.position_id, t.delivery_at
+    FROM agent_execution_trace t WHERE t.device_code=? AND t.session_key=? AND t.position_id IN (0,?)
+      AND t.delivery_status='sent' AND t.status='succeeded'
+      AND instr(t.delivery_message_id, t.session_key || ':')=1 AND length(t.delivery_message_id)>length(t.session_key)+1
+      AND julianday(t.delivery_at) BETWEEN julianday('now','-1 day') AND julianday('now')
+      AND (t.reply_json LIKE '%"location_card"%' OR t.reply_json LIKE '%"location"%')
+    ORDER BY t.delivery_at DESC`).all(device, session, position);
+  for (const row of deliveries) {
+    const reply = safeJson(String(row.reply_json));
+    let card = row.position_id === position ? parseOpeningLocation(reply.location_card) : null;
+    if (reply.kind === "location" && reply.status === "sent") {
+      const items = db.prepare(`SELECT content FROM position_opening
+        WHERE position_id=? AND seq=? AND status='enabled' AND kind='location'
+          AND julianday(updated_at)<=julianday(?)`).all(position, int(reply.seq), String(row.delivery_at));
+      if (items.length === 1) card = parseOpeningLocation(items[0].content);
+    }
+    if (card && card.lat === point.lat && card.lng === point.lng) return true;
+  }
+  return false;
+}
+
 // WeCom and model replies alternate between full-width and ASCII punctuation.
 function containsNavigationLabel(content: string, name: string, address: string): boolean {
   const normalize = (value: string) => value.normalize("NFKC").replace(/\s+/gu, "");
@@ -2018,7 +2043,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         if (matches.length && matches.every(point => point.lng === matches[0].lng && point.lat === matches[0].lat)) {
           // Keep the existing answer to the other questions, including what to bring.
           const { name, address, lat, lng, key } = matches[0];
-          locationChoice.location = { name, address, lat, lng, key };
+          // Only the implicit attachment is optional. A new request or a confirmed
+          // interview has its own delivery path, including the native map card.
+          if (asksForLocation(input) || sessionReset || !hasDeviceConversation
+              || !recentlySentPoint(db, deviceCode, sessionKey, positionId, { lat, lng })) {
+            locationChoice.location = { name, address, lat, lng, key };
+          }
         }
       }
       const { location, clarify, address, direct } = locationChoice;
