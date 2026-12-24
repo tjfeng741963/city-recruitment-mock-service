@@ -59,7 +59,7 @@ function attendanceClause(text: string): { offer: string; question: string } | u
       // Arrival instructions can separate a delivered slot from its confirmation question.
       const previousQuestion = parts.slice(0, index).map(part => /[?？]/u.test(part)).lastIndexOf(true);
       const notice = parts.slice(previousQuestion + 1, index + 1);
-      if (notice.some(part => statesSchedule(part) && /面试|报名|登记|到厂|最近一场/u.test(part))) {
+      if (notice.some(part => statesSchedule(part) && /面试|报名|登记|到厂|最近一场|常规场次|临时场次/u.test(part))) {
         context = notice.join("");
       }
     }
@@ -279,7 +279,7 @@ const eventNumber = (session: string, eventId: string) => {
   return /^\d+$/.test(id) ? BigInt(id) : undefined;
 };
 
-function inboundSource(code: string, session: string, turnId: string) {
+export function inboundSource(code: string, session: string, turnId: string) {
   return "bridge-inbound:" + createHash("sha256").update(JSON.stringify([code, `${session}:${turnId}`])).digest("hex");
 }
 
@@ -356,14 +356,14 @@ export function latestRecruitmentOutbound(db: DatabaseSync, code: string, sessio
 
 /** A reminder sent outside model history must be the actual question this customer answered. */
 export function deliveredReminderForDraft(db: DatabaseSync, code: string, session: string, account: string,
-  turnId: string, input: string, draft: AppointmentSlot, configured: AppointmentHours, prompt: string): boolean | "pending" {
+  turnId: string, input: string, draft: AppointmentSlot | undefined, configured: AppointmentHours, prompt: string): boolean | "pending" {
   if (!isAppointmentConfirmationPrompt(prompt)) return false;
   const latest = appointmentOutbounds(db, code, session, turnId)[0];
   const outboundId = latest && eventNumber(session, latest.eventId);
   const inboundId = eventNumber(session, `${session}:${turnId}`);
   if (!latest || latest.content !== prompt || outboundId === undefined || inboundId === undefined || outboundId >= inboundId) return false;
   const slot = appointmentSlotFromPrompt(prompt, localDate(latest.millis), configured);
-  if (!slot || slot.date !== draft.date || slot.time !== draft.time) return false;
+  if (!slot || (draft && (slot.date !== draft.date || slot.time !== draft.time))) return false;
   const row = db.prepare(`SELECT c.content, m.content AS observed, i.id AS inbound_id, i.content AS answer
     FROM bridge_commands c JOIN bridge_outbound o ON o.device_code=c.device_code
       AND o.contact_id=c.contact_id AND o.event_id=c.message_id
@@ -373,7 +373,7 @@ export function deliveredReminderForDraft(db: DatabaseSync, code: string, sessio
       AND i.source_event_id=? AND i.direction='inbound' AND i.status='received'
     WHERE c.device_code=? AND c.contact_id=? AND c.message_id=?
       AND c.status='succeeded' AND c.simulated=0 AND c.receipt_at IS NOT NULL
-      AND ((c.kind='manual_attachment' AND json_extract(c.attachment_json,'$.kind')='text'
+      AND ((?=1 AND c.kind='manual_attachment' AND json_extract(c.attachment_json,'$.kind')='text'
            AND json_extract(c.attachment_json,'$.account_id')=?)
         OR (c.kind='recontact' AND EXISTS (SELECT 1 FROM recontact_steps s JOIN recontact_jobs j ON j.id=s.job_id
            WHERE s.command_id=c.id AND j.device_code=c.device_code AND j.contact_id=c.contact_id
@@ -383,7 +383,7 @@ export function deliveredReminderForDraft(db: DatabaseSync, code: string, sessio
         WHERE other.device_code=c.device_code AND other.customer_id=c.customer_id
           AND (julianday(other.created_at),other.id)>(julianday(m.created_at),m.id)
           AND (i.id IS NULL OR (julianday(other.created_at),other.id)<(julianday(i.created_at),i.id)))`)
-    .get(inboundSource(code, session, turnId), code, session, latest.eventId, account, account);
+    .get(inboundSource(code, session, turnId), code, session, latest.eventId, Number(Boolean(draft)), account, account);
   if (!row || normalize(String(row.content)) !== prompt || normalize(String(row.observed)) !== prompt) return false;
   // The chat request and the device's message sync run independently.
   if (row.inbound_id === null) return ["ack", "accept"].includes(appointmentConsentSignal(input)) ? "pending" : false;

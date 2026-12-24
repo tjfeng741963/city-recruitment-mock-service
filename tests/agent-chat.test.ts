@@ -657,6 +657,177 @@ describe("agent chat routes", () => {
         .toBe(Number(change === "unique"));
     });
 
+  const factoryPoint = { name: "工厂正大门", address: "测试路28号", lat: 23.2, lng: 113.5 };
+  const detailsRequest = "看下薪资，没问题的话，发给我“名字 手机号码”，可以约时间看车间。";
+  function scheduledRegistration(input: string, now = "2026-12-24T10:22:19+08:00") {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(now));
+    const fixture = recontactFixture(input);
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
+      interview_time: "周一 下午12点-12点半准时到", interview_days: ["周一"], interview_points: [factoryPoint],
+      interview_extra_slots: [{ date: "2027-01-03", start: "12:00", end: "12:30", point: factoryPoint.name }],
+    }), positionId);
+    new DeviceBridgeStore(app.db).saveGroups(fixture.code, [{ name: "预约报名群", conv_id: "R:registration" }], "account");
+    app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.group_chat','R:registration') WHERE json_extract(data_json,'$.device_code')=?")
+      .run(fixture.code);
+    return fixture;
+  }
+
+  it("开场前的问候由已送达的开场承接，报名后先约最近场次，确认后发通知和卡片并转群一次", async () => {
+    const fixture = scheduledRegistration("你好");
+    const { code, contact } = fixture;
+    const bridge = new DeviceBridgeStore(app.db);
+    const model = mockAgentReply({ messages: [{ type: "text", content: "你好，这里是工厂招聘，包吃住。" }] });
+    app.db.prepare("UPDATE agent_messages SET wecom_inbound_id='456' WHERE device_code=? AND direction='inbound'").run(code);
+    vi.advanceTimersByTime(7000);
+    bridge.observeOutbound(code, contact + ":457", contact, detailsRequest, "测试候选人", new Date().toISOString());
+    app.db.prepare("INSERT INTO opening_log(session_key,device_code,position_id,seq,kind,status,created_at) VALUES (?,?,0,1,'text','sent',?)")
+      .run(contact, code, new Date().toISOString());
+    vi.advanceTimersByTime(6000);
+    bridge.observeOutbound(code, contact + ":458", contact, "[位置]", "测试候选人", new Date().toISOString());
+    const greeting = (await fixture.chat()).json();
+    expect(greeting.reply).toMatchObject({ skip: true, messages: [] });
+    vi.advanceTimersByTime(60_000);
+    const text = "张小明 13800138000";
+    fixture.recordInbound("459", text);
+    const result = (await fixture.chat({ text, turn_id: "459" })).json();
+    expect(result.archive).toMatchObject({ name: "张小明", phone: "13800138000", interview_date: "2026-12-28", interview_time: "12:00", interview_confirmed: false });
+    const prompt = result.reply.messages[0].content;
+    expect(prompt).toContain("2026-12-28");
+    expect(prompt).toMatch(/能来面试吗/);
+    expect(result.location_card).toBeUndefined();
+    expect(model).not.toHaveBeenCalled();
+    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands").get()?.n).toBe(0);
+    vi.advanceTimersByTime(1000);
+    bridge.observeOutbound(code, contact + ":460", contact, prompt, "测试候选人", new Date().toISOString());
+    fixture.recordInbound("461", "好");
+    const accepted = { text: "好", turn_id: "461", ordered_reply: true, durable_appointment_delivery: true };
+    const response = (await fixture.chat(accepted)).json();
+    expect(response).toMatchObject({ appointment_confirmation: true, location_card: factoryPoint, archive: { interview_confirmed: true } });
+    expect((await fixture.chat(accepted)).json().trace_id).toBe(response.trace_id);
+    expect(app.db.prepare("SELECT status FROM bridge_commands WHERE contact_id='R:registration'").all()).toEqual([{ status: "queued" }]);
+  });
+
+  it("常规休息日跳过后邀约临时场次，不能把报名当成确认", async () => {
+    const fixture = scheduledRegistration("张小明 13800138000");
+    observeRecruitmentText(fixture, detailsRequest);
+    app.db.prepare("INSERT INTO service_position_holidays(position_id,holiday_date) VALUES (?,'2026-12-28')").run(positionId);
+    const result = (await fixture.chat()).json();
+    expect(result.archive).toMatchObject({ interview_date: "2027-01-03", interview_time: "12:00", interview_confirmed: false });
+    expect(result.reply.messages[0].content).toContain("2027-01-03");
+    expect(result.location_card).toBeUndefined();
+  });
+
+  it("报名邀约后新增休息日，客户确认时要重查场次", async () => {
+    const fixture = scheduledRegistration("张小明 13800138000");
+    observeRecruitmentText(fixture, detailsRequest);
+    const offer = (await fixture.chat()).json().reply.messages[0].content;
+    const bridge = new DeviceBridgeStore(app.db);
+    bridge.observeOutbound(fixture.code, fixture.contact + ":457", fixture.contact, offer, "测试候选人", new Date().toISOString());
+    app.db.prepare("INSERT INTO service_position_holidays(position_id,holiday_date) VALUES (?,'2026-12-28')").run(positionId);
+    vi.advanceTimersByTime(5000);
+    fixture.recordInbound("458", "好的");
+    const result = (await fixture.chat({ text: "好的", turn_id: "458", ordered_reply: true, durable_appointment_delivery: true })).json();
+    expect(result.archive.interview_confirmed).toBe(false);
+    expect(result.reply.messages[0].content).toContain("2027-01-03");
+    expect(result.location_card).toBeUndefined();
+    expect(app.db.prepare("SELECT COUNT(*) n FROM bridge_commands").get()?.n).toBe(0);
+  });
+
+  it.each(["1月11日", "1月12日"])("跨句的常规场次与到厂问题日期须一致 %s", async date => {
+    const fixture = scheduledRegistration("好的");
+    const prompt = "好的，那按常规场次给你留名额：2027年1月11日（周一）中午12点-12点半，到工厂正大门（测试路28号），到了直接电话或发信息给我。带身份证，别穿拖鞋凉鞋短裤背心。\n\n" + date + "能到厂面试吗？";
+    app.db.prepare("INSERT INTO agent_session(session_key,position_id,context_json) VALUES (?,?,?)")
+      .run(fixture.contact, positionId, JSON.stringify([{ role: "agent", reply: { messages: [{ type: "text", content: prompt }] } }]));
+    app.db.prepare("INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time) VALUES (?,?,'张小明','13800138000','2027-01-11','12:00')")
+      .run(fixture.contact, positionId);
+    observeRecruitmentText(fixture, prompt, "454");
+    observeRecruitmentText(fixture, "[位置]");
+    mockAgentReply({ skip: true });
+    const result = (await fixture.chat({ ordered_reply: true, durable_appointment_delivery: true })).json();
+    expect(result.archive.interview_confirmed).toBe(date === "1月11日");
+    if (date === "1月11日") expect(result).toMatchObject({ appointment_confirmation: true, location_card: factoryPoint });
+  });
+
+  it.each(["ready", "human", "changed"])("无场次的待安排只补一次，发送前复核最新出站和排期 %s", async change => {
+    const fixture = scheduledRegistration("张小明 13800138000");
+    const { code, contact } = fixture;
+    observeRecruitmentText(fixture, detailsRequest);
+    app.db.prepare("INSERT INTO agent_archive(session_key,position_id,name,phone) VALUES (?,?,'张小明','13800138000')")
+      .run(contact, positionId);
+    app.db.prepare("UPDATE agent_messages SET wecom_inbound_id='456' WHERE device_code=? AND direction='inbound'").run(code);
+    const bridge = new DeviceBridgeStore(app.db);
+    vi.advanceTimersByTime(1000);
+    bridge.observeOutbound(code, contact + ":457", contact, "报名信息已收到，面试时间待安排。", "测试候选人", new Date().toISOString());
+    queueDueRecontact(app.db, code, Date.now(), true, true);
+    if (change === "human") bridge.observeOutbound(code, contact + ":458", contact, "[引用]", "测试候选人", new Date().toISOString());
+    if (change === "changed") app.db.prepare("INSERT INTO service_position_holidays(position_id,holiday_date) VALUES (?,'2026-12-28')").run(positionId);
+    queueDueRecontact(app.db, code, Date.now());
+    const command = bridge.claim(code, "", true);
+    if (change !== "ready") return expect(command).toBeNull();
+    expect(command).toMatchObject({ contact_id: contact, content: expect.stringContaining("2026-12-28") });
+    expect(bridge.claim(code, "", true)).toBeNull();
+    bridge.receipt(code, command!.id, command!.lease_token, "succeeded", contact + ":458");
+    bridge.observeOutbound(code, contact + ":458", contact, command!.content, "测试候选人", new Date().toISOString());
+    vi.advanceTimersByTime(2000);
+    fixture.recordInbound("459", "好的");
+    mockAgentReply({ skip: true });
+    expect((await fixture.chat({ text: "好的", turn_id: "459", ordered_reply: true, durable_appointment_delivery: true })).json())
+      .toMatchObject({ appointment_confirmation: true, location_card: factoryPoint, archive: { interview_confirmed: true } });
+  });
+
+  it.each(["ready", "changed", "takeover", "no-proof", "newer", "holiday", "human", "unknown"])(
+    "已跳过的常规场次确认只补缺失步骤，等真实私聊出站再转群 %s", change => {
+    const { code, contact, recordInbound } = scheduledRegistration("好的");
+    const bridge = new DeviceBridgeStore(app.db);
+    const claim = () => new DeviceBridgeStore(app.db).claim(code, "", true, false, false, false, true);
+    const prompt = "按常规场次给你留名额：2027年1月11日（周一）中午12点-12点半，到工厂正大门。带身份证。1月11日能到厂面试吗？";
+    const ago = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
+    app.db.prepare("UPDATE agent_messages SET wecom_inbound_id='456' WHERE device_code=? AND direction='inbound'").run(code);
+    app.db.prepare("INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time) VALUES (?,?,'张小明','13800138000','2027-01-11','12:00')")
+      .run(contact, positionId);
+    app.db.prepare("INSERT INTO position_opening(position_id,seq,kind,content,status) VALUES (?,99,'location',?,'enabled')")
+      .run(positionId, JSON.stringify(factoryPoint));
+    bridge.observeOutbound(code, contact + ":454", contact, prompt, "测试候选人", ago(20));
+    bridge.observeOutbound(code, contact + ":455", contact, "[位置]", "测试候选人", ago(16));
+    app.db.prepare(`INSERT INTO agent_execution_trace(trace_id,session_key,device_code,position_id,engine,status,request_text,reply_json,created_at,delivery_status,delivery_message_id)
+      VALUES ('offer',?,?,?,'agent','succeeded','时间',?,?,'sent',?)`)
+      .run(contact, code, positionId, JSON.stringify({ messages: [{ type: "text", content: prompt }], location_card: factoryPoint }), ago(24), contact + ":455");
+    vi.advanceTimersByTime(35_000);
+    if (change !== "no-proof") app.db.prepare(`INSERT INTO agent_execution_trace(trace_id,session_key,device_code,position_id,engine,status,request_text,reply_json,created_at)
+      VALUES ('skip',?,?,?,'agent','succeeded','好的','{"skip":true,"messages":[]}',?)`).run(contact, code, positionId, ago(5));
+    if (change === "takeover") app.db.prepare("UPDATE agent_conversations SET takeover=1 WHERE device_code=?").run(code);
+    if (change === "changed") app.db.prepare("UPDATE agent_archive SET interview_date='2027-01-18' WHERE session_key=?").run(contact);
+    if (change === "holiday") app.db.prepare("INSERT INTO service_position_holidays(position_id,holiday_date) VALUES (?,'2027-01-11')").run(positionId);
+    if (change === "human") bridge.observeOutbound(code, contact + ":457", contact, "已登记", "测试候选人", ago(2));
+    const text = claim();
+    if (!["ready", "newer", "unknown"].includes(change)) return expect(text).toBeNull();
+    expect(text).toMatchObject({ contact_id: contact, content: expect.stringContaining("2027-01-11 12:00"), attachment: { kind: "text" } });
+    expect(claim()).toBeNull();
+    if (change === "unknown") {
+      bridge.receipt(code, text!.id, text!.lease_token, "unknown");
+      return expect(claim()).toBeNull();
+    }
+    bridge.receipt(code, text!.id, text!.lease_token, "succeeded", contact + ":457");
+    expect(claim()).toBeNull();
+    bridge.observeOutbound(code, contact + ":457", contact, text!.content, "测试候选人", new Date().toISOString());
+    if (change === "newer") recordInbound("458", "改天吧");
+    const card = claim();
+    if (change === "newer") return expect(card).toBeNull();
+    expect(card).toMatchObject({ contact_id: contact, after_command_id: text!.id, attachment: { kind: "location", location: factoryPoint } });
+    vi.advanceTimersByTime(5000);
+    bridge.receipt(code, card!.id, card!.lease_token, "succeeded", contact + ":458");
+    expect(claim()).toBeNull();
+    bridge.observeOutbound(code, contact + ":458", contact, "[位置]", "测试候选人", new Date().toISOString());
+    const group = claim() ?? claim();
+    expect(group).toMatchObject({ contact_id: "R:registration", content: expect.stringContaining("张小明 13800138000") });
+    bridge.receipt(code, group!.id, group!.lease_token, "succeeded", "R:registration:459");
+    expect(claim()).toBeNull();
+    expect(app.db.prepare("SELECT interview_confirmed,group_notified FROM agent_archive WHERE session_key=?").get(contact))
+      .toMatchObject({ interview_confirmed: 1, group_notified: 1 });
+    expect(app.db.prepare("SELECT count(*) n FROM bridge_commands WHERE device_code=?").get(code)?.n).toBe(3);
+  });
+
   it("records separately submitted details without asking for a slot or promising an unbooked one", async () => {
     const fixture = recontactFixture("可以来面试");
     const model = mockAgentReply({ messages: [{ type: "text", content: "你哪天有空？" }] });

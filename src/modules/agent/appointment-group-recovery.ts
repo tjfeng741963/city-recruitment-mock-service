@@ -8,10 +8,13 @@ import type { DeviceBridgeStore } from "../messaging/device-bridge.js";
 import { isDirectRecipient } from "../messaging/recipient-binding.js";
 import { deviceReplyProvider } from "../dify/dify-reply.js";
 import { replyModePending } from "../dify/reply-mode-transition.js";
-import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, asksBothToAttend, isUnrelatedAppointmentQuestion } from "./appointment-consent.js";
+import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, asksBothToAttend, inboundSource, isUnrelatedAppointmentQuestion, recentAgentAppointment } from "./appointment-consent.js";
+import { conversationAttachments } from "./conversation-attachments.js";
+import { recontactTarget } from "../recontact/recontact.js";
+import { interviewSchedule, validateInterview } from "../dify/dify-interview.js";
 import { allowedPoints, pointToMinutes } from "./interview-time-guard.js";
 import { attendanceReply, saveMultiApplicantRegistration, submittedPair, type MultiApplicantScope } from "./multi-applicant-registration.js";
-import { appointmentSettings, privateAppointmentNotice, renderTemplate } from "./appointment-dispatch.js";
+import { appointmentSettings, pendingAppointmentNotice, privateAppointmentNotice, renderTemplate } from "./appointment-dispatch.js";
 import { buildArchiveNoticeLine, groupNoticeAlreadyQueued, markGroupNoticeQueued } from "./archive-notify.js";
 import { oldCustomerPolicy } from "./old-customers.js";
 import { accountPaused } from "./reply-owner.js";
@@ -222,23 +225,111 @@ export function recoverMissingGroupNotices(db: DatabaseSync, code: string, accou
   }
 }
 
+/** Continue one step of an unanswered, witnessed attendance turn. Called inside the idle claim savepoint. */
+export function nextSkippedConfirmation(db: DatabaseSync, bridge: DeviceBridgeStore, code: string, now: number) {
+  const hour = new Date(now + 8 * 3600_000).getUTCHours();
+  if (hour < 9 || hour >= 21) return;
+  const candidates = db.prepare(`SELECT c.id,a.session_key,a.position_id,a.phone,p.data_json
+    FROM agent_conversations c JOIN bridge_devices b USING(device_code,account_id,tenant_id)
+    JOIN agent_archive a ON a.session_key=c.external_conversation_id
+    JOIN service_positions p ON p.id=a.position_id AND p.status='enabled'
+    WHERE c.device_code=? AND c.state='active' AND c.takeover=0 AND a.interview_confirmed=0 AND a.group_notified=0
+      AND COALESCE(a.arrival_status,'')='' AND a.interview_date>=? AND a.interview_time<>'' AND a.name<>'' AND length(a.phone)=11
+      AND NOT EXISTS (SELECT 1 FROM agent_multi_applicant_drafts v WHERE v.device_code=c.device_code
+        AND v.account_id=c.account_id AND v.session_key=a.session_key)
+      AND NOT EXISTS (SELECT 1 FROM bridge_commands k WHERE k.device_code=c.device_code AND k.contact_id=a.session_key
+        AND k.status IN ('claimed','queued','unknown'))
+      AND NOT EXISTS (SELECT 1 FROM bridge_commands g WHERE g.idempotency_key='group-notify:'||a.session_key)
+      AND EXISTS (SELECT 1 FROM agent_execution_trace t WHERE t.session_key=a.session_key AND t.device_code=c.device_code
+        AND t.position_id=a.position_id AND t.engine='agent' AND t.status='succeeded' AND t.delivery_status=''
+        AND julianday(t.created_at)>=julianday(?) AND json_valid(t.reply_json) AND json_extract(t.reply_json,'$.skip')=1)`)
+    .all(code, new Date(now).toISOString().slice(0,10), new Date(now - 86_400_000).toISOString());
+  if (!candidates.length || appointmentSettings(db, code).enabled || accountPaused(db, code)) return;
+  const binding = deviceInviteGroupBinding(db, code);
+  const group = binding.startsWith("R:") && resolveDeviceInviteGroup(db, code, binding);
+  if (!group) return;
+  for (const row of candidates) {
+    const target = recontactTarget(db, Number(row.id), 0, now);
+    if (!target || target.reason || target.provider !== "agent" || target.position_id !== row.position_id
+        || target.contact_id !== row.session_key || !/^1[3-9]\d{9}$/u.test(String(row.phone))
+        || now - target.inbound_at > 86_400_000 || now - target.inbound_at < 30_000) continue;
+    const { contact_id: session, customer_id: customer, account_id, position_id: position, baseline_inbound_id: id } = target;
+    const notice = pendingAppointmentNotice(db, code, session);
+    if (!notice?.location || groupNoticeAlreadyQueued(db, code, session, notice.date)) continue;
+    const messages = db.prepare(`SELECT m.id,m.direction,m.content,m.status,m.wecom_inbound_id,m.source_event_id,m.created_at,o.event_id
+      FROM agent_messages m LEFT JOIN bridge_outbound o ON o.device_code=m.device_code AND o.contact_id=?
+        AND o.source_event_id=m.source_event_id
+      WHERE m.device_code=? AND m.customer_id=? AND m.tenant_id=?
+      ORDER BY julianday(m.created_at) DESC,m.id DESC LIMIT 5`).all(session,code,customer,target.tenant_id);
+    const index = messages.findIndex(m => m.id === id);
+    if (index < 0 || index > 2) continue;
+    const [answer, card, offer] = messages.slice(index);
+    if (answer.status !== "received" || answer.source_event_id !== inboundSource(code, session, String(answer.wecom_inbound_id))
+        || !["好","好的","可以","行","没问题"].includes(String(answer.content))
+        || card?.content !== "[位置]" || !card.event_id || !offer?.event_id
+        || !/(?:常规|临时)场次/u.test(String(offer.content)) || !/能到厂面试吗[？?]$/u.test(String(offer.content))
+        || !String(offer.content).includes(notice.location.name) || asksBothToAttend(String(offer.content))
+        || groupAlreadyContainsRegistration(db, group.conv_id, String(row.phone), String(offer.created_at))) continue;
+    const traces = db.prepare(`SELECT request_text,delivery_status,delivery_message_id,reply_json,julianday(created_at)>=julianday(?) AS after_answer
+      FROM agent_execution_trace WHERE device_code=? AND session_key=? AND position_id=? AND engine='agent'
+        AND status='succeeded' ORDER BY julianday(created_at) DESC,rowid DESC LIMIT 2`)
+      .all(answer.created_at,code,session,position);
+    const [skip, sent] = traces;
+    if (!sent || !skip.after_answer || skip.request_text !== answer.content || skip.delivery_status || skip.delivery_message_id
+        || sent.delivery_status !== "sent" || sent.delivery_message_id !== card.event_id) continue;
+    if (!db.prepare("SELECT json_valid(?) AND json_valid(?) AS valid").get(skip.reply_json,sent.reply_json)?.valid) continue;
+    const skipped = JSON.parse(String(skip.reply_json));
+    const reply = JSON.parse(String(sent.reply_json));
+    const point = interviewLocation(reply?.location_card);
+    if (skipped?.skip !== true || skipped.messages?.length !== 0 || skipped.handoff || skipped.done
+        || reply?.messages?.length !== 1 || reply.messages[0]?.content !== offer.content
+        || !point || point.name !== notice.location.name || point.address !== notice.location.address
+        || point.lat !== notice.location.lat || point.lng !== notice.location.lng) continue;
+    const facts = normalizePositionFacts(JSON.parse(String(row.data_json)));
+    const hours = String(facts.interview_time || facts.interview_time_text || "");
+    const schedule = interviewSchedule(db,position,{interview_time:hours});
+    const consent = recentAgentAppointment(db,code,session,String(answer.wecom_inbound_id),[String(offer.content)],hours);
+    if (!consent?.immediate || consent.arrivalInstruction || consent.date !== notice.date || consent.time !== notice.time
+        || schedule.points.length !== 1 || "error" in validateInterview(db,position,schedule,notice.date,notice.time,point.name,new Date(now))) continue;
+    const asset = conversationAttachments(db,code).find(item => item.kind === "location" && item.location.name === point.name
+      && item.location.address === point.address && item.location.lat === point.lat && item.location.lng === point.lng);
+    if (!asset) continue;
+    const key = "skipped-appointment:" + id;
+    const previous = db.prepare(`SELECT id,content,message_id,status,simulated,receipt_at,attachment_json FROM bridge_commands
+      WHERE device_code=? AND contact_id=? AND customer_id=? AND idempotency_key=?`);
+    const text = previous.get(code,session,customer,key + ":text");
+    if (!text && index === 0) return { target, key:key + ":text", prompt:notice.text, attachment:{kind:"text", account_id}, after:null };
+    if (!text || index === 0 || text.status !== "succeeded" || text.simulated || !text.receipt_at
+        || text.message_id !== messages[index-1].event_id || text.content !== notice.text || messages[index-1].content !== notice.text
+        || JSON.parse(String(text.attachment_json)).account_id !== account_id) continue;
+    const location = previous.get(code,session,customer,key + ":location");
+    if (!location && index === 1) return { target, key:key + ":location", prompt:"[位置卡] " + point.name,
+      attachment:{ ...asset, account_id }, after:String(text.id) };
+    if (index === 2 && location?.status === "succeeded" && location.message_id === messages[0].event_id && messages[0].content === "[位置]") {
+      reconcileAppointmentGroup(db,bridge,code,session,String(text.id),String(location.id),true);
+    }
+  }
+}
+
 /** Recover a missed group notice only after matching the already delivered private confirmation pair. */
 export function recoverAppointmentGroupNotice(db: DatabaseSync, bridge: DeviceBridgeStore, code: string, session: string,
   textId: string, locationId: string) {
-  const blocked = (detail: string) => ({ detail } as const);
   db.exec("BEGIN IMMEDIATE");
   try {
-    const result = reconcile();
+    const result = reconcileAppointmentGroup(db,bridge,code,session,textId,locationId,false);
     db.exec("COMMIT");
     return result;
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
   }
+}
 
-  function reconcile() {
+function reconcileAppointmentGroup(db: DatabaseSync, bridge: DeviceBridgeStore, code: string, session: string,
+    textId: string, locationId: string, invitationHasCard: boolean) {
+    const blocked = (detail: string) => ({ detail } as const);
     const device = bridge.status(code);
-    const booking = db.prepare(`SELECT a.*,c.customer_id,c.takeover,c.recruit_status,c.state,p.data_json
+    const booking = db.prepare(`SELECT a.*,c.customer_id,c.tenant_id AS conversation_tenant,c.takeover,c.recruit_status,c.state,p.data_json
       FROM agent_archive a JOIN agent_conversations c ON c.external_conversation_id=a.session_key AND c.device_code=?
       JOIN bridge_contacts b ON b.device_code=c.device_code AND b.customer_id=c.customer_id AND b.contact_id=a.session_key
       JOIN service_positions p ON p.id=a.position_id AND p.status='enabled'
@@ -297,9 +388,10 @@ export function recoverAppointmentGroupNotice(db: DatabaseSync, bridge: DeviceBr
     }
 
     const recent = db.prepare(`SELECT id,direction,status,content,created_at,source_event_id,julianday(created_at) AS stamp
-      FROM agent_messages WHERE device_code=? AND customer_id=? ORDER BY julianday(created_at) DESC,id DESC LIMIT 4`)
+      FROM agent_messages WHERE device_code=? AND customer_id=? ORDER BY julianday(created_at) DESC,id DESC LIMIT 5`)
       .all(code,booking.customer_id as number);
-    const [latestCard,latestText,inbound,invitation] = recent;
+    const [latestCard,latestText,inbound] = recent;
+    const invitation = recent[invitationHasCard ? 4 : 3];
     if (latestCard?.id !== card.observed_id || latestText?.id !== text.observed_id || inbound?.direction !== "inbound"
       || inbound.status !== "received" || !String(inbound.source_event_id).startsWith("bridge-inbound:")
       || invitation?.direction !== "outbound" || invitation.status !== "sent"
@@ -338,11 +430,10 @@ export function recoverAppointmentGroupNotice(db: DatabaseSync, bridge: DeviceBr
       interviewAddress:point.address});
     const proof = JSON.stringify({kind:"recovered_group_notice",account_id:device.account_id,text_id:textId,card_id:locationId,
       inbound_id:inbound.id,customer_id:booking.customer_id,position_id:booking.position_id,date,time,offer_at:invitation.created_at});
-    db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,created_at,attachment_json)
-      VALUES (?,?,?,?,?,?,?,?)`).run(id,code,customerId,group.conv_id,content,key,Date.now(),proof);
+    db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,created_at,attachment_json,tenant_id)
+      VALUES (?,?,?,?,?,?,?,?,?)`).run(id,code,customerId,group.conv_id,content,key,Date.now(),proof,booking.conversation_tenant);
     markGroupNoticeQueued(db, code, session, date, content);
     return {command_id:id,status:"queued"} as const;
-  }
 }
 
 /** Recheck the recovered booking when the Windows sender actually claims the group notice. */

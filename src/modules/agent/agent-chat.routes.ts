@@ -55,7 +55,8 @@ import {
 import { devicePositionId } from "../../shared/device-factories.js";
 import { openingVersion } from "../../shared/opening-version.js";
 import { parseOpeningLocation } from "../../shared/opening-location.js";
-import { acceptsInterviewRegistration, interviewRegistrationDetails, interviewRegistrationReply, recruitmentAcknowledgement, recruitmentAckReply, requestsRegistrationDetails } from "./recruitment-acknowledgement.js";
+import { acceptsInterviewRegistration, interviewRegistrationDetails, interviewRegistrationReply, recruitmentAcknowledgement,
+  recruitmentAckReply, requestsRegistrationDetails, registrationInvitation, registrationOfferPrefix, offeredRegistrationStillOpen } from "./recruitment-acknowledgement.js";
 import { recoverAppointmentGroupNotice } from "./appointment-group-recovery.js";
 import { prepareMultiApplicantRegistration, saveMultiApplicantRegistration, timingFeedback } from "./multi-applicant-registration.js";
 
@@ -1644,7 +1645,9 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     const draftSlot = consentDraft && !consentDraft.interview_confirmed
       && appointmentTime(String(consentDraft.interview_date || ""), String(consentDraft.interview_time || "")) > Date.now()
       ? { date: String(consentDraft.interview_date), time: String(consentDraft.interview_time) } : undefined;
-    if (confirmationIdentity && draftSlot && deliveredRecruitment?.text) {
+    if (confirmationIdentity && deliveredRecruitment?.text && (draftSlot || (!consentDraft?.interview_confirmed
+        && !consentDraft?.interview_date && !consentDraft?.interview_time && consentDraft?.name && consentDraft.phone
+        && deliveredRecruitment.text.startsWith(registrationOfferPrefix)))) {
       const reminder = deliveredReminderForDraft(db, deviceCode, sessionKey, confirmationIdentity.account_id,
         turnId, input, draftSlot, interviewHours, deliveredRecruitment.text);
       if (reminder === "pending") {
@@ -1765,6 +1768,20 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         .filter(item => item.text && item.text !== "[媒体]" && !recruitmentAcknowledgement(item.text))
         .sort((a, b) => (Date.parse(b.at || "") || 0) - (Date.parse(a.at || "") || 0))[0]?.text || "";
       const hasRegistrationContext = directAppointment && hasDeviceConversation && !sessionReset;
+      const greeting = hasRegistrationContext && /^(?:你好|您好|哈喽|在吗)[啊呀嘛~～！!？?。\s]*$/u.test(input);
+      // A greeting can be queued before the fixed opening, then processed after both receipts.
+      const greetedByOpening = greeting && device && db.prepare(`SELECT 1 FROM opening_log l
+        JOIN agent_conversations c ON c.device_code=l.device_code AND c.external_conversation_id=l.session_key
+        JOIN agent_messages m ON m.device_code=c.device_code AND m.customer_id=c.customer_id
+        WHERE l.device_code=? AND l.session_key=? AND l.position_id IN (0,?) AND l.kind='text' AND l.status='sent'
+          AND c.account_id=? AND m.direction='inbound' AND m.wecom_inbound_id=? AND m.content=?
+          AND julianday(l.created_at) BETWEEN julianday(m.created_at) AND julianday(m.created_at,'+5 minutes')`)
+        .get(deviceCode, sessionKey, positionId, device.account_id, turnId, input);
+      if (greetedByOpening) {
+        const reply = { skip: true, messages: [] };
+        saveTrace("succeeded", { reply });
+        return { ok: true, trace_id: traceId, evidence, session_key: sessionKey, reply };
+      }
       const registrationAlreadyBooked = Boolean(consentDraft?.interview_confirmed
         && appointmentTime(String(consentDraft.interview_date || ""), String(consentDraft.interview_time || "")) > Date.now());
       const latestOutbound = acknowledgement || (hasRegistrationContext && (!consentDraft?.interview_confirmed || registrationAlreadyBooked)
@@ -1796,7 +1813,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         && registrationContact.phone_received
         && hasDeliveredArrivalForDraft(db, deviceCode, sessionKey, turnId, draftSlot, interviewHours, deliveredRecruitment?.text);
       const clarifySymbol = hasRegistrationContext && /^[\p{P}\p{S}\s]+$/u.test(input) && !isEmojiOnly(input);
-      const preparedText = multi?.message || confirmedShiftAnswer || (clarifySymbol ? "你想了解哪一点？我给你说明一下。" : (clarifyDraft || confirmRegistrationSlot) && draftSlot
+      const registrationOffer = directRegistration && !multi && registrationContact?.name && registrationContact.phone_received
+        && !activeInvitation && !consentDraft?.interview_confirmed && !consentDraft?.interview_date && !consentDraft?.interview_time
+        ? registrationInvitation(db, positionId, facts, Date.now()) : undefined;
+      const greetingReply = greeting && (deliveredRecruitment?.opening || requestsRegistrationDetails.test(deliveredRecruitment?.text || ""))
+        ? "你好，有什么想了解的？" : "";
+      const preparedText = multi?.message || confirmedShiftAnswer || registrationOffer || greetingReply || (clarifySymbol ? "你想了解哪一点？我给你说明一下。" : (clarifyDraft || confirmRegistrationSlot) && draftSlot
         ? (confirmRegistrationSlot ? "报名信息已收到。" : "") + `面试安排是${draftSlot.date} ${draftSlot.time}，你确定能来吗？` : directRegistration
         ? ((registrationAlreadyBooked || (acceptsRegistration && activeInvitation)) && registrationContact?.name && registrationContact.phone_received
           ? "收到，面试信息已登记。" : interviewRegistrationReply(registrationContact?.name ?? "", registrationContact?.phone_received ?? false))
@@ -1938,7 +1960,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           replyPayload.skip = false;
           const available = [recurringHours, extraInterviewLabel(slots)].filter(Boolean).join("。");
           replyPayload.messages = [{ type: "text", content: `这天没有开放面试。可约安排是${available}。你哪天方便？` }];
-        } else if (choice.length && !confirmsExtra && !replyPayload.done && !replyPayload.handoff) {
+        } else if (choice.length && !registrationOffer && !confirmsExtra && !replyPayload.done && !replyPayload.handoff) {
           replyPayload.interview = uniquePoint
             ? { date: uniquePoint.date, time: uniquePoint.start, confirmed: false }
             : { date: "", time: "", confirmed: false };
@@ -1988,7 +2010,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const locationChoice = !replyPayload.handoff && !replyPayload.done
         ? gatewayFallbackLocation ?? chooseAgentLocation(input, positionData, previousQuestion) : {};
       // A complete navigation label in the reply must travel with its configured map point.
-      if (!locationChoice.location && !locationChoice.clarify && !locationChoice.address && !replyPayload.skip
+      if (!registrationOffer && !locationChoice.location && !locationChoice.clarify && !locationChoice.address && !replyPayload.skip
           && !replyPayload.handoff && !replyPayload.done && !locationSendRefused.test(input)
           && !otherLocationRequest.test(input) && !/不用导航|不要定位|别发位置/u.test(input)) {
         const matches = flowLocationOptions(positionData).filter(point => replyPayload.messages.some(message =>
@@ -2086,7 +2108,18 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const signal = appointmentConsentSignal(consentQuery);
         const modelConfirmed = replyPayload.interview.confirmed === true;
         const ambiguousEmoji = signal === "other" && isEmojiOnly(consentText);
-        const invitation = recentInvitation();
+        let invitation = recentInvitation();
+        if (!previousConfirmed && !multi && invitation?.immediate && (signal === "ack" || signal === "accept")
+            && invitation.deliveredText.startsWith(registrationOfferPrefix) && !replyPayload.handoff && !replyPayload.done
+            && !offeredRegistrationStillOpen(db, positionId, facts, invitation)) {
+          const alternative = registrationInvitation(db, positionId, facts, Date.now());
+          replyPayload.messages = [{ type: "text", content: "原场次有变动。" + (alternative || "你哪天方便来面试？") }];
+          replyPayload.skip = false;
+          archive.interview_date = "";
+          archive.interview_time = "";
+          interviewTimeChanged = true;
+          invitation = undefined;
+        }
         const proposed = !replyPayload.skip && !replyPayload.handoff && !replyPayload.done
           ? replyPayload.messages.flatMap(message => {
             const slot = message.type === "text" && message.content ? appointmentSlotFromPrompt(message.content, today, interviewHours) : undefined;

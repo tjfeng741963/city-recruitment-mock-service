@@ -11,7 +11,7 @@ import { directRecipientPeer, isDirectRecipient, readRecipientBinding } from "..
 import { oldCustomerPolicy } from "../agent/old-customers.js";
 import { accountPaused } from "../agent/reply-owner.js";
 import { appointmentConsentSignal, appointmentTime, hasDeliveredArrivalForDraft, isAppointmentConfirmationPrompt, latestRecruitmentOutbound, recentAgentAppointment } from "../agent/appointment-consent.js";
-import { interviewRegistrationDetails, interviewRegistrationReply, pendingRegistrationText } from "../agent/recruitment-acknowledgement.js";
+import { interviewRegistrationDetails, interviewRegistrationReply, pendingRegistrationText, registrationInvitation } from "../agent/recruitment-acknowledgement.js";
 import { parseInterviewSchedule, type InterviewSchedule, interviewRoundTimes } from "./interview-schedule.js";
 import { interviewReminderBooking } from "./interview-reminder.js";
 import { liveOpeningRecontact } from "./opening-recontact.js";
@@ -1119,10 +1119,12 @@ function pendingRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, no
         AND (julianday(next.created_at),next.id)>(julianday(i.created_at),i.id))`)
     .get(target.device_code, target.customer_id, target.baseline_inbound_id, target.contact_id, target.position_id, pendingRegistrationText) as
       {name:string;phone:string;date:string;time:string;data_json:string;turn:string;details:string} | undefined;
-  if (!row?.name || !/^1\d{10}$/.test(row.phone) || !/^\d+$/.test(row.turn) || !(appointmentTime(row.date, row.time) > now)) return;
+  if (!row?.name || !/^1\d{10}$/.test(row.phone) || !/^\d+$/.test(row.turn)) return;
   const offer = latestRecruitmentOutbound(db, target.device_code, target.contact_id, row.turn)?.text;
   if (!offer || !interviewRegistrationDetails(row.details, offer, row.name, row.phone)) return;
   const facts = normalizePositionFacts(JSON.parse(row.data_json));
+  if (!row.date && !row.time) return registrationInvitation(db, target.position_id, facts, now);
+  if (!(appointmentTime(row.date, row.time) > now)) return;
   const hours = String(facts.interview_time || facts.interview_time_text || "");
   if (!hasDeliveredArrivalForDraft(db, target.device_code, target.contact_id, row.turn, row, hours, offer)
       && !visitBeforeDetails(db, target, row, hours)) return;
@@ -1211,7 +1213,7 @@ function prepareRegistrationQuestions(db: DatabaseSync, device: string, now: num
     JOIN agent_archive a ON a.session_key=c.external_conversation_id
     JOIN agent_messages m ON m.device_code=c.device_code AND m.customer_id=c.customer_id
     WHERE c.device_code=? AND a.interview_confirmed=0 AND a.group_notified=0
-      AND a.interview_date<>'' AND a.interview_time<>'' AND m.direction='outbound' AND m.status='sent'
+      AND m.direction='outbound' AND m.status='sent'
       AND m.content=? AND julianday(m.created_at)>=julianday(?)
       AND NOT EXISTS (SELECT 1 FROM recontact_jobs j WHERE j.conversation_id=c.id
         AND j.origin_key LIKE 'registration-slot:%' AND j.created_at>=?)

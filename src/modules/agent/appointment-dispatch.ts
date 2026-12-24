@@ -151,8 +151,17 @@ function noticeLocation(db: DatabaseSync, key: string, position: number, address
 
 /** Build the private confirmation independently of the remark and group workflow. */
 export function privateAppointmentNotice(db: DatabaseSync, code: string, key: string) {
+  return appointmentNotice(db, code, key, true);
+}
+
+/** Preview only. Recovery requires both private receipts before committing a skipped confirmation. */
+export function pendingAppointmentNotice(db: DatabaseSync, code: string, key: string) {
+  return appointmentNotice(db, code, key, false);
+}
+
+function appointmentNotice(db: DatabaseSync, code: string, key: string, confirmed: boolean) {
   const booking = source(db, key);
-  if (!booking?.confirmed || !booking.name || !/^1\d{10}$/.test(booking.phone)
+  if (!booking || booking.confirmed !== confirmed || !booking.name || !/^1\d{10}$/.test(booking.phone)
       || !(appointmentTime(booking.date, booking.time) > Date.now())) return;
   const { noticeTemplate } = appointmentSettings(db, code);
   if (!validNoticeTemplate(noticeTemplate)) return;
