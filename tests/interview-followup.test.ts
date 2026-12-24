@@ -55,6 +55,36 @@ describe("pending interview follow-up",()=>{
     db.prepare("INSERT OR IGNORE INTO users(id,username,password_hash,role,tenant_id) VALUES (99,'operator','unused','recruiter',1)").run();
     return {userId:99,isAdmin:false,deviceCodes:[code],recruiterIds:[],recruiterDbIds:[],cityIds:[]};
   }
+  it.each(["周一太久了", "明天不行吗？", "等不了那么久", "周一没空"])("stops the old invitation on a scheduling objection: %s",question=>{
+    incoming();mark();delivered();
+    incoming(question);
+    expect(pendingInterviewStage(db,code,cid,9,question)).toBeUndefined();
+    expect(mark("agent",question)).toBe(false);
+    expect(claim(HOUR)).toBeNull();
+  });
+  it("rechecks the latest objection for a previously scheduled second round",()=>{
+    incoming();mark();delivered();sent(claim(HOUR)!);
+    db.prepare("UPDATE agent_messages SET content='周一太久了' WHERE direction='inbound'").run();
+    expect(claim(HOUR)).toBeNull();
+  });
+  it("allows follow-up on an unrelated question about long working hours",()=>{
+    incoming("加班太久了有补贴吗");expect(mark("agent","加班太久了有补贴吗")).toBe(true);
+    delivered();expect(claim(HOUR)?.content).toBe("固定话术1");
+  });
+  it("retries only one proven recipient veto per step across reconciliation and restart",()=>{
+    incoming();mark();delivered();
+    const first=claim(HOUR)!;
+    const blocked=(cmd:typeof first)=>bridge.receipt(code,cmd.id,cmd.lease_token,"failed","",false,"recontact-deferred:recipient_unverified");
+    blocked(first);
+    bridge=new DeviceBridgeStore(db,()=>now);
+    expect(claim(30_000)).toBeNull();
+    const retry=claim(90_000)!;
+    expect(retry?.content).toBe(first.content);
+    blocked(retry);
+    expect(claim(120_000)).toBeNull();
+    expect(db.prepare("SELECT status FROM recontact_jobs").get()!.status).toBe("failed");
+    expect(db.prepare("SELECT count(*) n FROM bridge_commands WHERE kind='recontact'").get()!.n).toBe(2);
+  });
   it("yields a definitely unsent part, retains wording/deadline and refunds only once",()=>{
     incoming();mark();delivered();const first=claim(HOUR)!;
     const due=db.prepare("SELECT due_at FROM recontact_steps WHERE seq=1").get()!.due_at;

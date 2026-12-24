@@ -1121,6 +1121,26 @@ describe("agent chat routes", () => {
       expect(result.location_card).toEqual(question === "厂门口怎么找你" ? point : undefined);
     });
 
+  it.each(["opening", "sent", "failed", "different", "ask", "other-chat"] as const)(
+    "deduplicates only incidental navigation after a confirmed matching card: %s", async scenario => {
+      const fixture = recontactFixture(scenario === "ask" ? "面试地址在哪？" : "面试需要带什么？");
+      const point = { name: "工厂正大门", address: "测试路28号", lat: 23.1, lng: 113.4 };
+      app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?")
+        .run(JSON.stringify({ interview_points: [point] }), positionId);
+      app.db.prepare("INSERT INTO position_opening(position_id,seq,kind,content,status) VALUES (?,52,'location',?,'enabled')")
+        .run(positionId, JSON.stringify(point));
+      const session = scenario === "other-chat" ? "S:account_other" : fixture.contact;
+      const receipt = scenario === "opening" ? { kind: "location", seq: 52, status: "sent" }
+        : { location_card: { ...point, lat: scenario === "different" ? 24 : point.lat } };
+      app.db.prepare(`INSERT INTO agent_execution_trace(trace_id,session_key,device_code,position_id,status,
+        delivery_status,delivery_message_id,delivery_at,reply_json) VALUES ('card-test',?,?,?,'succeeded',?,?,CURRENT_TIMESTAMP,?)`)
+        .run(session, fixture.code, scenario === "opening" ? 0 : positionId, scenario === "failed" ? "failed" : "sent",
+          session + ":123", JSON.stringify(receipt));
+      mockAgentReply({ messages: [{ type:"text", content:"请带身份证到工厂正大门（测试路28号）。" }] });
+      const result = (await fixture.chat()).json();
+      expect(result.location_card).toEqual(["opening","sent"].includes(scenario) ? undefined : point);
+      expect(result.reply.messages.length).toBeGreaterThan(0);
+    });
   it.each([
     ["松下万宝(广州)空调有限公司-正大门（万宝北28号,36号）", true],
     ["松下万宝（广州）空调有限公司-正大门 (万宝北28号，36号)", true],
