@@ -125,6 +125,12 @@ const router = createRouter({
           meta: { title: '候选人员', group: '日常招聘' },
         },
         {
+          path: 'talent',
+          name: 'talent',
+          component: () => import('../views/TalentView.vue'),
+          meta: { title: '人才库', group: '日常招聘' },
+        },
+        {
           path: 'old-friends',
           name: 'old-friends',
           redirect: '/agent-devices',

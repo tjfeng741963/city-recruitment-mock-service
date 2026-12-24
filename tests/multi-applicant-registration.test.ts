@@ -52,6 +52,17 @@ describe("Agent multi-applicant registration", () => {
   afterEach(async () => { await app?.close(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
   const details = "张三 13800138000\n李四13900139000";
+  it("adds both people to talent from the live chat route before confirmation without queueing group notices", async () => {
+    app.db.prepare("UPDATE service_positions SET factory_id=NULL,data_json=json_set(data_json,'$.factory_name','测试厂') WHERE id=?").run(positionId);
+    const result = await chat(details, "20");
+    expect(result.archive.interview_confirmed).toBe(false);
+    const people = app.db.prepare("SELECT DISTINCT name,phone FROM talent_registrations WHERE device_code=? AND factory='测试厂' ORDER BY phone");
+    expect(people.all(code)).toEqual([primary, other]);
+    await chat(details, "20");
+    expect(people.all(code)).toEqual([primary, other]);
+    expect(groupCommands()).toHaveLength(0);
+  });
+
   it("keeps a referral question out of the registration name", async () => {
     const input = "这边我叫朋友一起过去的话有没介绍费";
     expect(guessCustomerName(input)).toBe("");

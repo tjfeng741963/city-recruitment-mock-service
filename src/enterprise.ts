@@ -204,6 +204,16 @@ export class EnterpriseDirectory {
     return workspace;
   }
 
+  talentSources() {
+    const companies = this.platform.prepare("SELECT * FROM enterprise ORDER BY id").all() as Company[];
+    return companies.map(company => ({
+      id: company.id,
+      name: company.name,
+      slug: company.slug,
+      database: () => this.open(company).app.db,
+    }));
+  }
+
   available() {
     return this.platform.prepare("SELECT device_code,name FROM (" + availableAccounts + ")").all();
   }

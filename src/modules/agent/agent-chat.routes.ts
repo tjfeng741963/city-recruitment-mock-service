@@ -1385,7 +1385,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     if (!name || !phone) return reply.code(422).send({ detail: "姓名和电话必填" });
     if (!interviewDate && !interviewTime) return reply.code(422).send({ detail: "面试日期与时间至少填一项" });
     const deviceCode = text("device_code");
-    const sessionKey = `manual:${randomUUID()}`;
+    const manualKey = `manual:${randomUUID()}`;
+    const sessionKey = deviceCode ? `manual:${deviceCode}:${manualKey}` : manualKey;
     const positionId = Number(body.position_id ?? 0) || positionOfDevice(db, deviceCode);
     const remark = text("remark").slice(0, 64);
     db.prepare(
@@ -1394,13 +1395,11 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
        VALUES (?,?,?,?,?,?,?,?,1,CURRENT_TIMESTAMP)`,
     ).run(sessionKey, positionId, name, phone, text("city"), interviewDate, interviewTime, remark);
     if (deviceCode) {
-      const finalKey = `manual:${deviceCode}:${sessionKey}`;
-      db.prepare("UPDATE agent_archive SET session_key=? WHERE session_key=?").run(finalKey, sessionKey);
-      queueArchiveNotice(deviceCode, finalKey, interviewDate, () => buildArchiveNoticeLine(db, {
+      queueArchiveNotice(deviceCode, sessionKey, interviewDate, () => buildArchiveNoticeLine(db, {
         name, phone, positionId, interviewDate, interviewTime,
       }));
     }
-    return { ok: true, session_key: deviceCode ? `manual:${deviceCode}:${sessionKey}` : sessionKey };
+    return { ok: true, session_key: sessionKey };
   });
 
   app.post<{ Body: Record<string, unknown> }>("/api/v1/agent/faq-media/validate", async (request, reply) => {
@@ -2231,9 +2230,10 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       if (sessionKey && archive) {
         db.prepare(
           `INSERT INTO agent_archive(session_key, position_id, name, phone, city,
-             interview_date, interview_time, interview_confirmed, interview_point, interview_address, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+             interview_date, interview_time, interview_confirmed, interview_point, interview_address, talent_device_code, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
            ON CONFLICT(session_key) DO UPDATE SET
+             talent_device_code=excluded.talent_device_code,
              name=excluded.name, phone=excluded.phone, city=excluded.city,
              interview_point=CASE WHEN excluded.interview_point<>'' THEN excluded.interview_point
                WHEN agent_archive.position_id=excluded.position_id AND agent_archive.interview_date=excluded.interview_date
@@ -2255,6 +2255,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           archive.interview_confirmed ? 1 : 0,
           confirmedPoint?.name ?? "",
           confirmedPoint?.address ?? "",
+          isAdmin(request) || body.preview === true ? "" : deviceCode,
         );
         if (firstCompleteConfirmation) {
           confirmationDelivery = privateAppointmentNotice(db, deviceCode, sessionKey);

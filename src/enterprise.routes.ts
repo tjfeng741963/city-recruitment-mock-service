@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { EnterpriseContext } from "./enterprise-context.js";
 import { accountExpired, deviceBindings, today, type EnterpriseDirectory } from "./enterprise.js";
 import { rolePreHandler } from "./auth/rbac.js";
+import { registerTalentPool } from "./modules/agent/talent-pool.routes.js";
 import { registerMarket } from "./template-market.js";
 
 type Input = Record<string, unknown>;
@@ -268,6 +269,7 @@ export function registerEnterpriseRoutes(
   company?: EnterpriseContext,
 ) {
   registerMarket(app, db, company);
+  registerTalentPool(app, db, directory);
   if (!directory) return;
   const base = "/api/v1/enterprises";
   app.get(base, admin, async () => ({ items: directory.list(), available: directory.available() }));

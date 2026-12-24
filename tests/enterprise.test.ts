@@ -651,3 +651,91 @@ it("requires platform approval for external publishers and binds the decision to
   expect(catalog.items[0]).not.toHaveProperty("publisher");
   expect(app.db.prepare("SELECT count(*) n FROM admin_audit_logs WHERE action='template.reviewed'").get()?.n).toBe(2);
 });
+
+it("collects complete pairs before confirmation, preserves employers and scopes live platform totals", async () => {
+  const alpha = await company("alpha");
+  const beta = await company("beta");
+  const endpoint = "agent/talent/search";
+  const search = (token: string, body = {}) => call(token, endpoint, "POST", body);
+  const first = business(alpha.id);
+  const second = business(beta.id);
+  try {
+    first.exec("INSERT INTO cities(id,city_name) VALUES(1,'测试城市')");
+    const worker = await call(alpha.token, "auth/users", "POST", {
+      username: "worker", password, role: "recruiter", scopes: [{ type: "city", id: "1" }],
+    });
+    const workerToken = await login("alpha/worker");
+    for (const db of [first, second]) {
+      db.exec(`INSERT INTO factories(id,factory_name) VALUES (701,'南厂'),(702,'北厂');
+        INSERT INTO service_positions(id,position_name,factory_id) VALUES (701,'普工',701),(702,'包装',702),(703,'未确定',NULL);
+        INSERT INTO agent_conversations(device_code,customer_id,nickname,external_conversation_id)
+          VALUES ('a',1,'。','S:11_22'),('b',2,'。','S:11_33');
+        INSERT INTO agent_archive(session_key,name,position_id) VALUES ('S:11_22','测试甲',701);`);
+    }
+    first.prepare("INSERT INTO user_scope_assignments(user_id,scope_type,scope_id) VALUES (?,'device','a')").run(worker.id);
+    expect((await search(alpha.token)).total).toBe(0);
+    first.exec("UPDATE agent_archive SET phone='+86 138-0000-0001'");
+    const one = await search(alpha.token);
+    expect(one.items).toHaveLength(1);
+    expect(one.items[0]).toMatchObject({ name: "测试甲", phone: "13800000001", history: [{factory:"南厂"}] });
+    expect(one).not.toHaveProperty("sources");
+    expect(one.items[0]).not.toHaveProperty("enterprise_id");
+    expect((await search(beta.token)).items).toEqual([]);
+    first.prepare(`INSERT INTO agent_multi_applicant_drafts
+        (device_code,account_id,session_key,position_id,people_json,last_turn_id,updated_at)
+        VALUES ('a','11','S:11_22',701,?,'1',?)`)
+      .run(JSON.stringify([{name:"测试甲",phone:"13800000001"}, {name:"测试乙",phone:"13800000002"}, {name:"缺号码"}]),Date.now());
+    expect((await search(workerToken)).total).toBe(2);
+    first.exec(`UPDATE agent_archive SET position_id=702,interview_date='2027-02-02';
+      INSERT INTO agent_archive(session_key,position_id,name,phone)
+        VALUES ('S:11_33',703,'测试丙','13800000003'),('R:group',701,'群聊','13800000004');
+      UPDATE agent_conversations SET name='测试乙',phone='13800000002',factory_name='北厂' WHERE device_code='b';`);
+    expect((await search(alpha.token)).total).toBe(2);
+    first.exec("UPDATE service_positions SET factory_id=702 WHERE id=703");
+    expect((await search(alpha.token)).total).toBe(3);
+    expect((await search(workerToken, {keyword:"测试乙",factory:"北厂"})).total).toBe(0);
+    expect((await search(workerToken, {keyword:"0001"})).items[0].history).toHaveLength(2);
+    second.exec("UPDATE agent_archive SET phone='13800000001'");
+    await call(alpha.token, endpoint, "POST", {enterprise_id:beta.id}, 403);
+    await call(workerToken, endpoint, "POST", {enterprise_id:0}, 403);
+    const overview = await search(platform, {keyword:"测试甲"});
+    expect(overview.total).toBe(2);
+    expect(overview.items.map((person: {enterprise_id:number}) => person.enterprise_id)).toEqual([alpha.id,beta.id]);
+    const next = await search(platform, {keyword:"测试甲",page_size:1,page:2});
+    expect(next.items).toMatchObject([{enterprise_id:beta.id}]);
+    expect((await search(platform, {enterprise_id:beta.id})).total).toBe(1);
+    expect(app.db.prepare("SELECT count(*) n FROM talent_registrations WHERE name='测试甲'").get()?.n).toBe(0);
+    second.exec("UPDATE agent_archive SET phone='13900000009'");
+    expect((await search(platform, {enterprise_id:beta.id})).items[0].phone).toBe("13900000009");
+    expect((await search(alpha.token, {keyword:"13900000009"})).total).toBe(0);
+    await call("",endpoint,"POST",{},403);
+    app.db.prepare("INSERT INTO enterprise(slug,name,directory) VALUES ('broken','异常测试',?)").run("a".repeat(36));
+    expect(await search(platform, {keyword:"测试甲"})).toMatchObject({total:2,unavailable:["异常测试"]});
+  } finally {
+    first.close();
+    second.close();
+  }
+  await app.close();
+  app = buildServer();
+  expect((await search(alpha.token)).total).toBe(3);
+});
+
+it("tracks manual and Dify entries and excludes test data", async () => {
+  const endpoint = "agent/talent/search";
+  const search = (keyword: string) => call(platform,endpoint,"POST",{keyword,enterprise_id:0});
+  const db = app.db;
+  db.exec(`INSERT INTO factories(id,factory_name) VALUES (81101,'示例工厂');
+    INSERT INTO service_positions(id,position_name,factory_id) VALUES (81101,'验收岗位',81101);
+    INSERT INTO agent_archive(session_key,name,phone,position_id,talent_device_code)
+      VALUES ('S:1_2','验收模拟','13812345678',81101,''), ('S:1_3','验收信息不全','138****0000',81101,'test');
+    INSERT INTO dify_recruitment_state(identity,position_id,draft_json,talent_device_code)
+      VALUES ('live',81101,'{"name":"验收报名","phone":"13800000005"}','demo'),
+        ('preview',81101,'{"name":"验收模拟","phone":"13800000006"}','');`);
+  expect((await search("验收")).items).toMatchObject([{name:"验收报名"}]);
+  db.exec("UPDATE dify_recruitment_state SET draft_json='{}' WHERE identity='live'");
+  await call(platform, "agent/archive/manual", "POST", {
+    name:"验收人工",phone:"13800000005",position_id:81101,interview_date:"2027-02-02",
+  });
+  expect((await search("验收")).total).toBe(2);
+  expect((await search("验收模拟")).total).toBe(0);
+});
