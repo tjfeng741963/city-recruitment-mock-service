@@ -211,6 +211,56 @@ describe("recontact device delivery", () => {
     } else expect(second).toBeNull();
   });
 
+  it("keeps the original opening receipt and stops after 2/5/15 minute rechecks across restarts", () => {
+    const {report,delivered_at} = openingRound();
+    report(delivered_at);
+    now = delivered_at + 30 * 60_000;
+    for (const [attempt, minutes] of [2,5,15,0].entries()) {
+      bridge = new DeviceBridgeStore(db, () => now);
+      bridge.heartbeat(code,"online","account");
+      const command = bridge.claim(code,"",true)!;
+      expect(command).toMatchObject({contact_id:cid,recontact_opening_at:delivered_at,recontact_attempt:attempt});
+      bridge.receipt(code,command.id,command.lease_token,"failed","",false,"recontact-deferred:recipient_unverified");
+      report(delivered_at);
+      now += (minutes || 20)*60_000 - 1;
+      bridge.heartbeat(code,"online","account");
+      expect(bridge.claim(code,"",true)).toBeNull();
+      now++;
+    }
+    expect(db.prepare("SELECT status,recipient_retries FROM recontact_steps").all())
+      .toEqual([{status:"failed",recipient_retries:3}]);
+    expect(db.prepare("SELECT count(*) n FROM bridge_commands").get()?.n).toBe(4);
+  });
+
+  it("repairs a missing opening task from a repeated receipt exactly once, respecting cancellation", () => {
+    const {report,delivered_at} = openingRound();
+    report(delivered_at);
+    db.exec("UPDATE recontact_anchors SET consumed=1");
+    report(delivered_at);
+    queueDueRecontact(db,code,now);
+    expect(db.prepare("SELECT status FROM recontact_jobs").all()).toEqual([{status:"scheduled"}]);
+    db.exec("UPDATE recontact_jobs SET status='cancelled'");
+    report(delivered_at);
+    queueDueRecontact(db,code,now);
+    expect(db.prepare("SELECT status FROM recontact_jobs").all()).toEqual([{status:"cancelled"}]);
+    expect(db.prepare("SELECT consumed FROM recontact_anchors").get()?.consumed).toBe(1);
+  });
+
+  it("stops a recheck when an operator answered after the card without taking over", () => {
+    const {report,delivered_at} = openingRound();
+    report(delivered_at);
+    now = delivered_at + 30 * 60_000;
+    bridge.heartbeat(code,"online","account");
+    const cmd = bridge.claim(code,"",true)!;
+    bridge.receipt(code,cmd.id,cmd.lease_token,"failed","",false,"recontact-deferred:recipient_unverified");
+    db.prepare("INSERT INTO agent_messages(device_code,customer_id,direction,content,status,created_at) VALUES (?,?,'outbound','已经联系','sent',?)")
+      .run(code,customerId,new Date(now).toISOString());
+    now += 120_000;
+    bridge.heartbeat(code,"online","account");
+    expect(bridge.claim(code,"",true)).toBeNull();
+    expect(db.prepare("SELECT status FROM recontact_jobs").get()?.status).toBe("cancelled");
+  });
+
   it("holds unconfirmed cards, then schedules one text follow-up from the confirmed card time", () => {
     const {report,delivered_at} = openingRound();
     report(null);

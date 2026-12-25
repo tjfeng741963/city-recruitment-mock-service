@@ -4587,8 +4587,7 @@ def _preview_column(column, width, *, name):
     return bytes(pixels), marker_rows
 
 
-# In-memory fingerprints only. A historical card or a restarted process cannot
-# establish what was on screen at the moment of the original send.
+# Persist only digests from the confirmed send. A window handle is process-local.
 _opening_screens: dict[str, tuple] = {}
 
 
@@ -4603,8 +4602,10 @@ def _remember_opening_screen(receipt, header):
             return
         if len(_opening_screens) >= 128:
             _opening_screens.pop(next(iter(_opening_screens)))
-        _opening_screens[receipt] = (header, sha256(transcript[1]).digest())
-    except (OSError, ValueError, AttributeError, TypeError, RuntimeError):
+        proof = (header[1], sha256(transcript[1]).digest())
+        _opening_screens[receipt] = proof
+        rlog.remember_opening_proof(receipt, *proof)
+    except (OSError, ValueError, AttributeError, TypeError, RuntimeError, sqlite3.Error):
         return
 
 
@@ -4631,7 +4632,8 @@ def _completed_opening_anchor(store, account, cid, mid, opening):
         with closing(store._conn("message.db")) as db:
             rows = db.execute("""SELECT message_id,send_time,CAST(sender_id AS TEXT),content_type,content
                 FROM message_table WHERE conversation_id=? AND content_type IS NOT 1011
-                ORDER BY send_time DESC,message_id DESC LIMIT 3""", (cid,)).fetchall()
+                ORDER BY CASE WHEN send_time>32503680000 THEN send_time/1000.0 ELSE send_time END DESC,
+                         message_id DESC LIMIT 3""", (cid,)).fetchall()
             if len(rows) != 3:
                 return None
             location, text, inbound = rows
@@ -4642,9 +4644,21 @@ def _completed_opening_anchor(store, account, cid, mid, opening):
                 return None
             start, end = _to_ts(inbound[1]), _to_ts(location[1])
             if (not start or not start <= _to_ts(text[1]) <= end or end - start > 300
-                    or _history_day(start) != 0 or not 0 <= time.time() - end < 86400):
+                    or _history_day(start) is None or _history_day(end) is None or not 0 <= time.time() - end < 86400):
                 return None
-            screen = _opening_screens.get(receipt[1])
+            screen = _opening_screens.get(receipt[1]) or rlog.opening_proof(account, receipt[1])
+            if screen and _history_day(start) == 1:
+                # A long opening can hide the timestamp. Yesterday's list rows
+                # then have no minute to distinguish two chats ending in a map.
+                midnight = int(datetime.fromtimestamp(start).replace(hour=0, minute=0, second=0).timestamp())
+                if db.execute("""SELECT 1 FROM message_table m WHERE m.conversation_id<>?
+                        AND m.content_type IN (6,48)
+                        AND (m.send_time BETWEEN ? AND ? OR m.send_time BETWEEN ? AND ?)
+                        AND NOT EXISTS (SELECT 1 FROM message_table newer
+                            WHERE newer.conversation_id=m.conversation_id AND newer.content_type IS NOT 1011
+                            AND newer.message_id>m.message_id) LIMIT 1""",
+                        (cid, midnight, midnight + 86399, midnight * 1000, (midnight + 86400) * 1000 - 1)).fetchone():
+                    return None
             # A long welcome pushes the original chat clock off screen. With a
             # fresh receipt fingerprint, compare list times against *current*
             # previews. A competing map in the same time window always vetoes.
@@ -4671,11 +4685,17 @@ def _completed_opening_anchor(store, account, cid, mid, opening):
 
 
 def _visible_completed_opening(pair, visible, header=None, frame=None):
-    lines = ["".join(line.split()).replace("：", ":") for line in visible.splitlines()]
+    lines = _dated_chat_lines(visible, pair[1])
+    if (not lines and pair[6] and _history_day(pair[1]) == 1
+            and not re.search(r"昨天|前天|今天|星期|周[一二三四五六日]|\d{1,2}[:：]\d{2}", visible)):
+        # Only exact saved title + transcript digests can prove a hidden clock.
+        lines = visible.splitlines()
+    if not lines:
+        return False
     clock = time.strftime("%H:%M", time.localtime(pair[1])).lstrip("0")
     clocks = [i for i, line in enumerate(lines) if line.lstrip("0") == clock]
     if pair[6]:
-        if not frame or pair[6] != (header, sha256(frame).digest()):
+        if not frame or not header or pair[6] != (header[1], sha256(frame).digest()):
             return False
         if not clocks and not any(re.fullmatch(r"\d{1,2}:\d{2}", line) for line in lines):
             clocks = [-1]
@@ -4698,8 +4718,11 @@ def _opening_pair_row(pair, hwnd, draft=""):
     divider = _chat_pane_left(pixels, width, height)
     if not divider or win.win32gui.GetForegroundWindow() != hwnd:
         return None
-    if pair[-1] == "completed":
+    completed = pair[-1] == "completed"
+    if completed and _history_day(pair[2]) == 0:
         return _unread_time_row([(False, pair[2], pair[0])], pair[0], [], hwnd, divider)
+    if completed and _history_day(pair[2]) != 1:
+        return None
     timed_post = pair[-1] == "timed-posted"
     dated_post = pair[-1] == "dated-posted"
     posted = timed_post or dated_post or pair[-1] == "posted"
@@ -4770,6 +4793,12 @@ def _opening_pair_row(pair, hwnd, draft=""):
         text = text.removesuffix("昨天")
         saved = re.match(r"^[\[【]?草稿[\]】]?(.*)", text)
         point = (divider * 2 // 5, y)
+        if completed:
+            # Yesterday's map preview is only a navigation hint. Require a
+            # unique row, then the dated clock and exact opening in the chat.
+            if re.fullmatch(r"[\[【]位置[\]】].*", text):
+                hits.append(point)
+            continue
         if posted:
             # A recent outgoing preview only locates a possible row. Never
             # open an unsent draft, or choose between identical previews.
@@ -5247,7 +5276,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                require_recipient: bool = False, authorize=None, authorize_before_paste=None, open_only: bool = False,
                capture_recipient: bool = False, prepare_draft: bool = False, evidence=None, dispatch_guard=None,
                retry_missing_heading: bool = False, recovery_term: str = "", recovery_dispatch: bool = False,
-               posted_opening=None, **context: object) -> tuple[str, str, str]:
+               posted_opening=None, prefer_opening: bool = False, **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
     global _recipient_proof, _recipient_cursor_frame
     _recipient_cursor_frame = None
@@ -5302,7 +5331,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     elif use_native_search or guard:
         name, search_name, conflict = _recipient_search_choice(
             store, cid, allow_session=not managed, allow_cursor_hint=True)
-        if not name and not conflict:
+        if (not name or prefer_opening) and not conflict:
             completed_pair = completed_anchor()
             if completed_pair:
                 name = search_name = _UNNAMED_CHAT
@@ -5339,7 +5368,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     transcript = None
     if use_native_search and not binding and not private_notice and not managed and (
             cursor_guard or recovery_mid):
-        inbound_anchor = _inbound_search_anchor(store, account, cid)
+        inbound_anchor = None if completed_pair else _inbound_search_anchor(store, account, cid)
         # A searchable alias can still have a changing title. Prefer the
         # account-unique question only for this exact recovery turn.
         if not cursor_guard and inbound_anchor and (
@@ -5892,7 +5921,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         if (not inbound_anchor and route == "opening" and not managed and cursors_before
                 and cursors_before.get(cid, (0, 0, 0))[2] == 0):
             opening_pair = _opening_clock_pair(store, account, cid)
-        if (route in ("auto", "recontact") and not managed and not binding and context.get("message_id")
+        if (not completed_pair and route in ("auto", "recontact") and not managed and not binding and context.get("message_id")
                 and cid in cursors_before and cursors_before[cid][2] == 0
                 and (not inbound_anchor or inbound_anchor[0] != str(context["message_id"])
                      or (timed_recovery and timed_recovery[-2]))):
@@ -6648,7 +6677,7 @@ def _attempt_opening_card(store: Store, cid: str, seq: int, version: str, text_i
 
 
 _opening_followup_report_at = 0.0
-_opening_followup_reported: set[tuple] = set()
+_opening_followup_reported: dict[tuple, float] = {}
 
 
 def _report_opening_followups(store: Store, account: str) -> None:
@@ -6679,7 +6708,8 @@ def _report_opening_followups(store: Store, account: str) -> None:
                 turn = str(row["trigger_id"])
                 key = (account, version, enabled_at, cid, turn, text_id, card_id if row["state"] == "sent" else "")
                 visible.add(key)
-                if key in _opening_followup_reported or len(rounds) >= 20 or not _recipient_other(account, cid):
+                if (_opening_followup_reported.get(key, 0) > time.monotonic() or len(rounds) >= 20
+                        or not _recipient_other(account, cid)):
                     continue
                 prefix = cid + ":"
                 if not turn.isascii() or not turn.isdecimal() or not text_id.startswith(prefix):
@@ -6714,9 +6744,12 @@ def _report_opening_followups(store: Store, account: str) -> None:
                 rounds.append({"session_key": cid, "inbound_id": turn, "card_seq": seq,
                                "started_at": started, "delivered_at": delivered, "card_id": outgoing_card})
                 reported.append(key)
-        _opening_followup_reported.intersection_update(visible)
+        for key in _opening_followup_reported.keys() - visible:
+            del _opening_followup_reported[key]
         if rounds and _opening_account_matches(store, account) and _brain.report_opening_followup(version, policy, rounds):
-            _opening_followup_reported.update(reported)
+            # Reconcile acknowledged receipts periodically, including a server
+            # restart or a missing job. New receipts keep their normal cadence.
+            _opening_followup_reported.update(dict.fromkeys(reported, time.monotonic() + 900))
     except (OSError, TypeError, ValueError, sqlite3.Error) as exc:
         log(f"    [开场复聊] 回执待核对：{exc}")
 
@@ -10290,6 +10323,33 @@ def _recontact_latest_inbound(store: Store, account: str, cid: str) -> tuple[flo
         return None
 
 
+def _opening_turn_current(store, account, cid, inbound_id, delivered_at):
+    """A later outbound, including a manual reply in the same second, ends this opening."""
+    peer = _recipient_other(account, cid)
+    if not peer or rlog._queue_account != account or type(delivered_at) is not int or delivered_at <= 0:
+        return False
+    try:
+        with closing(store._conn("message.db")) as db:
+            rows = db.execute("""SELECT message_id,send_time,CAST(sender_id AS TEXT),content_type
+                FROM message_table WHERE conversation_id=? AND content_type IS NOT 1011
+                ORDER BY CASE WHEN send_time>32503680000 THEN send_time/1000.0 ELSE send_time END DESC,
+                         message_id DESC LIMIT 3""", (cid,)).fetchall()
+        if len(rows) != 3:
+            return False
+        card, text, inbound = rows
+        if (str(inbound[0]) != str(inbound_id) or inbound[2] != peer
+                or text[2] != account or text[3] not in (0, 2, 573)
+                or card[2] != account or card[3] not in (6, 48)
+                or _to_ts(card[1]) * 1000 != delivered_at):
+            return False
+        with rlog._welcome_conn() as ledger:
+            return bool(ledger.execute("""SELECT 1 FROM opening_cards WHERE conv_id=? AND trigger_id=?
+                AND text_id=? AND message_id=? AND state='sent'""",
+                (cid, str(inbound_id), f"{cid}:{text[0]}", f"{cid}:{card[0]}")).fetchone())
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):
+        return False
+
+
 def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -> tuple[str, str, str]:
     """Authorize one server-selected part, then use the existing guarded sender."""
     global _last_reply_at, _recipient_proof
@@ -10297,6 +10357,7 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
     account = str(command.get("recontact_account_id") or "")
     inbound_before = command.get("recontact_inbound_before_ms")
     inbound_source = str(command.get("recontact_inbound_source") or "")
+    opening_followup = "recontact_opening_at" in command
     kind = command.get("recontact_kind")
     content = command.get("content")
     name = str(command.get("nickname") or "").strip()
@@ -10373,6 +10434,9 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
                 json.dumps([bridge.device_code, f"{cid}:{last_inbound[1]}"], ensure_ascii=False, separators=(",", ":")).encode()
             ).hexdigest() != inbound_source:
                 denial = "候选人最近一条来信已变化，复聊停止"
+            elif opening_followup and (not inbound_source or not _opening_turn_current(
+                    store, account, cid, last_inbound[1], command["recontact_opening_at"])):
+                denial = "开场后会话已变化或原定位卡无法核对，停止复聊"
             elif deadline <= time.time() * 1000:
                 denial = "复聊指令已过期"
             elif not active_account_matches():
@@ -10402,6 +10466,7 @@ def _execute_recontact(store: Store, cfg: dict, bridge, command: dict, log_fn) -
         status, detail, message_id = _send_text(
             store, name, cid, content, route="recontact", log_fn=log_fn,
             message_id=verified_mid, recovery_dispatch=bool(verified_mid),
+            prefer_opening=opening_followup and command.get("recontact_attempt") == 2,
             require_recipient=True, authorize=authorize, authorize_before_paste=authorize,
             dispatch_guard=authorize, evidence=evidence, command_id=command["id"],
         )

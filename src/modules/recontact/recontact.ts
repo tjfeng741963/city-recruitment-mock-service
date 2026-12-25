@@ -51,6 +51,7 @@ const ZONE_OFFSET = 8 * 3600_000;
 const SEND_START = 9 * 60;
 const SEND_END = 21 * 60;
 const ANCHOR_RECOVERY_MS = DAY;
+const OPENING_RECHECK_DELAYS = [120_000, 300_000, 900_000];
 const INTERVIEW_CYCLE_MS = 14 * DAY;
 const OUTBOUND_PROOF_GRACE_MS = 5 * 60_000;
 const WAITING_ON_REPLY = "优先处理正常回复";
@@ -689,8 +690,19 @@ export function noteOpeningRecontact(db: DatabaseSync, device: string, position:
     db.prepare(`INSERT INTO recontact_anchors(trace_id,device_code,contact_id,account_id,position_id,
       mode_generation,provider,inbound_source,stage,created_at,delivered_at)
       VALUES (?,?,?,?,?,?,'agent',?,'recruitment_opening',?,?)
-      ON CONFLICT(trace_id) DO UPDATE SET delivered_at=excluded.delivered_at
-      WHERE recontact_anchors.delivered_at IS NULL AND recontact_anchors.consumed=0`)
+      ON CONFLICT(trace_id) DO UPDATE SET delivered_at=excluded.delivered_at,consumed=0
+      WHERE (recontact_anchors.delivered_at IS NULL AND recontact_anchors.consumed=0)
+      OR (recontact_anchors.consumed=1 AND recontact_anchors.delivered_at=excluded.delivered_at
+        AND recontact_anchors.mode_generation=excluded.mode_generation
+        AND recontact_anchors.account_id=excluded.account_id
+        AND recontact_anchors.position_id=excluded.position_id
+        AND NOT EXISTS (SELECT 1 FROM recontact_jobs j
+          JOIN agent_messages m ON m.id=j.baseline_inbound_id
+          WHERE j.device_code=excluded.device_code AND j.contact_id=excluded.contact_id
+            AND m.source_event_id=excluded.inbound_source)
+        AND NOT EXISTS (SELECT 1 FROM recontact_anchors other
+          WHERE other.device_code=excluded.device_code AND other.inbound_source=excluded.inbound_source
+            AND other.trace_id<>excluded.trace_id))`)
       .run(traceId,device,contact,account,position,generation,inboundSource,Math.min(started,now),
         typeof delivered==="number" ? Math.min(delivered,now) : null);
   }
@@ -887,6 +899,15 @@ function currentReason(db:DatabaseSync,job:Job,now:number): string {
   if (target.reason && target.reason !== WAITING_ON_REPLY) return target.reason;
   if (!reminder && target.baseline_inbound_id !== job.baseline_inbound_id) return "候选人已回复";
   if (target.reason) return target.reason;
+  if (job.stage === "recruitment_opening") {
+    const anchor = db.prepare(`SELECT delivered_at FROM recontact_anchors
+      WHERE trace_id=? AND device_code=? AND account_id=? AND contact_id=? AND stage=?
+        AND position_id=? AND mode_generation=?`)
+      .get(job.origin_key.slice("auto:".length),job.device_code,job.account_id,job.contact_id,
+        job.stage,job.position_id,job.mode_generation);
+    if (!anchor?.delivered_at) return "无法核对开场定位卡回执";
+    if (stamp(target.last_contact_at) > Number(anchor.delivered_at)) return "开场定位卡后已有新消息";
+  }
   if (job.origin_key.startsWith("registration-slot:")) {
     const prompt = pendingRegistrationPrompt(db, target, now);
     if (!prompt || prompt !== jobSteps(db, job.id)[0]?.content) return "报名场次或原会话已变化";
@@ -973,7 +994,10 @@ export function reconcileRecontact(db:DatabaseSync,device?:string,now=Date.now()
   for (const row of rows) {
     const job=getJob(db,row.id)!;
     const recipientVeto = row.error === "recontact-deferred:recipient_unverified";
-    const retryRecipient = recipientVeto && row.recipient_retries === 0 && job.status === "sending";
+    const delay = job.stage === "recruitment_opening"
+      ? OPENING_RECHECK_DELAYS[row.recipient_retries]
+      : row.recipient_retries === 0 ? 120_000 : undefined;
+    const retryRecipient = recipientVeto && delay !== undefined && job.status === "sending";
     const reminderVeto = job.stage === 'interview_reminder' && [
       '候选人已回复，复聊停止', '候选人最近一条来信已变化，复聊停止', '面试预约或提醒设置已变更',
     ].includes(row.error);
@@ -998,10 +1022,10 @@ export function reconcileRecontact(db:DatabaseSync,device?:string,now=Date.now()
       const invalid=currentReason(db,job,now);
       if (invalid && invalid !== WAITING_ON_REPLY) cancelJob(db,job,invalid);
       else {
-        const reason = retryRecipient ? "原私聊核验未通过，稍后复核一次"
+        const reason = retryRecipient ? "原私聊核验未通过，等待再次复核"
           : row.error.endsWith("normal_reply") ? "正常回复优先，等待发送" : "等待客户端读取最新来信";
         db.prepare("UPDATE recontact_jobs SET status='scheduled',next_check_at=?,reason=? WHERE id=?")
-          .run(now + (retryRecipient ? 120_000 : RECHECK_DELAY_MS),reason,job.id);
+          .run(now + (retryRecipient ? delay! : RECHECK_DELAY_MS),reason,job.id);
       }
       continue;
     }
@@ -1350,13 +1374,18 @@ export function queueDueRecontact(db:DatabaseSync,device:string,now:number,suppo
 }
 
 export function recontactCommandInfo(db:DatabaseSync,id:string) {
-  const row = db.prepare(`SELECT s.kind,j.account_id,j.baseline_inbound_id FROM recontact_steps s
-    JOIN recontact_jobs j ON j.id=s.job_id WHERE s.command_id=?`).get(id) as {kind:RecontactKind;account_id:string;baseline_inbound_id:number} | undefined;
+  const row = db.prepare(`SELECT s.kind,s.recipient_retries,j.account_id,j.baseline_inbound_id,j.stage,a.delivered_at
+    FROM recontact_steps s JOIN recontact_jobs j ON j.id=s.job_id
+    LEFT JOIN recontact_anchors a ON a.trace_id=substr(j.origin_key,6) AND a.device_code=j.device_code
+      AND a.contact_id=j.contact_id AND a.account_id=j.account_id AND a.stage=j.stage
+    WHERE s.command_id=?`).get(id) as {kind:RecontactKind;account_id:string;baseline_inbound_id:number;
+      stage:string;recipient_retries:number;delivered_at:number|null} | undefined;
   if (!row) return;
   const message = db.prepare("SELECT created_at,source_event_id FROM agent_messages WHERE id=?").get(row.baseline_inbound_id) as
     {created_at:string;source_event_id:string|null} | undefined;
   const source = message?.source_event_id;
   return {recontact_kind:row.kind,recontact_account_id:row.account_id,recontact_inbound_before_ms:message ? stamp(message.created_at) : 0,
+    ...(row.stage==="recruitment_opening" ? {recontact_opening_at:row.delivered_at ?? 0,recontact_attempt:row.recipient_retries} : {}),
     ...(source?.startsWith("bridge-inbound:") ? {recontact_inbound_source:source} : {})};
 }
 
