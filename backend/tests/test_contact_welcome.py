@@ -121,12 +121,17 @@ def test_opening_continues_original_question_once(agent, store, question, answer
 @pytest.mark.parametrize("change", [
     "ok", "wrong-time", "wrong-card", "wrong-peer", "rival", "newer", "wrong-turn", "missing-receipt",
     "long-opening", "changed-screen", "changed-title", "same-minute", "restart", "same-card",
+    "persisted", "yesterday", "missing-date", "wrong-date", "overnight", "competing-map",
 ])
 def test_read_opening_recontact_needs_bound_round_and_unique_clock(agent, store, monkeypatch, change):
     import time
     now = int(time.mktime((2026, 12, 24, 11, 53, 48, 0, 0, -1)))
     stamp = now - 1813  # 11:23:35, today's card receipt
-    long_opening = change in ("long-opening", "changed-screen", "changed-title", "same-minute", "restart", "same-card")
+    overnight = change in ("overnight", "competing-map")
+    yesterday = overnight or change in ("yesterday", "missing-date", "wrong-date")
+    long_opening = overnight or change in ("long-opening", "changed-screen", "changed-title", "same-minute", "restart", "same-card", "persisted")
+    if yesterday:
+        now += 23 * 3600
     monkeypatch.setattr(agent.time, "time", lambda: now)
     monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
     agent.rlog.queue_context("own", "run")
@@ -146,7 +151,10 @@ def test_read_opening_recontact_needs_bound_round_and_unique_clock(agent, store,
         if change in ("rival", "newer"):
             con.execute("INSERT INTO message_table VALUES (12,?,?,?,2,'普工')",
                         ("S:own_other" if change == "rival" else CID, "new", stamp + 5))
-        if long_opening:
+        if change == "competing-map":
+            con.execute("INSERT INTO message_table VALUES (13,'S:own_other','own',?,6,?)",
+                        (stamp - 1200, location_body(agent, card)))
+        if long_opening and not overnight:
             # Another conversation had a map at 11:22:19 and a new inbound at 11:23:57.
             con.execute("INSERT INTO message_table VALUES (13,'S:own_other','own',?,6,?)",
                         (stamp - 76, location_body(agent, card)))
@@ -165,19 +173,28 @@ def test_read_opening_recontact_needs_bound_round_and_unique_clock(agent, store,
         card["lat"] += 1
     pair = agent._completed_opening_anchor(store, "own", CID, "8" if change == "wrong-turn" else "9", opening)
     if long_opening:
-        assert pair is None  # after restart we have no live screen evidence
+        if not overnight:
+            assert pair is None  # no screen evidence has been recorded yet
         if change == "restart":
             return
         monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "same title"))
         monkeypatch.setattr(agent, "_chat_transcript", lambda *_: ("region", b"chat"))
         agent._remember_opening_screen(CID + ":11", (1, "same title"))
+        if change == "persisted" or overnight:
+            agent._opening_screens.clear()
         pair = agent._completed_opening_anchor(store, "own", CID, "9", opening)
-    if change not in ("ok", "wrong-time", "long-opening", "changed-screen", "changed-title"):
+        if change == "competing-map":
+            assert pair is None or not agent._visible_completed_opening(
+                pair, body[-25:] + "\n" + card["name"], (1, "same title"), b"chat")
+            return
+    if not yesterday and change not in ("ok", "wrong-time", "long-opening", "changed-screen", "changed-title", "persisted"):
         assert pair is None
         return
     assert pair
     visible = ("11:24" if change == "wrong-time" else "11:23") + "\n" + body + "\n" + card["name"]
-    assert agent._visible_completed_opening(pair, visible) == (change == "ok")
+    if yesterday and change != "missing-date":
+        visible = ("昨天" if change == "yesterday" else "前天") + visible
+    assert agent._visible_completed_opening(pair, visible) == (change in ("ok", "yesterday"))
     assert not agent._visible_completed_opening(pair, body + "\n" + card["name"])
 
     if long_opening:
@@ -219,9 +236,47 @@ def test_read_opening_recontact_needs_bound_round_and_unique_clock(agent, store,
     agent.core_send.send.side_effect = sender
     result = agent._send_text(store, " ", CID, "还有想了解的吗？", route="recontact", message_id="9",
                               require_recipient=True, recovery_dispatch=True, log_fn=MagicMock())
-    should_send = change in ("ok", "long-opening")
+    should_send = change in ("ok", "long-opening", "persisted", "yesterday", "overnight")
     assert result[0] == ("sent" if should_send else "blocked")
     assert agent.win.tap.call_count == agent.win.hotkey.call_count == int(should_send)
+
+
+def test_opening_receipt_report_rechecks_missing_jobs_after_fifteen_minutes(agent, store, monkeypatch):
+    import time
+    now = int(time.time())
+    agent.rlog.queue_context("own", "run")
+    path = location_messages(agent, store)
+    with sqlite3.connect(path) as con:
+        con.execute("UPDATE message_table SET content='Recruiting',send_time=? WHERE message_id=10", (now - 10,))
+        con.execute("INSERT INTO message_table VALUES (11,?,'own',?,6,?)", (CID, now, location_body(agent, CARD)))
+    agent.rlog.stage_opening_card(CID, 2, "v", CID + ":10", now, trigger_id="9")
+    assert agent.rlog.begin_opening_card(CID, 2, "v")
+    agent.rlog.finish_opening_card(CID, 2, "v", "sent", "", CID + ":11")
+    monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
+    agent._brain.opening.return_value = {"version":"v", "items":[
+        {"seq":1,"content":"Recruiting"}, {"seq":2,"location":CARD}],
+        "opening_recontact":{"account_id":"own","card_seq":2,"enabled_at":(now - 30) * 1000}}
+    for elapsed, calls in [(0,1), (30,1), (899,1), (930,2)]:
+        monkeypatch.setattr(agent.time, "monotonic", lambda: 1000 + elapsed)
+        agent._report_opening_followups(store, "own")
+        assert agent._brain.report_opening_followup.call_count == calls
+
+
+@pytest.mark.parametrize("change", ["ok", "outbound", "other-turn", "other-time", "other-card"])
+def test_opening_recheck_requires_last_card_and_same_inbound(agent, store, change):
+    agent.rlog.queue_context("own", "run")
+    path = location_messages(agent, store)
+    agent.rlog.stage_opening_card(CID, 2, "v", CID + ":10", 100, trigger_id="9")
+    assert agent.rlog.begin_opening_card(CID, 2, "v")
+    agent.rlog.finish_opening_card(CID, 2, "v", "sent", "", CID + ":11")
+    with sqlite3.connect(path) as con:
+        con.execute("INSERT INTO message_table VALUES (9,?,'new',95,2,'你好')", (CID,))
+        con.execute("INSERT INTO message_table VALUES (11,?,'own',105,6,?)", (CID, location_body(agent, CARD)))
+        if change in ("outbound", "other-card"):
+            con.execute("INSERT INTO message_table VALUES (12,?,'own',105,?,?)",
+                        (CID, 6 if change == "other-card" else 2, "人工补发"))
+    assert agent._opening_turn_current(store, "own", CID, "8" if change == "other-turn" else "9",
+                                       106000 if change == "other-time" else 105000) == (change == "ok")
 
 
 @pytest.mark.parametrize(("text_unit", "card_unit"), [(1, 1), (1000, 1000), (1, 1000), (1000, 1)])

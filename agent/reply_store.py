@@ -114,6 +114,14 @@ CREATE TABLE IF NOT EXISTS opening_cards (
     PRIMARY KEY(conv_id,seq,version)
 );
 CREATE INDEX IF NOT EXISTS idx_opening_cards_ready ON opening_cards(state,retry_at);
+CREATE TABLE IF NOT EXISTS opening_screen_proofs (
+    account TEXT NOT NULL,
+    card_id TEXT NOT NULL,
+    title_digest TEXT NOT NULL,
+    transcript_digest BLOB NOT NULL,
+    observed_at REAL NOT NULL,
+    PRIMARY KEY(account,card_id)
+);
 CREATE TABLE IF NOT EXISTS reply_recoveries (
     id INTEGER PRIMARY KEY,
     conv_id TEXT NOT NULL,
@@ -848,6 +856,26 @@ def opening_held_question(cid: str) -> dict | None:
         if row and row["status"] == "held" and row["error"] == "该会话开场结果待人工核对":
             return dict(row)
         return None
+
+
+def remember_opening_proof(receipt: str, title: str, transcript: bytes) -> None:
+    if not _queue_account:
+        return
+    now = time.time()
+    with _welcome_conn() as con:
+        con.execute("DELETE FROM opening_screen_proofs WHERE observed_at<?", (now - 86400,))
+        con.execute("""INSERT OR IGNORE INTO opening_screen_proofs
+            SELECT ?,?,?,?,? WHERE EXISTS (
+                SELECT 1 FROM opening_cards WHERE message_id=? AND state='sent')""",
+            (_queue_account, receipt, title, transcript, now, receipt))
+
+
+def opening_proof(account: str, receipt: str):
+    with _welcome_conn() as con:
+        row = con.execute("""SELECT title_digest,transcript_digest FROM opening_screen_proofs
+            WHERE account=? AND card_id=? AND observed_at BETWEEN ? AND ?""",
+            (account, receipt, time.time() - 86400, time.time())).fetchone()
+        return tuple(row) if row else None
 
 
 def opening_followup_cards(version: str, seq: int, since: float) -> list[dict]:

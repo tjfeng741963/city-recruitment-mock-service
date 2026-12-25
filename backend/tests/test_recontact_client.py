@@ -98,6 +98,24 @@ def test_recontact_only_defers_proven_pre_send_recipient_failure(setup, unsent):
                    else agent._RECIPIENT_ALIAS_MISSING)
 
 
+def test_new_manual_outbound_before_paste_vetoes_opening_followup(setup, monkeypatch):
+    agent, store, bridge, command = setup
+    identity = json.dumps([bridge.device_code, CID + ":1"], separators=(",", ":"))
+    command.update(recontact_kind="text", content="方便来面试吗？", recontact_opening_at=INBOUND + 9000,
+                   recontact_attempt=2, recontact_inbound_source="bridge-inbound:" + sha256(identity.encode()).hexdigest())
+    monkeypatch.setattr(agent, "_opening_turn_current", MagicMock(side_effect=[True, True, False]))
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: None)
+
+    def guarded(*args, **kw):
+        assert kw["prefer_opening"] is True
+        assert not kw["authorize_before_paste"]()
+        return "blocked", agent._RECIPIENT_BLOCKED, ""
+
+    agent._send_text.side_effect = guarded
+    agent.pump_commands(store, {"cooldown": 0}, bridge=bridge)
+    assert_receipt(bridge, "failed", reason="开场后会话已变化")
+
+
 def test_location_uses_text_sender_and_confirmed_target_receipt(setup):
     agent, store, bridge, command = setup
     assert agent.pump_commands(store, {"cooldown": 0}, bridge=bridge)["sent"] == 1
