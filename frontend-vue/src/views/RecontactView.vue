@@ -251,6 +251,7 @@
           <p v-for="line in schedulePreview" :key="line">{{ line }}</p>
         </template>
         <template v-else>
+        <p v-if="ruleDraft.stage === 'work_location'" class="form-note">话术里的 <code>{最近面试时间}</code> 会在发送前替换为最近可预约的场次。没有场次时显示「近期」。</p>
         <section class="round-editor">
           <h3>第一轮复聊</h3>
           <el-form-item :label="ruleDraft.second_round ? '招聘信息和地址都已发出后，等待回复' : '触发消息确认发出后，等待回复'">

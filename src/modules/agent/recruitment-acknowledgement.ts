@@ -92,8 +92,10 @@ export function registrationInvitation(db: DatabaseSync, positionId: number, fac
   return appointmentSlotFromPrompt(prompt, slot.date, slot.point ? slot.time : slot.hours) ? prompt : question(slot.start);
 }
 
-export function openingInvitation(db: DatabaseSync, positionId: number, facts: Record<string, unknown>, now: number, text: string) {
-  const variable = "{最近面试时间}";
+export const nextInterviewTimePlaceholder = "{最近面试时间}";
+
+export function renderNextInterviewTime(db: DatabaseSync, positionId: number, facts: Record<string, unknown>, now: number, text: string) {
+  const variable = nextInterviewTimePlaceholder;
   if (!text.includes(variable)) return text;
   const slot = nextInterview(db, positionId, facts, now);
   if (!slot) return text.replaceAll(variable, "近期");

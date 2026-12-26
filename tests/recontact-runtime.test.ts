@@ -236,6 +236,53 @@ describe("recontact device delivery", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it.each(["next date", "no available slot", "slot removed after claim", "candidate replied after claim"])(
+    "uses the live calendar for the work-location follow-up: %s", scenario => {
+      now = Date.parse("2026-12-26T11:45:00+08:00");
+      vi.useFakeTimers({ toFake:["Date"] });
+      try {
+        vi.setSystemTime(now);
+        bridge.heartbeat(code,"online","account");
+        const dates = scenario === "no available slot" ? ["2026-12-26"] : ["2026-12-26","2026-12-27"];
+        db.prepare("UPDATE service_positions SET data_json=? WHERE id=9").run(JSON.stringify({
+          interview_points:[{name:"正门",address:"园区正门",lng:113.3,lat:23.1}],
+          interview_extra_slots:dates.map(date=>({date,start:"12:00",end:"12:30",point:"正门"})),
+        }));
+        const template = "你{最近面试时间}方便到厂里找我看环境、办入职吗？";
+        db.prepare(`INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json)
+          VALUES (9,'work_location',1,30,540,1260,?)`).run(JSON.stringify([
+          {kind:"text",value:template,delay_ms:0}, {kind:"text",value:"其他岗位说明。",delay_ms:0},
+        ]));
+        const eventId = bridge.inboundEvent(code,cid+":51",cid,"在哪里上班");
+        recordInboundMessage(db,{deviceCode:code,customerId,content:"在哪里上班",sentAt:new Date(now-1000).toISOString(),eventId});
+        expect(markRecontactAnchor(db,{traceId:"work",deviceCode:code,sessionKey:cid,positionId:9,
+          provider:"agent",turnId:"51",stage:"work_location",binding:{accountId:"account",modeGeneration:""}})).toBe(true);
+        finishRecontactAnchor(db,"work",code,cid,now);
+        expect(bridge.claim(code,"",true)).toBeNull();
+
+        now += 30*60_000;
+        vi.setSystemTime(now);
+        bridge.heartbeat(code,"online","account");
+        const command = bridge.claim(code,"",true)!;
+        const time = scenario === "no available slot" ? "近期" : "12月27号中午12点";
+        expect(command.content).toBe(template.replace("{最近面试时间}",time));
+        const authorize = () => authorizeRecontactCommand(db,code,command.id,command.lease_token,now);
+        expect(authorize()).toEqual({ok:true});
+        if (scenario === "slot removed after claim") {
+          db.exec("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_extra_slots',json('[]')) WHERE id=9");
+          expect(authorize()).toEqual({ok:false,reason:"最近可预约的面试场次已变化"});
+        } else if (scenario === "candidate replied after claim") {
+          const reply = bridge.inboundEvent(code,cid+":52",cid,"我已经找到工作了");
+          recordInboundMessage(db,{deviceCode:code,customerId,content:"我已经找到工作了",sentAt:new Date(now).toISOString(),eventId:reply});
+          expect(authorize()).toEqual({ok:false,reason:"候选人已回复"});
+        } else {
+          bridge.receipt(code,command.id,command.lease_token,"succeeded",cid+":53");
+          expect(db.prepare("SELECT content,value FROM recontact_steps WHERE seq=1").get()).toEqual({content:command.content,value:template});
+          expect(bridge.claim(code,"",true)?.content).toBe("其他岗位说明。");
+        }
+      } finally { vi.useRealTimers(); }
+    });
+
   it("keeps the original opening receipt and stops after 2/5/15 minute rechecks across restarts", () => {
     const {report,delivered_at} = openingRound();
     report(delivered_at);
