@@ -726,6 +726,97 @@ describe("agent chat routes", () => {
     expect(f.group()).toHaveLength(1);
   });
 
+  async function requestedContact(deliver = true) {
+    const f = saturdayBooking("明天能面试吗？");
+    const offer = (await f.chat()).json().reply.messages[0].content;
+    expect(offer).toContain("2026-12-27");
+    expect(offer).toContain("姓名和手机号");
+    if (deliver) f.delivered(offer, 457);
+    return f;
+  }
+
+  it.each(["张小明13800138000", "张小明\n13800138000"])("实发单场邀约后提交 %j 即报名，通知发卡和名单仅一次", async input => {
+    const f = await requestedContact();
+    const model = mockAgentReply({ skip: true });
+    const booked = await f.answer(input, 458);
+    expect(booked).toMatchObject({ appointment_confirmation: true, location_card: factoryPoint,
+      archive: { interview_confirmed: true, interview_date: "2026-12-27", interview_time: "12:00",
+        name: "张小明", phone: "13800138000" } });
+    const notice = booked.reply.messages[0].content;
+    expect(notice).toContain("2026-12-27");
+    expect(notice).not.toMatch(/能来|能到|方便过来/);
+    expect(model).not.toHaveBeenCalled();
+    const retry = await f.chat({ text: input, turn_id: "458", ordered_reply: true, durable_appointment_delivery: true });
+    expect(retry.json().trace_id).toBe(booked.trace_id);
+    f.delivered(notice, 459);
+    f.delivered("[位置]", 460);
+    mockAgentReply({ messages: [{ type: "text", content: "离职时结清工资。面试安排是 2026-12-26 12:00。你能来面试吗？" }] });
+    const answer = await f.answer("确定这个工资离职结清吗", 461);
+    expect(answer.reply.messages).toEqual([{ type: "text", content: "离职时结清工资。" }]);
+    expect(answer.archive).toMatchObject({ interview_confirmed: true, interview_date: "2026-12-27" });
+    expect(answer.location_card).toBeUndefined();
+    expect(f.group()).toEqual([{ content: expect.stringContaining("张小明 13800138000") }]);
+  });
+
+  it.each([
+    ["张小明", "手机号", "13800138000"],
+    ["13800138000", "姓名", "张小明"],
+  ])("实发单场邀约后先交 %s 只问缺项，补齐即发卡转群", async (first, field, last) => {
+    const f = await requestedContact();
+    const partial = await f.answer(first, 458);
+    expect(partial.reply.messages[0].content).toBe("麻烦发一下你的" + field + "，我帮你登记面试。");
+    expect(partial.location_card).toBeUndefined();
+    expect(f.group()).toHaveLength(0);
+    f.delivered(partial.reply.messages[0].content, 459);
+    const booked = await f.answer(last, 460);
+    expect(booked).toMatchObject({ appointment_confirmation: true, location_card: factoryPoint,
+      archive: { interview_confirmed: true, interview_date: "2026-12-27" } });
+    expect(f.group()).toHaveLength(1);
+  });
+
+  it("实发单场邀约直接索取资料，核对草稿和到厂时间后不再追问", async () => {
+    const f = saturdayBooking("怎么报名？");
+    await f.chat();
+    app.db.prepare("UPDATE agent_archive SET interview_date='2026-12-27',interview_time='12:00' WHERE session_key=?")
+      .run(f.contact);
+    f.delivered("面试安排是2026-12-27 12:00到厂面试，地点是工厂正大门。请发一下姓名和手机号。", 457);
+    const booked = await f.answer("张小明13800138000", 458);
+    expect(booked).toMatchObject({ appointment_confirmation: true, location_card: factoryPoint,
+      archive: { interview_confirmed: true, interview_date: "2026-12-27" } });
+    expect(f.group()).toHaveLength(1);
+  });
+
+  it.each(["未出站", "加场撤销", "不能来", "再考虑", "替朋友问"])("实发单场邀约及报名意愿必须同时成立 %s", async scenario => {
+    const f = await requestedContact(scenario !== "未出站");
+    if (scenario === "加场撤销") {
+      app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_extra_slots',json('[]')) WHERE id=?")
+        .run(positionId);
+    }
+    const suffix = ["未出站", "加场撤销"].includes(scenario) ? "" : "\n" + scenario;
+    const reply = await f.answer("张小明13800138000" + suffix, 458);
+    expect(reply.archive.interview_confirmed).toBe(false);
+    expect(reply.location_card).toBeUndefined();
+    expect(f.group()).toHaveLength(0);
+  });
+
+  it("实发单场邀约后不能把新号码和旧档案的姓名拼成一次报名", async () => {
+    const f = await requestedContact();
+    app.db.prepare("UPDATE agent_archive SET name='李四' WHERE session_key=?").run(f.contact);
+    const result = await f.answer("13800138000", 458);
+    expect(result.archive.interview_confirmed).toBe(false);
+    expect(result.location_card).toBeUndefined();
+    expect(f.group()).toHaveLength(0);
+  });
+
+  it("报名期间问工资保留答复，不能用模型顺带提到的场次覆盖邀约", async () => {
+    const f = await requestedContact();
+    mockAgentReply({ messages: [{ type: "text", content: "离职时结清工资。面试安排是 2026-12-26 12:00。你能来面试吗？" }] });
+    const result = await f.answer("确定这个工资离职结清吗", 458);
+    expect(result.reply.messages).toEqual([{ type: "text", content: "离职时结清工资。" }]);
+    expect(result.archive).toMatchObject({ interview_confirmed: false, interview_date: "2026-12-27" });
+    expect(f.group()).toHaveLength(0);
+  });
+
   it("开场复聊回执衔接报名，答可以后收集资料和发卡转群", async () => {
     const f = saturdayBooking("想了解岗位");
     vi.advanceTimersByTime(5000);
