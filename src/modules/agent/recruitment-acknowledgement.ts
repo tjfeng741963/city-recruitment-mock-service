@@ -57,7 +57,7 @@ export function offeredRegistrationStillOpen(db: DatabaseSync, positionId: numbe
 }
 
 /** Use the same booking calendar for immediate replies and missed registration questions. */
-export function registrationInvitation(db: DatabaseSync, positionId: number, facts: Record<string, unknown>, now: number) {
+function nextInterview(db: DatabaseSync, positionId: number, facts: Record<string, unknown>, now: number) {
   const hours = String(facts.interview_time || facts.interview_time_text || "");
   const schedule = interviewSchedule(db, positionId, { interview_time: hours, interview_address: facts.interview_address });
   const today = new Date(now).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
@@ -76,13 +76,30 @@ export function registrationInvitation(db: DatabaseSync, positionId: number, fac
       if ("error" in booking) continue;
       const extra = extras.find(item => item.point === slot.point && item.start === slot.start);
       const time = slot.start === slot.end ? slot.start : slot.start + "–" + slot.end;
-      const label = date + "（周" + "日一二三四五六"[day.getUTCDay()] + "）";
-      const place = extra ? "，地点是" + slot.point : "";
-      const question = (at: string) => `${registrationOfferPrefix}${label} ${at}${place}，你能来面试吗？`;
-      const prompt = question(time);
-      return appointmentSlotFromPrompt(prompt, today, extra ? time : hours) ? prompt : question(slot.start);
+      return { date, start: slot.start, time, hours, point: extra?.point };
     }
   }
+}
+
+export function registrationInvitation(db: DatabaseSync, positionId: number, facts: Record<string, unknown>, now: number) {
+  const slot = nextInterview(db, positionId, facts, now);
+  if (!slot) return;
+  const weekday = "日一二三四五六"[new Date(slot.date).getUTCDay()];
+  const label = slot.date + "（周" + weekday + "）";
+  const place = slot.point ? "，地点是" + slot.point : "";
+  const question = (at: string) => `${registrationOfferPrefix}${label} ${at}${place}，你能来面试吗？`;
+  const prompt = question(slot.time);
+  return appointmentSlotFromPrompt(prompt, slot.date, slot.point ? slot.time : slot.hours) ? prompt : question(slot.start);
+}
+
+export function openingInvitation(db: DatabaseSync, positionId: number, facts: Record<string, unknown>, now: number, text: string) {
+  const variable = "{最近面试时间}";
+  if (!text.includes(variable)) return text;
+  const slot = nextInterview(db, positionId, facts, now);
+  if (!slot) return text.replaceAll(variable, "近期");
+  const [, month, day] = slot.date.split("-").map(Number);
+  const time = slot.start === "12:00" ? "中午12点" : slot.start;
+  return text.replaceAll(variable, `${month}月${day}号${time}`);
 }
 
 export function interviewRegistrationReply(name: string, phoneReceived: boolean): string {

@@ -211,6 +211,31 @@ describe("recontact device delivery", () => {
     } else expect(second).toBeNull();
   });
 
+  it("开场复聊发送时按日历推荐最近一场，跳过已过时间并复核临时场次", () => {
+    now = Date.parse("2026-12-26T11:40:00+08:00");
+    vi.useFakeTimers({ toFake:["Date"] });
+    try {
+      vi.setSystemTime(now);
+      const {report,delivered_at} = openingRound();
+      db.prepare("UPDATE service_positions SET data_json=? WHERE id=9").run(JSON.stringify({
+        interview_days:["周一"], interview_time:"周一 中午12点-12点半",
+        interview_points:[{ name:"正门", address:"园区正门", lng:113.3, lat:23.1 }],
+        interview_extra_slots:["2026-12-26","2026-12-27"].map(date => ({date,start:"12:00",end:"12:30",point:"正门"})),
+      }));
+      db.exec("UPDATE recontact_opening_rules SET message='找到工作了吗？你{最近面试时间}有没有时间过来厂里面找我面试、看车间？'");
+      report(delivered_at);
+      queueDueRecontact(db, code, now);
+      now += 30 * 60_000;
+      vi.setSystemTime(now);
+      bridge.heartbeat(code,"online","account");
+      const command = bridge.claim(code,"",true)!;
+      expect(command.content).toBe("找到工作了吗？你12月27号中午12点有没有时间过来厂里面找我面试、看车间？");
+      expect(authorizeRecontactCommand(db,code,command.id,command.lease_token,now).ok).toBe(true);
+      db.exec("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_extra_slots',json('[]')) WHERE id=9");
+      expect(authorizeRecontactCommand(db,code,command.id,command.lease_token,now).ok).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("keeps the original opening receipt and stops after 2/5/15 minute rechecks across restarts", () => {
     const {report,delivered_at} = openingRound();
     report(delivered_at);

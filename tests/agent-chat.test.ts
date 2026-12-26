@@ -3,7 +3,8 @@ import type { FastifyInstance } from "fastify";
 import { buildServer } from "../src/server.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
 import { buildArchiveNoticeLine } from "../src/modules/agent/archive-notify.js";
-import { cancelInvalidRecontacts, queueDueRecontact, setRecontactDevice } from "../src/modules/recontact/recontact.js";
+import { openingRecontactConfig } from "../src/modules/recontact/opening-recontact.js";
+import { cancelInvalidRecontacts, noteOpeningRecontact, queueDueRecontact, setRecontactDevice } from "../src/modules/recontact/recontact.js";
 
 // Agent 会话接口（src/modules/agent/agent-chat.routes.ts）
 //
@@ -672,6 +673,191 @@ describe("agent chat routes", () => {
       .run(fixture.code);
     return fixture;
   }
+
+  function saturdayBooking(input: string) {
+    const fixture = scheduledRegistration(input, "2026-12-26T10:30:00+08:00");
+    const slots = ["2026-12-26", "2026-12-27", "2027-01-03"].map(date =>
+      ({ date, start: "12:00", end: "12:30", point: factoryPoint.name }));
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_extra_slots',json(?)) WHERE id=?")
+      .run(JSON.stringify(slots), positionId);
+    const bridge = new DeviceBridgeStore(app.db);
+    mockAgentReply({ skip: true });
+    const delivered = (text: string, id: number) => {
+      vi.advanceTimersByTime(2000);
+      bridge.observeOutbound(fixture.code, fixture.contact + ":" + id, fixture.contact, text, "测试候选人", new Date().toISOString());
+    };
+    const answer = async (text: string, id: number) => {
+      vi.advanceTimersByTime(2000);
+      fixture.recordInbound(String(id), text);
+      return (await fixture.chat({ text, turn_id: String(id), ordered_reply: true, durable_appointment_delivery: true })).json();
+    };
+    const group = () => app.db.prepare("SELECT content FROM bridge_commands WHERE contact_id='R:registration'").all();
+    return { ...fixture, delivered, answer, group };
+  }
+
+  it.each([
+    ["明天吧，我现在没在广州", "2026-12-27"],
+    ["可以1.3", "2027-01-03"],
+    ["周一", "2026-12-28"],
+    ["今天来不到，要明天\n周日", "2026-12-27"],
+  ])("保留来信选定的临时面试 %s，资料齐后只通知一次", async (selection, date) => {
+    const f = saturdayBooking("哪天有面试？");
+    const options = selection.startsWith("今天")
+      ? "有这些临时面试场次：2026-12-26 12:00–12:30（工厂正大门，仅当天）、2026-12-27 12:00–12:30（工厂正大门，仅当天）。你想约哪一场？"
+      : "12月30日这边没有面试场次哦。最近能约的：2026-12-27（周日）12:00–12:30、2026-12-28（周一）12:00–12:30，地点都在工厂正大门；再往后是2027-01-03 12:00–12:30。你看哪天方便过来看车间？";
+    mockAgentReply({ messages: [{ type: "text", content: options }] });
+    const offer = (await f.chat()).json().reply.messages[0].content;
+    f.delivered(offer, 457);
+    const choice = await f.answer(selection, 458);
+    expect(choice.archive).toMatchObject({ interview_date: date, interview_confirmed: true });
+    expect(choice.reply.messages[0].content).toMatch(/姓名和手机号/);
+    expect(choice.reply.messages[0].content).not.toMatch(/能来吗|能来面试吗/);
+    f.delivered(choice.reply.messages[0].content, 459);
+    const booked = await f.answer("张小明\n13800138000", 460);
+    expect(booked).toMatchObject({ archive: { interview_confirmed: true, interview_date: date },
+      appointment_confirmation: true, location_card: factoryPoint });
+    f.delivered(booked.reply.messages[0].content, 461);
+    f.delivered("[位置]", 462);
+    mockAgentReply({ messages: [{ type: "text", content: "面试安排是2026-12-26 12:00，你确定能来吗？" }] });
+    const again = await f.answer("好的👌🏻", 463);
+    expect(again.archive).toMatchObject({ interview_confirmed: true, interview_date: date });
+    expect(again.reply.messages).toEqual([]);
+    expect(again.location_card).toBeUndefined();
+    expect(f.group()).toHaveLength(1);
+  });
+
+  it("开场复聊回执衔接报名，答可以后收集资料和发卡转群", async () => {
+    const f = saturdayBooking("想了解岗位");
+    vi.advanceTimersByTime(5000);
+    const { code, contact } = f;
+    const now = Date.now();
+    const bridge = new DeviceBridgeStore(app.db);
+    app.db.prepare("UPDATE agent_messages SET wecom_inbound_id='456',created_at=? WHERE device_code=? AND direction='inbound'")
+      .run(new Date(now - 3000).toISOString(), code);
+    app.db.prepare(`INSERT INTO position_opening(position_id,seq,kind,content,status) VALUES
+      (?,1,'text','岗位介绍','enabled'),(?,2,'location',?,'enabled')`).run(positionId, positionId, JSON.stringify(factoryPoint));
+    const {version} = openingRecontactConfig(app.db, positionId);
+    app.db.prepare(`INSERT INTO recontact_opening_rules
+      (position_id,device_code,account_id,opening_version,enabled_at,wait_minutes,message)
+      VALUES (?,?,'account',?,?,30,'找到工作了吗？你{最近面试时间}有没有时间过来厂里面找我面试、看车间？')`).run(positionId, code, version, now-5000);
+    noteOpeningRecontact(app.db, code, positionId, "account", "", version, [{
+      session_key: contact, inbound_id: "456", card_seq: 2, started_at: now-2000, delivered_at: now-1000, card_id: "458",
+    }], now);
+    queueDueRecontact(app.db, code, now);
+    vi.advanceTimersByTime(30 * 60000);
+    bridge.heartbeat(code, "online", "account");
+    const command = bridge.claim(code, "", true)!;
+    expect(command?.content).toContain("12月26号中午12点");
+    bridge.receipt(code, command.id, command.lease_token, "succeeded", contact + ":459");
+    f.delivered(command.content, 459);
+    const choice = await f.answer("可以", 460);
+    expect(choice.archive).toMatchObject({ interview_date: "2026-12-26", interview_confirmed: true });
+    expect(choice.reply.messages[0].content).toContain("姓名和手机号");
+    f.delivered(choice.reply.messages[0].content, 461);
+    const booked = await f.answer("张三13800138000", 462);
+    expect(booked).toMatchObject({ appointment_confirmation: true, location_card: factoryPoint });
+    expect(f.group()).toHaveLength(1);
+  });
+
+  it.each(["未发出", "时段不符", "同日两场", "拒绝", "疑问", "改口"])("选择面试日期需核对原邀约和意愿 %s", async scenario => {
+    const f = saturdayBooking("哪天有面试？");
+    const time = scenario === "时段不符" ? "15:00" : scenario === "同日两场" ? "12:00、12:30" : "12:00";
+    mockAgentReply({ messages: [{ type: "text", content: `面试可约2026-12-27 ${time}、2027-01-03 12:00，你看哪天方便？` }] });
+    const offer = (await f.chat()).json().reply.messages[0].content;
+    if (scenario !== "未发出") f.delivered(offer, 457);
+    if (scenario === "改口") f.delivered("明天场次已取消。", 458);
+    mockAgentReply({ skip: true });
+    const choice = await f.answer(scenario === "拒绝" ? "明天不来" : scenario === "疑问" ? "明天吗？" : "明天吧", 459);
+    expect(choice.archive.interview_confirmed).toBe(false);
+    expect(f.group()).toHaveLength(0);
+  });
+
+  it.each(["能到", "确定啊", "能", "嗯"])("单一临时场次短邀约后接受 %s，随通知发卡并转群", async answer => {
+    const f = saturdayBooking("张小明13800138000");
+    const prompt = "面试安排是2026-12-27 12:00，你确定能来吗？";
+    mockAgentReply({ capture: { name: "张小明", phone: "13800138000" }, messages: [{ type: "text", content: prompt }] });
+    await f.chat();
+    app.db.prepare("UPDATE agent_session SET context_json=? WHERE session_key=?")
+      .run(JSON.stringify([{ role:"agent", reply:{ messages:[{ type:"text", content:prompt }] } }]), f.contact);
+    f.delivered(prompt, 457);
+    const result = await f.answer(answer, 458);
+    expect(result).toMatchObject({ appointment_confirmation:true, location_card:factoryPoint,
+      archive:{ interview_confirmed:true, interview_date:"2026-12-27" } });
+    expect(f.group()).toHaveLength(1);
+  });
+
+  it("已确认的周日加场在咨询工作强度后保留，明确取消优先", async () => {
+    const f = saturdayBooking("没有体力活岗位吧\n顶不住");
+    app.db.prepare("INSERT INTO agent_archive(session_key,position_id,name,phone,interview_date,interview_time,interview_confirmed,group_notified) VALUES (?,?,'张三','13800138000','2026-12-27','12:00',1,1)")
+      .run(f.contact, positionId);
+    mockAgentReply({ messages:[{ type:"text", content:"主要做组装。面试安排是2026-12-27 12:00，你确定能来吗？" }],
+      interview:{ date:"2026-12-27", time:"12:00", confirmed:true } });
+    const reply = (await f.chat()).json();
+    expect(reply.archive).toMatchObject({ interview_confirmed:true, interview_date:"2026-12-27" });
+    expect(reply.reply.messages).toEqual([{ type:"text", content:"主要做组装。" }]);
+    mockAgentReply({ messages:[{ type:"text", content:"有餐补。你确定能来吗？" }],
+      interview:{ date:"2026-12-28", time:"12:00", confirmed:false } });
+    const meal = await f.answer("有餐补吗", 457);
+    expect(meal.archive).toMatchObject({ interview_confirmed:true, interview_date:"2026-12-27" });
+    expect(meal.reply.messages).toEqual([{ type:"text", content:"有餐补。" }]);
+    mockAgentReply({ messages:[{type:"text",content:"收到，这次面试先不安排。"}] });
+    expect((await f.answer("我不去了", 458)).archive.interview_confirmed).toBe(false);
+    expect(f.group()).toHaveLength(0);
+  });
+
+  it("只报明天，今天来不及，不应再列今天或回到今天", async () => {
+    const f = saturdayBooking("你好，明天几点到？我好提前过去，今天来不及了");
+    const reply = (await f.chat()).json();
+    expect(reply.reply.messages[0].content).toContain("2026-12-27");
+    expect(reply.reply.messages[0].content).not.toContain("2026-12-26");
+    f.delivered(reply.reply.messages[0].content, 457);
+    const choice = await f.answer("明天吧，我现在没在广州", 458);
+    expect(choice.archive).toMatchObject({ interview_date: "2026-12-27", interview_confirmed: true });
+    f.delivered(choice.reply.messages[0].content, 459);
+    const confirmation = await f.answer("张三\n13800138000", 460);
+    expect(confirmation).toMatchObject({ appointment_confirmation: true, location_card: factoryPoint });
+    expect(f.group()).toHaveLength(1);
+  });
+
+  it("报名后一人明确说等下就过来，已发当场邀约直接走完整通知", async () => {
+    const f = saturdayBooking("今天能面试吗？");
+    const prompt = (await f.chat()).json().reply.messages[0].content;
+    f.delivered(prompt, 457);
+    const result = await f.answer("张三13800138000\n那我等下过来联系你。", 458);
+    expect(result).toMatchObject({ appointment_confirmation:true, location_card:factoryPoint,
+      archive:{ interview_confirmed:true, interview_date:"2026-12-26" } });
+    expect(f.group()).toHaveLength(1);
+  });
+
+  it("两人答能可接续已发的联名邀约", async () => {
+    const f = saturdayBooking("今天能面试吗？");
+    const prompt = (await f.chat()).json().reply.messages[0].content;
+    f.delivered(prompt, 457);
+    const both = await f.answer("张三13800138000\n李四13900139000", 458);
+    f.delivered(both.reply.messages[0].content, 459);
+    const booked = await f.answer("能", 460);
+    expect(booked).toMatchObject({ appointment_confirmation:true, location_card:factoryPoint,
+      archive:{ interview_confirmed:true, interview_date:"2026-12-26" } });
+    expect(f.group()).toHaveLength(2);
+  });
+
+
+  it("两份完整报名后说等下过来，按当场发两条名单和一份通知定位", async () => {
+    const f = saturdayBooking("今天能面试吗？");
+    const offered = (await f.chat()).json().reply.messages[0].content;
+    f.delivered(offered, 457);
+    const result = await f.answer("张三13800138000\n李四13900139000\n那我等下过来联系你。", 458);
+    expect(result).toMatchObject({ appointment_confirmation:true, location_card:factoryPoint,
+      archive:{ interview_confirmed:true, interview_date:"2026-12-26" } });
+    expect(f.group().map(row => row.content)).toEqual([expect.stringContaining("张三"),expect.stringContaining("李四")]);
+    f.delivered(result.reply.messages[0].content, 459);
+    f.delivered("[位置]", 460);
+    const reply = await f.answer("就是今天噻\n等下就过来", 461);
+    expect(reply.reply.messages).toEqual([]);
+    expect(reply.archive.interview_confirmed).toBe(true);
+    expect(f.group()).toHaveLength(2);
+  });
+
 
   it("开场前的问候由已送达的开场承接，报名后先约最近场次，确认后发通知和卡片并转群一次", async () => {
     const fixture = scheduledRegistration("你好");
