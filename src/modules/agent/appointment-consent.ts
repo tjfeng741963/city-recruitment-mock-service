@@ -30,6 +30,7 @@ export function appointmentConsentSignal(raw: string): ConsentSignal {
   if (question.test(text)) return "question";
   const ack = text.replace(/[，,。.!！\s]/g, "").replace(/谢谢(?:你|啦|了)?$/, "")
     .replace(/[\uFE0E\uFE0F\p{Emoji_Modifier}]/gu, "");
+  if (/^(?:能|能到|能来|能去|确定)(?:的|啊|呀)?$/u.test(ack)) return "ack";
   if (/^(?:(?:好(?:的|滴|嘞|哒|啊|呀|吧)?|行(?:的|啊|吧)?|可以(?:的|啊)?|没问题|嗯+|对(?:的)?|是的|确定|收到|知道了|安排(?:吧)?|ok|okay|yes|👌|👍|🆗))+$/iu.test(ack)) return "ack";
   return "other";
 }
@@ -63,7 +64,7 @@ function attendanceClause(text: string): { offer: string; question: string } | u
         context = notice.join("");
       }
     }
-    const attendance = /(?:能|可以|确定|方便|会|准时).{0,5}(?:到|来|去|参加)|(?:这个时间|这个安排|这样).{0,5}(?:可以|行|合适)|(?:确认|接受).{0,5}(?:面试|报名|安排)/;
+    const attendance = /有没有时间过来厂里面找我面试|(?:能|可以|确定|方便|会|准时).{0,5}(?:到|来|去|参加)|(?:这个时间|这个安排|这样).{0,5}(?:可以|行|合适)|(?:确认|接受).{0,5}(?:面试|报名|安排)/;
     if (attendance.test(clause) && statesSchedule(context) && /面试|报名|登记|到厂|最近一场/.test(context)) {
       if (statesSchedule(clause)) return { offer: clause, question: clause };
       const datedClauses = context.split(/[，,。]/).filter(part => statesSchedule(part)
@@ -91,7 +92,7 @@ export function asksBothToAttend(text: string, count = 2): boolean {
     && /(?:两位|两个人|你们俩|你们两个|二位)(?:都|一起|是否|确定|也|可以|方便|准时|能|会|过){1,6}(?:来|到|去|参加)(?:厂里?|场|现场)?(?:面试)?(?:吗|么|不)?\?*$/u.test(question));
 }
 
-type AppointmentSlot = { date: string; time: string; configuredRange?: true };
+type AppointmentSlot = { date: string; time: string; configuredRange?: true; selected?: true };
 
 const clockText = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
 const localDate = (stamp: number) => new Date(stamp).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
@@ -377,7 +378,7 @@ export function deliveredReminderForDraft(db: DatabaseSync, code: string, sessio
            AND json_extract(c.attachment_json,'$.account_id')=?)
         OR (c.kind='recontact' AND EXISTS (SELECT 1 FROM recontact_steps s JOIN recontact_jobs j ON j.id=s.job_id
            WHERE s.command_id=c.id AND j.device_code=c.device_code AND j.contact_id=c.contact_id
-             AND j.account_id=? AND j.origin_key='registration-slot:'||j.baseline_inbound_id)))
+             AND j.account_id=? AND (j.origin_key='registration-slot:'||j.baseline_inbound_id OR j.stage='recruitment_opening'))))
       AND (i.id IS NULL OR julianday(i.created_at)>=julianday(m.created_at))
       AND NOT EXISTS (SELECT 1 FROM agent_messages other
         WHERE other.device_code=c.device_code AND other.customer_id=c.customer_id
@@ -453,7 +454,38 @@ function weekdayVisitSlot(prompt: string, day: string, configured: AppointmentHo
   return { date, time: clockText(start), configuredRange: true as const };
 }
 
-export function recentAgentAppointment(db: DatabaseSync, code: string, session: string, turnId: string, prompts: string[], configured: AppointmentHours = "", draft?: AppointmentSlot) {
+/** Resolve an explicit choice against the last observed options, never a date invented by the model. */
+function selectedInterviewSlot(input: string, today: string, offer: string, offeredOn: string, configured: AppointmentHours) {
+  if (!/面试|场次|看车间|能约/u.test(offer) || !/哪天|哪一?场|选哪|方便|能来/u.test(offer)) return;
+  const choice = normalize(input)
+    .replace(/^今天(?:来不到|来不及了?|来不了|不行|去不了)[,。 ]+/u, "")
+    .replace(/[,。 ]+我现在(?:没|不)在(?!.*(?:不|没|要|能|去|来|吗|吧|可能|确定))[\p{Script=Han}]{2,6}[。!]?$/u, "")
+    .replace(/^(?:那就|可以|就约|要|改约到|改到|就)/u, "")
+    .replace(/(?:吧|可以|能到|能来|过来)?[。!]*$/u, "");
+  const match = /^(今天|明天|后天|(?:\d{4}-)?\d{1,2}[-.月/]\d{1,2}[日号]?)?(?:\s*(?:周|星期)([一二三四五六日天]))?$/u.exec(choice);
+  if (!match || !(match[1] || match[2])) return;
+  const date = match[1] && [...dateCandidates(match[1].replace(".", "月"), today)][0];
+  const available = dateCandidates(offer, offeredOn);
+  const options = [...available].filter(day => (!date || day === date)
+    && (!match[2] || "日一二三四五六"[new Date(day).getUTCDay()] === match[2].replace("天","日")));
+  if (options.length !== 1) return;
+  const selected = options[0];
+  const parts = offerSegments(offer).flatMap(part => part.text.split("、"));
+  if (parts.some(part => !dateCandidates(part, offeredOn).size && textPoints(part).length)) return;
+  const matches = parts.filter(part => dateCandidates(part, offeredOn).has(selected));
+  if (matches.length !== 1 || dateCandidates(matches[0], offeredOn).size !== 1
+      || excludesAppointment(matches[0]) || otherAttendanceActivity.test(matches[0])) return;
+  const slotText = matches[0].replace(/中午\s*(?=12:)/gu, "");
+  const points = textPoints(slotText);
+  const minutes = points.length === 1 ? points[0].minutes : rangeStart(slotText, configured, selected);
+  if (minutes === undefined || parts.some(part => rulesOutSlot(part, offeredOn, selected, minutes))) return;
+  const weekday = /(?:周|星期)([一二三四五六日天])/u.exec(matches[0])?.[1];
+  if (weekday && weekday.replace("天", "日") !== "日一二三四五六"[new Date(selected).getUTCDay()]) return;
+  return { date: selected, time: clockText(minutes), selected: true as const };
+}
+
+export function recentAgentAppointment(db: DatabaseSync, code: string, session: string, turnId: string, prompts: string[], configured: AppointmentHours = "",
+  draft?: AppointmentSlot, selection?: { input: string; today: string; latestText: string }) {
   if (!prompts.length) return;
   const candidates = new Set(prompts.map(normalize));
   const outbounds = appointmentOutbounds(db, code, session, turnId);
@@ -472,7 +504,9 @@ export function recentAgentAppointment(db: DatabaseSync, code: string, session: 
     const day = localDate(row.millis);
     const outboundId = eventNumber(session, row.eventId);
     const verifiedOrder = inboundId !== undefined && outboundId !== undefined && outboundId < inboundId;
-    const questionSlot = appointmentSlotFromPrompt(row.content, day, configured)
+    const choice = index === 0 && verifiedOrder && selection?.latestText === row.content
+      ? selectedInterviewSlot(selection.input, selection.today, row.content, day, configured) : undefined;
+    const questionSlot = choice ?? appointmentSlotFromPrompt(row.content, day, configured)
       ?? (index === 0 && verifiedOrder && draft ? weekdayVisitSlot(row.content, day, configured, draft) : undefined);
     let arrivalSlot: AppointmentSlot | undefined;
     if (!questionSlot && index === 0 && verifiedOrder) {
@@ -480,7 +514,7 @@ export function recentAgentAppointment(db: DatabaseSync, code: string, session: 
       // A newer delivery receipt can reach the server before its synced outbound.
       if (instruction && latestRecruitmentOutbound(db, code, session, turnId)?.text === row.content) arrivalSlot = instruction;
     }
-    const slot = questionSlot ?? arrivalSlot;
+    const slot: AppointmentSlot | undefined = questionSlot ?? arrivalSlot;
     return slot && appointmentTime(slot.date, slot.time) > Date.now() ? [{ row, slot, arrivalInstruction: Boolean(arrivalSlot) }] : [];
   });
   const latest = invitations[0];
@@ -491,6 +525,6 @@ export function recentAgentAppointment(db: DatabaseSync, code: string, session: 
     && normalize(row.content).split(/[,，。！？?；;!]/u).some(part => rulesOutSlot(part, localDate(row.millis), latest.slot.date, minutes)))) return;
   const immediate = latestIndex === 0;
   if (!immediate && invitations.some(item => item.slot.date !== latest.slot.date || item.slot.time !== latest.slot.time)) return;
-  return { ...latest.slot, immediate, deliveredText: latest.row.content, arrivalInstruction: latest.arrivalInstruction,
+  return { ...latest.slot, selected: "selected" in latest.slot, immediate, deliveredText: latest.row.content, arrivalInstruction: latest.arrivalInstruction,
     eventNumber: eventNumber(session, latest.row.eventId) };
 }

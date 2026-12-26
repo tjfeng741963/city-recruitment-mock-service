@@ -94,7 +94,8 @@ export function prepareMultiApplicantRegistration(db: DatabaseSync, scope: Multi
   const matches = [...normalized.matchAll(paired)].filter(match => validName(match[1]));
   const lines = normalized.split(/[\n;]/u).map(line => line.trim());
   const asksSchedule = lines.some(line => scheduleQuestion.test(line));
-  const lone = lines.filter(line => !scheduleQuestion.test(line) && !recruitmentAcknowledgement(line))
+  const arrivingNow = /^(?:那)?(?:我|我们)?(?:等下|等会儿?|待会儿?|马上|一会儿?)(?:就)?(?:过来|过去)(?:联系你|找你|面试)?[。.!！]?$/u;
+  const lone = lines.filter(line => !arrivingNow.test(line) && !scheduleQuestion.test(line) && !recruitmentAcknowledgement(line))
     .map(line => loneName.exec(line)?.[1] || "").filter(name => name && validName(name));
   const draft = readDraft(db, scope);
   const collective = namedOthers.test(normalized);
@@ -159,7 +160,11 @@ export function prepareMultiApplicantRegistration(db: DatabaseSync, scope: Multi
   const slot = priorSlot || (currentInvite?.immediate || sameSlot(currentInvite, draft?.accepted) ? currentInvite : undefined);
   const unchanged = count === people.size && draft?.people.every(person =>
     people.has(person.name) && (!person.phone || people.get(person.name)?.phone === person.phone));
-  const committed = (unchanged && acceptsPrompt)
+  // Two complete forms and an unqualified imminent visit in the same turn.
+  const arrivingTogether = currentInvite?.immediate && currentInvite.date === new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" })
+    && matches.length === 2 && people.size === 2 && lines.length === 3 && arrivingNow.test(lines[2])
+    && matches.every((match, i) => match[0].trim() === lines[i]);
+  const committed = arrivingTogether || (unchanged && acceptsPrompt)
     || (people.size === 2 && pluralCommitment.test(normalized) && !uncertainty.test(normalized));
   const accepted = asksSchedule || uncertainty.test(normalized) ? undefined
     : committed ? slot : unchanged && sameSlot(slot, draft?.accepted) ? draft?.accepted : undefined;

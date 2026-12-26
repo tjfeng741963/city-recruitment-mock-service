@@ -11,7 +11,7 @@ import { directRecipientPeer, isDirectRecipient, readRecipientBinding } from "..
 import { oldCustomerPolicy } from "../agent/old-customers.js";
 import { accountPaused } from "../agent/reply-owner.js";
 import { appointmentConsentSignal, appointmentTime, hasDeliveredArrivalForDraft, isAppointmentConfirmationPrompt, latestRecruitmentOutbound, recentAgentAppointment } from "../agent/appointment-consent.js";
-import { interviewRegistrationDetails, interviewRegistrationReply, pendingRegistrationText, registrationInvitation } from "../agent/recruitment-acknowledgement.js";
+import { interviewRegistrationDetails, interviewRegistrationReply, pendingRegistrationText, registrationInvitation, openingInvitation } from "../agent/recruitment-acknowledgement.js";
 import { parseInterviewSchedule, type InterviewSchedule, interviewRoundTimes } from "./interview-schedule.js";
 import { interviewReminderBooking } from "./interview-reminder.js";
 import { liveOpeningRecontact } from "./opening-recontact.js";
@@ -1285,6 +1285,13 @@ function prepareRegistrationQuestions(db: DatabaseSync, device: string, now: num
   }
 }
 
+function deliveryPayload(db: DatabaseSync, job: Job, step: Step, now: number) {
+  const payload = resolveRecontactParts(db,job.position_id,[step])[0].payload;
+  if (job.stage !== "recruitment_opening" || step.kind !== "text") return payload;
+  const row = db.prepare("SELECT data_json FROM service_positions WHERE id=? AND status='enabled'").get(job.position_id);
+  return openingInvitation(db, job.position_id, normalizePositionFacts(parseDeviceData(row?.data_json)), now, payload);
+}
+
 export function queueDueRecontact(db:DatabaseSync,device:string,now:number,supportsInterviewFollowup=false,deferDispatch=false) {
   saveCanvasAnchors(db,device,now);
   reconcileRecontact(db,device,now);
@@ -1354,14 +1361,15 @@ export function queueDueRecontact(db:DatabaseSync,device:string,now:number,suppo
       continue;
     }
     let payload = "";
-    try { payload = resolveRecontactParts(db,job.position_id,[step])[0].payload; } catch { /* configuration changed */ }
-    if (!payload || payload !== step.payload) { cancelJob(db,job,"地点或素材已变更，请重新确认"); continue; }
+    try { payload = deliveryPayload(db,job,step,now); } catch { /* configuration changed */ }
+    if (!payload || (payload !== step.payload && !(job.stage === "recruitment_opening" && step.kind === "text"))) { cancelJob(db,job,"地点或素材已变更，请重新确认"); continue; }
     const id = randomUUID();
     db.exec("SAVEPOINT recontact_command");
     try {
       db.prepare(`INSERT INTO bridge_commands(id,device_code,customer_id,contact_id,content,idempotency_key,created_at,kind,tenant_id)
-        VALUES (?,?,?,?,?,?,?,'recontact',?)`).run(id,device,job.customer_id,job.contact_id,step.payload,"recontact:"+id,now,job.tenant_id);
-      db.prepare("UPDATE recontact_steps SET status='queued',command_id=? WHERE job_id=? AND seq=?").run(id,job.id,step.seq);
+        VALUES (?,?,?,?,?,?,?,'recontact',?)`).run(id,device,job.customer_id,job.contact_id,payload,"recontact:"+id,now,job.tenant_id);
+      db.prepare("UPDATE recontact_steps SET status='queued',command_id=?,payload=?,content=? WHERE job_id=? AND seq=?")
+        .run(id,payload,job.stage === "recruitment_opening" ? payload : step.content,job.id,step.seq);
       db.prepare("UPDATE recontact_jobs SET status='sending',next_check_at=0,reason='' WHERE id=?").run(job.id);
       if (job.cycle_id) db.prepare("UPDATE recontact_interview_cycles SET attempts=attempts+1 WHERE id=?").run(job.cycle_id);
       db.exec("RELEASE recontact_command");
@@ -1409,7 +1417,7 @@ export function authorizeRecontactCommand(db:DatabaseSync,device:string,id:strin
     if (jobSteps(db,job.id).some(s=>s.status==="pending" && s.seq>step.seq && s.due_at!<=now)) return {ok:false,reason:"已有更新一轮到期，停止旧轮"};
   }
   try {
-    if (resolveRecontactParts(db,job.position_id,[step])[0].payload !== command.content) return {ok:false,reason:"地点或素材已变更"};
+    if (deliveryPayload(db,job,step,now) !== command.content) return {ok:false,reason:"地点或素材已变更"};
   } catch { return {ok:false,reason:"地点或素材已失效"}; }
   return {ok:true};
 }
