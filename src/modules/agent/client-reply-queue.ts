@@ -31,6 +31,29 @@ export function readReplyQueue(db:DatabaseSync,device:string,now=Date.now()) {
     truncated:valid && snapshot!.total>items.length,items,controls};
 }
 
+/** Keep the platform directory and the operator workbench on the same live queue definition. */
+export function summarizeReplyQueue(db: DatabaseSync, device: string, now: number) {
+  const queue = readReplyQueue(db, device, now);
+  const issue = !queue.supported ? "missing" : queue.stale ? "stale" : queue.truncated ? "truncated" : "";
+  const chat = db.prepare("SELECT takeover FROM agent_conversations WHERE device_code=? AND customer_id=? AND account_id=?");
+  // An observed later send makes the outcome ambiguous, not proof that every attachment arrived.
+  const laterSend = db.prepare(`SELECT 1 FROM agent_messages m JOIN agent_messages sent
+    ON sent.device_code=m.device_code AND sent.customer_id=m.customer_id
+    JOIN bridge_outbound b ON b.device_code=sent.device_code AND b.source_event_id=sent.source_event_id
+    WHERE m.device_code=? AND m.customer_id=? AND m.direction='inbound' AND m.wecom_inbound_id=?
+      AND sent.direction='outbound' AND sent.status='sent' AND b.contact_id=?
+      AND (julianday(sent.created_at),sent.id)>(julianday(m.created_at),m.id) LIMIT 1`);
+  const items = (queue.stale ? [] : queue.items).map(item => {
+    const owner = chat.get(device, item.customer_id, queue.account_id);
+    const manual = Boolean(owner?.takeover);
+    const executable = !manual && ["pending", "generating", "sending", "failed"].includes(item.state);
+    const outbound = executable && owner && laterSend.get(device, item.customer_id, item.message_id, item.conv_id);
+    const at = item.queued_at < 1_000_000_000_000 ? item.queued_at * 1000 : item.queued_at;
+    return { ...item, at, manual, matched: Boolean(owner), outbound: Boolean(outbound), active: executable && !outbound };
+  });
+  return { issue, items, pending: items.filter(item => item.active).length };
+}
+
 export function requestReplyControl(db:DatabaseSync,device:string,operator:number,input:Record<string,unknown>,now=Date.now()) {
   const snapshot=readReplyQueue(db,device,now);
   if (!snapshot.supported || snapshot.stale) throw new Error("客户端队列尚未同步或已过期，请刷新后再操作");

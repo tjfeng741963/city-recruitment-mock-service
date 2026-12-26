@@ -1,169 +1,126 @@
 <template>
-  <section class="dashboard">
-    <div class="page-header">
+  <section class="recruit-view" aria-labelledby="report-title">
+    <header class="rv-header">
       <div>
-        <h2 class="page-title">{{ pageTitle }}</h2>
+        <h1 id="report-title">设备报表与系统状态</h1>
+        <p class="rv-meta">{{ auth.user?.enterprise?.name || '永城招聘' }} · {{ code || '全部授权设备' }}
+          <template v-if="lastRefresh"> · 北京时间 {{ formatTime(lastRefresh) }} 更新</template>
+        </p>
       </div>
-      <div class="header-actions">
-        <span class="refresh-hint" title="每 3 分钟自动刷新">{{ lastRefreshText }}</span>
-        <el-button :loading="loading" @click="refresh()">刷新</el-button>
+      <div class="rv-actions">
+        <router-link :to="{ name: 'dashboard', query: scope }"><el-icon><ArrowLeft /></el-icon>招聘工作台</router-link>
+        <el-button :loading="loading" @click="refresh"><el-icon v-if="!loading"><Refresh /></el-icon>刷新</el-button>
       </div>
-    </div>
-
-    <section v-if="auth.user?.role === 'admin'" class="admin-overview">
-      <h3 class="overview-title">后台运营总览</h3>
-      <div class="admin-overview-grid">
-        <div v-for="item in overviewItems" :key="item.label" class="admin-overview-card">
-          <div class="admin-overview-value">{{ item.value }}</div>
-          <div class="admin-overview-label">{{ item.label }}</div>
-        </div>
-      </div>
-    </section>
-
-    <div class="stats-row">
-      <div class="stat-card">
-        <div class="stat-value">{{ deviceTotal }}</div>
-        <div class="stat-label">设备总数</div>
-        <div class="stat-sub">{{ deviceActiveToday }} 今日活跃</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-value">{{ messageTotal }}</div>
-        <div class="stat-label">今日消息</div>
-      </div>
-      <div class="stat-card" :class="{ 'stat-warn': queuePending > 10 }">
-        <div class="stat-value">{{ queuePending }}</div>
-        <div class="stat-label">排队堆积</div>
-        <div v-if="queuePending > 10" class="stat-sub">⚠️ 待处理</div>
-      </div>
-      <div class="stat-card" :class="{ 'stat-danger': difyFailed > 0 }">
-        <div class="stat-value">{{ difyFailed }}</div>
-        <div class="stat-label">Dify 失败</div>
-      </div>
-      <div class="stat-card" :class="{ 'stat-danger': aiAbnormal > 0 }">
-        <div class="stat-value">{{ aiAbnormal }}</div>
-        <div class="stat-label">AI 异常</div>
-      </div>
-    </div>
-
-    <ChartCard title="本月每日趋势" class="trend-card">
-      <div v-if="dailyTrend.length" class="daily-chart">
-        <div v-for="point in dailyTrend" :key="point.date" class="daily-col">
-          <div class="daily-bar-group">
-            <div
-              class="daily-bar daily-total"
-              :style="{ height: dailyBarHeight(point.total) + 'px' }"
-              :title="`${point.date} 人数: ${point.total}`"
-            />
-            <div
-              class="daily-bar daily-invited"
-              :style="{ height: dailyBarHeight(point.invited) + 'px' }"
-              :title="`${point.date} 邀约: ${point.invited}`"
-            />
+    </header>
+    <el-alert v-if="failed" show-icon type="error" :closable="false" :title="status ? '刷新失败，当前显示上次设备数据' : '设备报表无法读取，请刷新或返回工作台选择账号'" />
+    <el-skeleton v-if="!status && loading" :rows="8" animated />
+    <template v-if="status">
+      <section class="rv-pane pulse">
+        <div class="hour-panel">
+          <header class="rv-title">
+            <h2><el-icon><DataLine /></el-icon>今日消息分布</h2>
+            <span v-if="peak" class="rv-meta">高峰 {{ peak.hour }} 时 · {{ peak.count }} 条</span>
+          </header>
+          <div class="volume"><b>{{ status.messages.total.toLocaleString() }}</b> 条收发消息</div>
+          <div class="hours" v-if="peak">
+            <el-tooltip v-for="hour in status.messages.hourly" :key="hour.hour" :content="hourText(hour)" placement="top">
+              <div tabindex="0" :aria-label="hourText(hour)" role="img">
+                <i :style="{ height: hour.count / peak.count * 100 + '%' }" :class="{ peak: hour.count === peak.count }" />
+                <span v-if="hour.hour % 3 === 0">{{ String(hour.hour).padStart(2, '0') }}<em>时</em></span>
+              </div>
+            </el-tooltip>
           </div>
-          <div class="daily-total-num">{{ point.total }}</div>
-          <div class="daily-label">{{ shortDay(point.date) }}日</div>
-          <div class="daily-rate" :title="`${point.date}  已邀约 ${point.invited} / 新增咨询 ${point.total}`">
-            {{ point.rate == null ? '—' : `${point.rate}%` }}
-          </div>
+          <p v-else class="rv-empty">今日暂无收发消息</p>
         </div>
-      </div>
-      <div v-else class="chart-empty">
-        <el-empty :description="status ? '本月暂无新增咨询' : chartEmptyText" :image-size="40" />
-      </div>
-      <div class="daily-legend">
-        <span><span class="legend-dot" style="background: #409eff" />新增咨询</span>
-        <span><span class="legend-dot" style="background: #67c23a" />已邀约</span>
-        <span class="legend-rate">邀约率＝已邀约 ÷ 新增咨询</span>
-      </div>
-    </ChartCard>
-
-    <div class="chart-row">
-      <ChartCard title="今日消息趋势" :subtitle="`共 ${messageTotal} 条`" class="message-card">
-        <div v-if="hourlyMessages.length" class="bar-chart">
-          <div v-for="point in hourlyMessages" :key="point.hour" class="bar-item">
-            <div
-              class="bar"
-              :style="{ height: hourlyBarHeight(point.count) + 'px' }"
-              :title="`${point.hour}时: ${point.count}条`"
-            />
-            <div class="bar-label">{{ point.hour }}</div>
-          </div>
+        <div class="health">
+          <header class="rv-title"><h2><el-icon><Monitor /></el-icon>运行情况</h2></header>
+          <dl>
+            <div><dt>今日活跃设备</dt><dd>{{ status.devices.active_today }} 台 <small>共 {{ status.devices.total }} 台</small></dd></div>
+            <div><dt>待执行与执行中指令</dt><dd>{{ status.queue.pending }}</dd></div>
+            <div><dt>今日 Dify 调用失败</dt><dd :class="{ 'rv-bad': status.errors.failed_today }">{{ status.errors.failed_today }}</dd></div>
+            <div><dt>今日 Dify 回复异常</dt><dd :class="{ 'rv-bad': status.errors.ai_abnormal }">{{ status.errors.ai_abnormal }}</dd></div>
+          </dl>
         </div>
-        <div v-else class="chart-empty">
-          <el-empty :description="chartEmptyText" :image-size="40" />
-        </div>
-      </ChartCard>
-
-      <ChartCard title="对话状态分布" class="state-card">
-        <div v-if="stateEntries.length" class="state-list">
-          <div v-for="[key, value] in stateEntries" :key="key" class="state-row">
-            <span class="state-name">{{ stateLabel(key) }}</span>
-            <div class="state-bar-bg">
-              <div class="state-bar" :style="{ width: statePercent(value) + '%' }" />
-            </div>
-            <span class="state-cnt">{{ value }}</span>
-          </div>
-        </div>
-        <div v-else class="chart-empty">
-          <el-empty :description="chartEmptyText" :image-size="40" />
-        </div>
-      </ChartCard>
-    </div>
-
-    <el-alert
-      v-if="degradedDevices.length"
-      class="degraded-alert"
-      type="warning"
-      title="服务降级设备"
-      :closable="false"
-      show-icon
-    >
-      <div v-for="item in degradedDevices" :key="item.device_code" class="degraded-line">
-        {{ item.device_code }} — Dify 失败率 {{ item.fail_rate }}%
-      </div>
-    </el-alert>
-
-    <div class="chart-row">
-      <ChartCard title="Dify 健康度 (今日失败 Top)">
-        <el-table :data="difyHealth" size="small" style="width: 100%">
-          <el-table-column prop="device_code" label="设备" min-width="160" />
-          <el-table-column label="失败次数" min-width="80" align="center">
+      </section>
+      <section class="rv-pane">
+        <header class="rv-title">
+          <h2><el-icon><Platform /></el-icon>设备明细</h2>
+          <span class="rv-meta">今日有消息或 Dify 失败记录的设备</span>
+        </header>
+        <el-table :data="devices" max-height="360" empty-text="暂无消息或失败记录" class="device-list">
+          <el-table-column prop="code" label="设备编号" min-width="164" show-overflow-tooltip />
+          <el-table-column label="收发消息" min-width="152">
             <template #default="{ row }">
-              <span :class="{ 'text-danger': Number(row.fail_count) > 5 }">{{ row.fail_count }}</span>
+              <div class="share">
+                <el-progress :percentage="share(row.count, status?.messages.total)" :show-text="false" :stroke-width="7" color="#5385ed" />
+                <b>{{ row.count }}</b>
+              </div>
             </template>
           </el-table-column>
-          <el-table-column prop="last_fail" label="最后失败" min-width="140" />
-          <template #empty>
-            <el-empty :description="status ? '今日无失败' : chartEmptyText" :image-size="40" />
-          </template>
+          <el-table-column prop="failures" label="Dify 失败次数" align="right" min-width="124" />
+          <el-table-column label="Dify 失败率" align="right" min-width="106">
+            <template #default="{ row }"><span :class="{ 'rv-bad': row.rate }">{{ row.rate == null ? '—' : row.rate + '%' }}</span></template>
+          </el-table-column>
+          <el-table-column prop="last" label="最近失败时间" align="right" min-width="142" />
         </el-table>
-      </ChartCard>
-
-      <ChartCard title="设备消息排行（今日）">
-        <el-table :data="deviceRanking" size="small" style="width: 100%">
-          <el-table-column prop="device_code" label="设备" min-width="160" />
-          <el-table-column prop="count" label="消息数" min-width="80" align="center" />
-          <template #empty>
-            <el-empty :description="chartEmptyText" :image-size="40" />
-          </template>
-        </el-table>
-      </ChartCard>
-    </div>
+      </section>
+      <div class="rv-pair">
+        <section class="rv-pane">
+          <header class="rv-title">
+            <h2><el-icon><Calendar /></el-icon>本月邀约</h2>
+            <span class="rv-meta">按首次来信日统计</span>
+          </header>
+          <el-table :data="days" max-height="292" empty-text="本月暂无新增会话">
+            <el-table-column label="日期" min-width="68">
+              <template #default="{ row }">{{ row.date.slice(5).replace('-', '/') }}</template>
+            </el-table-column>
+            <el-table-column label="新增会话" prop="total" align="right" min-width="90" />
+            <el-table-column label="已邀约" prop="invited" align="right" min-width="74" />
+            <el-table-column label="邀约率" align="right" min-width="85">
+              <template #default="{ row }">{{ row.rate == null ? '—' : row.rate + '%' }}</template>
+            </el-table-column>
+          </el-table>
+        </section>
+        <section class="rv-pane">
+          <header class="rv-title">
+            <h2><el-icon><ChatLineRound /></el-icon>私聊状态分布</h2>
+            <span class="rv-meta">累计 {{ stateTotal }} 个会话</span>
+          </header>
+          <ul v-if="states.length" class="rv-scroll">
+            <li v-for="[key, count] in states" :key="key" class="state-line">
+              <span>{{ STATE_LABELS[key] || key }}</span>
+              <el-progress :percentage="share(count, stateTotal)" color="#1fa998" :stroke-width="7" :show-text="false" />
+              <b>{{ count }}</b>
+            </li>
+          </ul>
+          <p v-else class="rv-empty">暂无私聊会话</p>
+        </section>
+      </div>
+    </template>
+    <section v-if="auth.user?.role === 'admin'" class="rv-pane">
+      <header class="rv-title">
+        <h2><el-icon><OfficeBuilding /></el-icon>企业运营总览</h2>
+        <span class="rv-meta">全企业范围</span>
+      </header>
+      <dl v-if="overview" class="organization">
+        <div v-for="item in overviewItems" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ item.value }}</dd></div>
+      </dl>
+      <p v-else class="rv-empty">{{ loading ? '正在加载' : '企业运营数据暂时无法读取' }}</p>
+    </section>
   </section>
 </template>
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import '../styles/recruitment.css'
 import {
   adminApi,
   metricsApi,
   type AdminOverview,
-  type DailyTrendPoint,
+  type HourlyMessagePoint,
   type StatusDashboard,
 } from '../api/metrics'
-import ChartCard from '../components/metrics/ChartCard.vue'
 import { useAuthStore } from '../stores/auth'
 
 const STATE_LABELS: Record<string, string> = {
@@ -188,18 +145,34 @@ const auth = useAuthStore()
 const loading = ref(false)
 const overview = ref<AdminOverview | null>(null)
 const status = ref<StatusDashboard | null>(null)
-const statusLoadFailed = ref(false)
-const lastRefresh = ref<Date | null>(null)
-let refreshTimer: number | undefined
-
-const isDeviceReport = computed(() => route.path.startsWith('/device-report'))
-const pageTitle = computed(() => (isDeviceReport.value ? '设备报表' : '监控看板'))
-
-const lastRefreshText = computed(() => {
-  if (!lastRefresh.value) return '尚未刷新'
-  const pad = (n: number) => String(n).padStart(2, '0')
-  const d = lastRefresh.value
-  return `最后刷新 ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+const failed = ref(false)
+const lastRefresh = ref<Date>()
+const code = typeof route.query.device_code === 'string' ? route.query.device_code : ''
+const scope = code ? { device_code: code } : {}
+const time = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
+const formatTime = (date: Date) => Number.isFinite(date.getTime()) ? time.format(date) : '—'
+const hourText = (point: HourlyMessagePoint) => point.hour + ' 时 · ' + point.count + ' 条消息'
+const share = (part: number, total?: number) => total ? Math.round(part / total * 1000) / 10 : 0
+const peak = computed(() => status.value?.messages.total
+  ? status.value.messages.hourly.reduce((best, point) => point.count > best.count ? point : best)
+  : null)
+const states = computed(() => Object.entries(status.value?.state_distribution ?? {})
+  .filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1]))
+const stateTotal = computed(() => states.value.reduce((sum, [, count]) => sum + count, 0))
+const days = computed(() => status.value?.daily_trend.slice().reverse() ?? [])
+const devices = computed(() => {
+  const report = status.value
+  if (!report) return []
+  const messages = new Map(report.device_ranking.map(row => [row.device_code, row.count]))
+  const errors = new Map(report.dify_health.map(row => [row.device_code, row]))
+  const rates = new Map(report.degraded.map(row => [row.device_code, row.fail_rate]))
+  const codes = new Set([...messages.keys(), ...errors.keys(), ...rates.keys()])
+  return Array.from(codes, code => {
+    const health = errors.get(code)
+    const stamp = health?.last_fail?.replace(' ', 'T')
+    return { code, count: messages.get(code) ?? 0, failures: health?.fail_count ?? 0, rate: rates.get(code),
+      last: stamp ? formatTime(new Date(stamp + (/[Z+-]\d{2}:\d{2}$|Z$/.test(stamp) ? '' : 'Z'))) : '—' }
+  })
 })
 
 function display(value: number | undefined | null): number | string {
@@ -220,425 +193,57 @@ const overviewItems = computed(() => [
   { label: '拒绝的回调', value: display(overview.value?.rejected_webhooks) },
 ])
 
-const deviceTotal = computed(() => display(status.value?.devices?.total))
-const deviceActiveToday = computed(() => display(status.value?.devices?.active_today))
-const messageTotal = computed(() => display(status.value?.messages?.total))
-const queuePending = computed(() => status.value?.queue?.pending ?? 0)
-const difyFailed = computed(() => status.value?.errors?.failed_today ?? 0)
-const aiAbnormal = computed(() => status.value?.errors?.ai_abnormal ?? 0)
-const chartEmptyText = computed(() => statusLoadFailed.value && !status.value ? '数据加载失败' : '暂无数据')
-
-const dailyTrend = computed<DailyTrendPoint[]>(() => status.value?.daily_trend ?? [])
-const hourlyMessages = computed(() => status.value?.messages?.hourly ?? [])
-const stateEntries = computed(() => Object.entries(status.value?.state_distribution ?? {})
-  .filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1]))
-const difyHealth = computed(() => status.value?.dify_health ?? [])
-const deviceRanking = computed(() => status.value?.device_ranking ?? [])
-const degradedDevices = computed(() => status.value?.degraded ?? [])
-
-const dailyMax = computed(() => {
-  const values = dailyTrend.value.map((item) => Number(item.total) || 0)
-  return Math.max(1, ...values)
-})
-
-const hourlyMax = computed(() => {
-  const values = hourlyMessages.value.map((item) => Number(item.count) || 0)
-  return Math.max(1, ...values)
-})
-
-const stateTotal = computed(() =>
-  stateEntries.value.reduce((sum, [, value]) => sum + (Number(value) || 0), 0),
-)
-
-function dailyBarHeight(value: number): number {
-  return value > 0 ? Math.max(4, (value / dailyMax.value) * 100) : 0
-}
-
-function hourlyBarHeight(value: number): number {
-  return value > 0 ? Math.max(4, (value / hourlyMax.value) * 120) : 0
-}
-
-function statePercent(value: number): number {
-  if (!stateTotal.value) return 0
-  return ((Number(value) || 0) / stateTotal.value) * 100
-}
-
-function stateLabel(key: string): string {
-  return STATE_LABELS[key] || key
-}
-
-function shortDay(date: string): string {
-  return String(date || '').slice(8, 10)
-}
-
-let refreshInFlight = false
-
-async function refresh(silent = false): Promise<void> {
-  // 防止手动刷新与 3 分钟自动刷新并发导致旧值覆盖新值
-  if (refreshInFlight) return
-  refreshInFlight = true
-  if (!silent) loading.value = true
-  try {
-    await doRefresh()
-  } finally {
-    refreshInFlight = false
-    if (!silent) loading.value = false
-  }
-}
-
-async function doRefresh(): Promise<void> {
-  const [overviewResult, statusResult] = await Promise.allSettled([
-    !auth.user || auth.user.role === 'admin' ? adminApi.overview() : Promise.resolve(null),
-    metricsApi.statusDashboard(),
+let refreshTimer: number
+async function refresh() {
+  if (loading.value) return
+  loading.value = true
+  const [report, company] = await Promise.allSettled([
+    metricsApi.statusDashboard(scope),
+    auth.user?.role === 'admin' ? adminApi.overview() : Promise.resolve(null),
   ])
-
-  let failed = 0
-  if (overviewResult.status === 'fulfilled') {
-    overview.value = overviewResult.value?.data ?? null
-  } else if (auth.user?.role === 'admin') {
-    failed += 1
-  }
-
-  if (statusResult.status === 'fulfilled') {
-    status.value = statusResult.value.data
-    statusLoadFailed.value = false
+  failed.value = report.status === 'rejected'
+  if (report.status === 'fulfilled') {
+    status.value = report.value.data
     lastRefresh.value = new Date()
-  } else {
-    statusLoadFailed.value = true
-    failed += 1
   }
-
-  if (failed > 0) {
-    ElMessage.error(failed === 2 ? '看板数据加载失败' : '部分看板数据加载失败')
-  }
+  overview.value = company.status === 'fulfilled' ? company.value?.data ?? null : null
+  loading.value = false
 }
 
 onMounted(() => {
   void refresh()
-  refreshTimer = window.setInterval(() => {
-    void refresh(true)
-  }, 3 * 60 * 1000)
+  refreshTimer = window.setInterval(() => { if (!document.hidden) void refresh() }, 180_000)
 })
-
-onUnmounted(() => {
-  if (refreshTimer !== undefined) {
-    window.clearInterval(refreshTimer)
-    refreshTimer = undefined
-  }
-})
+onUnmounted(() => window.clearInterval(refreshTimer))
 </script>
 
 <style scoped>
-.dashboard {
-  width: 100%;
-  min-width: 0;
-}
-
-.refresh-hint {
-  color: var(--bd-text-tertiary);
-  font-size: 12px;
-  white-space: nowrap;
-}
-
-.admin-overview {
-  margin-bottom: 16px;
-}
-
-.overview-title {
-  margin: 0 0 12px;
-  color: var(--bd-text-primary);
-  font-size: 16px;
-  font-weight: 600;
-}
-
-.admin-overview-grid {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.admin-overview-card {
-  min-width: 0;
-  min-height: 72px;
-  padding: 12px 14px;
-}
-
-.admin-overview-value {
-  color: var(--bd-text-primary);
-  font-size: 22px;
-  font-weight: 700;
-  line-height: 1.1;
-  font-variant-numeric: tabular-nums;
-}
-
-.admin-overview-label {
-  margin-top: 6px;
-  color: var(--bd-text-tertiary);
-  font-size: 12px;
-}
-
-.stats-row {
-  gap: 12px;
-  margin-bottom: 16px;
-}
-
-.stats-row > .stat-card {
-  flex: 1 1 0;
-  min-width: 0;
-  padding: 20px 24px;
-}
-
-.stat-value {
-  margin-bottom: 4px;
-  font-size: 28px;
-  font-weight: 700;
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
-}
-
-.stat-sub {
-  margin-top: 4px;
-  color: var(--bd-text-tertiary);
-  font-size: 11px;
-}
-
-.stat-warn {
-  border-color: #e6a23c;
-}
-
-.stat-warn .stat-value {
-  color: #e6a23c;
-}
-
-.stat-danger {
-  border-color: #f56c6c;
-}
-
-.stat-danger .stat-value {
-  color: #f56c6c;
-}
-
-.trend-card {
-  margin-bottom: 16px;
-}
-
-.chart-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 16px;
-  margin-bottom: 16px;
-}
-
-.chart-row > .chart-card {
-  flex: 1 1 420px;
-  min-width: 0;
-}
-
-.chart-row > .state-card {
-  flex: 0 1 300px;
-  min-width: 280px;
-}
-
-.chart-empty {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 140px;
-}
-
-.daily-chart {
-  display: flex;
-  align-items: flex-end;
-  gap: 4px;
-  height: 155px;
-  max-width: 100%;
-  overflow-x: auto;
-  overflow-y: hidden;
-}
-
-.daily-col {
-  display: flex;
-  flex: 0 0 44px;
-  flex-direction: column;
-  align-items: center;
-  width: 44px;
-}
-
-.daily-bar-group {
-  display: flex;
-  align-items: flex-end;
-  gap: 2px;
-  height: 100%;
-}
-
-.daily-bar {
-  width: 18px;
-  border-radius: 2px 2px 0 0;
-  transition: height 0.3s;
-}
-
-.daily-total {
-  background: #409eff;
-}
-
-.daily-invited {
-  background: #67c23a;
-}
-
-.daily-total-num {
-  margin-top: 2px;
-  color: #409eff;
-  font-size: 11px;
-  font-weight: 600;
-}
-
-.daily-label {
-  margin-top: 2px;
-  color: #909399;
-  font-size: 10px;
-}
-
-.daily-rate {
-  color: #67c23a;
-  font-size: 10px;
-  font-weight: 500;
-}
-
-.daily-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 16px;
-  margin-top: 8px;
-  color: #909399;
-  font-size: 12px;
-}
-
-.legend-dot {
-  display: inline-block;
-  width: 10px;
-  height: 10px;
-  margin-right: 4px;
-  border-radius: 50%;
-  vertical-align: middle;
-}
-
-.legend-rate {
-  margin-left: auto;
-  color: #67c23a;
-}
-
-.bar-chart {
-  display: flex;
-  align-items: flex-end;
-  gap: 4px;
-  height: 140px;
-  max-width: 100%;
-  overflow: hidden;
-}
-
-.bar-item {
-  display: flex;
-  flex: 1 1 0;
-  flex-direction: column;
-  align-items: center;
-  min-width: 0;
-  height: 100%;
-  justify-content: flex-end;
-}
-
-.bar {
-  width: 100%;
-  max-width: 16px;
-  border-radius: 2px 2px 0 0;
-  background: linear-gradient(#409eff, #337ecc);
-  transition: height 0.3s;
-}
-
-.bar-label {
-  margin-top: 4px;
-  color: #909399;
-  font-size: 10px;
-}
-
-.state-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.state-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-}
-
-.state-name {
-  flex-shrink: 0;
-  width: 70px;
-  color: var(--bd-text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.state-bar-bg {
-  flex: 1 1 0;
-  height: 8px;
-  border-radius: 4px;
-  background: #f0f2f5;
-  overflow: hidden;
-}
-
-.state-bar {
-  height: 100%;
-  border-radius: 4px;
-  background: #409eff;
-  transition: width 0.3s;
-}
-
-.state-cnt {
-  width: 30px;
-  color: var(--bd-text-primary);
-  font-weight: 500;
-  text-align: right;
-}
-
-.degraded-alert {
-  margin-bottom: 16px;
-}
-
-.degraded-line {
-  font-size: 12px;
-  line-height: 1.7;
-}
-
-.text-danger {
-  color: #f56c6c;
-  font-weight: 600;
-}
-
-@media (max-width: 1200px) {
-  .admin-overview-grid {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-
-  .chart-row > .state-card {
-    flex: 1 1 420px;
-  }
-}
-
-@media (max-width: 760px) {
-  .admin-overview-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .stats-row {
-    flex-wrap: wrap;
-  }
-
-  .stats-row > .stat-card {
-    flex: 1 1 140px;
-  }
+.recruit-view .rv-pane:not(.pulse) { padding-bottom: 18px; }
+.recruit-view .pulse { display: grid; grid-template-columns: minmax(0, 2fr) minmax(265px, 1fr); gap: var(--pad); padding-bottom: 0; overflow: hidden; }
+.hour-panel { padding-bottom: 22px; }
+.volume { font-size: 13px; color: var(--secondary); }
+.volume b { color: var(--ink); font-size: 34px; letter-spacing: -.8px; margin-right: 5px; }
+.hours { display: grid; grid-template-columns: repeat(24, minmax(0,1fr)); margin: 14px 0 25px; height: 116px;
+  background: repeating-linear-gradient(to bottom, #edf1f7 0px 1px, transparent 1px 33.333%); border-bottom: 1px solid var(--line); }
+.hours > div { position: relative; display: flex; align-items: end; justify-content: center; }
+.hours > div:hover { background: #edf4ff; }
+.hours i { background: #8fb5fb; width: 68%; border-radius: 4px 4px 0 0; }
+.hours em { font-style: normal; }
+.recruit-view .rv-actions .el-button .el-icon { margin-right: 5px; }
+.hours .peak { background: var(--accent); }
+.hours span { position: absolute; bottom: -23px; color: var(--secondary); font-size: 12px; white-space: nowrap; }
+.health { background: #f6f9ff; border-left: 1px solid var(--line); margin-right: calc(-1 * var(--pad)); padding: 0 var(--pad) 15px; }
+dl > div { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 0; border-top: 1px solid var(--line); }
+dt { color: #53657e; }
+dd { font-size: 17px; font-weight: 600; }
+dd small { font-size: 12px; color: var(--secondary); font-weight: 400; }
+.share, .state-line { display: grid; grid-template-columns: minmax(0,1fr) 60px; align-items: center; gap: 7px; }
+.share b, .state-line b { text-align: right; }
+.state-line { grid-template-columns: 86px minmax(0,1fr) 55px; padding: 11px 0; }
+.organization { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px,1fr)); column-gap: 38px; }
+@container recruitment (max-width: 760px) {
+  .hours em { display: none; }
+  .recruit-view .pulse { grid-template-columns: minmax(0,1fr); gap: 0; }
+  .health { margin-left: calc(-1 * var(--pad)); border: 0; }
 }
 </style>

@@ -525,6 +525,9 @@ it("isolates the recruitment home, queue totals and archive links by enterprise 
   const earlier = await call(alpha.token, endpoint);
   expect(earlier).toMatchObject({ incomplete: 1, pending: 0, new_today: 1 });
   expect(earlier.trend).toHaveLength(7);
+  expect(earlier.substantive_today).toBe(1);
+  expect(earlier.sync_issues).toEqual([{ code: alias, reason: "missing" }]);
+  await call(beta.token, "agent/status/dashboard?device_code=" + alias, "GET", undefined, 403);
   const now = Date.now();
   await call(device, bridge + "/reply-queue/sync", "POST", {
     account_id: "123", epoch: "workbench", sequence: 1, observed_at: now, total: 1, executable: 1,
@@ -606,6 +609,45 @@ it("isolates the recruitment home, queue totals and archive links by enterprise 
     expect(await call(alpha.token, endpoint)).toMatchObject({ group: 1, interviews_today: 1 });
     ledger.exec("UPDATE agent_archive SET interview_confirmed=0");
     expect(await call(alpha.token, endpoint)).toMatchObject({ group: 0, interviews_today: 0 });
+    const seconds = Math.floor(now / 1000);
+    const items = [
+      { conv_id: session, state: "held", queued_at: seconds },
+      { conv_id: "S:123_457", state: "unknown", queued_at: now - 86400000 },
+      { conv_id: "S:123_458", state: "waiting", queued_at: now },
+    ].map(item => ({ ...item, message_id: "x", version: "v2", nickname: "。" }));
+    await call(device, bridge + "/reply-queue/sync", "POST", {
+      account_id: "123", epoch: "workbench", sequence: 2, observed_at: now, total: 3, executable: 0, items,
+    });
+    ledger.prepare(`INSERT INTO agent_execution_trace(trace_id,device_code,session_key,status,delivery_status,reply_json)
+      VALUES ('vid',?,?,'succeeded','unknown','{"messages":[{"type":"video"}]}')`).run(alias,session);
+    const review = await call(alpha.token, endpoint + "?device_code=" + alias);
+    expect(review).toMatchObject({ pending: 0, incomplete: 0, history_total: 1, sync_issues: [] });
+    expect(review.history).toMatchObject([{ at: now - 86400000, label: "回复结果待核对" }]);
+    expect(review.tasks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ at: seconds * 1000, label: "会话待核对" }),
+      expect.objectContaining({ at: now, label: "等待恢复" }),
+      expect.objectContaining({ label: "视频发送结果待核对" }),
+      expect.objectContaining({ label: "面试安排待确认" }),
+    ]));
+    expect((await call(platform, "enterprises")).items.find((row: {id:number}) => row.id === alpha.id).service.replies).toBe(0);
+    ledger.exec("UPDATE agent_conversations SET takeover=1");
+    await call(device, bridge + "/reply-queue/sync", "POST", {
+      account_id: "123", epoch: "workbench", sequence: 3, observed_at: now, total: 2, executable: 1,
+      items: [{ ...items[0], state: "pending" }],
+    });
+    expect(await call(alpha.token, endpoint)).toMatchObject({
+      pending: 0, incomplete: 1, sync_issues: [{ code: alias, reason: "truncated" }],
+    });
+    ledger.exec("UPDATE agent_conversations SET takeover=0");
+    ledger.exec("UPDATE agent_messages SET wecom_inbound_id='x',created_at=datetime('now','-1 minute') WHERE direction='inbound'");
+    ledger.prepare(`INSERT INTO agent_messages(device_code,customer_id,direction,status,source_event_id)
+      VALUES (?,?,'outbound','sent','later')`).run(alias,customer);
+    ledger.prepare(`INSERT INTO bridge_outbound(device_code,event_id,contact_id,content_hash,source_event_id)
+      VALUES (?,'observed',?,'test','later')`).run(alias,session);
+    const later = await call(alpha.token, endpoint);
+    expect(later.pending).toBe(0);
+    expect(later.tasks).toContainEqual(expect.objectContaining({ label: "已有后续发送，待核对" }));
+    ledger.exec("DELETE FROM bridge_outbound WHERE event_id='observed'");
   } finally { ledger.close(); }
 
   const recruiter = await call(alpha.token, "auth/users", "POST", {

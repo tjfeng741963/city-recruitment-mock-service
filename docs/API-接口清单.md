@@ -334,11 +334,11 @@ Dify 的 `city_materials` 保留原接口名称，内容含当前生效的岗位
 
 会话操作 `PUT /api/v1/agent/conversations/:id/restart` 和 `PUT /api/v1/agent/conversations/:id/reset-disqualified` 要求 `device_code` 及授权用户 Bearer 或对应设备 Bearer。设备调用还须匹配当前企微账号和会话。未获权限返回 403，保留未读和恢复队列。
 
-招聘工作台 `GET /api/v1/agent/recruitment-home` 从当前登录企业读取授权账号、接待待办、近期面试（含 14 天内临时加场）和招聘趋势。可按 `device_code` 筛选，越权返回 403。队列未同步或截断时标记覆盖不完整。今日确认和场次人数包含已登记同行人。当前待转群按有效私聊报名人核对主报名和同行人的独立群消息，包含未入队、失败及结果待核对，模拟回执不销账。已核验的面试任务如缺通知、缺指令标记应发的定位卡或登记信息已变更，也会列入待办。面试登记 `GET /api/v1/agent/archive/list` 允许招聘员只读本人授权设备的登记，响应包含岗位 ID 供首页带条件跳转。
+招聘工作台 `GET /api/v1/agent/recruitment-home` 从当前登录企业读取授权账号、接待待办、近期面试（含 14 天内临时加场）和招聘趋势。可按 `device_code` 筛选，越权返回 403。`new_today` 为首次来信的私聊数，`substantive_today` 为其中有非系统、非添加好友提示来信的会话数。`pending` 与企业列表 `service.replies` 统计新鲜队列中待回复、生成中、发送中和可重试失败，排除接管与已匹配后续真实出站的轮次。`sync_issues` 按账号列出缺失、过期或截断。`tasks/task_total` 展示当天核对项与当前待办，含最新一轮执行异常、资料已齐但今日来信后仍未约定的面试；`history/history_total` 单列历史挂起、结果未知及开场异常。两组各返回前 24 项，`at` 为毫秒时间戳。今日确认和场次人数包含已登记同行人。当前待转群按有效私聊报名人核对主报名和同行人的独立群消息，包含未入队、失败及结果待核对，模拟回执不销账。已核验的面试任务如缺通知、缺指令标记应发的定位卡或登记信息已变更，也会列入待办。面试登记 `GET /api/v1/agent/archive/list` 允许招聘员只读本人授权设备的登记，响应包含岗位 ID 供首页带条件跳转。
 
 企业管理 `GET /api/v1/enterprises` 仅供平台管理员查看。企业 `available=false` 表示业务库暂不可用，此时 `usage` 和 `service` 均为 null。`service` 包含待发 `pending`、历史失败 `failed`、结果待核对 `uncertain`、待回复 `replies`、队列不完整账号数 `incomplete` 和当日 Dify 失败与异常。账号 `connection` 显示连接状态，`reception` 显示接待状态（paused、ready、unavailable 或 unknown）。
 
-设备报表 `/api/v1/agent/status/dashboard` 的 `errors.failed_today/ai_abnormal/dify_health/degraded` 读取北京时间当天真实 Dify 调用记录，按设备权限过滤；`queue.pending` 读取实际待发/已领取桥接命令。普通发送失败不计为 Dify 调用失败。
+设备报表 `/api/v1/agent/status/dashboard` 支持可选 `device_code`，指定后设备、消息、会话、指令和异常均按授权账号汇总，账号越权或不存在返回 403。响应的 `errors.failed_today/ai_abnormal/dify_health/degraded` 读取北京时间当天真实 Dify 调用记录，按设备权限过滤；`queue.pending` 读取实际待发/已领取桥接命令。普通发送失败不计为 Dify 调用失败。
 
 对话管理复用 `POST /api/v1/agent/takeover`。传入 `{device_code,customer_id,takeover:boolean}`，返回 `{success:true,takeover:boolean}`，只更新调用方有权限的单个会话。切到人工后，服务端阻止 Agent/Dify 为该会话生成新回复，取消尚未领取的自动提醒并停止自动复聊，网页人工发送可继续使用。恢复沿用当前回复来源，已撤掉的旧提醒和进入待核对的 Windows 画布流程需单独处理。设备配置 `takeover_sessions` 增删时 `version` 随名单变化，下发给 Windows 热更新。接口成功表示服务端已保存，客户端同步和已领取消息以各自执行证据为准。
 

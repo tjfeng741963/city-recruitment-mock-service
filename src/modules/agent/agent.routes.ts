@@ -959,8 +959,22 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
   // Target item shape: id, account, customer_id, nickname, device_code, status,
   // created_at — updated_at is not exposed.
   // Target rejects a mark without both identifiers as 400, not 500/200.
-  app.get("/api/v1/agent/status/dashboard", async (request) => {
-    const scope = getUserScope(db, request.auth!);
+  app.get<{ Querystring: { device_code?: string } }>("/api/v1/agent/status/dashboard", {
+    schema: { querystring: { type: "object", properties: { device_code: { type: "string", maxLength: 200 } } } },
+  }, async (request, reply) => {
+    let scope = getUserScope(db, request.auth!);
+    const code = request.query.device_code;
+    if (code) {
+      const company = enterpriseContext.getStore();
+      const bound = !company || company.platform.prepare(
+        "SELECT 1 FROM enterprise_account WHERE enterprise_id=? AND account_code=?"
+      ).get(company.id, code);
+      if (!bound || !canAccessDevice(scope, code) ||
+        !db.prepare("SELECT 1 FROM agent_devices WHERE data_json->>'device_code'=?").get(code)) {
+        return reply.code(403).send({ detail: "该企微账号不可访问" });
+      }
+      scope = { ...scope, isAdmin: false, deviceCodes: [code] };
+    }
     const pendingScope = deviceConstraint(scope, "device_code");
     const pending = (db.prepare(`SELECT COUNT(*) AS total FROM bridge_commands WHERE status IN ('queued','claimed')${pendingScope.sql}`).get(...pendingScope.values) as { total: number }).total;
     const dify = difyDashboard(db, scope.isAdmin ? null : scope.deviceCodes);
