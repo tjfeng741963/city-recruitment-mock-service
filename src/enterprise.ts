@@ -9,7 +9,7 @@ import { withTransaction, writeAdminAudit } from "./auth/admin-users.js";
 import { AuthService } from "./auth/auth.service.js";
 import { hashPassword } from "./db/seed.js";
 import { config } from "./config.js";
-import { readReplyQueue } from "./modules/agent/client-reply-queue.js";
+import { summarizeReplyQueue } from "./modules/agent/client-reply-queue.js";
 import { accountPaused } from "./modules/agent/reply-owner.js";
 import { commandSource, DeviceBridgeStore } from "./modules/messaging/device-bridge.js";
 import { devicePositionId } from "./shared/device-factories.js";
@@ -247,11 +247,9 @@ export class EnterpriseDirectory {
           const health = bridge.runtimeHealth(code);
           const device = db.prepare("SELECT device_name AS name,status FROM agent_devices WHERE data_json->>'device_code'=?")
             .get(code);
-          const queue = readReplyQueue(db, code, now);
-          if (queue.stale || queue.truncated) service.incomplete++;
-          if (!queue.stale) service.replies += queue.items.filter(item => item.state !== "paused" && !db.prepare(
-            "SELECT 1 FROM agent_conversations WHERE device_code=? AND account_id=? AND customer_id=? AND takeover=1"
-          ).get(code, queue.account_id, item.customer_id)).length;
+          const queue = summarizeReplyQueue(db, code, now);
+          if (queue.issue) service.incomplete++;
+          service.replies += queue.pending;
           const paused = !active || Boolean(account.detached) || accountExpired(account.expires_on) || device?.status !== "enabled" || accountPaused(db, code);
           const connection = state?.heartbeat_at ? state.state : "unseen";
           const reception = paused ? "paused" : connection !== "online" || !devicePositionId(db, code) ? "unavailable"

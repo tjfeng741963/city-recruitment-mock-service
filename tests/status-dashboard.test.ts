@@ -53,6 +53,14 @@ describe("recruitment status dashboard", () => {
 
     const all = await dashboard();
     expect(all.messages.total).toBe(3);
+    const url = "/api/v1/agent/status/dashboard?device_code=other";
+    const report = await app.inject({ url, headers: admin });
+    expect(report.json()).toMatchObject({
+      devices: { total: 1, active_today: 1 }, messages: { total: 1 },
+      device_ranking: [{ device_code: "other", count: 1 }],
+    });
+    expect((await app.inject({ url, headers: customer })).statusCode).toBe(403);
+    expect((await app.inject({ url: url + "-missing", headers: admin })).statusCode).toBe(403);
     expect(all.messages.hourly).toHaveLength(24);
     expect(all.messages.hourly.filter((point: { count: number }) => point.count)).toEqual([
       { hour: 0, count: 1 }, { hour: 1, count: 2 },

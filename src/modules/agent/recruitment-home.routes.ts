@@ -7,7 +7,7 @@ import { activeInterviewExtraSlots } from "../../shared/interview-extra-slots.js
 import { groupStatus, deliveryState } from "./registration-delivery.js";
 import { APPLICANT_GROUP_PREFIX } from "./multi-applicant-registration.js";
 import { archiveCandidates } from "./archive-candidates.js";
-import { readReplyQueue } from "./client-reply-queue.js";
+import { summarizeReplyQueue } from "./client-reply-queue.js";
 import { readStatusDashboard } from "./status-dashboard.js";
 
 type Task = {
@@ -106,7 +106,10 @@ export function registerRecruitmentHomeRoutes(app: FastifyInstance, db: Database
     const records = archiveCandidates(db).filter(row => devices.has(row.device_code) || (!requested && scope.isAdmin && !row.device_code));
     const { booked, tasks, group } = registrationSummary(db, records, date, now.getTime());
     let pending = 0;
-    let incomplete = 0;
+    const syncIssues: { code: string; reason: string }[] = [];
+    const history: Task[] = [];
+    const todayStart = Date.parse(date) - 28_800_000;
+    const byDay = (task: Task) => (task.at < todayStart ? history : tasks).push(task);
     const replyLabels: Record<string, string> = {
       pending: "等待回复", failed: "回复发送失败", waiting: "等待恢复",
       generating: "AI 正在生成", sending: "回复发送中", held: "会话待核对",
@@ -114,20 +117,38 @@ export function registerRecruitmentHomeRoutes(app: FastifyInstance, db: Database
     };
     for (const account of selected) {
       const code = account.code;
-      const queue = readReplyQueue(db, code, now.getTime());
-      if (queue.stale || queue.truncated) incomplete++;
-      if (!queue.stale) {
-        for (const item of queue.items) {
-          const chat = item.customer_id === null ? undefined : db.prepare(
-            "SELECT takeover FROM agent_conversations WHERE device_code=? AND customer_id=? AND account_id=?"
-          ).get(code, item.customer_id, queue.account_id);
-          const label = chat?.takeover ? "人工已接手" : replyLabels[item.state];
-          if (!label) continue;
-          if (!chat?.takeover && item.state !== "paused") pending++;
-          tasks.push({ id: code + ":" + item.conv_id, device_code: code, name: item.nickname, label,
-            at: item.queued_at, customer_id: chat ? item.customer_id! : undefined,
-            warning: ["held", "unknown", "failed"].includes(item.state) });
-        }
+      const queue = summarizeReplyQueue(db, code, now.getTime());
+      if (queue.issue) syncIssues.push({ code, reason: queue.issue });
+      pending += queue.pending;
+      for (const item of queue.items) {
+        if (item.manual || item.state === "paused") continue;
+        const task = {
+          id: code + ":" + item.conv_id, device_code: code, name: item.nickname,
+          label: item.outbound ? "已有后续发送，待核对" : replyLabels[item.state],
+          at: item.at, customer_id: item.matched ? item.customer_id! : undefined,
+          warning: !item.active || item.state === "failed",
+        };
+        if (item.active) tasks.push(task);
+        else byDay(task);
+      }
+      // A trace can contain several messages. Only show the latest live attempt per private conversation.
+      const traces = db.prepare(`WITH latest AS (
+        SELECT t.*,ROW_NUMBER() OVER (PARTITION BY t.session_key ORDER BY t.created_at DESC,t.rowid DESC) rn
+        FROM agent_execution_trace t WHERE t.device_code=? AND t.status IN ('failed','succeeded')
+          AND julianday(t.created_at) BETWEEN julianday(?) AND julianday(?)
+      ) SELECT t.trace_id,t.created_at,t.status,t.delivery_status,c.nickname,c.customer_id,
+        EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(t.reply_json) THEN t.reply_json END,'$.messages') v
+          WHERE CASE WHEN v.type='object' THEN v.value->>'type' END='video') video
+        FROM latest t JOIN agent_conversations c ON c.device_code=t.device_code AND c.external_conversation_id=t.session_key
+        JOIN bridge_devices b ON b.device_code=c.device_code AND b.account_id=c.account_id
+        WHERE t.rn=1 AND b.account_id<>'' AND c.takeover=0 AND t.session_key LIKE 'S:%'
+          AND (t.delivery_status IN ('unknown','failed') OR t.status='failed')`)
+        .all(code, new Date(todayStart).toISOString(), now.toISOString());
+      for (const trace of traces) {
+        const label = trace.status === "failed" ? "生成失败，待核对" :
+          (trace.video ? "视频" : "回复") + (trace.delivery_status === "failed" ? "发送失败" : "发送结果待核对");
+        tasks.push({ id: "trace:" + trace.trace_id, device_code: code, name: String(trace.nickname), label,
+          at: Date.parse(String(trace.created_at).replace(" ", "T") + "Z"), customer_id: Number(trace.customer_id), warning: true });
       }
       const commands = db.prepare(`SELECT id, customer_id, kind, status, lease_until, created_at
         FROM bridge_commands WHERE device_code=? AND kind IN ('appointment_notice','appointment_location')
@@ -156,13 +177,24 @@ export function registerRecruitmentHomeRoutes(app: FastifyInstance, db: Database
           AND (SELECT COUNT(*) FROM agent_conversations matches WHERE matches.device_code=c.device_code
             AND matches.external_conversation_id=c.external_conversation_id)=1`).all(code);
       for (const log of openings) {
-        tasks.push({ id: "opening:" + log.id, device_code: code, name: String(log.nickname),
+        byDay({ id: "opening:" + log.id, device_code: code, name: String(log.nickname),
           label: log.kind === "location" ? "开场定位卡待核对" : "招聘正文待核对",
           at: Date.parse(String(log.created_at).replace(" ", "T") + "Z"), customer_id: Number(log.customer_id), warning: true });
       }
     }
     for (const row of records) {
-      if (row.interview_date < date || row.interview_state !== "incomplete" || !devices.has(row.device_code)) continue;
+      if (!devices.has(row.device_code) || row.status !== "invited") continue;
+      if (row.has_conversation && (row.interview_state === "none" || row.interview_state === "pending")) {
+        const last = db.prepare(`SELECT MAX(unixepoch(m.created_at)) * 1000 AS seen FROM agent_messages m
+          JOIN agent_conversations c USING(device_code,customer_id) JOIN bridge_devices b USING(device_code,account_id)
+          WHERE m.device_code=? AND m.customer_id=? AND m.direction='inbound' AND m.status IN ('received','sent')
+            AND b.account_id<>'' AND julianday(m.created_at) BETWEEN julianday(?) AND julianday(?)`)
+          .get(row.device_code, row.customer_id, new Date(todayStart).toISOString(), now.toISOString());
+        if (last?.seen) tasks.push({ id: "confirm:" + row.session_key, device_code: row.device_code,
+          name: row.name, registration: row.session_key, label: "面试安排待确认", warning: true,
+          at: Number(last.seen) });
+      }
+      if (row.interview_date < date || row.interview_state !== "incomplete") continue;
       tasks.push({ id: "info:" + row.session_key, device_code: row.device_code, name: row.name || row.nickname,
         label: "报名资料待补", at: Date.parse(row.event_at.replace(" ", "T") + (row.event_at.endsWith("Z") ? "" : "Z")),
         registration: row.session_key, warning: true });
@@ -187,11 +219,16 @@ export function registerRecruitmentHomeRoutes(app: FastifyInstance, db: Database
         position_id: row.position_id, position: names.get(row.position_id) || row.factory_name || "未关联岗位",
         extra: false, count: 1 });
     }
-    const trend = readStatusDashboard(db, { ...scope, isAdmin: false, deviceCodes: [...devices] }, now).recent_trend;
-    return { date, updated_at: now.toISOString(), accounts, pending, group, incomplete,
+    const { recent_trend: trend, substantive_today } = readStatusDashboard(db, {
+      ...scope, isAdmin: false, deviceCodes: [...devices],
+    }, now);
+    return { date, updated_at: now.toISOString(), accounts, pending, group,
+      incomplete: syncIssues.length, sync_issues: syncIssues,
+      history_total: history.length, history: history.sort((a,b) => b.at - a.at).slice(0, 24),
+      task_total: tasks.length,
       interviews_today: booked.filter(row => row.interview_date === date).length,
-      new_today: trend.find(point => point.date === date)?.total ?? 0, trend,
-      tasks: tasks.sort((a, b) => Number(Boolean(b.warning)) - Number(Boolean(a.warning)) || a.at - b.at).slice(0, 24),
+      substantive_today, new_today: trend.find(point => point.date === date)?.total ?? 0, trend,
+      tasks: tasks.sort((a, b) => Number(Boolean(b.warning)) - Number(Boolean(a.warning)) || b.at - a.at).slice(0, 24),
       slots: [...slots, ...normal.values()].sort((a, b) => a.date.localeCompare(b.date) || a.start.localeCompare(b.start)).slice(0, 16) };
   });
 }

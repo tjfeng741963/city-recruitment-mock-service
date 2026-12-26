@@ -4,7 +4,7 @@ import { deviceConstraint, type UserScope } from "../../auth/user-scopes.js";
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
 
 type DeviceHour = { device_code: string; hour: number; count: number };
-type ConversationCount = { day: string | null; display_state: string; count: number; invited: number };
+type ConversationCount = { day: string | null; display_state: string; count: number; invited: number; substantive: number };
 type DailyCount = { total: number; invited: number };
 
 export function readStatusDashboard(db: DatabaseSync, scope: UserScope, now: Date) {
@@ -48,13 +48,14 @@ export function readStatusDashboard(db: DatabaseSync, scope: UserScope, now: Dat
   // Agent session keys without device provenance can only be attributed when the external ID is globally unique.
   const counts = db.prepare(`
     WITH first_inbound AS (
-      SELECT m.device_code, m.customer_id, date(MIN(julianday(m.created_at)), '+8 hours') AS day
+      SELECT m.device_code, m.customer_id, date(MIN(julianday(m.created_at)), '+8 hours') AS day,
+        MAX(trim(m.content)<>'' AND m.content NOT LIKE '[系统]%' AND m.content NOT LIKE '我已经添加了你%') AS substantive
       FROM agent_messages m
       WHERE m.direction='inbound' AND m.status IN ('received','sent') AND julianday(m.created_at)<=julianday(?)
         ${messageScope.sql}
       GROUP BY m.device_code, m.customer_id
     ), private_conversations AS (
-      SELECT c.state, c.recruit_status, f.day,
+      SELECT c.state, c.recruit_status, f.day, f.substantive,
         (SELECT MAX(CASE WHEN a.arrival_status='arrived' THEN 2 ELSE 1 END)
             FROM agent_archive a
             WHERE (a.interview_confirmed=1 OR a.arrival_status='arrived') AND c.external_conversation_id<>''
@@ -87,7 +88,7 @@ export function readStatusDashboard(db: DatabaseSync, scope: UserScope, now: Dat
         WHEN state IN ('new','waiting','silent','timeout_1','timeout_2','timeout_3','ai_abnormal') THEN state
         ELSE 'active'
       END AS display_state,
-      COUNT(*) AS count, SUM(invited_now OR invited_before) AS invited
+      COUNT(*) AS count, SUM(invited_now OR invited_before) AS invited, SUM(substantive) AS substantive
     FROM conversations GROUP BY day, display_state
   `).all(nowIso, ...messageScope.values, ...conversationScope.values) as unknown as ConversationCount[];
 
@@ -121,6 +122,7 @@ export function readStatusDashboard(db: DatabaseSync, scope: UserScope, now: Dat
     devices: { total: configured.length, active_today: activeToday },
     messages: { total, hourly },
     state_distribution, device_ranking, daily_trend,
+    substantive_today: counts.reduce((sum, row) => row.day === today ? sum + row.substantive : sum, 0),
     recent_trend: Array.from(recent, ([date, count]) => ({ date, ...count })),
   };
 }
