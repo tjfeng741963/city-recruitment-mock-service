@@ -32,6 +32,14 @@ CFG = {"cooldown": 0, "device_code": "pc", "dry_run": False}
 def agent(tmp_path, monkeypatch):
     module = load_autopilot()
     stub_text_readback(module, monkeypatch)
+    # Legacy workflow fixtures use an abbreviated session ID and no desktop store.
+    recipient_other = module._recipient_other
+    monkeypatch.setattr(module, "_recipient_other", lambda account, cid:
+                        "customer" if cid == "S:customer" else recipient_other(account, cid))
+    monkeypatch.setattr(module, "_fresh_cursors", lambda *_: {"S:customer": (1, 2, 1)})
+    search_choice = module._recipient_search_choice
+    monkeypatch.setattr(module, "_recipient_search_choice", lambda store, cid, **kw:
+                        ("Customer", "Customer", False) if cid == "S:customer" else search_choice(store, cid, **kw))
     monkeypatch.setattr(module, "_media_outbound_snapshot", lambda *args: {
         str(i) for i in range(module.core_send.paste_media.call_count)
     })

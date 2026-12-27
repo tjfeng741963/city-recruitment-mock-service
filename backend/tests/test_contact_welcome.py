@@ -104,7 +104,8 @@ CID = "S:own_new"
     ("招兼职吗", True), ("普工", True), ("？", True), ("你好！", False),
     ("我已经添加了你，现在我们可以开始聊天了。", False), ("[机智]", False),
 ])
-def test_opening_continues_original_question_once(agent, store, question, answer):
+def test_opening_continues_original_question_once(agent, store, monkeypatch, question, answer):
+    monkeypatch.setattr(agent, "_fresh_cursors", lambda *_: {CID: (1, 2, 1)})
     add(store, "new", "New customer")
     agent._brain.chat.return_value = {"ok": True, "reply": "请问想了解哪个班次？"}
     agent.rlog.record_incoming({"id": "12", "conv_id": CID, "conv_name": "New customer",

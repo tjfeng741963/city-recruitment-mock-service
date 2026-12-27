@@ -594,13 +594,16 @@ def _inbound_hint(item: dict) -> str:
     return _INBOUND_HINTS.get(kind, "")
 
 
+_CONTACT_GREETING = re.compile(r"(?:我已经添加了你|我已添加你为好友|你已添加了我)(?:[，,]?现在(?:我们)?可以开始聊天了)?[。！!]?")
+
+
 def _opening_needs_answer(hint: str) -> bool:
     """A welcome covers only greetings. Keep short questions and merged customer turns."""
     for line in hint.splitlines():
         text = line.strip()
         if not text or re.fullmatch(r"(?:你好|您好|哈喽|在吗)[啊呀嘛~～！!？?。\s]*", text):
             continue
-        if re.fullmatch(r"(?:我已经添加了你|我已添加你为好友|你已添加了我)(?:[，,]?现在(?:我们)?可以开始聊天了)?[。！!]?", text):
+        if _CONTACT_GREETING.fullmatch(text):
             continue
         if text == "[系统]" or re.fullmatch(r"\[?(?:机智|微笑|握手|抱拳|玫瑰|呲牙|愉快|憨笑|强|OK)\]", text):
             continue
@@ -5276,7 +5279,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                require_recipient: bool = False, authorize=None, authorize_before_paste=None, open_only: bool = False,
                capture_recipient: bool = False, prepare_draft: bool = False, evidence=None, dispatch_guard=None,
                retry_missing_heading: bool = False, recovery_term: str = "", recovery_dispatch: bool = False,
-               posted_opening=None, prefer_opening: bool = False, **context: object) -> tuple[str, str, str]:
+               posted_opening=None, prefer_opening: bool = False, unread_only: bool = False,
+               **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
     global _recipient_proof, _recipient_cursor_frame
     _recipient_cursor_frame = None
@@ -5284,7 +5288,11 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         evidence.clear()
     core_step = -1
     _recipient_proof = None
-    require_recipient = require_recipient or open_only or recovery_dispatch
+    # The first text answering a real inbound needs positive evidence of the
+    # opened chat, even when the contact index has only one matching nickname.
+    inbound_opening = (route == "opening" and context.get("part", 1) == 1
+                       and str(context.get("message_id", "")).isdigit())
+    require_recipient = require_recipient or open_only or recovery_dispatch or inbound_opening
     account = _recipient_account(store)
     peer = _recipient_other(account, cid)
     guard = _recipient_guard_enabled(cid) or require_recipient
@@ -5315,9 +5323,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             completed_config = _brain.opening()
         return _completed_opening_anchor(store, account, cid, context["message_id"], completed_config)
 
+    if unread_only and (not inbound_opening or use_binding_cache):
+        return "blocked", _RECIPIENT_BLOCKED, ""
     if use_binding_cache and guard and not managed:
         return "blocked", _RECIPIENT_BLOCKED, ""
-    if guard and binding:
+    if unread_only:
+        name = search_name = _UNNAMED_CHAT
+    elif guard and binding:
         name, report = _resolve_recipient(store, cid, binding)
         if report and report != binding["status"]:
             _queue_recipient_report(account, cid, report, binding["remark"])
@@ -5360,13 +5372,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                     and use_native_search and not managed and not binding else None)
     timed_recovery = _timed_job_question(store, account, cid, recovery_mid) if recovery_mid else None
     cursor_guard = use_native_search and (
-        timed_recovery is not None or posted_opening is not None or
+        inbound_opening or timed_recovery is not None or posted_opening is not None or
         name == _UNNAMED_CHAT or _search_needs_cursor(store, account, peer, search_name)
         or (search_name not in name and _search_needs_cursor(store, account, peer, name))
     )
     inbound_anchor = None
     transcript = None
-    if use_native_search and not binding and not private_notice and not managed and (
+    if use_native_search and not binding and not private_notice and not managed and not unread_only and (
             cursor_guard or recovery_mid):
         inbound_anchor = None if completed_pair else _inbound_search_anchor(store, account, cid)
         # A searchable alias can still have a changing title. Prefer the
@@ -5918,7 +5930,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             # cursor can release the send, even if the first match is a namesake.
             search_name = original_search
             inbound_anchor = None
-        if (not inbound_anchor and route == "opening" and not managed and cursors_before
+        if (not unread_only and not inbound_anchor and route == "opening" and not managed and cursors_before
                 and cursors_before.get(cid, (0, 0, 0))[2] == 0):
             opening_pair = _opening_clock_pair(store, account, cid)
         if (not completed_pair and route in ("auto", "recontact") and not managed and not binding and context.get("message_id")
@@ -8137,8 +8149,7 @@ def _misrouted_opening_evidence(store, account, row):
     finished = float(row["replied_at"] or 0)
     if (not finished or time.time() - finished < 15 or not _opening_account_matches(store, account)
             or not _catchup_still_unanswered(store, account, row)
-            or _missing_name_recovery_history(store, account, cid, row) != 0
-            or not _inbound_search_anchor(store, account, cid)):
+            or _missing_name_recovery_history(store, account, cid, row) != 0):
         return ""
     expected = _normalize_outbound_text(row["reply_text"])
     if not expected:
@@ -8150,7 +8161,22 @@ def _misrouted_opening_evidence(store, account, row):
         return ""
     other, _, mid = matches[0].rpartition(":")
     peer = _recipient_other(account, other)
-    return mid if mid.isdigit() and peer and peer != _recipient_other(account, cid) else ""
+    if not mid.isdigit() or not peer or peer == _recipient_other(account, cid):
+        return ""
+    if _CONTACT_GREETING.fullmatch((row["in_text"] or "").strip()):
+        # Never search for the common greeting or retry the failed nickname.
+        return mid if _visible_opening_candidate(store, cid) else ""
+    return mid if _inbound_search_anchor(store, account, cid) else ""
+
+
+def _misrouted_greeting(row):
+    """Keep the unread-only route across a restart, using the existing recovery journal."""
+    if row.get("scene") != "开场" or not _CONTACT_GREETING.fullmatch((row["in_text"] or "").strip()):
+        return False
+    with rlog._welcome_conn() as db:
+        return db.execute("""SELECT 1 FROM reply_recoveries WHERE conv_id=? AND message_id=?
+                             AND previous_error=? LIMIT 1""",
+                          (row["conv_id"], row["message_id"], _WRONG_OPENING)).fetchone() is not None
 
 
 def _restore_misrouted_opening(store, cfg, account, cutoff):
@@ -8980,7 +9006,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             "name-recovery-queued", "recipient-recovery-queued",
         ))
         search = ""
-        if local_recipient:
+        unread_recovery = catchup and _misrouted_greeting(it)
+        if unread_recovery:
+            name = _UNNAMED_CHAT
+        elif local_recipient:
             name, search, conflict = _recipient_search_choice(
                 store, cid, allow_session=not managed,
                 allow_cursor_hint=not _is_contact_welcome(cid, it) and not recovered_name,
@@ -9160,6 +9189,17 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     first_contact = False
                 elif first_contact and (history is None or len(history) >= 500):
                     first_contact = str(mid).startswith("contact-added:") and history is None
+        if unread_recovery:
+            if opening and opening.get("pending"):
+                stats["blocked"] += 1
+                continue
+            current_body = _normalize_outbound_text(_first_opening_text(opening))
+            if (not first_contact or flow is not None or _recipient_binding_enabled or not current_body
+                    or current_body != _normalize_outbound_text(it["reply_text"] or "")
+                    or _missing_name_recovery_history(store, account, cid, it) != 0):
+                rlog.mark_held(mid, cid, "原开场、会话记录或接待配置已变化，暂停错发补回", "开场")
+                stats["blocked"] += 1
+                continue
         if catchup and first_contact and not _catchup_still_unanswered(store, account, it):
             rlog.mark_held(mid, cid, "开始补回开场前无法确认最新来信及出站")
             stats["blocked"] += 1
@@ -9391,6 +9431,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                                     message_id=mid, trace_id=trace,
                                     evidence=opening_evidence,
                                     recovery_dispatch=bool(recovered_name or catchup),
+                                    unread_only=unread_recovery and not sent_items,
                                     capture_recipient=bool(opening_version and any(
                                         after.get("kind") == "location" for after in ores["items"][index + 1:])),
                                     dispatch_guard=(lambda: _reviewed_opening_ready(store, account, cid, it, opening_review))

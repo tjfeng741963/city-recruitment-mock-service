@@ -170,6 +170,7 @@ def test_long_queue_yields_only_between_complete_rounds(runtime,monkeypatch):
 
 def configure_opening_runtime(runtime, monkeypatch):
     agent, store = runtime
+    monkeypatch.setattr(agent, "_fresh_cursors", lambda *_: {CID: (1, 2, 1)})
     store.messages.return_value = [{"id":"1","time":100,"sender_id":"peer","type":2,"text":"工作怎么样"}]
     monkeypatch.setattr(agent, "_is_first_contact", lambda *args: True)
     monkeypatch.setattr(agent, "_flow_store", lambda: None)

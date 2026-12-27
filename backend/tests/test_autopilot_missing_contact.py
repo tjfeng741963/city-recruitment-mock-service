@@ -2897,12 +2897,12 @@ def test_only_proven_wrong_chat_opening_can_rejoin_the_queue_once(client, tmp_pa
         assert ledger.recent()[0]["status"] == "unknown"
 
 
-@pytest.mark.parametrize("name", ["张先生", " ", "🐾", ".", "1a b"])
+@pytest.mark.parametrize("name", ["张先生", " ", "🐾", ".", "1a b", "南宫"])
 @pytest.mark.parametrize("change", ["target", "delayed", "wrong", "moved"])
 def test_select_second_unread_row_and_verify_same_name_greeting(client, monkeypatch, name, change):
     agent, store, _ = client
     other = f"S:{ACCOUNT}_rival"
-    store.names = {PEER: name, "rival": name}
+    store.names = {PEER: name, "rival": "另一人" if name == "南宫" else name}
     store.add(message(1, 100, text="你好"))
     store.add(message(2, 101, sender="rival", cid=other, text="你好"))
     initial = {CID: (1, 2, 1), other: (1, 3, 1)}
@@ -2935,11 +2935,120 @@ def test_select_second_unread_row_and_verify_same_name_greeting(client, monkeypa
         return {"ok": True, "conversation_id": CID}
 
     agent.core_send.send.side_effect = sender
-    result = agent._send_text(store, name, CID, "岗位介绍", route="opening", log_fn=MagicMock())
+    result = agent._send_text(store, name, CID, "岗位介绍", route="opening", log_fn=MagicMock(),
+                              message_id="1", part=1)
     assert agent.win.click.call_count == int(change != "moved")
     verified = change in ("target", "delayed")
     assert agent.win.tap.call_count == agent.win.hotkey.call_count == int(verified)
     assert result[0] == ("sent" if verified else "blocked")
+
+
+@pytest.mark.parametrize("case", ["unread", "read", "no-row", "duplicate", "answered", "takeover", "newer",
+                                  "other-account", "non-greeting", "read-before-dispatch", "changed-opening"])
+def test_misrouted_greeting_recovers_once_via_original_unread_row(client, monkeypatch, tmp_path, case):
+    from tests.test_contact_welcome import CARD, location_body
+
+    agent, store, ledger = client
+    now = int(time.time())
+    other = f"S:{ACCOUNT}_rival"
+    name = "南宫"
+    store.names = {PEER: name, "rival": "另一人"}
+    greeting = "你好" if case == "non-greeting" else "我已经添加了你，现在我们可以开始聊天了。"
+    latest = {**message(2, now - 120, text=greeting), "conv_name": name}
+    store.add(message(1, now - 120, kind=1011, text=""))
+    store.add(latest)
+    store.add(message(3, now - 60, cid=other, sender=ACCOUNT, text="岗位介绍"))
+    if case == "duplicate":
+        store.add(message(4, now - 59, cid=other, sender=ACCOUNT, text="岗位介绍"))
+    if case == "answered":
+        store.add(message(4, now - 30, sender=ACCOUNT, text="已答复"))
+    if case == "newer":
+        store.add(message(4, now - 30, text="不去了"))
+    ledger.queue_context(ACCOUNT, "before")
+    assert ledger.record_incoming(latest)
+    ledger.mark_unknown("2", CID, agent._WRONG_OPENING, "开场", "岗位介绍")
+    ledger.hold_misrouted_search(ACCOUNT, PEER, agent._picker_search_digest(name))
+    with ledger._welcome_conn() as db:
+        db.execute("UPDATE reply_log SET replied_at=?", (now - 60,))
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID} if case == "takeover" else set())
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: case != "other-account")
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "current")
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_search_field", lambda: (1, b"search"))
+    monkeypatch.setattr(agent, "_unread_row", lambda *_: None if case == "no-row" else (176, 152))
+    cursors = {CID: (1, 2, int(case != "read")), other: (1, 3, 0)}
+    monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", lambda _: cursors.copy())
+    recover = case in ("unread", "read-before-dispatch", "changed-opening")
+    assert agent._restore_misrouted_opening(store, CFG, ACCOUNT, now - 86400) == recover
+    if not recover:
+        assert not ledger.pending()
+        assert ledger.recent()[0]["status"] == "unknown"
+        return
+
+    ledger = load_reply_store(tmp_path / "reply.db")
+    ledger.queue_context(ACCOUNT, "after")
+    monkeypatch.setattr(agent, "rlog", ledger)
+    assert not agent._restore_misrouted_opening(store, CFG, ACCOUNT, now - 86400)
+    assert len(ledger.recent_reply_recoveries()) == 1
+    if case == "read-before-dispatch":
+        cursors[CID] = (1, 2, 0)
+    brain = MagicMock(reply_provider="agent")
+    brain.flow.return_value = {"nodes": []}
+    body = "新岗位" if case == "changed-opening" else "岗位介绍"
+    brain.opening.return_value = {"ok": True, "version": "v1", "items": [
+        {"seq": 1, "kind": "text", "content": body, "delay_ms": 0},
+        {"seq": 2, "kind": "location", "location": CARD, "delay_ms": 0}]}
+    brain.opening_card_permission.return_value = "allow"
+    monkeypatch.setattr(agent, "_brain", brain)
+    monkeypatch.setattr(agent, "_flow_state", agent.flow_state_mod.FlowState(tmp_path / "flow.db"))
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "stable"))
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    monkeypatch.setattr(agent.win, "win32gui", MagicMock(), raising=False)
+    agent.win.win32gui.GetForegroundWindow.return_value = 1
+    agent.win.win32gui.GetWindowRect.return_value = (0, 0, 810, 620)
+    for method in ("tap", "hotkey", "click"):
+        monkeypatch.setattr(agent.win, method, MagicMock(), raising=False)
+
+    def sender(_store, term, body, *, expect_id, log, **kwargs):
+        assert term == agent._UNNAMED_CHAT and expect_id == CID
+        log("步骤0 前台就位")
+        for key in ("f", "a", "v"):
+            agent.win.hotkey("ctrl", key)
+        agent.win.tap("enter")
+        cursors[CID] = (1, 2, 0)
+        log("步骤1 已打开会话")
+        agent.win.hotkey("ctrl", "v")
+        log("步骤3 验证")
+        agent.win.tap("enter")
+        store.add(message(5, int(time.time()), sender=ACCOUNT, text=body))
+        log("步骤4 已发送")
+        return {"ok": True, "conversation_id": CID}
+
+    def send_card(_store, cid, lng, lat, address, name, *, authorize, authorize_enter, **kwargs):
+        assert cid == CID and authorize() and authorize_enter()
+        assert (lng, lat, address, name) == (CARD["lng"], CARD["lat"], CARD["address"], CARD["name"])
+        store.add(message(6, int(time.time()), sender=ACCOUNT, kind=6, text=location_body(agent, CARD)))
+        return True, "已回车"
+
+    card_sender = MagicMock(side_effect=send_card)
+    monkeypatch.setattr(agent, "_send_location_to_recipient", card_sender)
+    agent.core_send.send.side_effect = sender
+    agent.drain(store, {**CFG, "cooldown": 0})
+    ledger = load_reply_store(tmp_path / "reply.db")
+    ledger.queue_context(ACCOUNT, "restart")
+    monkeypatch.setattr(agent, "rlog", ledger)
+    agent.drain(store, {**CFG, "cooldown": 0})
+    brain.chat.assert_not_called()
+    assert agent.core_send.send.call_count == int(case == "unread")
+    assert agent.win.click.call_count == int(case == "unread")
+    assert card_sender.call_count == int(case == "unread")
+    if case == "unread":
+        assert [call.args[:4] for call in brain.log_receipt.call_args_list] == [
+            (CID, 1, "text", "sent"), (CID, 2, "location", "sent")]
+        assert f"{CID}:6" in ledger.opening_card_evidence(CID)
+        assert CID in agent._load_greeted()
 
 
 @pytest.mark.parametrize("change", [
