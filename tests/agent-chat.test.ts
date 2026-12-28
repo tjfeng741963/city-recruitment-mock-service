@@ -674,6 +674,43 @@ describe("agent chat routes", () => {
     return fixture;
   }
 
+  it.each(["分开发", "填表"])("岗位报名表%s后按中文分钟邀约，确认后只生成一份带地址的群名单", async mode => {
+    const form = "麻烦填一下报名信息，好了发给我哈~（姓名和电话填一下就行）\n名字：\n年龄：\n电话：\n面试入职日期：";
+    const f = scheduledRegistration("我想报名", "2026-12-29T14:00:00+08:00");
+    const factory = app.db.prepare("INSERT INTO factories(factory_name) VALUES ('测试集合点') RETURNING id").get()!;
+    const point = { ...factoryPoint, name: "测试集合点" };
+    app.db.prepare("UPDATE service_positions SET factory_id=?,position_name=?,data_json=? WHERE id=?").run(
+      factory.id, "测试集合点 · 普工", JSON.stringify({
+        interview_time: "周一至周六 上午10点40分准时到", interview_points: [point], base_sections: { registration_form: form },
+      }), positionId);
+    const bridge = new DeviceBridgeStore(app.db);
+    const group = () => app.db.prepare("SELECT content FROM bridge_commands WHERE contact_id='R:registration'").all();
+    let turn = 456;
+    const answer = async (prompt: string, text: string) => {
+      vi.advanceTimersByTime(5000);
+      bridge.observeOutbound(f.code, f.contact + ":" + ++turn, f.contact, prompt, "测试候选人", new Date().toISOString());
+      vi.advanceTimersByTime(5000);
+      f.recordInbound(String(++turn), text);
+      return (await f.chat({ text, turn_id: String(turn), ordered_reply: true, durable_appointment_delivery: true })).json();
+    };
+    const ask = (await f.chat()).json();
+    expect(ask.reply.messages[0].content).toBe(form);
+    let offer;
+    if (mode === "分开发") {
+      const partial = await answer(form, "陈小雨");
+      expect(partial.reply.messages[0].content).toBe("麻烦发一下你的手机号，我帮你登记面试。");
+      offer = await answer(partial.reply.messages[0].content, "13800138000");
+    } else {
+      offer = await answer(form, "名字：陈小雨\n年龄：\n电话：13800138000\n面试入职日期：");
+    }
+    expect(offer.archive).toMatchObject({ name: "陈小雨", phone: "13800138000", interview_confirmed: false });
+    expect(offer.reply.messages[0].content).toContain("2026-12-30（周三） 10:40");
+    expect(group()).toHaveLength(0);
+    const booked = await answer(offer.reply.messages[0].content, "好");
+    expect(booked).toMatchObject({ appointment_confirmation: true, location_card: point });
+    expect(group()).toEqual([{ content: "【已约面试】陈小雨 13800138000 · 测试集合点 · 普工 · 12/30 10:40 · " + point.address }]);
+  });
+
   function saturdayBooking(input: string) {
     const fixture = scheduledRegistration(input, "2026-12-26T10:30:00+08:00");
     const slots = ["2026-12-26", "2026-12-27", "2027-01-03"].map(date =>

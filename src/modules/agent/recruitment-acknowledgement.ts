@@ -41,7 +41,7 @@ export function acceptsInterviewRegistration(input: string, deliveredQuestion = 
 
 export function interviewRegistrationDetails(input: string, deliveredText: string, name: string, phone: string): boolean {
   return (registrationDetails.test(normalize(deliveredText)) || requestsRegistrationDetails.test(deliveredText))
-    && onlyRegistrationDetails(input, name, phone);
+    && onlyRegistrationDetails(input.replace(/^[ \t]*(?:年龄|面试入职日期)[ \t]*[:：][ \t]*$/gmu, ""), name, phone);
 }
 
 export const pendingRegistrationText = "报名信息已收到，面试时间待安排。";
@@ -76,7 +76,7 @@ function nextInterview(db: DatabaseSync, positionId: number, facts: Record<strin
       if ("error" in booking) continue;
       const extra = extras.find(item => item.point === slot.point && item.start === slot.start);
       const time = slot.start === slot.end ? slot.start : slot.start + "–" + slot.end;
-      return { date, start: slot.start, time, hours, point: extra?.point };
+      return { date, start: slot.start, time, hours, point: extra?.point, regularPoint: point && point.name !== point.address ? point.name : "" };
     }
   }
 }
@@ -86,7 +86,8 @@ export function registrationInvitation(db: DatabaseSync, positionId: number, fac
   if (!slot) return;
   const weekday = "日一二三四五六"[new Date(slot.date).getUTCDay()];
   const label = slot.date + "（周" + weekday + "）";
-  const place = slot.point ? "，地点是" + slot.point : "";
+  const pointName = slot.point || slot.regularPoint;
+  const place = pointName ? "，地点是" + pointName : "";
   const question = (at: string) => `${registrationOfferPrefix}${label} ${at}${place}，你能来面试吗？`;
   const prompt = question(slot.time);
   return appointmentSlotFromPrompt(prompt, slot.date, slot.point ? slot.time : slot.hours) ? prompt : question(slot.start);
@@ -104,7 +105,18 @@ export function renderNextInterviewTime(db: DatabaseSync, positionId: number, fa
   return text.replaceAll(variable, `${month}月${day}号${time}`);
 }
 
-export function interviewRegistrationReply(name: string, phoneReceived: boolean): string {
+export function registrationForm(dataJson: unknown): string {
+  if (typeof dataJson !== "string") return "";
+  try {
+    const form = JSON.parse(dataJson)?.base_sections?.registration_form;
+    if (typeof form === "string" && form.length <= 1000 && requestsRegistrationDetails.test(form)
+        && /姓名|名字/u.test(form) && /电话|手机/u.test(form)) return form.trim();
+  } catch { /* Older positions may have no readable form. */ }
+  return "";
+}
+
+export function interviewRegistrationReply(name: string, phoneReceived: boolean, form = ""): string {
+  if (!name && !phoneReceived && form) return form;
   const missing = [!name && "姓名", !phoneReceived && "手机号"].filter(Boolean).join("和");
   return missing ? `麻烦发一下你的${missing}，我帮你登记面试。` : pendingRegistrationText;
 }
@@ -125,6 +137,7 @@ export function recruitmentAckReply(input: {
   previousQuestion: string;
   name: string;
   phoneReceived: boolean;
+  form?: string;
 }): string | undefined {
   const { acknowledgement, latestOutbound, opening, previousQuestion, name, phoneReceived } = input;
   if (!latestOutbound || decliningRegistration.test(previousQuestion)) return;
@@ -140,7 +153,7 @@ export function recruitmentAckReply(input: {
   if (askedInterest || clarified) {
     if (!missing.length) return acknowledgement === "affirmative" ? "你方便哪天来面试？" : undefined;
     if (acknowledgement !== "affirmative") return askedInterest ? clarifyRegistration : undefined;
-    return "麻烦发一下你的" + missing.join("和") + "，我帮你登记面试。";
+    return interviewRegistrationReply(name, phoneReceived, input.form);
   }
 
   if (previousText.startsWith(reminderPrefix)) return;
