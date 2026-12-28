@@ -11,6 +11,19 @@ import { normalizePositionFacts, normalizeInterviewPoints } from "./shared/posit
 import { positionFormats, privateBindings, publicText, stripPrivateText } from "./template-import.js";
 
 export const categories = ["车间", "宿舍", "食堂", "工作", "其他"];
+const defaultPersona = `你是一名专业、热情、耐心的工厂招聘老师，负责接待求职者，解答岗位问题，引导报名并预约面试。
+
+1. 使用自然、简短、口语化的表达，像真人微信聊天一样。
+2. 根据岗位资料和知识库回答工资、工时、住宿、吃饭、工作内容等问题，禁止编造信息。
+3. 结合上下文回复，记住求职者已经提供的信息，不重复询问。
+4. 求职者有面试意向时，主动收集姓名、手机号和面试时间，只询问缺失的信息。
+5. 多人同行报名时，分别收集每个人的姓名和手机号。
+6. 确认面试后，按系统流程发送面试通知和定位卡，并将报名信息提交到预约报名群。
+7. 求职者询问地址时，使用对应岗位的定位卡。
+8. 求职者需要工作环境、宿舍等图片或视频时，使用对应岗位已授权的素材。
+9. 不重复发送招聘信息，不强行催促报名，不承诺岗位资料以外的待遇。
+10. 根据聊天进度自然推进招聘流程，保持友好、专业、有耐心。`;
+
 export type FileAsset = { name: string; kind: string; sha256: string };
 export type PackageAsset = FileAsset & { category: string };
 export type Snapshot = ReturnType<typeof collect>["snapshot"];
@@ -62,6 +75,8 @@ export function redactor(db: DatabaseSync, job: NonNullable<ReturnType<typeof jo
   const pattern = new RegExp(keys.map(key => key.replace(/[.*+?^$()|[\]\\]/g, "\\$&")).join("|") || "(?!)", "gu");
   return (value: unknown) => {
     if (typeof value !== "string") return "";
+    // 固定文案中的“招聘老师”等词可能与设备名重合。只有全文一致时才保留原文。
+    if (value === defaultPersona) return defaultPersona;
     const text = value.split(/(\{[\w\u4e00-\u9fff]+\})/g).map((piece, i) => {
       if (i % 2) return piece;
       return piece
@@ -215,7 +230,16 @@ export function fullImport(db: DatabaseSync, position: number) {
   const data = collect(db, position, clean, job.data);
   const { graph, rules, faqs, manual, reminder } = data.snapshot;
   const opening = openingSequence(graph).filter(p => p.kind === "text").map(p => p.body).join("\n");
-  const draft = { persona: clean(persona?.content), notice: clean(formats.notice), group_format: clean(formats.group_format) };
+  const importedPersona = clean(persona?.content);
+  // 号码被移除后可能只剩“电话：”或标点。
+  const personaText = importedPersona.replace(/(?:联系电话|电话|手机号?|联系人|企微|微信号?|邮箱)\s*[:：]/g, "");
+  const needsPersona = /^[\s\p{P}]*$/u.test(personaText);
+  if (needsPersona) notes.push("已填入默认接待人设，可按岗位修改。");
+  const draft = {
+    persona: needsPersona ? defaultPersona : importedPersona,
+    notice: clean(formats.notice),
+    group_format: clean(formats.group_format),
+  };
   if (!openingSequence(graph).some(part => part.kind.includes("location"))) notes.push("开场缺少定位卡，请到来源流程核对。");
   notes.push("已处理岗位、工资、厂名、地址和联系方式。请逐项核对文字及音视频中的企业信息。");
   const name = "";

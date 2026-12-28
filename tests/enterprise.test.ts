@@ -1009,6 +1009,39 @@ it("requires a matching private dispatch receipt and never infers lost contact f
   expect((await evidence("面试档案")).notice).toBeUndefined();
 });
 
+it("prefills a missing or unusable persona only in the full template draft and accepts edits", async () => {
+  const db = app.db;
+  db.exec(`INSERT INTO service_positions(id,position_name,status,data_json)
+    VALUES (98765,'装配岗','enabled','{"wage_text":"23元/小时"}');
+    INSERT INTO position_opening(position_id,seq,kind,content) VALUES
+      (98765,1,'text','装配岗，23元/小时'),(98765,2,'location','{}');
+    INSERT INTO agent_devices(device_name,status,data_json) VALUES ('招聘老师','enabled',
+      '{"device_code":"example-device","agent_position_id":98765,"appointment_notice_template":"{姓名}请到{面试地址}","appointment_group_template":"{姓名} {手机号}"}');`);
+  const preview = () => call(platform, "templates/import/98765?full=1");
+  const initial = await preview();
+  const persona = initial.draft.persona;
+  expect(persona).toContain("你是一名专业、热情、耐心的工厂招聘老师");
+  expect(persona.match(/^\d+\. /gm)).toHaveLength(10);
+  expect(persona).toContain("多人同行报名时，分别收集每个人的姓名和手机号。");
+  expect(initial.draft).toMatchObject({notice: "{姓名}请到{面试地址}", group_format: "{姓名} {手机号}"});
+  expect(db.prepare("SELECT 1 FROM agent_persona WHERE position_id=98765").get()).toBeUndefined();
+  const body = { ...initial.draft, name: "工厂普工招聘（自到厂）", source_position: 98765,
+    revision: initial.revision, reviewed: true, faq_indices: [], assets: [] };
+  await call(platform, "templates", "POST", body);
+  await call(platform, "templates", "POST", { ...body, persona: persona + "装配岗" }, 422);
+  await call(platform, "templates", "POST", { ...body, name: "修改版", persona: "请先了解求职意向。" });
+  const published = (await call(platform, "templates")).items;
+  expect(published.find((item: {name: string}) => item.name === body.name).content.persona).toBe(persona);
+  expect(published.find((item: {name: string}) => item.name === "修改版").content.persona).toBe("请先了解求职意向。");
+  const save = db.prepare("INSERT OR REPLACE INTO agent_persona(position_id,status,content) VALUES (98765,?,?)");
+  for (const [status, content] of [["disabled","停用文案"], ["enabled","  \n　"], ["enabled","电话：13800000000"]]) {
+    save.run(status, content);
+    expect((await preview()).draft.persona).toBe(persona);
+  }
+  save.run("enabled", "先问求职意向，再介绍班次。");
+  expect((await preview()).draft.persona).toBe("先问求职意向，再介绍班次。");
+});
+
 it("copies a reviewed graph, selected knowledge, media dependencies and timed followups into another tenant", async () => {
   const author = await company("snapshot-source");
   const recipient = await company("snapshot-target");
