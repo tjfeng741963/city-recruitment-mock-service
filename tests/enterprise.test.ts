@@ -1257,3 +1257,93 @@ it("copies a reviewed graph, selected knowledge, media dependencies and timed fo
     db.close();
   }
 });
+
+it("fills missing items on a bound position and preserves the opening, account, disabled rows and subsequent edits", async () => {
+  const tenant = await company("supplement");
+  const db = business(tenant.id);
+  const route = "templates/1/";
+  const target = { position_id: 98901 };
+  const facts = { factory_name:"目标工厂", wage_text:"25元", interview_time:"上午十点",
+    interview_points:[{name:"北门", address:"目标地址", lat:23, lng:113}] };
+  try {
+    db.prepare("INSERT INTO service_positions(id,position_name,status,data_json) VALUES(98901,'普工','enabled',?)")
+      .run(JSON.stringify(facts));
+    db.exec(`INSERT INTO agent_devices(device_name,data_json) VALUES ('本地账号',
+      '{"device_code":"test","position_id":98901,"group_chat":"R:100","appointment_notice_template":"自定义通知","appointment_group_template":"本地名单"}');
+      INSERT INTO position_opening(position_id,seq,kind,content) VALUES
+      (98901,1,'text','原招聘正文'),(98901,2,'location','{"name":"北门","address":"目标地址","lat":23,"lng":113}'),
+      (98901,3,'text','明天能来吗'),(98901,4,'text','已停用的开场');
+      UPDATE position_opening SET status='disabled' WHERE position_id=98901 AND seq=4;
+      INSERT INTO agent_persona(position_id,content,status) VALUES(98901,'保留人设','disabled');
+      INSERT INTO kb_faq(scope_level,scope_position_id,question,answer,status) VALUES('position',98901,' 工价？','本地工价','disabled');
+      INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json)
+        VALUES(98901,'interview_invite',0,95,600,1200,'[]');`);
+    const preserved = () => ["agent_devices","service_positions","position_opening","agent_persona"].map(table =>
+      db.prepare("SELECT * FROM " + table).all());
+    const faq = (question: string, answer: string) => ({question, answer, keywords:[], priority:1, media:[]});
+    const snapshot = {
+      graph: {entry_key:"intro", shared:["intro"], opening:[], viewport:{},
+        nodes:[{node_key:"intro", node_type:"text", title:"开场", status:"enabled",
+          parts:[{kind:"text",body:"{工作地址}"}]}],
+        edges:[{from_key:"intro",to_key:"",trigger:"default",condition_value:""}]},
+      faqs:[faq("工价","覆盖"),faq("地点","{工作地址}"),faq("面试时间","{面试时间}")],
+      manual:[{name:"报名提醒",parts:[{kind:"text",value:"记得带证件",delay_ms:0}]}],
+      rules:["interview_invite","work_location"].map(stage => ({ stage, wait_minutes:30,start_minute:600,end_minute:1200,
+        parts:[{kind:"text",value:"{工作地址}",delay_ms:0}] })),
+      reminder:{wait_minutes:30,message:"考虑好了吗"}, assets:[],
+    };
+    app.db.prepare("INSERT INTO published_template(id,name,version,content,published,review_status) VALUES (1,'模板',1,?,1,'approved')")
+      .run(JSON.stringify({snapshot,persona:"模板人设",notice:"{姓名}你好",group_format:"{姓名} {手机号}"}));
+    const check = await call(tenant.token, route+"check","POST",target);
+    expect(check).toMatchObject({mode:"fill",ok:true,ready:false});
+    expect(check.skipped).toHaveLength(2);
+    expect(check.added).toEqual(expect.arrayContaining(["话术画布","问答 · 面试时间","开场复聊"]));
+    expect(db.prepare("SELECT * FROM agent_flow WHERE position_id=98901").get()).toBeUndefined();
+    db.exec("UPDATE position_opening SET content='运营刚刚编辑' WHERE position_id=98901 AND seq=1");
+    const before = preserved();
+    const changed = await call(tenant.token,route+"install","POST",{...target,revision:check.revision},409);
+    expect(changed.detail).toContain("变动");
+    expect(db.prepare("SELECT * FROM template_item_link WHERE position_id=98901").all()).toEqual([]);
+    const latest = await call(tenant.token,route+"check","POST",target);
+    await call(tenant.token,route+"install","POST",{...target,revision:latest.revision});
+    const flow = await call(tenant.token,"agent-flow?position_id=98901");
+    expect(flow.status).toBe("disabled");
+    expect(flow.nodes[0].parts).toMatchObject([{body:"运营刚刚编辑"},{kind:"location"},{body:"明天能来吗"}]);
+    expect(db.prepare("SELECT answer,status FROM kb_faq WHERE scope_position_id=98901 ORDER BY id").all())
+      .toEqual([{answer:"本地工价",status:"disabled"},{answer:"上午十点",status:"enabled"}]);
+    expect(db.prepare("SELECT enabled_at FROM recontact_opening_rules WHERE position_id=98901").get()?.enabled_at).toBe(0);
+    db.exec(`UPDATE kb_faq SET question='改名后',answer='新时间' WHERE question='面试时间';
+      UPDATE recontact_templates SET name='自定义提醒' WHERE position_id=98901;
+      UPDATE agent_flow SET status='enabled' WHERE position_id=98901;`);
+    await call(tenant.token,route+"install","POST",target,409);
+    expect(preserved()).toEqual(before);
+    db.exec("UPDATE service_positions SET data_json=json_set(data_json,'$.work_address','目标厂区') WHERE id=98901");
+    const next = await call(tenant.token,route+"install","POST",target);
+    expect(next.added).toEqual(["问答 · 地点","工作地点复聊"]);
+    expect(db.prepare("SELECT answer FROM kb_faq WHERE scope_position_id=98901 ORDER BY id").all())
+      .toEqual([{answer:"本地工价"},{answer:"新时间"},{answer:"目标厂区"}]);
+    expect(db.prepare("SELECT stage,enabled,wait_minutes FROM recontact_rules WHERE position_id=98901 ORDER BY stage").all())
+      .toEqual([{stage:"interview_invite",enabled:0,wait_minutes:95},{stage:"work_location",enabled:0,wait_minutes:30}]);
+    expect((await call(tenant.token,"agent-flow?position_id=98901")).status).toBe("enabled");
+    expect(db.prepare("SELECT name FROM recontact_templates WHERE position_id=98901").all()).toEqual([{name:"自定义提醒"}]);
+    expect(app.db.prepare("SELECT * FROM template_item_link WHERE position_id=98901").all()).toEqual([]);
+  } finally {
+    db.close();
+  }
+});
+
+it("keeps a disabled opening intact while filling unrelated content from a classic template", async () => {
+  const tpl = await call(platform, "templates", "POST", {
+    name:"简版", notice:"{姓名}面试", group_format:"{姓名} {手机号}", persona:"招聘老师", opening:"{岗位} {工资}",
+    question:"怎么报名", answer:"提供姓名电话", followup:"方便参加面试吗", reviewed:true,
+  });
+  app.db.exec(`INSERT INTO service_positions(id,position_name,status,data_json) VALUES(98902,'普工','enabled',
+    '{"wage_text":"25元","interview_points":[{"name":"东门","address":"东路","lat":23,"lng":113}]}');
+    INSERT INTO position_opening(position_id,status,content) VALUES(98902,'disabled','已停用');`);
+  const result = await call(platform, "templates/"+tpl.id+"/install","POST",{position_id:98902});
+  expect(result.skipped).toEqual([expect.stringContaining("开场停用")]);
+  expect(app.db.prepare("SELECT status,content FROM position_opening WHERE position_id=98902").all())
+    .toEqual([{status:"disabled",content:"已停用"}]);
+  expect(app.db.prepare("SELECT * FROM agent_flow WHERE position_id=98902").get()).toBeUndefined();
+  expect(app.db.prepare("SELECT content FROM agent_persona WHERE position_id=98902").get()?.content).toBe("招聘老师");
+});

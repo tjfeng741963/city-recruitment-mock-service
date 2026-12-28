@@ -50,7 +50,7 @@
             <p v-if="!loaded[i] && !issue">正在加载待审素材…</p>
           </div>
         </template>
-        <el-alert v-if="selected.can_install" type="info" :closable="false" title="先复制到空白岗位，画布和复聊默认关闭。再绑定企微、选择报名群并应用通知格式。" />
+        <el-alert v-if="selected.can_install" type="info" :closable="false" title="已有岗位只补缺项，保留已编辑和已停用的配置。新增画布和自动复聊默认关闭，通知格式可在接待设置中选用。" />
         <el-form label-position="top" class="destination" v-if="selected.can_install">
           <el-form-item label="复制到招聘岗位">
             <el-select v-model="position" :disabled="busy" filterable placeholder="选择已填薪资和一个面试点的岗位">
@@ -64,6 +64,15 @@
             <div v-for="check in report.checks" :key="check.key" :class="{missing:!check.ok}">
               {{ check.ok ? '✓' : ['wecom','group'].includes(check.key) ? '启用前' : '待处理' }}　{{ check.detail }}
             </div>
+            <section v-for="section in sections" :key="section.title" class="fill-section">
+              <strong>{{ section.title }}</strong>
+              <div v-for="item in section.items" :key="item">{{ item }}</div>
+              <details v-if="section.questions.length">
+                <summary>问答 {{ section.questions.length }} 条</summary>
+                <div v-for="question in section.questions" :key="question">{{ question }}</div>
+              </details>
+            </section>
+            <div v-if="!report.ok && report.conflict" class="missing">{{ report.detail }}</div>
           </div>
           <router-link to="/service-positions">前往招聘岗位填写资料</router-link>
         </el-form>
@@ -608,7 +617,31 @@ const previewUrls = ref<string[]>([])
 const loaded = ref<boolean[]>([])
 const mediaReady = computed(()=>reviewFiles.value.every((_,i)=>loaded.value[i]))
 const checking = ref(false)
-const report = ref<{ok:boolean;checks:Array<{key:string;ok:boolean;detail:string}>}>()
+type InstallReport = {
+  mode: 'copy' | 'fill'
+  ok: boolean
+  conflict: boolean
+  detail: string
+  revision: string
+  kept: string[]
+  added: string[]
+  skipped: string[]
+  checks: Array<{key:string;ok:boolean;detail:string}>
+}
+const report = ref<InstallReport>()
+const sections = computed(() => {
+  const result = report.value
+  if (!result || result.mode !== 'fill') return []
+  return [
+    {title:'保留', list:result.kept},
+    {title:'补齐', list:result.added},
+    {title:'跳过及原因', list:result.skipped},
+  ].filter(section => section.list.length).map(section => ({
+    title: section.title,
+    items: section.list.filter(item => !item.startsWith('问答 · ')),
+    questions: section.list.filter(item => item.startsWith('问答 · ')).map(item => item.slice(5)),
+  }))
+})
 watch([showPreview, selected, position], async ([open,item,id],_,onCleanup) => {
   report.value = undefined
   checking.value = false
@@ -781,8 +814,15 @@ async function toggle(item:Template) {
 function install() {
   if (!report.value?.ok) return
   return submit(async () => {
-    const {data} = await http.post(base+'/'+selected.value?.id+'/install',{position_id:position.value})
-    ElMessage.success('已复制到草稿，请绑定企微和报名群后启用')
+    const {data} = await http.post(base+'/'+selected.value?.id+'/install',{
+      position_id:position.value, revision:report.value?.revision,
+    })
+    if (data.mode === 'fill') {
+      const skipped = data.skipped.length ? `，跳过 ${data.skipped.length} 项` : ''
+      ElMessage.success(`已补齐 ${data.added.length} 项${skipped}`)
+    } else {
+      ElMessage.success('已复制到草稿，请绑定企微和报名群后启用')
+    }
     showPreview.value = false
     await router.push({path:'/recruitment-flow',query:{position_id:String(data.position_id),edit:selected.value?.content.snapshot ? '1' : undefined}})
   })
@@ -801,6 +841,8 @@ function install() {
 .invalid :deep(.el-textarea__inner),.invalid :deep(.el-input__wrapper) { box-shadow:inset 0 0 0 1px var(--el-color-danger); }
 :deep(.entry .el-form-item) { margin:10px 0; }
 .checks { margin:12px 0; line-height:1.8; font-size:14px; }
+.fill-section { margin:10px 0; padding-top:8px; border-top:1px solid var(--el-border-color-lighter); overflow-wrap:anywhere; }
+.fill-section summary { cursor:pointer; color:var(--el-color-primary); }
 .missing { color:var(--el-color-warning-dark-2); }
 .market { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr)); gap:18px; }
 article { display:flex; flex-direction:column; padding:22px; background:var(--el-bg-color); border:1px solid var(--el-border-color-lighter); border-radius:12px; }
