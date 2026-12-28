@@ -3,7 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { withTransaction, writeAdminAudit } from "./auth/admin-users.js";
 import { rolePreHandler } from "./auth/rbac.js";
 import type { EnterpriseContext } from "./enterprise-context.js";
-import { fullImport, jobFacts, redactor, openingSequence, selectSnapshot, type Snapshot } from "./template-snapshot.js";
+import { fullImport, openingSequence, type Snapshot } from "./template-snapshot.js";
+import { importResponse, inspectImport, noticeText } from "./template-review.js";
 import { applySnapshot } from "./template-install.js";
 import { readAsset, recruitmentChecks } from "./template-checks.js";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -152,8 +153,8 @@ function install(db: DatabaseSync, platform: DatabaseSync, template: Published, 
     if (draft.snapshot) {
       const render = applySnapshot(db, position, draft.snapshot, files);
       persona = render(persona);
-      notice = render(notice);
-      group = render(group);
+      notice = render(notice, true);
+      group = render(group, true);
       if (!validNoticeTemplate(notice) || !validGroupTemplate(group) || persona.length > 20000)
         throw new Error("替换后的通知、群名单或人设超出长度或格式限制");
     } else {
@@ -219,7 +220,7 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
       .get(company.id);
   }
 
-  app.get(base, admin, async () => {
+  app.get(base, admin, async (request) => {
     const allowed = canPublish();
     const rows = platform
       .prepare(`SELECT *, (${available}) AS can_install FROM published_template
@@ -227,6 +228,7 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
       .all(company ? 0 : 1, allowed ? owner : null) as (Published & { can_install: number })[];
     return {
       can_publish: allowed,
+      draft_scope: allowed ? JSON.stringify([owner,request.auth!.id,request.auth!.username]) : null,
       direct_publish: allowed && directPublish(),
       can_review: !company,
       items: rows.map((row) => ({
@@ -275,7 +277,12 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
     if (!Number.isSafeInteger(position) || position <= 0) return reply.code(404).send({ detail: "岗位不存在或已停用" });
     const result = request.query.full === "1" ? fullImport(db, position) : importPosition(db, position);
     if (!result) return reply.code(404).send({ detail: "岗位不存在或已停用" });
-    return reply.header("Cache-Control", "private, no-store").send(result);
+    return reply.header("Cache-Control", "private, no-store").send("snapshot" in result ? importResponse(result) : result);
+  });
+  app.post<{ Body: Body }>(base + "/inspect", admin, async (request, reply) => {
+    if (!canPublish()) return reply.code(403).send({ detail: "未授权发布模板" });
+    const result = inspectImport(db,request.body ?? {});
+    return reply.header("Cache-Control","private, no-store").code(result.status === 409 ? 409 : 200).send(result);
   });
   app.post<{ Body: Body }>(base, admin, async (request, reply) => {
     if (!canPublish()) return reply.code(403).send({ detail: "未授权发布模板" });
@@ -294,16 +301,11 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
     let storagePath = "";
     let previous: Published | undefined;
     if (body.source_position !== undefined) {
-      const position = Number(body.source_position);
-      const source = Number.isSafeInteger(position) && position > 0 ? fullImport(db, position) : undefined;
-      if (!source || source.revision !== body.revision)
-        return reply.code(409).send({ detail: "岗位、话术或素材已变更，请重新选择来源岗位并核对" });
-      if (source.errors.length) return reply.code(422).send({ detail: source.errors.join(" ") });
-      draft.snapshot = selectSnapshot(source.snapshot, body, source.required);
-      if (!draft.snapshot) return reply.code(422).send({ detail: "请核对已选问答和流程所需的通用素材" });
-      const clean = redactor(db, jobFacts(db, position)!);
-      if ([name,draft.persona,draft.notice,draft.group_format].some(value => clean(value) !== value))
-        return reply.code(422).send({ detail: "模板名称、人设或通知含来源岗位信息，请改用变量" });
+      const result = inspectImport(db,body);
+      if ("code" in result) return reply.code(409).send(result);
+      if (!result.snapshot || result.status !== 200)
+        return reply.code(422).send({detail:result.detail,issues:result.issues});
+      draft.snapshot = result.snapshot;
     } else if (body.previous_version !== undefined) {
       previous = platform.prepare("SELECT * FROM published_template WHERE id=? AND publisher_enterprise_id IS ?")
         .get(Number(body.previous_version), owner) as Published | undefined;
@@ -325,7 +327,7 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
       storagePath = row.storage_path;
       draft.media = { name: row.name, kind: row.kind, sha256: row.sha256 };
     }
-    const format = (value: string) => draft.snapshot ? value.replace(/\{(?:公司|工资|工作地址|岗位)\}/g, "岗位资料") : value;
+    const format = (value: string) => draft.snapshot ? noticeText(value) : value;
     if (
       !validNoticeTemplate(format(draft.notice)) ||
       !validGroupTemplate(format(draft.group_format)) ||
@@ -360,9 +362,9 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
         for (const file of draft.snapshot.assets) readAsset(enterpriseContext.exit(() => publicSource(platform, previous!, file)), file);
         snapshot = previous.media_snapshot;
       } else if (draft.snapshot) {
-        const pool = db.prepare("SELECT storage_path,kind,sha256 FROM media_assets WHERE position_id=0 AND status='enabled' ORDER BY id").all();
+        const pool = db.prepare("SELECT storage_path,kind,sha256 FROM media_assets WHERE position_id=0 AND status='enabled' AND id=?");
         snapshot = JSON.stringify(Object.fromEntries(draft.snapshot.assets.map(file => {
-          const local = pool[Number(file.name.slice(1)) - 1];
+          const local = pool.get(Number(file.name.slice(1)));
           if (!local || local.kind !== file.kind || local.sha256 !== file.sha256)
             throw Object.assign(new Error("素材已变更，请重新导入"), { statusCode: 409 });
           return [file.name, snapshotMedia(String(local.storage_path), file)];

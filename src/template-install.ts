@@ -6,6 +6,7 @@ import { parseInterviewSchedule } from "./modules/recontact/interview-schedule.j
 import { parseRecontactParts } from "./modules/recontact/recontact.js";
 import { flowLocationOptions, WORK_LOCATION_KEY } from "./shared/flow-location.js";
 import { jobFacts, type Snapshot } from "./template-snapshot.js";
+import { normalizeInterviewPoints } from "./shared/position-facts.js";
 
 type LocalAsset = { name: string; reference: string };
 
@@ -22,10 +23,13 @@ export function applySnapshot(db: DatabaseSync, position: number, pack: Snapshot
   const variables: Record<string, string> = {
     "{岗位}": job.name, "{工资}": String(job.data.wage_text ?? ""), "{公司}": job.company,
     "{面试地址}": point.address, "{工作地址}": String(job.data.work_address || job.data.place || ""),
+    "{福利}": String(job.data.welfare_text || ""),
+    "{面试时间}": String(normalizeInterviewPoints(job.data.interview_points)[0]?.interview_time || job.data.interview_time || job.data.interview_time_text || ""),
   };
-  function render(value: string) {
-    return value.replace(/\{(?:岗位|工资|公司|面试地址|工作地址)\}/g, key => {
-      if (!variables[key]) throw new Error("目标岗位缺少 " + key);
+  function render(value: string, appointment = false) {
+    return value.replace(/\{(?:岗位|工资|公司|面试地址|工作地址|福利|面试时间)\}/g, key => {
+      if (appointment && (key === "{面试时间}" || key === "{面试地址}")) return key;
+      if (!variables[key].trim()) throw new Error("目标岗位缺少 " + key);
       return variables[key];
     });
   }
@@ -83,7 +87,7 @@ export function applySnapshot(db: DatabaseSync, position: number, pack: Snapshot
   for (const faq of [...pack.faqs].reverse()) {
     const media = faq.media.map(ref => asset(ref).reference);
     assertFaqWritable(db, { status: "enabled", scope_position_id: position, scope_level: "position", media });
-    addFaq.run(position, render(faq.question), render(faq.answer), JSON.stringify(faq.keywords.map(render)), JSON.stringify(media), faq.priority);
+    addFaq.run(position, render(faq.question), render(faq.answer), JSON.stringify(faq.keywords.map(word=>render(word))), JSON.stringify(media), faq.priority);
   }
   function messages(parts: typeof pack.rules[number]["parts"]) {
     return parseRecontactParts(db, position, parts.map(part => {
