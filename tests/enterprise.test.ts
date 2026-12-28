@@ -6,6 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { buildServer } from "../src/server.js";
 import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
+import { fullImport } from "../src/template-snapshot.js";
 
 import { providerRequest } from "../src/modules/agent/agent-model-transport.js";
 
@@ -1042,6 +1043,100 @@ it("prefills a missing or unusable persona only in the full template draft and a
   expect((await preview()).draft.persona).toBe("先问求职意向，再介绍班次。");
 });
 
+it("reviews the selected texts, preserves source data and installs only target facts", async () => {
+  const db = app.db;
+  const author = await company("draft-author");
+  await call(author.token,"templates/inspect","POST",{source_position:98765},403);
+  await call(platform, "enterprises/" + author.id, "PUT", { can_publish_templates:true });
+  expect((await call(author.token,"templates")).draft_scope).not.toEqual((await call(platform,"templates")).draft_scope);
+  db.exec(`INSERT INTO service_positions(id,position_name,status,data_json) VALUES
+    (98765,'装配岗','enabled','{"factory_name":"松下万宝空调有限公司","wage_text":"23元/小时","work_address":"旧路9号"}'),
+    (98766,'包装岗','enabled','{"factory_name":"目标工厂","wage_text":"25元/小时","interview_address":"新街18号","interview_time":"下午两点","interview_points":[{"name":"西门","address":"新街18号","lng":113,"lat":23}]}');
+    INSERT INTO position_opening(position_id,seq,kind,content) VALUES
+    (98765,1,'text','松下，万宝集团，装配岗，高达23元，满月23元，100元入职红包，每周预支300–500元，中午12点至12点半面试，工作地址：旧路9号'),
+    (98765,2,'location','{}');
+    INSERT INTO kb_faq(scope_level,scope_position_id,question,answer) VALUES
+      ('position',98765,'地址','松下，请到旧路9号'),('position',98765,'待核对','远方工业园路22号');
+    INSERT INTO recontact_opening_rules(position_id,device_code,account_id,opening_version,enabled_at,wait_minutes,message)
+      VALUES (98765,'','','',0,30,'松下还考虑吗？');`);
+  const read = () => call(platform,"templates/import/98765?full=1");
+  const initial = await read();
+  expect(initial.opening).toBe("{公司}，{岗位}，{工资}，{福利}，{面试时间}面试，工作地址：{工作地址}");
+  expect(JSON.stringify(initial)).not.toMatch(/松下|万宝|23元|旧路9号|红包|预支|12点/);
+  const field = initial.texts.find((f:{label:string})=>f.label==="问答 2 · 答复").key;
+  const body = { ...initial.draft, source_position:98765, revision:initial.revision, assets:[], reviewed:true,
+    name:"通用招聘", notice:"{姓名}您好，请在{面试日期} {面试时间}前往{面试地址}", group_format:"{公司} {岗位} {姓名} {手机号}",
+    faq_indices:[1], edits:{ [field]:"到{公司}面试", reminder:"还考虑{岗位}吗？", "node.intro.0":"欢迎来{公司}{岗位}，{工资}，{福利}，{面试时间}面试" } };
+  const bad = {...body, name:"松下普工", persona:"万宝集团招聘老师", notice:"{姓名} 联系电话：13800000000",
+    group_format:"{姓名}{手机号}{无效}",edits:{...body.edits,[field]:"万宝集团，满月23元",reminder:"{错误变量}"}};
+  const check = await call(platform,"templates/inspect","POST",bad);
+  expect(check.status).toBe(422);
+  expect(check.issues.map((i:{key:string})=>i.key)).toEqual(["name","persona","notice","group_format",field,"reminder"]);
+  expect(check.issues[4]).toMatchObject({suggestion:"{公司}，{工资}",label:"问答 2 · 答复"});
+  const blocked=await call(platform,"templates","POST",bad,422);
+  expect(blocked.issues).toEqual(check.issues);
+  expect((await call(platform,"templates/inspect","POST",body)).issues).toEqual([]);
+  const warn = await call(platform,"templates/inspect","POST",{...body,faq_indices:[0,1]});
+  expect(warn).toMatchObject({status:200,issues:[{warning:true,label:"问答 1 · 答复",excerpt:"远方工业园路22号"}]});
+  await call(platform,"templates","POST",{...body,edits:{"graph.nodes":""}},409);
+  await call(platform,"media","POST",{name:"未引用的图片.jpg",kind:"image",data_base64:Buffer.from("image").toString("base64")});
+  expect((await read()).revision).toBe(initial.revision);
+  const result = await call(platform,"templates","POST",body);
+  const published=(await call(author.token,"templates")).items[0].content;
+  expect(published.snapshot.faqs).toHaveLength(1);
+  expect(published.snapshot.faqs[0].answer).toBe("到{公司}面试");
+  expect(published.snapshot.reminder.message).toBe("还考虑{岗位}吗？");
+  expect((await read()).snapshot.reminder.message).toBe("{公司}还考虑吗？");
+  const target={position_id:98766};
+  const route="templates/"+result.id;
+  expect((await call(platform,route+"/check","POST",target)).detail).toContain("{福利}");
+  db.exec(`UPDATE service_positions SET data_json=json_set(data_json,'$.welfare_text','提供工作餐') WHERE id=98766`);
+  await call(platform,route+"/install","POST",target);
+  expect(db.prepare("SELECT content FROM position_opening WHERE position_id=98766 AND kind='text'").get()?.content)
+    .toBe("欢迎来目标工厂包装岗，25元/小时，提供工作餐，下午两点面试");
+  expect(db.prepare("SELECT notice FROM template_installation WHERE position_id=98766").get()?.notice).toBe(body.notice);
+  db.exec("UPDATE position_opening SET content='新的开场' WHERE position_id=98765 AND seq=1");
+  const changed = await call(platform,"templates","POST",body,409);
+  expect(changed.code).toBe("source_changed");
+  expect((await read()).index.versions["话术流程"]).not.toBe(initial.index.versions["话术流程"]);
+});
+
+it("accepts an unchanged legacy preview and replaces a disabled dependency only with a reviewed asset",async()=>{
+  const db=app.db;
+  db.exec(`INSERT INTO service_positions(id,position_name,status,data_json) VALUES(98765,'旧岗','enabled','{"wage_text":"23元"}');
+    INSERT INTO position_opening(position_id,seq,kind,content) VALUES(98765,1,'text','旧岗，23元');`);
+  const legacy=fullImport(db,98765,true)!;
+  expect(legacy.previousRevision).toMatch(/^[a-f0-9]{64}$/);
+  const body={...legacy.draft,source_position:98765,revision:legacy.revision,name:"测试旧草稿",notice:"{姓名}你好",group_format:"{姓名}{手机号}",faq_indices:[],assets:[],reviewed:true};
+  await call(platform,"templates","POST",body);
+  await call(platform,"templates","POST",{...body,revision:legacy.previousRevision,persona:"手动补充的人设"});
+  db.exec(`INSERT INTO position_opening(position_id,seq,kind,content,media_name) VALUES(98765,2,'video','','失效视频.mp4')`);
+  await call(platform,"templates","POST",body,409);
+  for (const [name,kind] of [["替换视频.mp4","video"],["错误图片.jpg","image"]])
+    await call(platform,"media","POST",{name,kind,data_base64:Buffer.from(name).toString("base64")});
+  const data=await call(platform,"templates/import/98765?full=1");
+  const [file,wrong]=data.snapshot.assets;
+  const key=data.index.missing[0].key;
+  const retry={...body,revision:data.revision,assets:[file]};
+  await call(platform,"templates","POST",retry,422);
+  await call(platform,"templates","POST",{...retry,assets:[wrong],replacements:{[key]:wrong.name}},422);
+  const repaired={...retry,replacements:{[key]:file.name}};
+  const preview=await call(platform,"templates/inspect","POST",repaired);
+  expect(preview.snapshot.graph.nodes[0].parts[1].media_name).toBe(file.name);
+  await call(platform,"templates","POST",repaired);
+  db.exec(`INSERT INTO kb_faq(scope_level,scope_position_id,question,answer,media)
+      VALUES ('position',98765,'看图','见图片','["asset:999:missing"]')`);
+  const refreshed=await call(platform,"templates/import/98765?full=1");
+  const faqKey=refreshed.index.missing.find((item:{faq?:number})=>item.faq===0).key;
+  const withFaq={...repaired,revision:refreshed.revision,faq_indices:[0]};
+  await call(platform,"templates","POST",withFaq,422);
+  const replaced=await call(platform,"templates/inspect","POST",{...withFaq,assets:[file,wrong],replacements:{...repaired.replacements,[faqKey]:wrong.name}});
+  expect(replaced.snapshot.faqs[0].media).toEqual([wrong.name]);
+  await call(platform,"templates","POST",{...withFaq,faq_indices:[]});
+  db.exec("UPDATE media_assets SET status='disabled' WHERE kind='video'");
+  await call(platform,"templates","POST",{...withFaq,faq_indices:[]},409);
+});
+
 it("copies a reviewed graph, selected knowledge, media dependencies and timed followups into another tenant", async () => {
   const author = await company("snapshot-source");
   const recipient = await company("snapshot-target");
@@ -1086,7 +1181,8 @@ it("copies a reviewed graph, selected knowledge, media dependencies and timed fo
       INSERT INTO recontact_templates(position_id,name,parts_json) VALUES (98765,'提醒','[{"kind":"text","value":"旧路18号","delay_ms":0}]');`);
     const preview = await call(author.token, "templates/import/98765?full=1");
     expect(preview.errors).toEqual([]);
-    expect(preview.warnings).toEqual(["疑似具体工价","疑似厂名","疑似具体地址或坐标"]);
+    expect(preview.warnings).toEqual(["疑似厂名","疑似具体地址或坐标"]);
+    expect(preview.snapshot.faqs[2].answer).toContain("{福利}");
     expect(JSON.stringify(preview)).not.toMatch(/源头工厂|旧路18号|32元|138000|不可见|113\.45678|storage_path/);
     expect(preview.snapshot.faqs).toHaveLength(3);
     const body = { ...preview.draft, name: "普工流程", source_position: 98765, revision: preview.revision,

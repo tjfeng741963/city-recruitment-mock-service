@@ -9,6 +9,7 @@ import { parseDeviceData } from "./shared/device-factories.js";
 import { WORK_LOCATION_KEY, flowLocationOptions } from "./shared/flow-location.js";
 import { normalizePositionFacts, normalizeInterviewPoints } from "./shared/position-facts.js";
 import { positionFormats, privateBindings, publicText, stripPrivateText } from "./template-import.js";
+import { companyAliases, generalize } from "./template-clean.js";
 
 export const categories = ["车间", "宿舍", "食堂", "工作", "其他"];
 const defaultPersona = `你是一名专业、热情、耐心的工厂招聘老师，负责接待求职者，解答岗位问题，引导报名并预约面试。
@@ -50,7 +51,7 @@ export function jobFacts(db: DatabaseSync, position: number) {
   return { name: String(job.position_name), company: String(company ?? ""), data };
 }
 
-export function redactor(db: DatabaseSync, job: NonNullable<ReturnType<typeof jobFacts>>) {
+export function redactor(db: DatabaseSync, job: NonNullable<ReturnType<typeof jobFacts>>, legacy = false) {
   const { data, name, company } = job;
   const privateSet = privateBindings(db);
   const labels = new Map<string, string>();
@@ -63,9 +64,14 @@ export function redactor(db: DatabaseSync, job: NonNullable<ReturnType<typeof jo
     }
   }
   label("{公司}", company, data.factory_name, data.company, data.company_name, data.employer_name, data.factory);
+  if (!legacy) {
+    label("{公司}", ...companyAliases([company, data.factory_name, data.company, data.company_name, data.employer_name, name]));
+    label("{面试时间}", data.interview_time, data.interview_time_text, ...normalizeInterviewPoints(data.interview_points).map(p => p.interview_time));
+    if (typeof data.welfare_text === "string" && /\d/.test(data.welfare_text)) label("{福利}", data.welfare_text);
+  }
   label("{工作地址}", data.place, data.work_address, data.work_location_name);
   label("{面试地址}", data.interview_address, data.address, ...normalizeInterviewPoints(data.interview_points).flatMap(p => [p.name, p.address]));
-  label("{岗位}", name);
+  if (legacy || !/^(普工|工厂|招聘|岗位|工作|面试|员工|生产|装配|包装|操作工)$/.test(name)) label("{岗位}", name);
   label("{工资}", data.wage_text);
   for (const field of ["contact", "contact_name", "contact_person", "contact_phone", "wechat_id", "wechat", "group_name", "group_chat"]) {
     if (typeof data[field] === "string") privateSet.add(data[field]);
@@ -77,31 +83,51 @@ export function redactor(db: DatabaseSync, job: NonNullable<ReturnType<typeof jo
     if (typeof value !== "string") return "";
     // 固定文案中的“招聘老师”等词可能与设备名重合。只有全文一致时才保留原文。
     if (value === defaultPersona) return defaultPersona;
-    const text = value.split(/(\{[\w\u4e00-\u9fff]+\})/g).map((piece, i) => {
+    const prefix = !legacy && value.startsWith(defaultPersona) ? defaultPersona : "";
+    const raw = value.slice(prefix.length);
+    const text = prefix + (legacy ? raw : generalize(raw)).split(/(\{[\w\u4e00-\u9fff]+\})/g).map((piece, i) => {
       if (i % 2) return piece;
       return piece
         .replace(pattern, key => labels.get(key)!)
         .replace(/(?:￥|¥)?\d+(?:\.\d+)?(?:[-~至到]\d+(?:\.\d+)?)?\s*(?:元|块)?\s*(?:\/|每)(?:小时|时|天|月|班)/g, "{工资}")
         .replace(/((?:工价|工资|薪资|[时日月]薪|底薪)[是为:：\s]*)[￥¥]?\d+(?:\.\d+)?(?:[-~至到]\d+)?(?:元|块)?/g, "$1{工资}");
     }).join("");
-    const cleaned = stripPrivateText(text).replace(/[，,；;、]+(?=[。！？\n]|$)/g, "").trim();
-    return publicText(cleaned, 60000);
+    const normalized = legacy ? text : generalize(text)
+      .replace(/\{公司\}集团/g,"{公司}")
+      .replace(/(\{(?:公司|工资|福利|面试时间)\})(?:[，,、 \t]*\1)+/gu,"$1");
+    const cleaned = stripPrivateText(normalized)
+      .replace(/[，,；;、]+(?=[。！？\n]|$)/g, "").trim();
+    if (legacy) return publicText(cleaned,60000);
+    const finalText = cleaned.replace(/(?:联系电话|电话|手机号?|联系人|企微|微信号?|邮箱)\s*[:：](?=\s*(?:[，,。；;\n]|$))/gu,"")
+      .replace(/[，,；;、]+(?=[。！？\n]|$)/g,"").trim();
+    return publicText(finalText,60000);
   };
 }
 
-export function residuals(text: string) {
+export function residuals(text: string, legacy = false) {
   const warnings: string[] = [];
   const plain = text.normalize("NFKC").replace(/\{[\w\u4e00-\u9fff]+\}/g, "");
   if (/\d\s*(?:元|块|\/时|\/小时|\/天|\/月)|[￥¥]\s*\d|(?:工价|薪资|底薪|时薪|月薪)\D{0,4}\d/.test(plain)) warnings.push("疑似具体工价");
-  if (/有限公司|[\u4e00-\u9fff]{2,}(?:电子厂|制造厂|制衣厂|加工厂|分厂|科技公司)/.test(plain)) warnings.push("疑似厂名");
-  if (/[\u4e00-\u9fff]{2,}(?:路|街|巷|大道|镇|工业园|开发区|园区)\d*号?|\d+号(?:门|楼)|\d{2,3}\.\d{4,}/.test(plain)) warnings.push("疑似具体地址或坐标");
+  if (/有限公司|[\u4e00-\u9fff]{2,}(?:电子厂|制造厂|制衣厂|加工厂|分厂|科技公司)/.test(plain)
+    || (!legacy && /[\u4e00-\u9fff]{2,}集团/.test(plain))) warnings.push("疑似厂名");
+  const address = legacy ? /[\u4e00-\u9fff]{2,}(?:路|街|巷|大道|镇|工业园|开发区|园区)\d*号?|\d+号(?:门|楼)|\d{2,3}\.\d{4,}/
+    : /(?:路|街|巷|大道|镇|工业园|开发区|园区)\s*\d+号?|\d+号(?:门|楼)|\d{2,3}\.\d{4,}|[\u4e00-\u9fff]{2,}(?:大道|工业园|开发区)/;
+  if (address.test(plain)) warnings.push("疑似具体地址或坐标");
+  if (!legacy && /\d{1,2}[:：]\d{2}|\d{1,2}点(?:半|\d+分)?(?!位)/.test(plain)) warnings.push("疑似固定时间");
   return warnings;
 }
 
-function collect(db: DatabaseSync, position: number, clean: (raw: unknown) => string, facts: Record<string, unknown>) {
+const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+export type SourceIndex = {
+  nodes: string[]; faqs: number[]; manual: number[];
+  versions: Record<string,string>;
+  missing: {key:string; kind:string; label:string; faq?:number}[];
+};
+
+function collect(db: DatabaseSync, position: number, clean: (raw: unknown) => string, facts: Record<string, unknown>, index?:SourceIndex) {
   const files = db.prepare("SELECT id,name,kind,sha256 FROM media_assets WHERE position_id=0 AND status='enabled' ORDER BY id").all() as SourceFile[];
   const assets = files.map((file, i) => ({
-    name: "m" + (i + 1), kind: file.kind, sha256: file.sha256, category: categoryOf(file.name),
+    name: "m" + (index ? file.id : i + 1), kind: file.kind, sha256: file.sha256, category: categoryOf(file.name),
   }));
   const names = new Map(files.map((file, i) => [file.name, assets[i]]));
   const references = new Map(files.map((file, i) => ["asset:" + file.id + ":" + file.sha256, assets[i].name]));
@@ -111,6 +137,12 @@ function collect(db: DatabaseSync, position: number, clean: (raw: unknown) => st
   function media(name: string, kind: string) {
     const asset = names.get(name);
     if (!asset || asset.kind !== kind) {
+      if (index) {
+        const key = "missing-" + digest([name,kind]).slice(0,16);
+        if (!index.missing.some(item => item.key === key))
+          index.missing.push({key, kind, label: clean(name) || (kind === "video" ? "视频" : "图片")});
+        return key;
+      }
       errors.add("流程或复聊引用了已停用、岗位专属或缺失的素材，请在来源岗位改用已授权的通用素材。");
       return "";
     }
@@ -119,7 +151,7 @@ function collect(db: DatabaseSync, position: number, clean: (raw: unknown) => st
   }
   function text(value: unknown, field: string) {
     const result = clean(value);
-    if (!result) errors.add(field + "脱敏后为空，请先在来源岗位补充。");
+    if (!result && !index) errors.add(field + "脱敏后为空，请先在来源岗位补充。");
     return result;
   }
   function part(item: Part) {
@@ -157,7 +189,12 @@ function collect(db: DatabaseSync, position: number, clean: (raw: unknown) => st
     priority: Number(edge.priority),
   }));
   if (flow.edges.some(edge => edge.to_key && !key(edge.to_key))) errors.add("画布含失效连线，请检查来源岗位。");
-  const opening = shared.length ? [] : sharedOpeningParts(db, position).map(part);
+  const rawOpening = shared.length ? [] : sharedOpeningParts(db, position);
+  const opening = rawOpening.map(part);
+  if (index) {
+    index.nodes = flow.nodes.map(node => digest(node.node_key).slice(0,16));
+    index.versions["话术流程"] = digest([flow.entry_key, shared, flow.nodes, flow.edges, rawOpening]);
+  }
   const entry = key(flow.entry_key);
   if (flow.version && (!entry || !nodes.length)) errors.add("请在来源岗位检查画布入口。");
   if (!nodes.length && opening.length) {
@@ -176,12 +213,25 @@ function collect(db: DatabaseSync, position: number, clean: (raw: unknown) => st
     if (!intro.some(p => p.body?.includes("{工资}"))) first.body += "\n薪资：{工资}";
   }
 
-  const faqs = db.prepare("SELECT question,answer,keywords,media,priority FROM kb_faq WHERE tenant_id=1 AND scope_level='position' AND scope_position_id=? AND status='enabled' ORDER BY priority DESC,id DESC")
-    .all(position).map(row => {
+  const questions = db.prepare("SELECT id,question,answer,keywords,media,priority FROM kb_faq WHERE tenant_id=1 AND scope_level='position' AND scope_position_id=? AND status='enabled' ORDER BY priority DESC,id DESC").all(position);
+  if (index) {
+    index.faqs = questions.map(row => Number(row.id));
+    index.versions["岗位知识库"] = digest(questions);
+  }
+  const faqs = questions.map((row,i) => {
       const refs = listOf(row.media);
-      const media = refs.map(ref => references.get(ref) ?? "");
+      const media = refs.map((ref,j) => {
+        const available = references.get(ref);
+        if (available || !index) return available ?? "";
+        const match = /^asset:(\d+):/.exec(ref);
+        const old = match && db.prepare("SELECT kind FROM media_assets WHERE id=?").get(Number(match[1]));
+        const kind = old?.kind === "video" || old?.kind === "image" ? old.kind : "";
+        const key = "missing-faq-" + row.id + "-" + j;
+        index.missing.push({key, kind, faq:i, label:"问答 "+(i+1)+" · 素材 "+(j+1)});
+        return key;
+      });
       const question = clean(row.question), answer = clean(row.answer);
-      const issue = !question || !answer ? "问答脱敏后为空" : media.includes("") ? "请先改用有效的通用素材" : "";
+      const issue = !index && (!question || !answer) ? "问答脱敏后为空" : media.includes("") ? "请先改用有效的通用素材" : "";
       return { question, answer, keywords: listOf(row.keywords).map(clean).filter(Boolean), priority: Number(row.priority), media, issue };
     });
 
@@ -193,7 +243,8 @@ function collect(db: DatabaseSync, position: number, clean: (raw: unknown) => st
       return { kind, value, delay_ms: Number(item.delay_ms ?? 0) };
     });
   }
-  const rules = db.prepare("SELECT * FROM recontact_rules WHERE position_id=? ORDER BY stage").all(position).map(row => {
+  const ruleRows = db.prepare("SELECT stage,enabled,wait_minutes,start_minute,end_minute,schedule_json,parts_json,second_round_json FROM recontact_rules WHERE position_id=? ORDER BY stage").all(position);
+  const rules = ruleRows.map(row => {
     const schedule = row.schedule_json ? parseInterviewSchedule(JSON.parse(String(row.schedule_json))) : null;
     if (schedule) for (const round of schedule.rounds) round.text = text(round.text, "定时复聊");
     const second = !schedule && row.second_round_json && JSON.parse(String(row.second_round_json));
@@ -204,9 +255,14 @@ function collect(db: DatabaseSync, position: number, clean: (raw: unknown) => st
       second: second ? { wait_minutes: Number(second.wait_minutes ?? 1440), parts: messages(second.parts) } : null,
     };
   });
-  const manual = db.prepare("SELECT name,parts_json FROM recontact_templates WHERE position_id=? ORDER BY id").all(position)
-    .map(row => ({ name: text(row.name, "复聊模板名称"), parts: messages(JSON.parse(String(row.parts_json))) }));
+  const manualRows = db.prepare("SELECT id,name,parts_json FROM recontact_templates WHERE position_id=? ORDER BY id").all(position);
+  const manual = manualRows.map(row => ({ name: text(row.name, "复聊模板名称"), parts: messages(JSON.parse(String(row.parts_json))) }));
   const rule = db.prepare("SELECT wait_minutes,message FROM recontact_opening_rules WHERE position_id=?").get(position);
+  if (index) {
+    index.manual = manualRows.map(row => Number(row.id));
+    index.versions["复聊策略"] = digest([ruleRows, manualRows, rule]);
+    index.versions["流程素材"] = digest([assets.filter(a => required.has(a.name)),index.missing.filter(item=>item.faq===undefined).map(item=>item.key)]);
+  }
   const reminder = rule ? { wait_minutes: Number(rule.wait_minutes), message: text(rule.message, "开场复聊") } : null;
   return { snapshot: { graph, faqs, rules, manual, reminder, assets }, required: [...required], errors: [...errors],
     labels: files.map(file => clean(file.name)) };
@@ -220,14 +276,27 @@ export function openingSequence<T extends {node_key: string; parts: Part[]}>(gra
   return keys.flatMap(key => graph.nodes.find(node => node.node_key === key)?.parts ?? []);
 }
 
-export function fullImport(db: DatabaseSync, position: number) {
+export function fullImport(db: DatabaseSync, position: number, legacy = false) {
   const job = jobFacts(db, position);
   if (!job) return;
-  const clean = redactor(db, job);
+  const redact = redactor(db, job, legacy);
+  let cleanedFields = 0;
+  function clean(raw:unknown) {
+    const value=redact(raw);
+    if (typeof raw === "string" && raw.trim()!==value) cleanedFields++;
+    return value;
+  }
   const notes: string[] = [];
   const formats = positionFormats(db, position, notes);
   const persona = db.prepare("SELECT content FROM agent_persona WHERE position_id=? AND status='enabled'").get(position);
-  const data = collect(db, position, clean, job.data);
+  const index:SourceIndex = {nodes:[],faqs:[],manual:[],missing:[],versions:{
+    "岗位资料":digest([position,job.name,job.company,job.data.wage_text,job.data.welfare_text,job.data.interview_time,
+      job.data.interview_points,job.data.work_address,job.data.place,job.data.interview_address]),
+    "接待人设":digest(persona?.content ?? ""),
+    "面试通知":digest(formats.notice ?? ""),
+    "报名群名单":digest(formats.group_format ?? ""),
+  }};
+  const data = collect(db, position, clean, job.data, legacy ? undefined : index);
   const { graph, rules, faqs, manual, reminder } = data.snapshot;
   const opening = openingSequence(graph).filter(p => p.kind === "text").map(p => p.body).join("\n");
   const importedPersona = clean(persona?.content);
@@ -243,8 +312,15 @@ export function fullImport(db: DatabaseSync, position: number) {
   if (!openingSequence(graph).some(part => part.kind.includes("location"))) notes.push("开场缺少定位卡，请到来源流程核对。");
   notes.push("已处理岗位、工资、厂名、地址和联系方式。请逐项核对文字及音视频中的企业信息。");
   const name = "";
-  const preview = { ...data, name, draft, opening, notes, warnings: residuals(JSON.stringify({ graph, rules, manual, reminder, draft, faqs })) };
-  return { ...preview, revision: createHash("sha256").update(JSON.stringify(preview)).digest("hex") };
+  const preview = { ...data, name, draft, opening, notes, warnings: residuals(JSON.stringify({ graph, rules, manual, reminder, draft, faqs }),legacy) };
+  // Some open drafts predate the fallback persona. Accept only the exact previous fingerprint.
+  const previousRevision = legacy && needsPersona ? digest({
+    ...preview, draft:{...draft,persona:importedPersona},
+    notes:notes.filter(note=>note!=="已填入默认接待人设，可按岗位修改。"),
+    warnings:residuals(JSON.stringify({graph,rules,manual,reminder,draft:{...draft,persona:importedPersona},faqs}),true),
+  }) : undefined;
+  // Only business inputs participate. Presentation notes, fallback copy and unrelated media may change independently.
+  return { ...preview, index, cleanedFields, previousRevision, revision: legacy ? digest(preview) : "v2-" + digest(index.versions) };
 }
 
 export function selectSnapshot(snapshot: Snapshot, body: Record<string, unknown>, required: string[]) {
