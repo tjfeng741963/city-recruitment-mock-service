@@ -74,7 +74,10 @@ export function defaultGroupNoticeBody(values: GroupNoticeValues): string {
   const head = phone ? `${name} ${phone}` : name;
   const dateTime = [monthDayOf(values.面试日期 ?? ""), normalizeNoticeTime(String(values.面试时间 ?? "").trim())]
     .filter(Boolean).join(" ");
-  return [head, values.公司, values.岗位, dateTime, values.面试地址]
+  const company = values.公司?.trim();
+  const position = values.岗位?.trim();
+  const includesCompany = company && position?.startsWith(company + " · ");
+  return [head, includesCompany ? "" : company, position, dateTime, values.面试地址]
     .map(value => String(value ?? "").trim()).filter(Boolean).join(" · ");
 }
 

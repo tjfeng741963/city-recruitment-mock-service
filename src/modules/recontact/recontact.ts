@@ -11,7 +11,7 @@ import { directRecipientPeer, isDirectRecipient, readRecipientBinding } from "..
 import { oldCustomerPolicy } from "../agent/old-customers.js";
 import { accountPaused } from "../agent/reply-owner.js";
 import { appointmentConsentSignal, appointmentTime, hasDeliveredArrivalForDraft, isAppointmentConfirmationPrompt, latestRecruitmentOutbound, recentAgentAppointment } from "../agent/appointment-consent.js";
-import { interviewRegistrationDetails, interviewRegistrationReply, pendingRegistrationText, registrationInvitation, nextInterviewTimePlaceholder, renderNextInterviewTime } from "../agent/recruitment-acknowledgement.js";
+import { interviewRegistrationDetails, interviewRegistrationReply, registrationForm, pendingRegistrationText, registrationInvitation, nextInterviewTimePlaceholder, renderNextInterviewTime } from "../agent/recruitment-acknowledgement.js";
 import { parseInterviewSchedule, type InterviewSchedule, interviewRoundTimes } from "./interview-schedule.js";
 import { interviewReminderBooking } from "./interview-reminder.js";
 import { liveOpeningRecontact } from "./opening-recontact.js";
@@ -1215,6 +1215,11 @@ function heldRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, now: 
       || !(appointmentTime(String(row.interview_date), String(row.interview_time)) > now)) return;
   const prompt = interviewRegistrationReply(String(row.name), Boolean(row.phone));
   if (row.preview === prompt && row.prompt === prompt) return prompt;
+  if (!row.name && !row.phone && row.preview && row.preview === row.prompt) {
+    const position = db.prepare("SELECT data_json FROM service_positions WHERE id=?").get(target.position_id);
+    const form = registrationForm(position?.data_json);
+    if (form && form === row.prompt) return form;
+  }
 }
 
 export function nextRegistrationRecovery(db: DatabaseSync, device: string, now: number) {

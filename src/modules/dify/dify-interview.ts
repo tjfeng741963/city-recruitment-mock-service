@@ -32,10 +32,11 @@ function windows(value: string):{start:string;end:string}[] {
     const parsed = sections.map(windows);
     return parsed.every(section => section.length === 1) ? parsed.flat() : [];
   }
-  const spoken = /^(上午|下午|晚上)\s*(\d{1,2})点(半)?$/.exec(sections[0] ?? '');
+  const spoken = /^(上午|下午|晚上)\s*(\d{1,2})点(半|([0-5]?\d)分)?$/.exec(sections[0] ?? '');
   if (spoken && Number(spoken[2]) >= 1 && Number(spoken[2]) <= 12) {
     const hour = Number(spoken[2]) % 12 + (spoken[1] === '上午' ? 0 : 12);
-    const slot = `${String(hour).padStart(2, '0')}:${spoken[3] ? '30' : '00'}`;
+    const minute = spoken[3] === '半' ? '30' : (spoken[4] || '0').padStart(2, '0');
+    const slot = `${String(hour).padStart(2, '0')}:${minute}`;
     return [{ start:slot, end:slot }];
   }
   const spokenRange = /^(.*?)\s*[-–—~～至到]\s*(.*?)$/.exec(sections[0] ?? "");

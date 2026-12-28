@@ -55,7 +55,7 @@ import {
 import { devicePositionId } from "../../shared/device-factories.js";
 import { openingVersion } from "../../shared/opening-version.js";
 import { parseOpeningLocation } from "../../shared/opening-location.js";
-import { acceptsInterviewRegistration, interviewRegistrationDetails, interviewRegistrationReply, recruitmentAcknowledgement,
+import { acceptsInterviewRegistration, interviewRegistrationDetails, interviewRegistrationReply, registrationForm, recruitmentAcknowledgement,
   recruitmentAckReply, requestsRegistrationDetails, registrationInvitation, registrationOfferPrefix, offeredRegistrationStillOpen } from "./recruitment-acknowledgement.js";
 import { recoverAppointmentGroupNotice } from "./appointment-group-recovery.js";
 import { prepareMultiApplicantRegistration, saveMultiApplicantRegistration, timingFeedback } from "./multi-applicant-registration.js";
@@ -668,7 +668,8 @@ function backfillNameCandidates(text: string, allowBareName: boolean, allowPaire
   for (const raw of String(text ?? "").split(/\r?\n/)) {
     const line = raw.normalize("NFKC").trim();
     const paired = allowPaired ? /^(?<name>[\u4e00-\u9fa5]{2,4})[\s,、:]*1[3-9]\d{9}$/u.exec(line) : null;
-    const value = paired?.groups?.name ?? line.replace(/\s+/g, "");
+    const labeled = allowPaired ? /^(?:姓名|名字)\s*:\s*([\u4e00-\u9fa5]{2,4})$/u.exec(line) : null;
+    const value = paired?.groups?.name ?? labeled?.[1] ?? line.replace(/\s+/g, "");
     if (!/^[\u4e00-\u9fa5]{2,4}$/.test(value)) continue;
     if (BACKFILL_NAME_STOPWORDS.has(value) || timingFeedback.test(value)) continue;
     if (appointmentConsentSignal(value) !== "other" || /^(?:本|这|下|上)?(?:周|星期)[一二三四五六日天]$/u.test(value)) continue;
@@ -1863,7 +1864,11 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         && acceptsInterviewRegistration(input, latestOutbound?.text, statedName || contact.name, contact.phone,
           Boolean(activeInvitation?.immediate && /^\d{1,40}$/.test(turnId)));
       const submittingDetails = detailsOnly && !submittedForSlot && (registrationAlreadyBooked || (!activeInvitation && !consentDraft?.interview_confirmed));
-      const directRegistration = acceptsRegistration || submittingDetails;
+      // 主动报名只进入资料收集，不能代替对具体场次的确认。
+      const startsRegistration = hasRegistrationContext && !consentDraft?.interview_confirmed && !multi
+        && /^(?:我想|我要|我想要)报名(?:面试)?[。！!]*$/u.test(input.trim());
+      const directRegistration = acceptsRegistration || submittingDetails || startsRegistration;
+      const form = registrationForm(row?.data_json);
       const previousRecruitmentMessage = acknowledgement ? getRecruitmentContext() : "";
       const unresolvedInvitation = acknowledgement && !sessionReset && !activeInvitation && latestOutbound
         && isAppointmentConfirmationPrompt(latestOutbound.text)
@@ -1875,6 +1880,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         previousQuestion: previousRecruitmentMessage,
         name: registrationContact?.name ?? "",
         phoneReceived: registrationContact?.phone_received ?? false,
+        form,
       });
       const clarifyDraft = draftSlot && acknowledgement === "affirmative"
         && !["decline", "tentative"].includes(appointmentConsentSignal(previousRecruitmentMessage))
@@ -1891,7 +1897,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const preparedText = bookedAcknowledgement && !multi ? "" : multi?.message || confirmedShiftAnswer || registrationOffer || greetingReply || (clarifySymbol ? "你想了解哪一点？我给你说明一下。" : (clarifyDraft || confirmRegistrationSlot) && draftSlot
         ? (confirmRegistrationSlot ? "报名信息已收到。" : "") + `面试安排是${draftSlot.date} ${draftSlot.time}，你确定能来吗？` : directRegistration
         ? ((registrationAlreadyBooked || submittedForSlot || (acceptsRegistration && activeInvitation)) && registrationContact?.name && registrationContact.phone_received
-          ? "收到，面试信息已登记。" : interviewRegistrationReply(registrationContact?.name ?? "", registrationContact?.phone_received ?? false))
+          ? "收到，面试信息已登记。" : interviewRegistrationReply(registrationContact?.name ?? "", registrationContact?.phone_received ?? false, form))
         : unresolvedInvitation ? "我再确认一下面试场次，方便的话请告诉我你能到厂的日期和时间。" : recruitingReply);
       const confirmsSentSlot = directAppointment && activeInvitation?.immediate
         && activeInvitation.configuredRange && appointmentConsentSignal(input) === "ack";
@@ -2351,7 +2357,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const requestDetails = details && (newlyConfirmed || suppliedDetails);
         const needsReceipt = !details && (newlyConfirmed || suppliedDetails) && (replyPayload.skip || !replyPayload.messages.length);
         if (requestDetails || needsReceipt) {
-          const content = requestDetails ? "麻烦发一下你的" + details + "，我帮你登记面试。" : "收到，面试信息已登记。";
+          const content = requestDetails ? interviewRegistrationReply(archive.name, Boolean(archive.phone), form) : "收到，面试信息已登记。";
           const answer = replyPayload.skip || !/[？?]|地址|定位|在哪里|怎么/.test(input) ? [] : replyPayload.messages;
           replyPayload.messages = [...answer, { type: "text", content }];
           replyPayload.skip = false;

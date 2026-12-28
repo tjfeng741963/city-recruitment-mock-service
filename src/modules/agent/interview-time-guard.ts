@@ -153,11 +153,19 @@ export function enforceInterviewTime(
 
   // 2) 文案：越界的时间片段统一改写成配置时段（整段匹配，只替换一次）
   const replacement = label(allowed);
+  // 一个工作日可能分上午、下午和加班三段，只有首段前有“长白班”。
+  // 仅保留岗位原文中的完整时段。面试、到厂等指引照常校验。
+  const shiftSpans = new Set(Array.from((facts.hours_text || "").matchAll(TIME_SPAN), match => match[0].trim()));
   for (const message of reply.messages) {
     if (message.type !== "text" || !message.content) continue;
     let hit = false;
     const next = message.content.replace(TIME_SPAN, (raw, offset: number, content: string) => {
       if (SHIFT_PREFIX.test(content.slice(Math.max(0, offset - 18), offset))) return raw;
+      if (shiftSpans.has(raw.trim()) && /[-–~至到]/u.test(raw)) {
+        const sentence = content.slice(0, offset).split(/[。！？!?\n]/u).at(-1) || "";
+        const following = content.slice(offset + raw.length).split(/[。！？!?\n]/u)[0];
+        if (!/面试|到厂|集合|报到|预约|看车间/u.test(sentence + following)) return raw;
+      }
       const minutes = pointToMinutes(raw.replace(/\s+/g, ""));
       if (minutes !== null) {
         if (allowed.some((point) => Math.abs(point - minutes) <= TOLERANCE_MINUTES)) return raw;
