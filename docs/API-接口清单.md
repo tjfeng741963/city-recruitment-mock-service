@@ -25,8 +25,8 @@
 | GET | `/api/v1/templates/:id/review-media` | 仅平台管理员按 index（从 0 开始，默认 0）读取待审版本的素材快照，核对文件摘要，禁止缓存 |
 | PUT | `/api/v1/templates/:id/review` | 仅平台管理员对仍有发布权限的企业待审版本提交 decision（approved 通过并上架，returned 退回），写入管理审计，状态已变更返回 409。退回后可提交新版本 |
 | PUT | `/api/v1/templates/:id` | 平台管理员通过 published 上下架已通过审核的版本，获授权企业管理员限本企业版本 |
-| POST | `/api/v1/templates/:id/check` | 同安装参数。返回 checks、ok（允许复制草稿）、ready（启用条件），试写事务回滚，文件只读。未绑定账号和群可先复制草稿 |
-| POST | `/api/v1/templates/:id/install` | 管理员提供本空间 position_id，复制至未绑定、无接待配置的启用岗位，已有配置返回 409，其他检查失败返回 422 和 checks。复制后的画布、自动复聊默认关闭 |
+| POST | `/api/v1/templates/:id/check` | 提供本企业 position_id。返回 checks、ok、ready、mode（空白 copy / 已有 fill）、kept、added、skipped（含原因）、revision。试写回滚，文件只读。未绑定账号和群可先复制草稿 |
+| POST | `/api/v1/templates/:id/install` | 管理员提供本空间 position_id，可带检查返回的 revision。事务内重新检查，空白岗位完整复制，已有岗位只补缺，已有开场、停用项、同题问答、同阶段复聊和账号配置受保护。新增画布、自动复聊默认关闭。返回同检查，已无缺项或预览变更返回 409，基础检查失败返回 422 |
 | GET | `/api/v1/templates/installed/:position` | 管理员读取已复制岗位的私聊通知和群名单格式，供接待设置选用 |
 
 完整岗位版的 POST /api/v1/templates 传 source_position、revision、faq_indices（从 0 开始）、assets（name 为预览引用，category 为车间、宿舍、食堂、工作或其他）、name、persona、notice、group_format 和 reviewed=true。服务端重读当前企业的配置并验版本，来源变化返回 409，缺少引用返回 422。previous_version 可继承本发布者的完整快照。在接待中的账号切换到完整模板岗位、启用完整模板的画布或恢复账号接待时，若工资、面试定位、企微绑定、已同步报名群、已复制素材任一缺失，返回 422、detail 和 checks。

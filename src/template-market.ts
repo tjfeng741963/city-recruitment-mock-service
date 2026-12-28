@@ -13,8 +13,8 @@ import { normalizePositionFacts } from "./shared/position-facts.js";
 import { mediaAbsolutePath, mediaDir, mimeOfName } from "./shared/media-assets.js";
 import { enterpriseContext } from "./enterprise-context.js";
 import { validGroupTemplate, validNoticeTemplate } from "./modules/agent/appointment-dispatch.js";
-import { sharedOpeningParts, validateSharedOpening } from "./modules/agent/shared-opening.js";
-import { interviewLocation } from "./shared/interview-location.js";
+import { createHash } from "node:crypto";
+import { createFill, type LocalAsset } from "./template-fill.js";
 import { importPosition, publicText } from "./template-import.js";
 
 type Asset = { name: string; kind: string; sha256: string };
@@ -79,130 +79,142 @@ function publicSource(platform: DatabaseSync, template: Published, asset: Asset)
   return row ? mediaAbsolutePath(String(row.storage_path)) : null;
 }
 
-function copyMedia(db: DatabaseSync, platform: DatabaseSync, template: Published, asset: Asset, position: number, dryRun: boolean) {
+function copyMedia(db: DatabaseSync, platform: DatabaseSync, template: Published, asset: Asset, position: number): LocalAsset {
   const source = enterpriseContext.exit(() => publicSource(platform, template, asset));
   if (!source) throw Object.assign(new Error("公共素材不可用，请重新选择模板"), { statusCode: 409 });
   const bytes = readAsset(source, asset);
   const filename = path.basename(source);
   const suffix = "category" in asset ? asset.category + "-" + asset.name + path.extname(filename) : asset.name;
   const name = "模板-" + position + "-" + suffix;
-  if (db.prepare("SELECT 1 FROM media_assets WHERE name=?").get(name)) {
-    throw Object.assign(new Error("素材库已存在同名文件"), { statusCode: 409 });
+  const prior = db.prepare("SELECT id,kind,sha256,position_id,status,storage_path FROM media_assets WHERE name=?").get(name);
+  if (prior && (prior.position_id !== position || prior.status !== "enabled" || prior.kind !== asset.kind ||
+      prior.sha256 !== asset.sha256 || prior.storage_path !== "media/" + filename)) {
+    throw new Error("素材库已存在同名文件或素材已停用");
   }
-  if (!dryRun) {
-    mkdirSync(mediaDir(), { recursive: true });
-    const destination = path.join(mediaDir(), filename);
-    if (existsSync(destination)) readAsset(destination, asset);
-    else writeFileSync(destination, bytes, { flag: "wx" });
-  }
-  const id = db.prepare(
-    'INSERT INTO media_assets(name,kind,sha256,storage_path,bytes,status,position_id) VALUES (?,?,?,?,?,\'enabled\',?)',
+  const id = prior?.id ?? db.prepare(
+    "INSERT INTO media_assets(name,kind,sha256,storage_path,bytes,status,position_id) VALUES (?,?,?,?,?,'enabled',?)",
   ).run(name, asset.kind, asset.sha256, "media/" + filename, bytes.length, position).lastInsertRowid;
-  return { name, reference: "asset:" + id + ":" + asset.sha256 };
+  const destination = path.join(mediaDir(), filename);
+  if (existsSync(destination)) readAsset(destination, asset);
+  function save() {
+    mkdirSync(mediaDir(), { recursive: true });
+    if (!existsSync(destination)) writeFileSync(destination, bytes, { flag: "wx" });
+  }
+  return { name, kind: asset.kind, sha256: asset.sha256, reference: "asset:" + id + ":" + asset.sha256, save };
 }
 
-function install(db: DatabaseSync, platform: DatabaseSync, template: Published, position: number, dryRun: boolean) {
+function classicSnapshot(draft: Draft): Snapshot {
+  const parts: Snapshot["graph"]["opening"] = [
+    { kind: "text", body: draft.opening, delay_ms: 5000, media_name: "" },
+    { kind: "location", body: "", delay_ms: 0, media_name: "", interview_point: "{面试地址}" },
+  ];
+  if (draft.media) parts.push({ kind: draft.media.kind, body: "", delay_ms: 0, media_name: draft.media.name });
+  const defaults = { y: 80, delay_ms: 2000, await_reply: false, wait_minutes: 15, max_times: 1, status: "enabled" };
+  const message = (value: string) => [{ kind: "text", value, delay_ms: 0 }];
+  return {
+    graph: {
+      entry_key: "intro", shared: ["intro"], viewport: {}, opening: [],
+      nodes: [
+        { ...defaults, node_key: "intro", node_type: "text", title: "招聘信息和定位", x: 60, parts },
+        { ...defaults, node_key: "end", node_type: "end", title: "继续 AI 接待", x: 420, parts: [] },
+      ],
+      edges: [{ from_key: "intro", to_key: "end", trigger: "default", condition_value: "", priority: 0 }],
+    },
+    faqs: [{ question: draft.question, answer: draft.answer, keywords: [], media: [], priority: 0, issue: "" }],
+    rules: [{
+      stage: "interview_invite", enabled: false, wait_minutes: 30, start_minute: 540, end_minute: 1260,
+      parts: message(draft.followup), schedule: null,
+      second: { wait_minutes: 1440, parts: message(draft.followup_second || draft.followup) },
+    }],
+    manual: [], reminder: null, assets: [],
+  };
+}
+
+function install(db: DatabaseSync, platform: DatabaseSync, template: Published, position: number, dryRun: boolean, revision?: string) {
   const draft = JSON.parse(template.content) as Draft;
-  const checks = recruitmentChecks(db, position);
-  const row = db.prepare("SELECT position_name,data_json FROM service_positions WHERE id=? AND status='enabled'").get(position);
-  const used = row && db.prepare(`SELECT 1 FROM agent_persona WHERE position_id=:position
-    UNION ALL SELECT 1 FROM position_opening WHERE position_id=:position
-    UNION ALL SELECT 1 FROM agent_flow WHERE position_id=:position
-    UNION ALL SELECT 1 FROM recontact_rules WHERE position_id=:position
-    UNION ALL SELECT 1 FROM recontact_opening_rules WHERE position_id=:position
-    UNION ALL SELECT 1 FROM recontact_templates WHERE position_id=:position
-    UNION ALL SELECT 1 FROM template_installation WHERE position_id=:position
-    UNION ALL SELECT 1 FROM kb_faq WHERE scope_position_id=:position
-    UNION ALL SELECT 1 FROM agent_devices WHERE CAST(data_json->>'position_id' AS INTEGER)=:position
-      OR CAST(data_json->>'agent_position_id' AS INTEGER)=:position`).get({ ":position": position });
-  checks.unshift({ key: "position", ok: Boolean(row && !used), detail: !row ? "请先选择本企业的有效岗位"
-    : used ? "岗位已绑定账号或已有接待配置，请选择空白岗位" : "空白岗位" });
-  const copyErrors = () => checks.filter(check => !check.ok && !["wecom","group"].includes(check.key));
-  const result = () => ({ checks, conflict: Boolean(used), ok: !copyErrors().length, ready: checks.every(check => check.ok),
-    detail: copyErrors().map(check => check.detail).join("。"), position_id: position, version: template.version });
-  if (!row || copyErrors().length) {
-    try {
-      for (const asset of assetsOf(draft)) readAsset(enterpriseContext.exit(() => publicSource(platform, template, asset)), asset);
-      checks.push({ key: "media", ok: true, detail: "已核对素材" });
-    } catch {
-      checks.push({ key: "media", ok: false, detail: "模板素材缺失或已变更" });
-    }
-    return result();
-  }
-  const raw = JSON.parse(String(row.data_json));
-  const data = normalizePositionFacts(raw);
-  // The preflight exercises the same constraints and references, then rolls back, without copying files.
+  const assets = new Map(assetsOf(draft).map(asset => [asset.name, asset]));
   db.exec("BEGIN IMMEDIATE");
-  let step = "media";
+  let commit = false;
   try {
-    if (raw.wage_text !== data.wage_text) {
+    const row = db.prepare("SELECT position_name,data_json FROM service_positions WHERE id=? AND status='enabled'").get(position);
+    const checks = recruitmentChecks(db, position);
+    const fill = createFill(db, position, template.id, key => {
+      const asset = assets.get(key);
+      if (!asset) throw new Error("缺少流程、问答或复聊依赖的素材");
+      return copyMedia(db, platform, template, asset, position);
+    });
+    const { target, kept, added, skipped } = fill;
+    const mode = target.used ? "fill" : "copy";
+    checks.unshift({ key: "position", ok: Boolean(row), detail: !row ? "请先选择本企业的有效岗位"
+      : target.used ? "已有岗位，仅补齐缺失项" : "空白岗位" });
+    const blocking = checks.filter(check => !check.ok && !["wecom", "group"].includes(check.key));
+    const report = (detail: string, conflict = false, stamp = "") => ({
+      checks, mode, kept, added, skipped, revision: stamp, conflict, ok: !detail,
+      ready: !detail && !skipped.length && checks.every(check => check.ok),
+      detail, position_id: position, version: template.version,
+    });
+    if (!row || blocking.length) {
+      try {
+        for (const asset of assets.values()) readAsset(enterpriseContext.exit(() => publicSource(platform, template, asset)), asset);
+        checks.push({ key: "media", ok: true, detail: "已核对素材" });
+      } catch {
+        checks.push({ key: "media", ok: false, detail: "模板素材缺失或已变更" });
+      }
+      return report(blocking.map(check => check.detail).join("。"));
+    }
+
+    const raw = JSON.parse(String(row.data_json));
+    const data = normalizePositionFacts(raw);
+    if (!target.used && raw.wage_text !== data.wage_text) {
       db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.wage_text',?) WHERE id=?")
         .run(String(data.wage_text), position);
     }
-    const files = new Map<string, { name: string; reference: string }>();
-    const manifest = assetsOf(draft).map(asset => {
-      const local = copyMedia(db, platform, template, asset, position, dryRun);
-      files.set(asset.name, local);
-      return { name: local.name, kind: asset.kind, sha256: asset.sha256 };
-    });
-    checks.push({ key: "media", ok: true, detail: "已核对 " + manifest.length + " 份素材" });
-    step = "flow";
-    let persona = draft.persona;
-    let notice = draft.notice;
-    let group = draft.group_format;
-    if (draft.snapshot) {
-      const render = applySnapshot(db, position, draft.snapshot, files);
-      persona = render(persona);
-      notice = render(notice, true);
-      group = render(group, true);
-      if (!validNoticeTemplate(notice) || !validGroupTemplate(group) || persona.length > 20000)
-        throw new Error("替换后的通知、群名单或人设超出长度或格式限制");
-    } else {
-      const opening = draft.opening.replace(/\{岗位\}|\{工资\}/g, key =>
-        String(key === "{岗位}" ? row.position_name : data.wage_text));
-      if (opening.length > 2000) throw new Error("替换后的开场超过 2000 字");
-      const point = interviewLocation((data.interview_points as unknown[])[0]);
-      const addOpening = db.prepare("INSERT INTO position_opening(position_id,seq,kind,content,delay_ms) VALUES (?,?,?,?,?)");
-      addOpening.run(position, 1, "text", opening, 5000);
-      addOpening.run(position, 2, "location", JSON.stringify(point), 0);
-      if (draft.media) db.prepare("INSERT INTO position_opening(position_id,seq,kind,media_name,delay_ms) VALUES (?,3,?,?,0)")
-        .run(position, draft.media.kind, manifest[0].name);
-      const messages = sharedOpeningParts(db, position);
-      validateSharedOpening(db, position, messages);
-      const canvas = { entry_key: "intro", opening_layout: [{ key: "intro", count: messages.length }] };
-      const flow = db
-        .prepare("INSERT INTO agent_flow(position_id,canvas_json,status) VALUES (?,?,'disabled')")
-        .run(position, JSON.stringify(canvas)).lastInsertRowid;
-      db.prepare(
-        `INSERT INTO agent_flow_node(flow_id,node_key,node_type,title,x,y)
-        VALUES (?,'intro','text','招聘信息和定位',60,80),(?,'end','end','继续 AI 接待',420,80)`,
-      ).run(flow, flow);
-      db.prepare(
-        "INSERT INTO agent_flow_edge(flow_id,from_key,to_key,trigger) VALUES (?,'intro','end','default')",
-      ).run(flow);
-      db.prepare("INSERT INTO kb_faq(scope_level,scope_position_id,question,answer) VALUES ('position',?,?,?)").run(
-        position,
-        draft.question,
-        draft.answer,
-      );
-      const parts = [{ kind: "text", value: draft.followup, delay_ms: 0 }];
-      const secondParts = [{ kind: "text", value: draft.followup_second || draft.followup, delay_ms: 0 }];
-      db.prepare(
-        `INSERT INTO recontact_rules(position_id,stage,enabled,wait_minutes,start_minute,end_minute,parts_json,second_round_json)
-        VALUES (?,'interview_invite',0,30,540,1260,?,?)`,
-      ).run(position, JSON.stringify(parts), JSON.stringify({ wait_minutes: 1440, parts: secondParts }));
+    try {
+      // A fresh copy includes every approved attachment, even standalone files.
+      if (!target.used) {
+        for (const key of assets.keys()) fill.files.set(key, fill.asset(key));
+      }
+      const render = applySnapshot(db, position, draft.snapshot ?? classicSnapshot(draft), fill);
+      fill.add("接待人设", target.persona, () => {
+        const persona = render(draft.persona);
+        if (persona.length > 20000) throw new Error("替换后的人设超出长度限制");
+        db.prepare("INSERT INTO agent_persona(position_id,content) VALUES (?,?)").run(position, persona);
+      });
+      const manifest: Asset[] = JSON.parse(String(target.installation?.asset_manifest ?? "[]"));
+      for (const {name, kind, sha256} of fill.files.values()) {
+        if (!manifest.some(item => item.name === name)) manifest.push({ name, kind, sha256 });
+      }
+      const saved = JSON.stringify(manifest);
+      fill.add("岗位通知和群名单格式草稿", target.installation, () => {
+        const notice = render(draft.notice, true);
+        const group = render(draft.group_format, true);
+        if (!validNoticeTemplate(notice) || !validGroupTemplate(group)) throw new Error("替换后的通知或群名单格式无效");
+        db.prepare("INSERT INTO template_installation(template_id,position_id,notice,group_format,asset_manifest) VALUES (?,?,?,?,?)")
+          .run(template.id, position, notice, group, draft.snapshot ? saved : null);
+      });
+      if (target.installation && fill.files.size) {
+        db.prepare("UPDATE template_installation SET asset_manifest=? WHERE position_id=?").run(saved, position);
+      }
+    } catch (error) {
+      if (!(error instanceof Error) || "code" in error || error instanceof ReferenceError || error instanceof TypeError) throw error;
+      checks.push({ key: "flow", ok: false, detail: error.message });
+      added.length = 0;
+      return report(error.message);
     }
-    db.prepare("INSERT INTO template_installation(template_id,position_id,notice,group_format,asset_manifest) VALUES (?,?,?,?,?)")
-      .run(template.id, position, notice, group, draft.snapshot ? JSON.stringify(manifest) : null);
-    db.prepare("INSERT INTO agent_persona(position_id,content) VALUES (?,?)").run(position, persona);
-    checks.push({ key: step, ok: true, detail: "流程、问答和复聊已校验" });
-    db.exec(dryRun ? "ROLLBACK" : "COMMIT");
-  } catch (error) {
-    db.exec("ROLLBACK");
-    const detail = error instanceof Error && !("code" in error) ? error.message : "无法复制，请检查岗位配置或素材";
-    checks.push({ key: step, ok: false, detail });
+    checks.push({ key: "media", ok: true, detail: "本次引用素材 " + fill.files.size + " 份" });
+    if (!added.length) return report("当前没有可补齐的内容", true);
+    const opening = db.prepare("SELECT seq,kind,content,media_name,delay_ms,status FROM position_opening WHERE position_id=? ORDER BY seq,id")
+      .all(position);
+    const stamp = createHash("sha256").update(JSON.stringify([template.id, position, row, opening, mode, kept, added, skipped])).digest("hex");
+    if (revision !== undefined && revision !== stamp) return report("岗位内容已变动，请核对最新检查结果后重试", true, stamp);
+    if (!dryRun) {
+      for (const file of fill.files.values()) file.save();
+      commit = true;
+    }
+    return report("", false, stamp);
+  } finally {
+    db.exec(commit ? "COMMIT" : "ROLLBACK");
   }
-  return result();
 }
 
 export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?: EnterpriseContext) {
@@ -248,7 +260,7 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
       })),
     };
   });
-  for (const action of ["check","install"]) app.post<{ Params: { id: string }; Body: { position_id: number } }>(
+  for (const action of ["check","install"]) app.post<{ Params: { id: string }; Body: { position_id: number; revision?: string } }>(
     base + "/:id/" + action,
     admin,
     async (request, reply) => {
@@ -258,7 +270,7 @@ export function registerMarket(app: FastifyInstance, db: DatabaseSync, company?:
       if (!row) return reply.code(404).send({ detail: "模板未上架" });
       const position = Number(request.body?.position_id);
       if (!Number.isSafeInteger(position) || position <= 0) return reply.code(422).send({ detail: "请选择岗位" });
-      const result = install(db, platform, row, position, action === "check");
+      const result = install(db, platform, row, position, action === "check", request.body.revision);
       if (!result.ok && action === "install") {
         return reply.code(result.conflict ? 409 : 422).send(result);
       }
