@@ -1102,7 +1102,8 @@ def test_mirrored_contact_still_checks_for_independent_namesakes(client, case):
 
 
 @pytest.mark.parametrize("change", ["ok", "same-name", "same-minute", "same-answer", "answered", "wrong-window",
-                                    "wrong-time", "wrong-prompt", "new-message", "switched", "restarted"])
+                                    "wrong-time", "wrong-prompt", "new-message", "switched", "restarted",
+                                    "caret", "same-query", "stuck-again"])
 def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
     agent, store, ledger = client
     start = int(time.mktime((*time.localtime()[:3], 15, 9, 32, 0, 0, -1)))
@@ -1146,6 +1147,15 @@ def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
         return
     assert ledger.pending()[0]["last_step"] == "catchup-queued"
     assert ledger.begin_reply_attempt("4", CID, "开场")
+    if change in ("caret", "same-query", "stuck-again"):
+        assert ledger.mark_recipient_blocked("4", CID, agent._STUCK_SEARCH, reserved_unsent=True)
+        agent._recover_missing_direct_names(store, CFG, ACCOUNT)
+        assert ledger.begin_reply_attempt("4", CID, "开场")
+        if change == "stuck-again":
+            assert ledger.mark_recipient_blocked("4", CID, agent._STUCK_SEARCH, reserved_unsent=True)
+            agent._recover_missing_direct_names(store, CFG, ACCOUNT)
+            assert not ledger.pending()
+            return
     if change == "restarted":
         assert ledger.mark_recipient_blocked("4", CID, agent._AMBIGUOUS_RECIPIENT, reserved_unsent=True)
         restarted = load_reply_store(tmp_path / "reply.db")
@@ -1155,8 +1165,10 @@ def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
         assert not restarted.pending()
         return
     monkeypatch.setattr(agent, "_foreground_sample", lambda: {"window_class": "WeWorkWindow", "foreground_pid": 5})
+    before = b"term" if change == "same-query" else b"pre"
+    after = b"caret" if change == "caret" else b"term"
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[
-        (1, b"pre"), (1, b"term"), (1, b"term"), None]))
+        (1, before), (1, b"term"), (1, after), None]))
     monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "stable"))
     monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
     monkeypatch.setattr(agent, "_chat_transcript", lambda *_: ("region", b"chat"))
@@ -1193,8 +1205,9 @@ def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
     agent.core_send.send.side_effect = sender
     result = agent._send_text(store, store.names[PEER], CID, "岗位介绍", route="opening",
                               recovery_dispatch=True, message_id="4", log_fn=MagicMock(), evidence={})
-    assert (result[0] == "sent") == (change == "ok")
-    assert agent.win.tap.call_count == (2 if change == "ok" else 1)
+    success = change in ("ok", "caret", "same-query")
+    assert (result[0] == "sent") == success
+    assert agent.win.tap.call_count == (2 if success else 1)
 
 
 def test_unread_scan_resolves_name_when_session_row_has_no_name(client):

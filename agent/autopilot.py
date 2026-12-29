@@ -3002,7 +3002,9 @@ def _recover_intake_opening(store, account, row, name, cutoff):
             or not _intake_exchange(store, account, cid, mid)
             or _search_needs_cursor(store, account, _recipient_other(account, cid), name)):
         return
-    reason = "按首次年龄地区问答和原私聊时间核对未发开场"
+    initial = "按首次年龄地区问答和原私聊时间核对未发开场"
+    retry_search = row["error"] == _STUCK_SEARCH
+    reason = "复核搜索框焦点变化后的原私聊问答和时间" if retry_search else initial
     with rlog._welcome_conn() as db:
         db.execute("BEGIN IMMEDIATE")
         changed = db.execute(f"""UPDATE reply_log AS selected SET status='pending',
@@ -3017,8 +3019,9 @@ def _recover_intake_opening(store, account, row, name, cutoff):
             AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides WHERE account_id=? AND conv_id=selected.conv_id AND paused=1)
             AND NOT EXISTS (SELECT 1 FROM reply_recoveries WHERE conv_id=selected.conv_id
                 AND message_id=selected.message_id AND (finished_at IS NULL OR operator<>? OR outcome IS NOT 'held'
-                    OR reason<>?))""", (row["id"], cid, mid, _AMBIGUOUS_RECIPIENT, cutoff, account,
-                                        rlog._CATCHUP_OPERATOR, rlog._CATCHUP_AUDIT_REASON)).rowcount
+                    OR reason NOT IN (?,?)))""",
+            (row["id"], cid, mid, row["error"], cutoff, account, rlog._CATCHUP_OPERATOR,
+             rlog._CATCHUP_AUDIT_REASON, initial if retry_search else rlog._CATCHUP_AUDIT_REASON)).rowcount
         if changed:
             db.execute("""INSERT INTO reply_recoveries
                 (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)
@@ -3049,7 +3052,7 @@ def _recover_missing_direct_names(store: Store, cfg: dict, account: str, *, boun
         nickname = str(names[0].get(peer) or name)
         if not match_target({"conv_id": cid, "conv_name": nickname}, cfg["target"]):
             continue
-        if (row["scene"] == "开场" and row["error"] == _AMBIGUOUS_RECIPIENT
+        if (row["scene"] == "开场" and row["error"] in (_AMBIGUOUS_RECIPIENT, _STUCK_SEARCH)
                 and re.fullmatch(r"[0-9]{2}岁?[\u4e00-\u9fff]{2,8}", "".join(row["in_text"].split()))):
             _recover_intake_opening(store, account, row, name, cutoff)
             continue
@@ -5781,7 +5784,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             search_enter_frame = search_before
             return not open_only or authorize is None or authorize()
         search = _recipient_search_field()
-        if not search or (search == search_before and not inbound_anchor) or search[0] != search_before[0]:
+        if not search or (search == search_before and not (inbound_anchor or intake)) or search[0] != search_before[0]:
             return False
         # 这里只确认「搜索框里确实出现了新内容」，不再读它的文字。
         # 搜索词是 send 用 Ctrl+V 粘贴进去的、我们自己的 name，库里也有权威值，
@@ -5797,7 +5800,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             return False
         # The caret blinks independently of a stable history result. For this
         # path select_row verifies the result, account and unique message again.
-        if fresh_search != search and not inbound_anchor:
+        # A retained query or a blinking caret is never proof of a match. A
+        # read intake still needs the original chat, clock and full exchange.
+        if fresh_search != search and not (inbound_anchor or intake):
             return False
         search_enter_frame = fresh_search
         return True
