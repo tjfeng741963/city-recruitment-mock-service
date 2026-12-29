@@ -1080,6 +1080,97 @@ def test_read_after_failed_unread_navigation_needs_visible_pair_once(client, mon
     assert not agent._restore_history_search(store, CFG, ACCOUNT, start - 1)
 
 
+@pytest.mark.parametrize("change", ["ok", "same-name", "same-minute", "same-answer", "answered", "wrong-window",
+                                    "wrong-time", "wrong-prompt", "new-message", "switched", "restarted"])
+def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
+    agent, store, ledger = client
+    start = int(time.mktime((*time.localtime()[:3], 15, 9, 32, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + 900)
+    store.names = {PEER: "🦄Example_C🦄"}
+    ledger.queue_context(ACCOUNT, "before")
+    greeting = "我已经添加了你，现在我们可以开始聊天了。"
+    question = "你好啊，你目前在哪个区 ，多大年龄呢"
+    store.add(message(1, start, text=greeting))
+    store.add(message(2, start + 2, sender=ACCOUNT, text=question))
+    store.add(message(3, start + 27, kind=1011, text="撤回提示"))
+    row = {**message(4, start + 33, text="20 中山"), "conv_name": store.names[PEER]}
+    store.add(row)
+    assert ledger.record_incoming(row)
+    assert ledger.begin_reply_attempt("4", CID, "开场")
+    assert ledger.mark_recipient_blocked("4", CID, agent._AMBIGUOUS_RECIPIENT, reserved_unsent=True)
+    if change == "same-name":
+        store.names["other"] = "Example_C"
+    if change in ("same-minute", "same-answer"):
+        store.add(message(5, start if change == "same-minute" else start - 600,
+                          cid="S:self_account_other", sender="other",
+                          text="22 广州" if change == "same-minute" else "20中山"))
+    if change == "answered":
+        store.add(message(6, start + 60, sender=ACCOUNT, text="已答复"))
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", True)
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: store.account == ACCOUNT)
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "stable")
+    monkeypatch.setattr(agent.remote_cfg, "recipient_binding_account_active", lambda *_: True)
+    monkeypatch.setattr(agent.remote_cfg, "recipient_bindings", lambda *_: {})
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent.recipient_locator, "cursor_snapshot", lambda *_: {CID: (1, 4, 0)})
+    agent._recover_missing_direct_names(store, CFG, ACCOUNT)
+    if change in ("same-name", "same-minute", "same-answer", "answered"):
+        assert not ledger.pending()
+        return
+    assert ledger.pending()[0]["last_step"] == "catchup-queued"
+    assert ledger.begin_reply_attempt("4", CID, "开场")
+    if change == "restarted":
+        assert ledger.mark_recipient_blocked("4", CID, agent._AMBIGUOUS_RECIPIENT, reserved_unsent=True)
+        restarted = load_reply_store(tmp_path / "reply.db")
+        restarted.queue_context(ACCOUNT, "after")
+        monkeypatch.setattr(agent, "rlog", restarted)
+        agent._recover_missing_direct_names(store, CFG, ACCOUNT)
+        assert not restarted.pending()
+        return
+    monkeypatch.setattr(agent, "_foreground_sample", lambda: {"window_class": "WeWorkWindow", "foreground_pid": 5})
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[
+        (1, b"pre"), (1, b"term"), (1, b"term"), None]))
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "stable"))
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    monkeypatch.setattr(agent, "_chat_transcript", lambda *_: ("region", b"chat"))
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"7": "岗位介绍"}]))
+    visible = greeting + "\n" + question + "\n撤回了一条消息\n20中山"
+    if change == "wrong-window":
+        visible = visible.replace("20中山", "21中山")
+    if change == "wrong-prompt":
+        visible = visible.replace("哪个区", "哪个市")
+    def recognize(images, lang):
+        if lang == "en-US":
+            return "15:19" if change == "wrong-time" else "15:09"
+        return visible
+
+    monkeypatch.setattr(agent, "_read_recipient_ocr", recognize)
+    monkeypatch.setattr(agent.win, "tap", MagicMock(), raising=False)
+    monkeypatch.setattr(agent.win, "hotkey", MagicMock(), raising=False)
+
+    def sender(_store, term, body, *, expect_id, verify_db, log):
+        assert term == "Example" and expect_id == CID
+        log("步骤0 前台就位")
+        agent.win.hotkey("ctrl", "v")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        agent.win.hotkey("ctrl", "v")
+        log("步骤3 输入框校验通过")
+        if change == "new-message":
+            store.add(message(8, start + 80, sender=ACCOUNT, text="人工已回复"))
+        if change == "switched":
+            store.account = "other"
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": CID}
+
+    agent.core_send.send.side_effect = sender
+    result = agent._send_text(store, store.names[PEER], CID, "岗位介绍", route="opening",
+                              recovery_dispatch=True, message_id="4", log_fn=MagicMock(), evidence={})
+    assert (result[0] == "sent") == (change == "ok")
+    assert agent.win.tap.call_count == (2 if change == "ok" else 1)
+
+
 def test_unread_scan_resolves_name_when_session_row_has_no_name(client):
     agent, store, ledger = client
     stamp = int(time.time())
