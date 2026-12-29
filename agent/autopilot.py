@@ -8806,20 +8806,27 @@ def _reviewed_followup_plan(store, account, row, identity, search):
     """Recheck a reserved single text without clearing its crash protection."""
     cid, mid = row["conv_id"], row["message_id"]
     with rlog._welcome_conn() as db:
-        plan = db.execute("""SELECT p.*,r.operator,r.previous_error,
-                   (SELECT COUNT(*) FROM reply_recoveries WHERE conv_id=p.conv_id AND message_id=p.message_id) reviews
-            FROM reply_plans p LEFT JOIN reply_recoveries r USING(conv_id,message_id)
-            WHERE p.account_id=? AND p.conv_id=? AND p.message_id=? AND p.attempted=1""",
+        plan = db.execute("""SELECT * FROM reply_plans
+            WHERE account_id=? AND conv_id=? AND message_id=? AND attempted=1""",
                           (account, cid, mid)).fetchone()
         if not plan:
             return None
+        reviews = db.execute("""SELECT operator,previous_error,outcome,outcome_error,finished_at
+            FROM reply_recoveries WHERE conv_id=? AND message_id=? ORDER BY id DESC""", (cid, mid)).fetchall()
         previous = db.execute("""SELECT reply_text FROM reply_log WHERE conv_id=? AND msg_time<?
             AND scene='Agent' AND last_step='sent-confirmed' ORDER BY msg_time DESC,id DESC LIMIT 1""",
                               (cid, row["msg_time"])).fetchone()
     # The resident may only retry a fresh draft. An operator can separately
     # review an older pre-paste veto through --verified-unsent --title-recovery.
-    age_limit = 600 if plan["operator"] == "自动补回" else 4 * 3600
-    if (not previous or not previous[0] or plan["reviews"] != 1 or plan["previous_error"] != _RECIPIENT_BLOCKED
+    if not reviews or reviews[0]["finished_at"] is not None or reviews[0]["previous_error"] != _RECIPIENT_BLOCKED:
+        raise ValueError("缺少本轮收件人复核记录")
+    automatic = reviews[0]["operator"] == "自动补回"
+    if (automatic and len(reviews) != 1) or any(
+            r["previous_error"] != _RECIPIENT_BLOCKED or r["outcome"] != "held"
+            or r["outcome_error"] != _RECIPIENT_BLOCKED for r in reviews[1:]):
+        raise ValueError("该轮已有恢复记录，请核对出站")
+    age_limit = 600 if automatic else 4 * 3600
+    if (not previous or not previous[0]
             or plan["identity"] != identity or account != rlog._queue_account or row["scene"] != "Agent"
             or _reply_source_identity()[0] != "agent" or not remote_cfg.recipient_binding_account_active(account)
             or not 0 <= time.time() - plan["created_at"] <= age_limit or _history_day(row["msg_time"]) != 0

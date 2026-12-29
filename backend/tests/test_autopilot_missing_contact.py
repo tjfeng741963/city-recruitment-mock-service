@@ -3854,7 +3854,7 @@ def test_private_followup_window_check(client, monkeypatch, case):
 @pytest.mark.parametrize("case", [
     "auto", "reviewed-old", "unreviewed-old", "again", "newer", "human", "other-chat",
     "unverified-prior", "takeover", "paused", "collision", "changed-job", "unknown",
-    "expired", "next-day", "before-paste", "deferred", "attachment",
+    "expired", "next-day", "before-paste", "deferred", "attachment", "reviewed-dialog", "twice-auto",
 ])
 def test_private_followup_after_pre_paste_veto(client, monkeypatch, tmp_path, case):
     agent, store, ledger = client
@@ -3895,7 +3895,8 @@ def test_private_followup_after_pre_paste_veto(client, monkeypatch, tmp_path, ca
         sent.append(body)
         if len(sent) == 1 or case == "again":
             if case != "unknown":
-                options["evidence"].update(unsent=True, heading_before_paste=not case.endswith("-old"))
+                options["evidence"].update(unsent=True, heading_before_paste=case not in (
+                    "unreviewed-old", "reviewed-old", "reviewed-dialog", "twice-auto"))
             return "blocked", agent._RECIPIENT_BLOCKED, ""
         assert options["dispatch_guard"]()
         if case == "deferred":
@@ -3912,8 +3913,16 @@ def test_private_followup_after_pre_paste_veto(client, monkeypatch, tmp_path, ca
     monkeypatch.setattr(agent, "_send_text", send)
     assert agent.drain(store, cfg)["blocked"] == 1
     assert sent == [draft]
-    now += 5400 if case.endswith("-old") else 20
-    if case == "reviewed-old":
+    now += 5400 if case.endswith("-old") or case == "reviewed-dialog" else 20
+    if case in ("reviewed-dialog", "twice-auto"):
+        assert ledger.queue_reply_recovery(CID, "3", operator="reviewer", reason="pre-paste verified",
+                                           title_recovery=True) == "queued"
+        assert ledger.begin_reply_attempt("3", CID, "Agent", draft)
+        ledger.mark_held(3, CID, agent._RECIPIENT_BLOCKED, "Agent")
+        operator = "reviewer" if case == "reviewed-dialog" else "自动补回"
+        assert ledger.queue_reply_recovery(CID, "3", operator=operator, reason="verified no Enter after dialog",
+                                           title_recovery=True) == "queued"
+    elif case == "reviewed-old":
         assert ledger.queue_reply_recovery(CID, "3", operator="reviewer", reason="pre-paste verified",
                                            title_recovery=True) == "queued"
     if case == "newer":
@@ -3943,10 +3952,11 @@ def test_private_followup_after_pre_paste_veto(client, monkeypatch, tmp_path, ca
     monkeypatch.setattr(agent, "rlog", restarted)
     restarted.recover_interrupted_replies()
     result = agent.drain(store, cfg)
-    assert result["sent"] == int(case in ("auto", "reviewed-old"))
+    delivered = case in ("auto", "reviewed-old", "reviewed-dialog")
+    assert result["sent"] == int(delivered)
     now += 30
     agent.drain(store, cfg)
-    assert len(sent) == (2 if case in ("auto", "reviewed-old", "again", "before-paste", "deferred") else 1)
+    assert len(sent) == (2 if delivered or case in ("again", "before-paste", "deferred") else 1)
     brain.chat.assert_called_once()
     if case in ("auto", "reviewed-old", "again"):
         assert len(restarted.recent_reply_recoveries()) == 1
