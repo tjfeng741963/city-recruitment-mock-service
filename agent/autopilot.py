@@ -1538,11 +1538,12 @@ def resolve_device_code(cfg: dict) -> str:
 
 
 def match_target(m: dict, target: str) -> bool:
-    if target == "all":
-        return not is_system_conv(m.get("conv_id") or "", m.get("conv_name") or "")
+    """自动接待只认私聊。群消息同步和报名名单指令各走自己的通道。"""
     name = m.get("conv_name") or ""
     cid = m.get("conv_id") or ""
-    return target in name or target in cid
+    if _conv_kind(cid) != "single" or is_system_conv(cid, name):
+        return False
+    return target == "all" or target in name or target in cid
 
 
 def scan_added_contacts(store: Store, cfg: dict) -> int:
@@ -2289,7 +2290,7 @@ def scan_unread(store: Store, cfg: dict) -> int:
             return 0  # Cannot distinguish customer messages from our own sends.
         for unread in unread_rows:
             cid = str(unread["conversation_id"] or "")
-            if not cid:
+            if _conv_kind(cid) != "single":
                 continue
             try:
                 cursor_rows = message_db.execute(
@@ -2374,6 +2375,10 @@ def scan_unread(store: Store, cfg: dict) -> int:
 def bootstrap(store: Store, cfg: dict) -> None:
     """首次建表：太老的历史消息直接标 skipped，避免一次性回几百条。"""
     if rlog.stats().get("total"):
+        # 旧版把群事件和私聊放在同一个待发队列。启动时移出，避免占满前 200 个名额。
+        for row in rlog.pending(limit=sys.maxsize):
+            if _conv_kind(row["conv_id"]) == "group":
+                rlog.mark_skipped(row["message_id"], row["conv_id"], "群聊不参与自动接待")
         return
     cutoff = time.time() - cfg["backfill_hours"] * 3600
     kept = skipped = 0
@@ -6366,6 +6371,8 @@ def _send_dify_plan(store: Store, name: str, cid: str, plan: list[dict], log_fn,
                     on_confirmed=None) -> tuple[str, str, int]:
     """Execute each server-supplied step after its delay, stopping on uncertain delivery."""
     global _last_reply_at
+    if _conv_kind(cid) != "single":
+        return "blocked", "自动回复仅限私聊", 0
     status, detail, confirmed = "failed", "未发送", 0
     for step in plan:
         if step["delay_ms"]:
@@ -6394,6 +6401,8 @@ def _send_faq_plan(store: Store, cfg: dict, name: str, cid: str, plan: list[dict
                    recovery_dispatch: bool = False) -> tuple[str, str, int]:
     """Execute the saved FAQ sequence against the same verified direct conversation."""
     global _last_reply_at
+    if _conv_kind(cid) != "single":
+        return "blocked", "自动回复仅限私聊", 0
     if source is None:
         source = _reply_source_identity()
     account = _recipient_account(store)
@@ -6401,10 +6410,8 @@ def _send_faq_plan(store: Store, cfg: dict, name: str, cid: str, plan: list[dict
     reason = _sequence_block_reason(cid, cfg, source, store, name)
     if reason:
         return "blocked", reason, 0
-    # Group chats can receive the existing text reply, but lack direct-recipient proof.
-    require_recipient = cid.startswith("S:")
     status, detail, _ = _send_text(
-        store, name, cid, plan[0]["content"], route="auto", log_fn=log_fn, require_recipient=require_recipient,
+        store, name, cid, plan[0]["content"], route="auto", log_fn=log_fn, require_recipient=True,
         evidence=evidence, dispatch_guard=dispatch_guard, recovery_dispatch=recovery_dispatch,
     )
     if status != "sent":
@@ -6413,7 +6420,7 @@ def _send_faq_plan(store: Store, cfg: dict, name: str, cid: str, plan: list[dict
     # 开场是多段连发，中途被切走代价最大，所以这里仍要求证据：
     #   有 proof 就必须 cid 对得上；没有 proof 时，只有 OCR 开启才拦（拿不到
     #   基准属保守拒绝），OCR 关闭时视为无法取证放行。
-    if require_recipient and ((proof and proof[0] != cid) or (not proof and _recipient_ocr_enabled)):
+    if (proof and proof[0] != cid) or (not proof and _recipient_ocr_enabled):
         return "blocked", _RECIPIENT_BLOCKED, 1
 
     def authorized() -> bool:
@@ -7151,8 +7158,8 @@ def _flow_tick(store: Store, cfg: dict, wecom_state: str) -> None:
         if row.get("last_error") == _RECOVERED_FLOW_FIRST_DISPATCH:
             state.set_phase(cid, "held", error=_RECOVERED_FLOW_FIRST_DISPATCH)
             continue
-        if not name or name == cid or is_system_conv(cid, name):
-            state.set_phase(cid, "held", error="流程续发缺少会话名")
+        if _conv_kind(cid) != "single" or not name or name == cid or is_system_conv(cid, name):
+            state.set_phase(cid, "held", error="流程续发缺少可核对的私聊")
             continue
         if cfg.get("_reply_mode_enabled") and _flow_recovery_expired(row, now):
             state.set_phase(cid, "held", error="流程已超过自动恢复时限，请人工核对")
@@ -7176,8 +7183,8 @@ def _flow_tick(store: Store, cfg: dict, wecom_state: str) -> None:
         name = str(row.get("conv_name") or "")
         if cid in remote_cfg.takeover_sessions() or cid in remote_cfg.abandoned_sessions() or rlog.queue_contact_blocked(cid):
             continue
-        if not name or name == cid or is_system_conv(cid, name):
-            state.set_phase(cid, "held", error="复聊目标没有可验证的会话名")
+        if _conv_kind(cid) != "single" or not name or name == cid or is_system_conv(cid, name):
+            state.set_phase(cid, "held", error="复聊目标没有可核对的私聊")
             continue
         row_flow = _flow_for_row(row, flow)
         if row_flow is None:
@@ -8793,6 +8800,11 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
     by_session: dict[str, list[dict]] = {}
     for it in items:
         cid = it["conv_id"]
+        if _conv_kind(cid) != "single":
+            if not dry:
+                rlog.mark_skipped(it["message_id"], cid, "自动接待仅限私聊")
+            stats["skipped"] += 1
+            continue
         by_session.setdefault(cid, []).append(it)
         cur = newest.get(cid)
         if cur is None:

@@ -145,6 +145,13 @@ export function recruitmentAckReply(input: {
   if (lastCustomerSignal === "decline" || lastCustomerSignal === "tentative") return;
   if (latestOutbound.opening) return name && phoneReceived ? undefined : registrationQuestion;
   const previousText = latestOutbound.text;
+  // A delivered invitation without a specific slot starts registration only.
+  // A reply about pay or a generic opening receipt cannot confirm attendance.
+  if (acknowledgement === "affirmative" && !(name && phoneReceived)
+      && /(?:^|[,。! ])(?:你)?(?:今天|明天|后天)?(?:方便|能|可以)(?:过来|来|到公司|到厂|去公司|去厂里)面试(?:入职)?吗\?$/u.test(previousText)
+      && opening.some(item => item.kind === "text" && normalize(item.content ?? "") === previousText)) {
+    return interviewRegistrationReply(name, phoneReceived, input.form);
+  }
   if (ending.test(previousText) || isAppointmentConfirmationPrompt(previousText)) return;
 
   const clarified = previousText === normalize(clarifyRegistration);

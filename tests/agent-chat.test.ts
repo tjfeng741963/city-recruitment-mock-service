@@ -380,6 +380,22 @@ describe("agent chat routes", () => {
     expect(model).not.toHaveBeenCalled();
   });
 
+  it.each(["好", "可以", "能"])("开场已问能否到公司面试，回答%s只收资料，尚未确认场次", async input => {
+    const fixture = recontactFixture(input);
+    const prompt = "你看下薪资待遇和距离能不能接受，明天方便到公司面试入职吗？";
+    const form = "麻烦填一下报名信息（姓名和电话填一下就行）\n名字：\n电话：";
+    app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.base_sections.registration_form',?) WHERE id=?")
+      .run(form, positionId);
+    app.db.prepare("INSERT INTO position_opening(position_id,seq,kind,content,status) VALUES (?,3,'text',?,'enabled')")
+      .run(positionId, prompt);
+    observeRecruitmentText(fixture, prompt);
+    const result = (await fixture.chat()).json();
+    expect(result.reply.messages).toEqual([{ type: "text", content: form }]);
+    expect(result.archive.interview_confirmed).toBe(false);
+    expect(result.location_card).toBeUndefined();
+    expect(app.db.prepare("SELECT count(*) n FROM bridge_commands").get()).toMatchObject({ n: 0 });
+  });
+
   it("requests only missing registration details after a positive answer to a delivered sign-up question", async () => {
     const fixture = recontactFixture("OK");
     observeRecruitmentText(fixture, "你愿意报名吗？");

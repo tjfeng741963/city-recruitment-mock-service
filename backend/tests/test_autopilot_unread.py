@@ -68,6 +68,24 @@ def test_unread_scan_requires_known_self_and_respects_target(agent, tmp_path):
     assert agent.rlog.pending() == []
 
 
+@pytest.mark.parametrize("target", ["all", "报名群", "R:other"])
+def test_group_events_never_start_auto_reception(agent, tmp_path, target):
+    store = store_with_unread(tmp_path, [message(3)], cursor_ids=[3])
+    with sqlite3.connect(tmp_path / "session.db") as db:
+        db.execute("UPDATE unread_conversation_table SET conversation_id='R:other'")
+    store.sessions.return_value = [{"id": "R:other", "name": "报名群"}]
+    store.recent.return_value = [
+        {**message(1, ""), "type": 1022, "conv_id": "R:other", "conv_name": "通知群"},
+        {**message(2, "还招人吗"), "conv_id": "R:bound", "conv_name": "报名群"},
+    ]
+    cfg = {"target": target, "backfill_hours": 12}
+    agent.bootstrap(store, cfg)
+    assert agent.scan(store, cfg) == 0
+    assert agent.rlog.stats().get("total", 0) == 0
+    assert agent._conv_kind("R:bound") == "group"
+    assert not agent.is_system_conv("R:bound", "报名群")
+
+
 @pytest.mark.parametrize("status,error,last_step", [
     ("sent", "", "sent"), ("unknown", "发到了别的会话", "unknown"),
     ("held", "Agent 暂停", "held"), ("skipped", "节点流程已处理", "skipped"),

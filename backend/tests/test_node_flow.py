@@ -497,6 +497,36 @@ def test_branch_uses_keyword_match_and_default_fallback(agent):
     assert agent.core_send.send.call_args.args[2] == "默认分支"
 
 
+def test_legacy_group_queue_cannot_block_private_reply_after_restart(agent):
+    for mid, cid in enumerate(["R:other", "R:bound"], 1):
+        agent.rlog.record_incoming({"id": mid, "conv_id": cid, "conv_name": "Customer",
+                                    "text": "上班地点", "type": 2, "time": 50})
+    with agent.rlog._conn() as db:
+        db.execute("UPDATE reply_log SET status='failed' WHERE conv_id='R:other'")
+    incoming(agent, mid=3)
+    agent.bootstrap(MagicMock(), CFG)
+    assert [row["conv_id"] for row in agent.rlog.pending()] == ["S:customer"]
+    agent.drain(MagicMock(), CFG)
+    agent.core_send.send.assert_called_once()
+    assert agent.core_send.send.call_args.kwargs["expect_id"] == "S:customer"
+    agent._brain.chat.assert_not_called()
+
+
+def test_old_group_flow_and_timeout_leave_slot_for_private_followup(agent, monkeypatch):
+    now = datetime(2026, 12, 29, 4, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr(agent.time, "time", lambda: now)
+    state = agent._flow_state
+    for cid, phase, age in [("R:other", "running", 150), ("R:bound", "awaiting", 140),
+                            ("S:customer", "awaiting", 130)]:
+        state.upsert(cid, device_code="pc", position_id=1, flow_version=1, node_key="qualify",
+                     phase=phase, conv_name="Customer", wait_minutes=2,
+                     await_since=now - age, snapshot_json=json.dumps(FLOW))
+    agent._flow_tick(MagicMock(), CFG, "online")
+    agent.core_send.send.assert_called_once()
+    assert agent.core_send.send.call_args.kwargs["expect_id"] == "S:customer"
+    assert state.get("S:customer")["phase"] == "followup_sent"
+
+
 def test_followup_once_has_durable_rate_limit_and_failure_stays_held(agent, monkeypatch):
     now = datetime(2026, 11, 19, 4, tzinfo=timezone.utc).timestamp()
     monkeypatch.setattr(agent.time, "time", lambda: now)
