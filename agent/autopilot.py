@@ -188,6 +188,16 @@ DEFAULTS = {
 ACCOUNT_SWITCH_EXIT_CODE = 3
 
 
+def _login_directory_matches(expected: str, directory: Path | None) -> bool:
+    """登录页退出时，旧账号目录可能暂时排在最新的目录后面。"""
+    try:
+        current = find_data_dir()
+        return bool(current and current.parent.name == expected
+                    and (directory is None or current.resolve() == directory.resolve()))
+    except (OSError, RuntimeError, KeyError):
+        return False
+
+
 def account_switched(data_dir):
     """当前生效的企微账号目录是否已经不是 data_dir 了；变了就返回新目录。
 
@@ -10809,9 +10819,13 @@ def pump_commands(
     global _last_reply_at, _last_error, _last_claim_at, _last_pump_log_at, _last_ghost_cleanup_at, _last_ghost_cleanup_at
     stats = {"claimed": 0, "sent": 0, "failed": 0}
 
-    if dry or cfg.get("dry_run") or bridge is None or not getattr(bridge, "enabled", False):
+    observing = dry or cfg.get("dry_run")
+    if bridge is None or not getattr(bridge, "enabled", False):
         return stats
-    if not flush_manual_receipts(bridge):
+    # 观察模式只允许在登录窗口领取刷新指令，不能顺带处理业务回执或操作其他窗口。
+    if observing and wecom_state != "login_required":
+        return stats
+    if not observing and not flush_manual_receipts(bridge):
         return stats
     # 登录态（login_required 等）消息发不出去，但网页可能刚点了「刷新二维码」。
     # 这时只领 refresh_login_qr，绝不碰消息队列——领了也发不出去，还会白占
@@ -10850,14 +10864,7 @@ def pump_commands(
     # 排查「网页点了刷新没反应」时先看这一行，能立刻区分
     # 「客户端没来领」和「领到了但执行失败」。
     # 每 10 分钟清一次残留黑窗口：不清理的话点击会打在黑窗口上（2026-11-25）
-    if now - _last_ghost_cleanup_at >= 600:
-        _last_ghost_cleanup_at = now
-        hidden = _hide_ghost_windows()
-        if hidden:
-            log(f"[窗口] 已隐藏 {hidden} 个纯黑的残留企微窗口（切换账号遗留）",
-                level="warning", scope="manual")
-    # 每 10 分钟清一次残留黑窗口：不清理的话点击会打在黑窗口上（2026-11-25）
-    if now - _last_ghost_cleanup_at >= 600:
+    if not observing and now - _last_ghost_cleanup_at >= 600:
         _last_ghost_cleanup_at = now
         hidden = _hide_ghost_windows()
         if hidden:
@@ -10869,6 +10876,9 @@ def pump_commands(
             f"本轮={'领到指令' if command else '队列为空'} "
             f"桥接={'已配置' if getattr(bridge, 'enabled', False) else '未配置'}")
     if not command:
+        return stats
+    if login_blocked and command.get("kind") != "refresh_login_qr":
+        log("[指令] 登录期间收到非刷新指令，拒绝执行", level="warning")
         return stats
 
     stats["claimed"] = 1
@@ -11202,9 +11212,10 @@ def pump_refresh_only(cfg: dict, bridge, wecom_state: str) -> None:
     名单），而 store 要等企微登录后才能建。但二维码过期恰好只发生在登录前，
     所以这条路上必须有一个不依赖 store 的入口。
 
-    pump_commands 里 `login_only=True` 时会先处理刷新指令，其余指令直接跳过
-    并等租约回收，因此传 store=None 是安全的：走不到任何用 store 的分支。
+    仅在登录窗口领取，返回的指令类型由 pump_commands 再次核对。
     """
+    if wecom_state != "login_required":
+        return
     try:
         pump_commands(None, cfg, bridge=bridge, wecom_state=wecom_state,
                       dry=bool(cfg.get("dry_run")))
@@ -11632,8 +11643,7 @@ def main() -> int:
     qr_pusher = login_qr.LoginQrPusher()
     code_fetcher = login_code.LoginCodeFetcher()
 
-    def probe_wecom() -> str:
-        state = detect_wecom_state()
+    def probe_wecom(state: str) -> None:
         log(f"[自检] 企微状态 {state}（{WECOM_STATE_TEXT.get(state, '未知')}）")
         login_watch.alert_login_required(state, log=log)
         login_refresh.maybe_refresh_expired_qr(log=log)
@@ -11642,34 +11652,49 @@ def main() -> int:
         code_fetcher.tick(state, remote_client, log=log)
         if runtime_heartbeat is not None:
             runtime_heartbeat.observe(state, reason="wechat_login" if state == "login_required" else "starting")
-        return state
 
-    wecom_state = probe_wecom()
-    if wecom_state != "online":
-        startup_status = "waiting_login" if wecom_state == "login_required" else "waiting_wecom"
-        detail = "等待扫码登录企业微信" if startup_status == "waiting_login" else "等待打开企业微信"
-        write_client_state(startup_status, detail=detail, wecom_state=wecom_state)
-        if not args.watch:
+    def wait_for_login(state: str, expected: str | None, directory: Path | None) -> str:
+        # 此期间不运行旧 Store 的扫描、上报、流程或消息队列。空账号心跳保留服务端原绑定。
+        while True:
+            probe_wecom(state)
+            if state == "online":
+                if expected is None:
+                    # 冷启动时从现有设备配置取上次登录的账号。请求失败不能当成首次绑定。
+                    remote = remote_client.fetch_config() if remote_client else {}
+                    if remote is not None:
+                        expected = str(remote.get("recipient_bindings_account_id") or "")
+                if expected == "" or (expected and _login_directory_matches(expected, directory)):
+                    return expected
+                detail = "等待核对设备绑定" if expected is None else "请重新登录原企微账号"
+                state = "unknown"
+                if runtime_heartbeat is not None:
+                    runtime_heartbeat.observe(state, reason="wechat_unavailable")
+            else:
+                detail = "等待扫码登录企业微信" if state == "login_required" else "等待打开企业微信"
+            status = "waiting_login" if state == "login_required" else "waiting_wecom"
+            write_client_state(status, detail=detail, wecom_state=state)
+            _check_reply_mode(state)
+            pump_refresh_only(cfg, remote_client, state)
+            time.sleep(cfg["interval"])
+            state = detect_wecom_state()
+
+    wecom_state = detect_wecom_state()
+    expected_account = ""
+    if args.watch and (wecom_state != "online" or remote_client is not None):
+        try:
+            expected_account = wait_for_login(wecom_state, None, data_dir)
+            wecom_state = "online"
+        except KeyboardInterrupt:
+            write_client_state("stopped", detail="用户停止启动")
+            return 0
+    else:
+        probe_wecom(wecom_state)
+        if wecom_state != "online":
+            status = "waiting_login" if wecom_state == "login_required" else "waiting_wecom"
+            detail = "等待扫码登录企业微信" if wecom_state == "login_required" else "等待打开企业微信"
+            write_client_state(status, detail=detail, wecom_state=wecom_state)
             log(detail)
             return 0
-        log(f"{detail}；数据库初始化将在登录成功后开始")
-        while wecom_state != "online":
-            try:
-                _check_reply_mode(wecom_state)
-                # 登录前也要领指令（2026-11-23）：主循环的指令泵要等登录成功、
-                # 数据库初始化后才进得去，而二维码过期恰恰只发生在登录前——
-                # 网页点「刷新二维码」的指令就永远躺在队列里没人领。
-                # 这里复用同一个 pump_commands（store 还没建，传 None），
-                # login_only 分支保证只领 refresh_login_qr，绝不碰消息队列。
-                pump_refresh_only(cfg, remote_client, wecom_state)
-                time.sleep(cfg["interval"])
-                wecom_state = probe_wecom()
-                startup_status = "waiting_login" if wecom_state == "login_required" else "waiting_wecom"
-                detail = "等待扫码登录企业微信" if startup_status == "waiting_login" else "等待打开企业微信"
-                write_client_state(startup_status, detail=detail, wecom_state=wecom_state)
-            except KeyboardInterrupt:
-                write_client_state("stopped", detail="用户停止启动")
-                return 0
 
     try:
         data_dir = configured_data_dir(cfg)
@@ -11698,6 +11723,10 @@ def main() -> int:
         log(detail)
         traceback.print_exc(limit=2)
         return 1
+
+    if expected_account and not _opening_account_matches(store, expected_account):
+        write_client_state("stopped", detail="企微账号与原绑定不一致，请核对后重新启动")
+        return ACCOUNT_SWITCH_EXIT_CODE
 
     if args.reset:
         n = 0
@@ -11798,8 +11827,26 @@ def main() -> int:
     pump_safely(store, cfg, reporter, wecom_state)
     _flow_report(cfg)
     log("开始监听（Ctrl+C 退出）")
+    original_account = _recipient_account(store)
+    awaiting_login = False
     while True:
         try:
+            time.sleep(cfg["interval"])
+            state = detect_wecom_state()
+            # 退登时旧目录不再写入，最新修改的目录可能属于其他账号。
+            # 保留当前进程提供扫码服务，核对原账号后才允许恢复业务。
+            if state in ("login_required", "not_running", "unknown") or awaiting_login:
+                awaiting_login = True
+                wecom_state = "login_required"
+                expected = wait_for_login(state, original_account or None, store.data_dir)
+                refresh_store(store)
+                original_account = original_account or expected or _recipient_account(store)
+                if not original_account or not _opening_account_matches(store, original_account):
+                    continue
+                state = detect_wecom_state()
+                if state != "online":
+                    continue
+                awaiting_login = False
             # 换账号检测：自动发现目录的机器，企微退登录再扫码后旧目录不再写入，
             # 这里主动退出（退出码 3）交给计划任务重启重新解析。显式配了
             # data_dir 的机器不适用——运营明确指定了盯哪个账号。
@@ -11812,8 +11859,6 @@ def main() -> int:
                     )
                     write_client_state("stopped", detail="检测到企微账号变化，请核对后重新启动")
                     return ACCOUNT_SWITCH_EXIT_CODE
-            # 每轮开头先自检：非 online 时 drain 里一条都不发，只把心跳继续发出去
-            state = detect_wecom_state()
             if state != wecom_state:
                 log(
                     f"[自检] 企微状态 {wecom_state} → {state}"
@@ -11846,7 +11891,6 @@ def main() -> int:
             if reporter is not None:
                 reporter.tick(wecom_state, pending_count())
 
-            time.sleep(cfg["interval"])
             sig = wal_signature(store.data_dir)
             if sig != last_sig:
                 refresh_store(store)
