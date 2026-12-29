@@ -1168,7 +1168,7 @@ function pendingRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, no
   if (!row.date && !row.time) return registrationInvitation(db, target.position_id, facts, now);
   if (!(appointmentTime(row.date, row.time) > now)) return;
   const hours = String(facts.interview_time || facts.interview_time_text || "");
-  if (!hasDeliveredArrivalForDraft(db, target.device_code, target.contact_id, row.turn, row, hours, offer)
+  if (!hasDeliveredArrivalForDraft(db, target.device_code, target.contact_id, row.turn, row, hours, offer, target.position_id)
       && !visitBeforeDetails(db, target, row, hours)) return;
   return `面试安排是${row.date} ${row.time}，你确定能来吗？`;
 }

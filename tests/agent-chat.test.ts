@@ -727,6 +727,94 @@ describe("agent chat routes", () => {
     expect(group()).toEqual([{ content: "【已约面试】陈小雨 13800138000 · 测试集合点 · 普工 · 12/30 10:40 · " + point.address }]);
   });
 
+  function namedMeetingPoint(change: string) {
+    const fixture = scheduledRegistration("陈雨13800138000", "2026-12-29T18:03:49+08:00");
+    const point = { ...factoryPoint, name: "广州夏园集合点" };
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
+      interview_time: "周一至周六 上午10点40分准时到", interview_days: ["周一","周二","周三","周四","周五","周六"],
+      interview_points: [point],
+    }), positionId);
+    app.db.prepare("INSERT INTO agent_archive(session_key,position_id,interview_date,interview_time) VALUES (?,?,'2026-12-30','10:40')")
+      .run(fixture.contact, positionId);
+    const place = change === "other" ? "其他园区集合点" : point.name;
+    const time = change === "time" ? "10点50分" : "10点40分";
+    const when = change === "conditional" ? "如果有空，" : change === "negative" ? "别在" : "";
+    const end = change === "question" ? "？" : change === "multiple" ? "，也可以到别的集合点，" : "，";
+    observeRecruitmentText(fixture, `好嘞～那${when}明天（12月30日）上午${time}到${place}面试${end}带上身份证和行李哈，面试当天凭行李安排床位。报名的话麻烦发我一下你的姓名和手机号，我帮你登记预约。`);
+    if (change === "closed") app.db.prepare("INSERT INTO service_position_holidays(position_id,holiday_date) VALUES (?,'2026-12-30')").run(positionId);
+    return { ...fixture, point };
+  }
+
+  it.each(["ready", "other", "time", "conditional", "closed", "negative", "question", "multiple"])("带全名的集合点面试邀约收到姓名电话时核对原场次 %s", async change => {
+    const f = namedMeetingPoint(change);
+    setRecontactDevice(app.db, f.code, false);
+    const result = (await f.chat({ ordered_reply: true, durable_appointment_delivery: true })).json();
+    const booked = change === "ready";
+    expect(result.archive).toMatchObject({ name: "陈雨", phone: "13800138000", interview_confirmed: booked });
+    if (booked) expect(result).toMatchObject({ appointment_confirmation: true, location_card: f.point });
+    expect(app.db.prepare("SELECT 1 FROM bridge_commands WHERE contact_id='R:registration'").all()).toHaveLength(booked ? 1 : 0);
+  });
+
+  function pendingMeetingPoint(change: string) {
+    const f = namedMeetingPoint(change);
+    const bridge = new DeviceBridgeStore(app.db);
+    app.db.prepare("UPDATE agent_archive SET name='陈雨',phone='13800138000' WHERE session_key=?").run(f.contact);
+    app.db.prepare("UPDATE agent_messages SET wecom_inbound_id='456' WHERE device_code=? AND direction='inbound'").run(f.code);
+    vi.advanceTimersByTime(1000);
+    bridge.observeOutbound(f.code, f.contact + ":457", f.contact, "报名信息已收到，面试时间待安排。", "测试候选人", new Date().toISOString());
+    if (change === "human") bridge.observeOutbound(f.code, f.contact + ":458", f.contact, "已经联系过了", "测试候选人", new Date().toISOString());
+    return { f, bridge };
+  }
+
+  it.each(["ready", "other", "closed", "human", "disabled"])("带全名的集合点报名已回待安排时只在原私聊补问一次 %s", async change => {
+    const { f, bridge } = pendingMeetingPoint(change);
+    if (change === "disabled") setRecontactDevice(app.db, f.code, false);
+    for (let i = 0; i < 2; i++) queueDueRecontact(app.db, f.code, Date.now(), true);
+    const commands = app.db.prepare("SELECT contact_id,content FROM bridge_commands").all();
+    expect(commands).toEqual(change === "ready" ? [{ contact_id: f.contact, content: "面试安排是2026-12-30 10:40，你确定能来吗？" }] : []);
+    expect(app.db.prepare("SELECT interview_confirmed,group_notified FROM agent_archive").get()).toMatchObject({ interview_confirmed: 0, group_notified: 0 });
+    if (change !== "ready") return;
+    const command = bridge.claim(f.code, "", true)!;
+    bridge.receipt(f.code, command.id, command.lease_token, "succeeded", f.contact + ":458");
+    bridge.observeOutbound(f.code, f.contact + ":458", f.contact, command.content, "测试候选人", new Date().toISOString());
+    setRecontactDevice(app.db, f.code, false);
+    vi.advanceTimersByTime(1000);
+    f.recordInbound("459", "好");
+    const result = (await f.chat({ text: "好", turn_id: "459", ordered_reply: true, durable_appointment_delivery: true })).json();
+    expect(result).toMatchObject({ appointment_confirmation: true, location_card: f.point });
+    expect(app.db.prepare("SELECT 1 FROM bridge_commands WHERE contact_id='R:registration'").all()).toHaveLength(1);
+  });
+
+  it.each([
+    ["ready", "好", true], ["ready", "几点面试？", true], ["late", "好", true],
+    ["other", "好", false], ["closed", "好", false], ["human", "好", false],
+    ["newer", "好", false], ["ready", "明天去不了", false],
+  ] as const)("关闭复聊时只在客户主动回应待安排后核对原邀约 %s %s", async (change, input, clarify) => {
+    const { f, bridge } = pendingMeetingPoint(change);
+    setRecontactDevice(app.db, f.code, false);
+    const respond = async (id: string, text: string) => {
+      vi.advanceTimersByTime(1000);
+      if (change !== "late" || id !== "459") f.recordInbound(id, text);
+      if (change === "newer") f.recordInbound("460", "去不了");
+      return (await f.chat({ text, turn_id: id, ordered_reply: true, durable_appointment_delivery: true })).json();
+    };
+    mockAgentReply({ skip: true });
+    const reply = await respond("459", input);
+    const prompt = "面试安排是2026-12-30 10:40，你确定能来吗？";
+    expect(reply.archive.interview_confirmed).toBe(false);
+    expect(app.db.prepare("SELECT 1 FROM bridge_commands").all()).toHaveLength(0);
+    if (!clarify) {
+      expect(reply.reply.messages).not.toContainEqual({ type: "text", content: prompt });
+      return;
+    }
+    expect(reply.reply.messages).toEqual([{ type: "text", content: prompt }]);
+    vi.advanceTimersByTime(1000);
+    bridge.observeOutbound(f.code, f.contact + ":460", f.contact, prompt, "测试候选人", new Date().toISOString());
+    const accepted = await respond("461", "好");
+    expect(accepted).toMatchObject({ appointment_confirmation: true, location_card: f.point });
+    expect(app.db.prepare("SELECT 1 FROM bridge_commands WHERE contact_id='R:registration'").all()).toHaveLength(1);
+  });
+
   function saturdayBooking(input: string) {
     const fixture = scheduledRegistration(input, "2026-12-26T10:30:00+08:00");
     const slots = ["2026-12-26", "2026-12-27", "2027-01-03"].map(date =>

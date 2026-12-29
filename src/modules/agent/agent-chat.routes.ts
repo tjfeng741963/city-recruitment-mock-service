@@ -4,7 +4,7 @@ import { archiveCandidates, type InterviewState } from './archive-candidates.js'
 import { buildArchiveNoticeLine, groupNoticeAlreadyQueued, markGroupNoticeQueued } from './archive-notify.js';
 import { appointmentSettings, appointmentDispatchState, noteAppointmentConfirmation, privateAppointmentNotice, queueAppointmentDispatch } from './appointment-dispatch.js';
 import { activeInterviewExtraSlots, extraInterviewLabel, matchesInterviewExtraSlot } from "../../shared/interview-extra-slots.js";
-import { appointmentConsentSignal, dateCandidates, type AppointmentHours, appointmentSlotFromPrompt, appointmentTime, deliveredReminderForDraft, hasDeliveredArrivalForDraft, isAppointmentConfirmationPrompt, isEmojiOnly, isUnrelatedAppointmentQuestion, latestRecruitmentOutbound, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
+import { appointmentConsentSignal, dateCandidates, type AppointmentHours, appointmentSlotFromPrompt, appointmentTime, deliveredReminderForDraft, hasDeliveredArrivalForDraft, inboundSource, isAppointmentConfirmationPrompt, isEmojiOnly, isUnrelatedAppointmentQuestion, latestRecruitmentOutbound, recentAgentAppointment, resolveAppointmentConsent } from './appointment-consent.js';
 import { followupChatLines, generateFollowupSummary } from "./archive-followup-summary.js";
 import { recruitmentCandidates, candidateConversation } from './recruitment-candidates.js';
 import { randomUUID } from "node:crypto";
@@ -56,7 +56,7 @@ import { devicePositionId } from "../../shared/device-factories.js";
 import { openingVersion } from "../../shared/opening-version.js";
 import { parseOpeningLocation } from "../../shared/opening-location.js";
 import { acceptsInterviewRegistration, interviewRegistrationDetails, interviewRegistrationReply, registrationForm, recruitmentAcknowledgement,
-  recruitmentAckReply, requestsRegistrationDetails, registrationInvitation, registrationOfferPrefix, offeredRegistrationStillOpen } from "./recruitment-acknowledgement.js";
+  recruitmentAckReply, requestsRegistrationDetails, registrationInvitation, registrationOfferPrefix, offeredRegistrationStillOpen, pendingRegistrationText } from "./recruitment-acknowledgement.js";
 import { recoverAppointmentGroupNotice } from "./appointment-group-recovery.js";
 import { countLabel, prepareMultiApplicantRegistration, saveMultiApplicantRegistration, timingFeedback, validApplicantName } from "./multi-applicant-registration.js";
 
@@ -1563,7 +1563,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     // 换岗位重置时不再补旧流水，否则会把上一个岗位的对话带回来。
     let history: DialogueItem[];
     let hasDeviceConversation = false;
-    let flowRows: MessageFlowRow[] = [];
+    type SyncedMessage = MessageFlowRow & { status: string; source_event_id: string; wecom_inbound_id: string | null };
+    let flowRows: SyncedMessage[] = [];
     if (sessionKey) {
       if (!sessionReset && deviceCode) {
         const conversation = db.prepare(
@@ -1575,12 +1576,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           hasDeviceConversation = true;
           // 先取最近 200 条再按时间升序，避免老会话一次把整条流水读进来。
           flowRows = db.prepare(
-            `SELECT id,direction,content,created_at FROM (
-               SELECT id,direction,content,created_at FROM agent_messages
+            `SELECT * FROM (
+               SELECT id,direction,content,created_at,status,source_event_id,wecom_inbound_id FROM agent_messages
                WHERE device_code=? AND customer_id=?
                ORDER BY created_at DESC, id DESC LIMIT 200
              ) ORDER BY created_at, id`,
-          ).all(deviceCode, conversation.customer_id) as MessageFlowRow[];
+          ).all(deviceCode, conversation.customer_id) as SyncedMessage[];
         }
       }
       history = rebuildHistory({ sessionEntries, messages: flowRows, limit: MAX_HISTORY_ENTRIES, input });
@@ -1857,7 +1858,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         // Some delivered invitations simply give arrival instructions and ask for
         // details. Require the same date and time in the draft and actual message.
         if (draftSlot && !activeInvitation && hasDeliveredArrivalForDraft(db, deviceCode, sessionKey, turnId,
-            draftSlot, interviewHours, latestOutbound.text)) {
+            draftSlot, interviewHours, latestOutbound.text, positionId)) {
           return { ...draftSlot, deliveredText: latestOutbound.text };
         }
       };
@@ -1885,12 +1886,33 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         phoneReceived: registrationContact?.phone_received ?? false,
         form,
       });
-      const clarifyDraft = draftSlot && acknowledgement === "affirmative"
+      // “待安排”后的简短回应只能触发场次核对。追溯刚提交资料时实际收到的邀约。
+      const resumePendingSlot = () => {
+        if (!draftSlot || !confirmationIdentity || !multiScope || multi || activeInvitation
+            || !savedContact?.name || !savedContact.phone || deliveredRecruitment?.text !== pendingRegistrationText.normalize("NFKC")) return false;
+        const asksTime = /^(?:请问)?(?:几点面试|面试几点|面试时间|什么时候面试|面试什么时候|几点|什么时候)[呢啊呀]?[?？]?$/u.test(input);
+        if (acknowledgement !== "affirmative" && !asksTime) return false;
+        const current = flowRows.at(-1);
+        const synced = current?.direction === "inbound";
+        if (synced && (current.content !== input || current.status !== "received"
+            || current.source_event_id !== inboundSource(deviceCode, sessionKey, turnId))) return false;
+        const pending = flowRows.at(synced ? -2 : -1);
+        const details = flowRows.at(synced ? -3 : -2);
+        if (pending?.direction !== "outbound" || pending.status !== "sent" || pending.content !== pendingRegistrationText
+            || details?.direction !== "inbound" || details.status !== "received") return false;
+        const priorTurn = details.wecom_inbound_id || "";
+        if (!/^\d+$/u.test(priorTurn) || details.source_event_id !== inboundSource(deviceCode, sessionKey, priorTurn)) return false;
+        const offer = latestRecruitmentOutbound(db, deviceCode, sessionKey, priorTurn)?.text;
+        return !!offer && interviewRegistrationDetails(details.content || "", offer, text(savedContact.name), text(savedContact.phone))
+          && hasDeliveredArrivalForDraft(db, deviceCode, sessionKey, priorTurn, draftSlot, interviewHours, offer, positionId)
+          && offeredRegistrationStillOpen(db, positionId, facts, { ...draftSlot, deliveredText: offer });
+      };
+      const clarifyDraft = resumePendingSlot() || draftSlot && acknowledgement === "affirmative"
         && !["decline", "tentative"].includes(appointmentConsentSignal(previousRecruitmentMessage))
-        && hasDeliveredArrivalForDraft(db, deviceCode, sessionKey, turnId, draftSlot, interviewHours, deliveredRecruitment?.text);
+        && hasDeliveredArrivalForDraft(db, deviceCode, sessionKey, turnId, draftSlot, interviewHours, deliveredRecruitment?.text, positionId);
       const confirmRegistrationSlot = submittingDetails && draftSlot && registrationContact?.name
         && registrationContact.phone_received
-        && hasDeliveredArrivalForDraft(db, deviceCode, sessionKey, turnId, draftSlot, interviewHours, deliveredRecruitment?.text);
+        && hasDeliveredArrivalForDraft(db, deviceCode, sessionKey, turnId, draftSlot, interviewHours, deliveredRecruitment?.text, positionId);
       const clarifySymbol = hasRegistrationContext && /^[\p{P}\p{S}\s]+$/u.test(input) && !isEmojiOnly(input);
       const registrationOffer = directRegistration && !multi && registrationContact?.name && registrationContact.phone_received
         && !activeInvitation && !consentDraft?.interview_confirmed && !consentDraft?.interview_date && !consentDraft?.interview_time

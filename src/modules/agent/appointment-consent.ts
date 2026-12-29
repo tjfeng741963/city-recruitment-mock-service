@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { complete, parseJsonObject } from "./agent-llm.js";
 import { allowedPoints, pointToMinutes, textPoints } from "./interview-time-guard.js";
+import { interviewSchedule, validateInterview } from "../dify/dify-interview.js";
 
 export type ConsentSignal = "accept" | "ack" | "decline" | "tentative" | "question" | "other";
 const normalize = (text: string) => text.normalize("NFKC").trim().replace(/\s+/g, " ");
@@ -393,7 +394,7 @@ export function deliveredReminderForDraft(db: DatabaseSync, code: string, sessio
 
 /** A draft and an actual matching arrival message justify asking for consent again. */
 export function hasDeliveredArrivalForDraft(db: DatabaseSync, code: string, session: string, turnId: string,
-  draft: AppointmentSlot, configured: AppointmentHours, deliveredText: string | undefined): boolean {
+  draft: AppointmentSlot, configured: AppointmentHours, deliveredText: string | undefined, positionId: number): boolean {
   if (!deliveredText) return false;
   const row = appointmentOutbounds(db, code, session, turnId)
     .find(item => item.content && !/^\[(?:位置|图片|视频|链接|文件|视频号|引用|系统)\]$/u.test(item.content));
@@ -412,12 +413,30 @@ export function hasDeliveredArrivalForDraft(db: DatabaseSync, code: string, sess
   const dates = dateCandidates(row.content, day);
   const registrationOffer = /面试/u.test(row.content) && /到厂里看车间|到厂面试|到厂看车间/u.test(row.content)
     && /名字|姓名/u.test(row.content) && /手机|电话/u.test(row.content);
+  // Match a direct arrival instruction against the actual booking calendar.
+  // Segmenting strips question marks, so check the complete delivered message.
+  const arrivalInstruction = (clause: string) => {
+    if (!clause.endsWith("集合点面试") || clause.endsWith("到集合点面试")) {
+      return /到厂门口|到厂面试|到面试点|到集合点/u.test(clause) || registrationOffer;
+    }
+    if (row.content.match(/集合点/gu)?.length !== 1
+        || /[?？]|不|别|取消|改期|改为|能否|是否|暂停|二选一|也可以|还是|假如|万一|如需/u.test(row.content)
+        || clauses.some(excludesAppointment)) return false;
+    const points = textPoints(row.content);
+    if (points.length !== 1 || points[0].minutes !== minutes) return false;
+    const schedule = interviewSchedule(db, positionId, { interview_time: hours });
+    const matches = schedule.points.filter(point => {
+      const suffix = "到" + normalize(point.name) + "面试";
+      return clause.endsWith(points[0].raw + suffix) || clause.endsWith(points[0].raw + "准时" + suffix);
+    });
+    return matches.length === 1 && !("error" in validateInterview(db, positionId, schedule, draft.date, draft.time, matches[0].name));
+  };
   return dates.size === 1 && dates.has(draft.date)
     && !clauses.some(clause => rulesOutSlot(clause, day, draft.date, minutes)
       || /如果|要是|可能|暂定|待定|或者|改到|改约/u.test(clause))
-    && clauses.some(clause => (/到厂门口|到厂面试|到面试点|到集合点/u.test(clause) || registrationOffer)
-      && dateCandidates(clause, day).has(draft.date)
+    && clauses.some(clause => dateCandidates(clause, day).has(draft.date)
       && textPoints(clause).some(point => point.minutes === minutes)
+      && arrivalInstruction(clause)
       && (!registrationOffer || textPoints(clause).length === 1 || rangeStart(clause, configured, draft.date) === minutes));
 }
 
