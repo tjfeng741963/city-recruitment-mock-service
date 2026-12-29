@@ -1103,7 +1103,9 @@ def test_mirrored_contact_still_checks_for_independent_namesakes(client, case):
 
 @pytest.mark.parametrize("change", ["ok", "same-name", "same-minute", "same-answer", "answered", "wrong-window",
                                     "wrong-time", "wrong-prompt", "new-message", "switched", "restarted",
-                                    "caret", "same-query", "stuck-again", "wrapped", "empty-read"])
+                                    "caret", "same-query", "stuck-again", "wrapped", "empty-read",
+                                    "after-reply", "wrong-reply", "different-header", "unstable-wide-title",
+                                    "initial-heading-veto"])
 def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
     agent, store, ledger = client
     start = int(time.mktime((*time.localtime()[:3], 15, 9, 32, 0, 0, -1)))
@@ -1124,7 +1126,8 @@ def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
     store.add(row)
     assert ledger.record_incoming(row)
     assert ledger.begin_reply_attempt("4", CID, "开场")
-    assert ledger.mark_recipient_blocked("4", CID, agent._AMBIGUOUS_RECIPIENT, reserved_unsent=True)
+    hold = agent._RECIPIENT_BLOCKED if change == "initial-heading-veto" else agent._AMBIGUOUS_RECIPIENT
+    assert ledger.mark_recipient_blocked("4", CID, hold, reserved_unsent=True)
     if change == "same-name":
         store.names["other"] = "Example_C"
     if change in ("same-minute", "same-answer"):
@@ -1180,10 +1183,16 @@ def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
     monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[
         (1, before), (1, b"term"), (1, after), None]))
     monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "stable"))
-    monkeypatch.setattr(agent, "_recipient_heading", lambda: None)
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: object() if change == "unstable-wide-title" else None)
     monkeypatch.setattr(agent, "_chat_transcript", lambda *_: ("region", b"chat"))
     monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"7": "岗位介绍"}]))
     visible = greeting + "\n" + question + "\n撤回了一条消息\n20中山"
+    confirmed = None
+    if change in ("after-reply", "wrong-reply"):
+        body = "20岁可以的，周一到周六上午到集合点面试。你打算哪天过来？"
+        store.add(message(6, start + 110, sender=ACCOUNT, text=body))
+        confirmed = ("6", start + 110, body)
+        visible += "\n15:11\n" + (body if change == "after-reply" else "其他回答")
     if change == "wrong-window":
         visible = visible.replace("20中山", "21中山")
     if change == "wrong-prompt":
@@ -1217,13 +1226,17 @@ def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
             store.add(message(8, start + 80, sender=ACCOUNT, text="人工已回复"))
         if change == "switched":
             store.account = "other"
+        if change == "different-header":
+            monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "changed"))
         agent.win.tap("enter")
         return {"ok": True, "conversation_id": CID}
 
     agent.core_send.send.side_effect = sender
     result = agent._send_text(store, store.names[PEER], CID, "岗位介绍", route="opening",
-                              recovery_dispatch=True, message_id="4", log_fn=MagicMock(), evidence={})
-    success = change in ("ok", "caret", "same-query", "wrapped", "empty-read")
+                              recovery_dispatch=True, message_id="4", log_fn=MagicMock(), evidence={},
+                              confirmed_reply=confirmed)
+    success = change in ("ok", "caret", "same-query", "wrapped", "empty-read", "after-reply",
+                         "unstable-wide-title", "initial-heading-veto")
     assert (result[0] == "sent") == success
     assert agent.win.tap.call_count == (2 if success else 1)
 
@@ -1367,7 +1380,7 @@ def test_find_original_turn_from_account_and_unique_inbound(client, name):
     assert agent._inbound_search_anchor(store, ACCOUNT, CID) is None
 
 
-@pytest.mark.parametrize("case", ["gap", "card", "older", "intervening", "takeover", "other-account", "duplicate",
+@pytest.mark.parametrize("case", ["gap", "three-part", "card", "older", "intervening", "takeover", "other-account", "duplicate",
                                   "paused", "delayed-text", "delayed-card", "delayed-expired", "delayed-unknown",
                                   "delayed-long", "delayed-rival", "delayed-newer", "delayed-too-old"])
 def test_rescan_opening_gap_once_from_the_original_outbox(client, monkeypatch, case):
@@ -1411,12 +1424,14 @@ def test_rescan_opening_gap_once_from_the_original_outbox(client, monkeypatch, c
     agent._brain.opening.return_value = {"ok":True, "version":"v", "items":[
         {"seq":1, "kind":"text", "content":body},
         {"seq":2, "kind":"location", "location":{"name":"正门","address":"面试点","lng":113.2,"lat":23.8}}]}
+    if case == "three-part":
+        agent._brain.opening.return_value["items"].append({"seq":3, "kind":"text", "content":"明天能来面试吗？"})
     audit = MagicMock()
     monkeypatch.setattr(agent, "log", audit)
     for _ in range(2):
         agent._reconcile_opening_gaps(store, {**CFG, "cooldown":2}, ACCOUNT, set())
     cards = ledger.pending_opening_cards(time.time()+30)
-    missing = case in ("gap", "delayed-text", "delayed-long")
+    missing = case in ("gap", "three-part", "delayed-text", "delayed-long")
     assert [card["text_id"] for card in cards] == ([CID + ":2"] if missing else [])
     assert agent._brain.log_receipt.call_count == int(missing)
     if case == "delayed-rival":
@@ -1486,6 +1501,146 @@ def test_timed_out_card_resumes_only_after_confirmed_opening_without_resending_t
         if sent:
             assert tuple(db.execute("SELECT state,attempts,message_id FROM opening_cards").fetchone()) == ("sent", 1, CID + ":6")
         assert outcomes == (["skipped", "skipped"] if sent and case != "question" else ["held", "held"])
+
+
+@pytest.mark.parametrize("case", [
+    "restart", "sent-but-crashed", "changed-after-crash", "uncertain", "stale", "changed-plan", "takeover", "paused",
+    "manual", "new-message", "namesake", "server-sent", "offline", "other-account", "no-audit",
+    "before-enter", "after-body", "already-card", "new-question", "first-invitation",
+])
+def test_complete_only_missing_opening_after_confirmed_agent_answer(client, monkeypatch, tmp_path, case):
+    agent, store, ledger = client
+    start = int(time.mktime((*time.localtime()[:3], 10, 0, 0, 0, 0, -1)))
+    now = start + 3300
+    monkeypatch.setattr(agent.time, "time", lambda: now)
+    ledger.queue_context(ACCOUNT, "before")
+    cfg = {**CFG, "_reply_mode_enabled": True, "cooldown": 0}
+    brain = MagicMock(reply_provider="agent")
+    brain.flow.return_value = {"nodes": []}
+    brain.plan_identity.return_value = {"opening": "v1"}
+    brain.opening_state.return_value = {"ok": case != "offline", "sent": case == "server-sent"}
+    brain.opening_card_permission.return_value = "allow"
+    body = "电子厂招聘，长白班，提供食宿，具体薪资请看以下内容。"
+    invite = "明天方便到公司面试入职吗？"
+    card = {"name": "广州夏园集合点", "address": "面试集合点", "lng": 113.5, "lat": 23.08}
+    opening = {"ok": True, "version": "v1", "items": [
+        {"seq": 1, "kind": "text", "content": body, "delay_ms": 0},
+        {"seq": 2, "kind": "location", "location": card, "delay_ms": 0},
+        {"seq": 3, "kind": "text", "content": invite, "delay_ms": 0},
+    ]}
+    brain.opening.return_value = opening
+    monkeypatch.setattr(agent, "_brain", brain)
+    monkeypatch.setattr(agent, "_flow_state", agent.flow_state_mod.FlowState(tmp_path / "flow.db"))
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / "greeted.json")
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: case != "other-account")
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "stable")
+    monkeypatch.setattr(agent, "_check_reply_mode", lambda *_: True)
+    monkeypatch.setattr(agent, "desktop_send_ready", lambda *_: (True, ""))
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID} if case == "takeover" else set())
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", True)
+    monkeypatch.setattr(agent.remote_cfg, "recipient_binding_account_active", lambda *_: True)
+    monkeypatch.setattr(agent.remote_cfg, "recipient_bindings", lambda *_: {})
+    monkeypatch.setattr(agent, "_refresh_recipient_recoveries", lambda *_: None)
+    greeting = "我已经添加了你，现在我们可以开始聊天了。"
+    store.add(message(1, start, text=greeting))
+    store.add(message(2, start + 2, sender=ACCOUNT, text="你好啊，你目前在哪个区，多大年龄呢"))
+    inbound = {**message(3, start + 33, text="20 中山"), "conv_name": "Asky"}
+    store.add(inbound)
+    assert ledger.record_incoming(inbound)
+    answer = "20岁可以的，周一到周六上午到广州夏园集合点面试，你打算哪天过来？"
+    if case == "first-invitation":
+        answer = "20岁可以的。长白班，包吃住，坐班为主，车间有空调。"
+    identity = agent._reply_plan_identity(cfg, inbound["text"], ACCOUNT)
+    ledger.save_reply_plan(CID, "3", identity, {"ok": True, "reply": answer, "parts": [answer]})
+    assert ledger.begin_reply_attempt("3", CID, "Agent", answer)
+    ledger.mark_sent("3", CID, "Agent", answer, verified=True)
+    store.add(message(4, now - 1, sender=ACCOUNT, text=answer))
+    with ledger._welcome_conn() as db:
+        if case != "no-audit":
+            db.execute("""INSERT INTO reply_recoveries
+                (conv_id,message_id,operator,reason,previous_status,requested_at,outcome,finished_at)
+                VALUES (?,'3','自动补回','按首次年龄地区问答和原私聊时间核对未发开场','held',?,'held',?)""",
+                (CID, start + 60, start + 90))
+        if case == "paused":
+            db.execute("INSERT INTO reply_queue_overrides(account_id,conv_id,paused,version) VALUES (?,?,1,'v')",
+                       (ACCOUNT, CID))
+    if case == "namesake":
+        store.names["other"] = "Asky"
+    if case == "changed-plan":
+        brain.plan_identity.return_value = {"opening": "v2"}
+    if case in ("manual", "new-message", "already-card"):
+        store.add(message(5, now, sender=PEER if case == "new-message" else ACCOUNT,
+                          kind=6 if case == "already-card" else 2, text="新消息"))
+    if case == "stale":
+        now += 3700
+    else:
+        now += 400  # The Agent reply is recent, but its inbound is over an hour old.
+    texts = []
+
+    def send(_store, name, cid, text, **options):
+        nonlocal now
+        assert cid == CID and name == "Asky"
+        if options.get("open_only"):
+            return "ready", "", ""
+        if options["route"] == "auto":
+            return "sent", "confirmed", CID + ":9"
+        if case == "before-enter":
+            store.add(message(5, now, sender=ACCOUNT, text="人工接待"))
+            assert not options["dispatch_guard"]()
+            options["evidence"]["unsent"] = True
+            return "blocked", agent._RECIPIENT_BLOCKED, ""
+        if case not in ("new-question", "first-invitation"):
+            assert options["dispatch_guard"]() and options["confirmed_reply"][0] == "4"
+        texts.append(text)
+        now += 8
+        if case != "uncertain":
+            store.add(message(5 + len(texts), now, sender=ACCOUNT, text=text))
+        if case in ("sent-but-crashed", "changed-after-crash", "uncertain"):
+            raise InterruptedError()
+        return "sent", "confirmed", f"{CID}:{5 + len(texts)}"
+
+    monkeypatch.setattr(agent, "_send_text", send)
+    native = MagicMock(return_value=("sent", "confirmed", CID + ":8"))
+    monkeypatch.setattr(agent, "_send_opening_card", native)
+    if case in ("new-question", "first-invitation"):
+        question = {**message(5, now - 10, text="工资多少"), "conv_name": "Asky"}
+        store.add(question)
+        ledger.record_incoming(question)
+        brain.chat.return_value = {"ok": True, "reply": "工资按岗位计算", "trace_id": "trace"}
+        agent.drain(store, cfg)
+        assert texts == ([body, invite] if case == "first-invitation" else [body])
+        assert native.call_count == 1 and brain.chat.call_count == 1
+        assert len(opening["items"]) == 3
+        return
+    if case in ("sent-but-crashed", "changed-after-crash", "uncertain"):
+        with pytest.raises(InterruptedError):
+            agent._reconcile_opening_gaps(store, cfg, ACCOUNT, set())
+    else:
+        agent._reconcile_opening_gaps(store, cfg, ACCOUNT, set())
+    if case == "after-body":
+        store.add(message(7, now + 1, text="先等一下"))
+    if case == "changed-after-crash":
+        opening["version"] = "v2"
+    restarted = load_reply_store(tmp_path / "reply.db")
+    restarted.queue_context(ACCOUNT, "after")
+    monkeypatch.setattr(agent, "rlog", restarted)
+    for _ in range(2):
+        now += 10
+        agent._reconcile_unconfirmed_openings(store, cfg, ACCOUNT, set())
+        agent._reconcile_opening_gaps(store, cfg, ACCOUNT, set())
+        agent._resume_opening_cards(store, cfg, ACCOUNT)
+    complete = case in ("restart", "sent-but-crashed")
+    assert texts == ([body] if complete or case in ("uncertain", "after-body", "changed-after-crash") else [])
+    assert native.call_count == int(complete)
+    if complete:
+        assert native.call_args.args[2] == card
+        assert restarted.opening_card_evidence(CID) == {CID + ":8"}
+        assert restarted.opening_texts(CID) == [body]
+    assert not brain.chat.called
+    with restarted._welcome_conn() as db:
+        assert tuple(db.execute("SELECT status,reply_text,attempts FROM reply_log WHERE message_id='3'").fetchone()) == (
+            "sent", answer, 1)
 
 
 def test_numeric_opening_sender_matches_only_the_signed_in_account(client):

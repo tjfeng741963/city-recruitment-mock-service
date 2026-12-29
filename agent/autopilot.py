@@ -2943,7 +2943,7 @@ def _recipient_hold_reason(evidence: dict, detail: str) -> str:
     return detail
 
 
-def _intake_exchange(store, account, cid, mid):
+def _intake_exchange(store, account, cid, mid, *, confirmed_reply=None):
     """An already-read first answer to our age/location question, bound to one private chat."""
     peer = _recipient_other(account, cid)
     if not peer or not _opening_account_matches(store, account):
@@ -2953,14 +2953,21 @@ def _intake_exchange(store, account, cid, mid):
         with closing(store._conn("message.db")) as db:
             rows = db.execute("""SELECT message_id,send_time,CAST(sender_id AS TEXT),content_type,content
                 FROM message_table WHERE conversation_id IN (?,?) AND content_type IS NOT 1011
-                ORDER BY send_time DESC,message_id DESC LIMIT 4""", (cid, reverse)).fetchall()
+                ORDER BY send_time DESC,message_id DESC LIMIT 5""", (cid, reverse)).fetchall()
+            if confirmed_reply:
+                if len(rows) != 4 or rows[0][2] != account or rows[0][3] not in (0, 2, 573):
+                    return None
+                sent = rows.pop(0)
+                if (str(sent[0]), _to_ts(sent[1]), _opening_outbound_text(sent[4])) != confirmed_reply:
+                    return None
             if (len(rows) != 3 or str(rows[0][0]) != str(mid)
                     or [row[2] for row in rows] != [peer, account, peer]
                     or any(row[3] not in (0, 2, 573) for row in rows)):
                 return None
             end, asked, start = (_to_ts(row[1]) for row in rows)
-            if (not start or not start <= asked < end <= start + 300
-                    or _history_day(start) != 0 or not 0 <= time.time() - end < RECOVERY_REPLY_MAX_AGE):
+            latest = confirmed_reply[1] if confirmed_reply else end
+            if (not start or not start <= asked < end <= start + 300 or not end <= latest <= end + RECOVERY_REPLY_MAX_AGE
+                    or _history_day(start) != 0 or not 0 <= time.time() - latest < RECOVERY_REPLY_MAX_AGE):
                 return None
             answer, prompt, greeting = ("".join(_read_message_text(row[4], row[3]).split()) for row in rows)
             if (not _CONTACT_GREETING.fullmatch(greeting) or len(greeting) < 12
@@ -2980,16 +2987,25 @@ def _intake_exchange(store, account, cid, mid):
             if len(others) > 100 or any("".join(_read_message_text(raw, kind).split()) == answer
                                         for kind, raw in others):
                 return None
-        return str(mid), start, asked, end, greeting, prompt, answer
+        return str(mid), start, asked, end, greeting, prompt, answer, confirmed_reply
     except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
         return None
 
 
 def _visible_intake(exchange, visible, frame):
-    _, start, _, _, greeting, prompt, answer = exchange
+    _, start, _, _, greeting, prompt, answer, confirmed_reply = exchange
     if not visible:
         visible = _read_recipient_ocr((frame,), "zh-Hans-CN")
     lines = ["".join(line.split()) for line in visible.splitlines() if line.strip()]
+    if confirmed_reply:
+        # The original turn is now followed by the exact confirmed Agent answer.
+        # Do not authorize a different chat just because the alias is unique.
+        _, stamp, body = confirmed_reply
+        clock = time.strftime("%H:%M", time.localtime(stamp))
+        suffix = _recipient_key(body)
+        return (len(suffix) >= 20 and any(
+            _recipient_key("".join(lines[i+1:])) in (suffix, _recipient_key(clock) + suffix)
+            for i, line in enumerate(lines) if line == answer))
     if not lines or lines[-1] != answer:
         return False
     # In a narrow pane the final particle can wrap to a single glyph that the
@@ -3029,10 +3045,14 @@ def _recover_intake_opening(store, account, row, name, cutoff):
             # An exhausted search must acquire new evidence before requeueing.
             # Recheck the exchange independently after normal navigation too.
             reason = "已在当前窗口核实原会话的加好友时间、问候及年龄地区答复"
-            if reason in prior:
+            if reason in prior or rlog.pending(limit=1):
                 return
             header = _chat_header_frame()
-            snapshot = _chat_transcript(header[0]) if header else None
+            if not header or monotonic() < getattr(store, "_next_intake_read", 0):
+                return
+            # Inspect at most one exhausted lookup on an idle audit, not once per poll.
+            store._next_intake_read = monotonic() + 60
+            snapshot = _chat_transcript(header[0])
             if (not snapshot or not _visible_intake(exchange, "", snapshot[1])
                     or _chat_header_frame() != header or _chat_transcript(header[0]) != snapshot):
                 return
@@ -3084,10 +3104,22 @@ def _recover_missing_direct_names(store: Store, cfg: dict, account: str, *, boun
         nickname = str(names[0].get(peer) or name)
         if not match_target({"conv_id": cid, "conv_name": nickname}, cfg["target"]):
             continue
-        if (row["scene"] == "开场" and row["error"] in (_AMBIGUOUS_RECIPIENT, _STUCK_SEARCH)
-                and re.fullmatch(r"[0-9]{2}岁?[\u4e00-\u9fff]{2,8}", "".join(row["in_text"].split()))):
-            _recover_intake_opening(store, account, row, name, cutoff)
-            continue
+        if (row["scene"] == "开场" and row["last_step"] == "recipient-blocked"
+                and row["error"] in (_AMBIGUOUS_RECIPIENT, _STUCK_SEARCH, _RECIPIENT_BLOCKED)
+                and re.fullmatch(r"[0-9]{2}岁?[\u4e00-\u9fff]{2,8}", "".join((row["in_text"] or "").split()))):
+            # The preceding age/location prompt is not a completed opening. A
+            # first title veto should retry the opening before answer-only recovery.
+            if row["error"] != _RECIPIENT_BLOCKED:
+                _recover_intake_opening(store, account, row, name, cutoff)
+                continue
+            if _search_needs_cursor(store, account, peer, search) or not _catchup_still_unanswered(store, account, row):
+                continue
+            with rlog._welcome_conn() as db:
+                prior = db.execute("SELECT 1 FROM reply_recoveries WHERE conv_id=? AND message_id=?",
+                                   (cid, row["message_id"])).fetchone()
+            if not prior and _intake_exchange(store, account, cid, row["message_id"]):
+                _recover_intake_opening(store, account, row, name, cutoff)
+                continue
         if _same_ambiguous_search(store, account, peer, row, name, search):
             continue
         local_remark = name in names[1].get(peer, ())
@@ -5442,6 +5474,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                capture_recipient: bool = False, prepare_draft: bool = False, evidence=None, dispatch_guard=None,
                retry_missing_heading: bool = False, recovery_term: str = "", recovery_dispatch: bool = False,
                posted_opening=None, prefer_opening: bool = False, unread_only: bool = False,
+               confirmed_reply=None,
                **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
     global _recipient_proof, _recipient_cursor_frame
@@ -5624,7 +5657,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     def same_anchor():
         if intake:
             return (_fresh_cursors(store, account) == cursors_before
-                    and _intake_exchange(store, account, cid, intake[0]) == intake
+                    and _intake_exchange(store, account, cid, intake[0], confirmed_reply=confirmed_reply) == intake
                     and not _search_needs_cursor(store, account, peer, name))
         if completed_pair:
             return completed_anchor() == completed_pair
@@ -6005,7 +6038,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                         raise _RecipientUnverified("foreground_changed_after_search")
                     if heading:
                         break
-            elif guard:
+            elif guard and not (intake and transcript and header_frame):
+                # Read intake already has the pane-local header and conversation
+                # frame. The wider title crop can also span the search field.
                 heading = _recipient_heading()
             if guard and not heading:
                 # 2026-12-08 产品决定：标题识别整条路线不再参与发送判定。
@@ -6120,7 +6155,9 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             draft_hint = hint[2] if hint and hint[:2] == (cid, opening_pair[0]) else body
         if (inbound_opening and not inbound_anchor and not opening_pair and not unread_only
                 and cid in cursors_before and cursors_before[cid][2] == 0):
-            intake = _intake_exchange(store, account, cid, context["message_id"])
+            intake = _intake_exchange(store, account, cid, context["message_id"], confirmed_reply=confirmed_reply)
+        if confirmed_reply and not intake:
+            return "blocked", _RECIPIENT_BLOCKED, ""
         if ((inbound_anchor or opening_pair or intake) and not _opening_account_matches(store, account)) or (
                 not inbound_anchor and not opening_pair and not intake and (cid not in cursors_before or cursors_before[cid][2] <= 0)):
             if evidence is not None:
@@ -6747,7 +6784,7 @@ def _opening_account_matches(store: Store, account: str) -> bool:
 
 
 def _opening_card_guard(store: Store, cid: str, account: str, source: tuple, version: str, seq: int,
-                        confirmed_frame=None, posted=None):
+                        confirmed_frame=None, posted=None, gap_current=None):
     proof = _recipient_proof
     bound = _recipient_binding_enabled
     binding = deepcopy(remote_cfg.recipient_bindings(account).get(cid)) if bound else None
@@ -6760,6 +6797,7 @@ def _opening_card_guard(store: Store, cid: str, account: str, source: tuple, ver
             same_session = bool(proof and proof[0] == cid and proof == _recipient_proof)
         return bool(same_session
                     and _opening_account_matches(store, account) and _reply_source_identity() == source
+                    and (gap_current is None or gap_current())
                     and (not posted or _posted_opening(store, account, cid, posted[5], posted[3]) == posted)
                     and _recipient_binding_enabled == bound
                     and (not bound or (remote_cfg.recipient_binding_account_active(account)
@@ -6971,6 +7009,32 @@ def _delayed_card_anchor(store, account, row, opening):
     return posted if posted and trigger[0] <= posted[2] else None
 
 
+def _intake_card_current(store, account, row, opening):
+    """A card for a recovered Agent reply belongs only to that exact, unchanged turn."""
+    cid = row["conv_id"]
+    mid = row["trigger_id"].rsplit(":", 1)[-1]
+    peer = _recipient_other(account, cid)
+    if not peer or rlog._queue_account != account:
+        return False
+    with rlog._welcome_conn() as db:
+        turn = db.execute("""SELECT msg_time,reply_text FROM reply_log selected
+            WHERE conv_id=? AND message_id=? AND status='sent' AND last_step='sent-confirmed' AND scene='Agent'
+            AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides WHERE account_id=? AND conv_id=selected.conv_id
+                            AND paused=1)""", (cid, mid, account)).fetchone()
+    if not turn:
+        return False
+    messages = _delivery_history(store, account, cid, mid, turn[0])
+    if not messages or len(messages) != 3:
+        return False
+    _, reply, body = messages
+    _, term, conflict = _recipient_search_choice(store, cid, allow_session=not _recipient_binding_enabled)
+    return (term and not conflict and not _search_needs_cursor(store, account, peer, term)
+            and reply[2] == body[2] == account and reply[3] in (0, 2, 573) and body[3] in (0, 2, 573)
+            and _opening_outbound_text(reply[4]) == _normalize_outbound_text(turn[1])
+            and f"{cid}:{body[0]}" == row["text_id"]
+            and _opening_outbound_text(body[4]) == _normalize_outbound_text(_first_opening_text(opening)))
+
+
 def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
     global _last_reply_at
     if not _brain or getattr(_brain, "reply_provider", "") != "agent":
@@ -7054,6 +7118,12 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
             if matches:
                 rlog.defer_opening_card(cid, seq, version, hold=False, detail="目标会话已有多条匹配位置卡，需核对落点")
                 continue
+        gap_current = None
+        if row["trigger_id"].startswith("opening:gap:"):
+            gap_current = lambda: _intake_card_current(store, account, row, opening)
+            if not gap_current():
+                rlog.defer_opening_card(cid, seq, version, hold=False, detail="等待补发开场的原私聊和最新出站核对")
+                continue
         binding = remote_cfg.recipient_bindings(account).get(cid) if _recipient_binding_enabled else None
         name = _resolve_recipient(store, cid, binding)[0] if binding else _recipient_term_for_send(store, cid)
         search = _recipient_search_term(store, peer, name, preserve=bool(binding))
@@ -7095,7 +7165,8 @@ def _resume_opening_cards(store: Store, cfg: dict, account: str) -> None:
             continue
 
         _attempt_opening_card(store, cid, seq, version, row["text_id"], card,
-                              *_opening_card_guard(store, cid, account, source, version, seq, posted=posted))
+                              *_opening_card_guard(store, cid, account, source, version, seq, posted=posted,
+                                                   gap_current=gap_current))
         return
 
 
@@ -7665,8 +7736,17 @@ def _reconcile_unconfirmed_openings(store: Store, cfg: dict, account: str, greet
         cid, finished = attempt["conv_id"], float(attempt["replied_at"] or 0)
         if not finished or _normalize_outbound_text(attempt["reply_text"]) != _normalize_outbound_text(expected):
             continue
-        history = _opening_history(store, account, cid, since=finished - 15)
-        matches = _opening_text_match(history or [], expected, until=finished + 2)
+        if attempt["message_id"].startswith("opening:gap:"):
+            # A reservation precedes desktop input. Only reconcile its own
+            # template version, in the original dispatch window.
+            if (not _body_and_location(opening)
+                    or attempt["message_id"].rsplit(":", 1)[0] != f"opening:gap:{opening['version']}"):
+                continue
+            since, until = math.floor(attempt["created_at"]), attempt["created_at"] + 90
+        else:
+            since, until = finished - 15, finished + 2
+        history = _opening_history(store, account, cid, since=since)
+        matches = _opening_text_match(history or [], expected, until=until)
         if len(matches) != 1 or len(history) >= 500:
             continue
         # Include the earlier card when this attempt was itself a duplicate.
@@ -7733,6 +7813,136 @@ def _reconcile_timed_out_cards(store, account, cfg):
                 (time.time(), cid, row["seq"], row["version"], row["text_id"], row["trigger_id"]))
 
 
+def _body_and_location(opening):
+    """Only the optional invitation can follow this recoverable pair."""
+    if not _first_opening_text(opening) or not opening.get("version") or opening.get("blocked") or opening.get("pending"):
+        return False
+    items = opening.get("items") or []
+    return bool((len(items) == 2 or (len(items) == 3 and items[2].get("kind") == "text"))
+                and items[1].get("kind") == "location" and _location_value(items[1].get("location")))
+
+
+def _already_invited(cid, opening, history):
+    """Keep the actual answer to the new question, omit only a redundant invitation."""
+    if not _body_and_location(opening) or len(opening["items"]) != 3 or not history:
+        return False
+    invitation = str(opening["items"][2].get("content") or "")
+    if "面试" not in invitation or not re.search(r"吗|[？?]", invitation):
+        return False
+    with rlog._welcome_conn() as db:
+        previous = db.execute("""SELECT reply_text,replied_at FROM reply_log WHERE conv_id=?
+            AND status='sent' AND last_step='sent-confirmed' AND scene='Agent'
+            AND replied_at>=? ORDER BY replied_at DESC LIMIT 1""",
+            (cid, time.time() - RECOVERY_REPLY_MAX_AGE)).fetchone()
+    if not previous or "面试" not in (previous[0] or "") or not re.search(
+            r"哪天|什么时候|几号|几点|方便吗|能来吗|[？?]", previous[0]):
+        return False
+    return any(0 <= previous[1] - _to_ts(stamp) <= 90
+               for _, stamp in _opening_text_match(history, previous[0]))
+
+
+def _complete_intake_opening(store, cfg, account, greeted, opening, row, history):
+    """Fill a proven first-turn gap without re-running chat or the trailing invitation."""
+    global _last_reply_at
+    cid, mid = row["conv_id"], row["message_id"]
+    peer = _recipient_other(account, cid)
+    if (not peer or not mid.isdigit() or not cfg.get("_reply_mode_enabled") or cfg.get("dry_run")
+            or len(history) != 2 or row["scene"] != "Agent" or row["last_step"] != "sent-confirmed"
+            or row["status"] != "sent" or row["attempts"] != 1 or not row["reply_text"]
+            or time.time() - _last_reply_at < float(cfg["cooldown"])):
+        return False
+    reply_id, stamp, kind, raw = history[0]
+    reply = _normalize_outbound_text(row["reply_text"])
+    confirmed = (str(reply_id), _to_ts(stamp), reply)
+    if (kind not in (0, 2, 573) or len(reply) < 20 or _opening_outbound_text(raw) != reply
+            or not 0 <= (row["replied_at"] or 0) - confirmed[1] <= 90):
+        return False
+    hint = row["dify_turn"] or _inbound_hint(dict(row))
+    identity = _reply_plan_identity(cfg, hint, account)
+    claim = f"opening:gap:{opening['version']}:{mid}"
+    with rlog._welcome_conn() as db:
+        plan = db.execute("""SELECT response_json FROM reply_plans p WHERE account_id=? AND conv_id=?
+            AND message_id=? AND attempted=1 AND identity=? AND json_valid(response_json)
+            AND EXISTS (SELECT 1 FROM reply_recoveries r WHERE r.conv_id=p.conv_id AND r.message_id=p.message_id
+                AND r.operator=? AND r.previous_status='held' AND r.outcome='held' AND r.finished_at IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM reply_log WHERE conv_id=p.conv_id AND message_id LIKE 'opening:gap:%')""",
+            (account, cid, mid, identity, rlog._CATCHUP_OPERATOR)).fetchone()
+    if not plan or not identity:
+        return False
+    response = json.loads(plan[0])
+    if (not isinstance(response, dict) or not response.get("ok") or response.get("parts") != [reply]
+            or response.get("medias") or response.get("location_card") or response.get("appointment_confirmation")):
+        return False
+    name, search, conflict = _recipient_search_choice(store, cid, allow_session=not _recipient_binding_enabled)
+    if (conflict or not name or not search or _search_needs_cursor(store, account, peer, search)
+            or not match_target({"conv_id": cid, "conv_name": name}, cfg["target"])
+            or _flow_store().get(cid) or not _is_first_contact(cid, greeted)):
+        return False
+    try:
+        if _load_flow():
+            return False
+    except FlowConfigUnavailable:
+        return False
+    source = _reply_source_identity()
+
+    def current():
+        if (rlog._queue_account != account or _reply_plan_identity(cfg, hint, account) != identity
+                or _sequence_block_reason(cid, cfg, source, store, name)
+                or _search_needs_cursor(store, account, peer, search)):
+            return False
+        messages = _delivery_history(store, account, cid, mid, row["msg_time"])
+        if not messages or len(messages) != 2 or str(messages[1][0]) != confirmed[0]:
+            return False
+        exchange = _intake_exchange(store, account, cid, mid, confirmed_reply=confirmed)
+        return bool(exchange and exchange[3] == row["msg_time"]
+                    and exchange[6] == "".join((row["in_text"] or "").split()))
+
+    if not current() or not desktop_send_ready("health")[0]:
+        return False
+    state = _brain.opening_state(cid)
+    if not isinstance(state, dict) or not state.get("ok") or state.get("sent") is not False:
+        return False
+    item = opening["items"][0]
+    body = item["content"]
+    # Reserve the opening independently of the completed Agent turn. An
+    # interrupted reservation is reconciled from WeCom, never sent twice.
+    with rlog._welcome_conn() as db:
+        db.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        reserved = db.execute(f"""INSERT OR IGNORE INTO reply_log
+            (conv_id,message_id,msg_time,scene,reply_text,status,last_step,created_at,replied_at,error)
+            SELECT conv_id,?,0,'开场',?,'unknown','unknown',?,?,? FROM reply_log selected
+            WHERE id=? AND conv_id=? AND message_id=? AND status='sent' AND last_step='sent-confirmed'
+              AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE} AND NOT {rlog._UNCERTAIN_CONVERSATION_SEND}
+              AND NOT EXISTS (SELECT 1 FROM reply_log WHERE conv_id=selected.conv_id AND scene='开场' AND status='sent')
+              AND NOT EXISTS (SELECT 1 FROM opening_cards WHERE conv_id=selected.conv_id)
+              AND NOT EXISTS (SELECT 1 FROM welcome_deliveries WHERE conv_id=selected.conv_id AND state<>'cancelled')
+              AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides WHERE account_id=? AND conv_id=selected.conv_id AND paused=1)""",
+            (claim, body, now, now, "开场补发预留，未回读到目标会话中唯一的新消息", row["id"], cid, mid, account)).rowcount
+    if not reserved:
+        return False
+    _last_reply_at = time.time()
+    evidence = {}
+    status, detail, receipt = _send_text(
+        store, name, cid, body, route="opening", part=1, message_id=mid, log_fn=log,
+        confirmed_reply=confirmed, evidence=evidence, recovery_dispatch=True,
+        recovery_term=name, dispatch_guard=current, capture_recipient=True)
+    if status != "sent" or not receipt or not receipt.startswith(cid + ":") or not receipt[len(cid) + 1:].isdigit():
+        if evidence.get("unsent"):
+            rlog.mark_skipped(claim, cid, detail)
+        else:
+            rlog.mark_unknown(claim, cid, detail, "开场", body)
+        return True
+    cards = _opening_card_entries(opening, 0, float(cfg["cooldown"]))
+    seq = int(item["seq"])
+    if rlog.record_opening_evidence(cid, receipt, claim, seq, body, cards, resolve_attempt=True):
+        greeted.add(cid)
+        _save_greeted(greeted)
+        trace = _brain.log_receipt(cid, seq, "text", "sent")
+        _brain.log_delivery(trace, "sent", session_key=cid, detail=detail, message_id=receipt)
+    return True
+
+
 def _reconcile_opening_gaps(store, cfg, account, greeted):
     """Rebuild a missing card task from an exact, still-current opening in the private outbox."""
     if (not _brain or getattr(_brain, "reply_provider", "") != "agent" or rlog._queue_account != account
@@ -7742,21 +7952,23 @@ def _reconcile_opening_gaps(store, cfg, account, greeted):
     _reconcile_timed_out_cards(store, account, cfg)
     cutoff = time.time() - RECOVERY_REPLY_MAX_AGE
     with rlog._welcome_conn() as db:
-        candidates = db.execute("""SELECT l.conv_id,l.message_id,l.conv_name,l.msg_time FROM reply_log l
-            WHERE (l.msg_time>=? OR (l.msg_time>=? AND l.status='held' AND l.scene='开场'
+        candidates = db.execute("""SELECT l.* FROM reply_log l
+            WHERE (l.msg_time>=? OR (l.replied_at>=? AND l.scene='Agent' AND l.status='sent')
+              OR (l.msg_time>=? AND l.status='held' AND l.scene='开场'
               AND l.last_step='recipient-blocked' AND l.attempts=0)) AND l.conv_id LIKE 'S:%'
               AND NOT EXISTS (SELECT 1 FROM opening_cards o WHERE o.conv_id=l.conv_id)
+              AND NOT EXISTS (SELECT 1 FROM reply_log gap WHERE gap.conv_id=l.conv_id
+                              AND gap.message_id LIKE 'opening:gap:%' AND gap.status='unknown')
               AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides o WHERE o.account_id=?
                               AND o.conv_id=l.conv_id AND o.paused=1)
               AND NOT EXISTS (SELECT 1 FROM reply_log newer WHERE newer.conv_id=l.conv_id
                               AND (newer.msg_time,newer.id)>(l.msg_time,l.id))
-            ORDER BY l.msg_time DESC""", (cutoff, time.time() - 48 * 3600, account)).fetchall()
+            ORDER BY l.msg_time DESC""", (cutoff, cutoff, time.time() - 48 * 3600, account)).fetchall()
     if not candidates:
         return
     opening = _brain.opening()
     expected = _first_opening_text(opening)
-    if (not expected or not opening.get("version") or len(opening["items"]) != 2
-            or opening["items"][1].get("kind") != "location" or not _location_value(opening["items"][1].get("location"))):
+    if not _body_and_location(opening):
         _opening_gap_blocked(store, "config", "opening_config")
         return
     excluded = set(remote_cfg.takeover_sessions()).union(remote_cfg.abandoned_sessions())
@@ -7772,6 +7984,8 @@ def _reconcile_opening_gaps(store, cfg, account, greeted):
             _opening_gap_blocked(store, row["message_id"], reason)
             continue
         matches = _opening_text_match(history, expected)
+        if not matches and _complete_intake_opening(store, cfg, account, greeted, opening, row, history):
+            return
         if (len(matches) != 1 or matches[0][0] != str(history[0][0])
                 or not row["msg_time"] <= _to_ts(matches[0][1]) <= time.time()):
             _opening_gap_blocked(store, row["message_id"], "history_conflict" if matches else "body_mismatch")
@@ -8945,7 +9159,10 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         now = time.monotonic()
         if now >= vars(store).get("_next_opening_audit", 0):
             store._next_opening_audit = now + 60
+            before_opening = _last_reply_at
             _reconcile_opening_gaps(store, cfg, account, greeted)
+            if _last_reply_at != before_opening:
+                return stats
         _restore_catchup(store, cfg, account)
         items = rlog.pending(include_failed=True, exclude_conversations=snapshot_deferred)
     if not items and snapshot_deferred and desktop_send_ready("health")[0]:
@@ -9370,6 +9587,8 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     first_contact = False
                 elif first_contact and (history is None or len(history) >= 500):
                     first_contact = str(mid).startswith("contact-added:") and history is None
+                elif first_contact and _already_invited(cid, opening, history):
+                    opening["items"] = opening["items"][:2]
         if unread_recovery:
             if opening and opening.get("pending"):
                 stats["blocked"] += 1
