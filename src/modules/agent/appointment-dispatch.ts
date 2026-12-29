@@ -166,8 +166,18 @@ function appointmentNotice(db: DatabaseSync, code: string, key: string, confirme
   const { noticeTemplate } = appointmentSettings(db, code);
   if (!validNoticeTemplate(noticeTemplate)) return;
   const location = noticeLocation(db, key, booking.position, booking.address);
-  const text = renderTemplate(noticeTemplate, {
-    姓名: booking.name, 手机号: booking.phone, 城市: booking.city, 面试日期: booking.date,
+  // Rebuild the same joint salutation for the initial response, retries and delivery checks.
+  const companions = confirmed && !noticeTemplate.includes("{手机号}") ? db.prepare(
+    `SELECT p.name FROM agent_multi_applicants p JOIN bridge_devices b USING(device_code,account_id)
+      JOIN agent_multi_applicant_drafts d USING(device_code,account_id,session_key,position_id)
+      JOIN json_each(d.people_json) j ON j.value->>'phone'=p.phone AND j.value->>'name'=p.name
+      WHERE p.device_code=? AND p.session_key=? AND p.position_id=? AND p.interview_date=? AND p.interview_time=?
+        AND d.accepted_date=p.interview_date AND d.accepted_time=p.interview_time AND p.phone<>?
+      ORDER BY p.id`).all(code,key,booking.position,booking.date,booking.time,booking.phone) : [];
+  const names = [booking.name, ...companions.map(person => String(person.name))].join("、");
+  const salutation = companions.length ? noticeTemplate.replace("{姓名}你好", "{姓名}你们好") : noticeTemplate;
+  const text = renderTemplate(salutation, {
+    姓名: names, 手机号: booking.phone, 城市: booking.city, 面试日期: booking.date,
     面试时间: booking.time, 面试地址: booking.address || location?.address || "待招聘老师确认",
   });
   if (!text || [...text].length > NOTICE_LIMIT || invalidTextControl(text)) return;

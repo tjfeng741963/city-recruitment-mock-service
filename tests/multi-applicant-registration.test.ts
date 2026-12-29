@@ -12,7 +12,7 @@ describe("Agent multi-applicant registration", () => {
   const primary = { name: "张三", phone: "13800138000" }, other = { name: "李四", phone: "13900139000" };
   let app: FastifyInstance, bridge: DeviceBridgeStore, deviceToken: string, positionId: number, date: string;
   const turns = new Map<string, string>();
-  const chat = async (input: string, turnId: string, receivedAt = new Date().toISOString()) => {
+  const chat = async (input: string, turnId: string, receivedAt = new Date().toISOString(), durable = false) => {
     if (!turns.has(turnId)) {
       const source = bridge.inboundEvent(code, `${cid}:${turnId}`, cid, input);
       const customerId = bridge.contact(code, cid, "小张");
@@ -21,7 +21,7 @@ describe("Agent multi-applicant registration", () => {
       turns.set(turnId, input);
     }
     const response = await app.inject({ method: "POST", url: "/api/v1/agent/chat", headers: { authorization: `Bearer ${deviceToken}` },
-      payload: { device_code: code, session_key: cid, text: input, turn_id: turnId, ordered_reply: true } });
+      payload: { device_code: code, session_key: cid, text: input, turn_id: turnId, ordered_reply: true, durable_appointment_delivery: durable } });
     expect(response.statusCode, response.body).toBe(200);
     return response.json();
   };
@@ -49,7 +49,7 @@ describe("Agent multi-applicant registration", () => {
     app.db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.interview_time','每天14:00') WHERE id=?").run(positionId);
   });
 
-  afterEach(async () => { await app?.close(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+  afterEach(async () => { vi.useRealTimers(); await app?.close(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
   const details = "张三 13800138000\n李四13900139000";
   it("adds both people to talent from the live chat route before confirmation without queueing group notices", async () => {
@@ -144,6 +144,115 @@ describe("Agent multi-applicant registration", () => {
     const context = JSON.stringify([{ role: "agent", at: at(step), reply: { messages: [{ type: "text", content: text }] } }]);
     app.db.prepare("UPDATE agent_session SET context_json=? WHERE session_key=?").run(context, cid);
   };
+
+  function groupFixture() {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-29T14:05:00+08:00"));
+    const point = { name: "测试集合点", address: "测试路28号", lng: 113.5, lat: 23.1 };
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
+      interview_time: "周一至周六 上午10点40分准时到", interview_points: [point],
+    }), positionId);
+    let id = 100;
+    const send = async (input: string, observed = true) => {
+      vi.advanceTimersByTime(5000);
+      const result = await chat(input, String(++id), new Date().toISOString(), true);
+      if (observed) for (const message of result.reply.messages) {
+        vi.advanceTimersByTime(5000);
+        bridge.observeOutbound(code, cid + ":" + ++id, cid, message.content, "小张", new Date().toISOString());
+      }
+      return result;
+    };
+    return { send, point };
+  }
+
+  const third = "王五 13700137000";
+  it.each(["同条", "分轮", "填表", "逐人补电话", "声明和姓名号码混合分行"])("组团报名%s：资料齐、人数和场次确认后才逐人转群", async mode => {
+    const { send, point } = groupFixture();
+    if (mode !== "声明和姓名号码混合分行") {
+      expect((await send("我们三个人一起报名")).reply.messages[0].content).toContain("3位");
+    }
+    const entries = ["张三 13800138000", "李四 13900139000", third];
+    let offer;
+    if (mode === "声明和姓名号码混合分行") {
+      offer = await send("我们三个人组团报名\n" + entries.join("\n").replaceAll(" ", "\n"));
+    } else if (mode === "分轮") {
+      await send(entries[0]);
+      await send(entries[1]);
+      expect((await send("好")).reply.messages[0].content).toContain("其余1位");
+      offer = await send(third);
+    } else if (mode === "逐人补电话") {
+      for (const entry of entries) {
+        const [name, number] = entry.split(" ");
+        expect((await send(name)).reply.messages[0].content).toContain(name + "的手机号");
+        offer = await send(number);
+      }
+    } else if (mode === "填表") {
+      offer = await send(entries.map(entry => {
+        const [name, number] = entry.split(" ");
+        return "名字：" + name + "\n年龄：23\n电话：" + number + "\n面试入职日期：明天";
+      }).join("\n\n"));
+    } else offer = await send(entries.join("\n"));
+    expect(offer.archive).toMatchObject({ ...primary, interview_confirmed: false });
+    expect(offer.reply.messages[0].content).toContain("2026-12-30（周三） 10:40，地点是测试集合点，3位都能来面试吗");
+    expect(groupCommands()).toEqual([]);
+    const result = await send("我们三个都能来");
+    expect(result).toMatchObject({ appointment_confirmation: true, location_card: point });
+    expect(result.reply.messages[0].content).toContain("张三、李四、王五你们好");
+    const active = await app.inject({ method: "GET", headers: { authorization: "Bearer " + deviceToken },
+      url: "/api/v1/agent/execution-traces/" + result.trace_id + "/appointment-delivery?device_code=" + code + "&session_key=" + encodeURIComponent(cid) });
+    expect(active.json()).toMatchObject({ active: true });
+    await send("好的");
+    const notices = groupCommands().map(row => String(row.content));
+    expect(notices).toHaveLength(3);
+    for (const entry of entries) expect(notices.filter(text => text.includes(entry) && text.includes(point.address))).toHaveLength(1);
+  });
+
+  it("第一份资料后直接追加另一份，保留原配对并重新询问两人", async () => {
+    const { send } = groupFixture();
+    const first = await send("张三 13800138000");
+    expect(first.reply.messages[0].content).toContain("你能来面试吗");
+    const next = await send("李四 13900139000");
+    expect(next.archive).toMatchObject({ ...primary, interview_confirmed: false });
+    expect(next.reply.messages[0].content).toContain("两位都能来面试吗");
+    await send("都可以");
+    expect(groupCommands().map(row => row.content)).toEqual([
+      expect.stringContaining("张三 13800138000"), expect.stringContaining("李四 13900139000"),
+    ]);
+  });
+
+  it.each(["李四", "李四、王五"])("部分人员退出后重新核对 %s，旧确认不能转群", async selection => {
+    const { send } = groupFixture();
+    await send(details + "\n" + third);
+    expect((await send("张三不来")).reply.messages[0].content).toContain("只发确定");
+    await send("好");
+    const offer = await send(selection);
+    expect(offer.reply.messages[0].content).toContain(selection === "李四" ? "李四能来面试吗" : "两位都能来面试吗");
+    expect(groupCommands()).toEqual([]);
+    await send("可以");
+    const lines = groupCommands().map(row => String(row.content));
+    expect(lines).toHaveLength(selection.split("、").length);
+    expect(lines.join()).not.toContain(primary.phone);
+    expect(lines[0]).toContain("李四 13900139000");
+    if (lines.length > 1) expect(lines[1]).toContain(third);
+  });
+
+  it("缺少点名追问的出站时，孤立号码不能替换主报名人", async () => {
+    const { send } = groupFixture();
+    await send("我们两个人报名\n张三 13800138000\n李四", false);
+    const answer = await send(other.phone);
+    expect(answer.reply.messages[0].content).toContain("确认每位");
+    expect(answer.archive).toMatchObject(primary);
+    await send("好");
+    expect(groupCommands()).toEqual([]);
+  });
+
+  it("同一号码报两个人时要求重新配对", async () => {
+    const { send } = groupFixture();
+    const answer = await send("张三 13800138000\n李四 13800138000");
+    expect(answer.reply.messages[0].content).toContain("确认每位");
+    await send("好");
+    expect(groupCommands()).toEqual([]);
+  });
 
   it("accepts a delivered natural invitation for both after a scheduling question", async () => {
     await chat(details, "20", at(20));

@@ -58,7 +58,7 @@ import { parseOpeningLocation } from "../../shared/opening-location.js";
 import { acceptsInterviewRegistration, interviewRegistrationDetails, interviewRegistrationReply, registrationForm, recruitmentAcknowledgement,
   recruitmentAckReply, requestsRegistrationDetails, registrationInvitation, registrationOfferPrefix, offeredRegistrationStillOpen } from "./recruitment-acknowledgement.js";
 import { recoverAppointmentGroupNotice } from "./appointment-group-recovery.js";
-import { prepareMultiApplicantRegistration, saveMultiApplicantRegistration, timingFeedback } from "./multi-applicant-registration.js";
+import { countLabel, prepareMultiApplicantRegistration, saveMultiApplicantRegistration, timingFeedback, validApplicantName } from "./multi-applicant-registration.js";
 
 /**
  * Agent 会话接口 + 调试台的后端（迁移 038 的消费侧）。
@@ -1645,7 +1645,10 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       ? latestRecruitmentOutbound(db, deviceCode, sessionKey, turnId, isEmojiOnly(input)) : undefined;
     const contact = contactFromHistory(history, input, directAppointment, deliveredRecruitment?.text ?? "");
     const savedContact = directAppointment && hasDeviceConversation ? consentDraft : undefined;
-    const statedName = backfillNameCandidates(input, false)[0];
+    const unsolicitedName = directAppointment && hasDeviceConversation && !savedContact?.name && !savedContact?.phone
+      && /^[\u4e00-\u9fa5]{2,4}[\s,，、:：]*1[3-9]\d{9}$/u.test(input.trim())
+      ? backfillNameCandidates(input, true, true).find(validApplicantName) : undefined;
+    const statedName = unsolicitedName || backfillNameCandidates(input, false)[0];
     const statedPhone = new Set(backfillPhoneCandidates(input));
     const registrationContact = directAppointment && hasDeviceConversation ? {
       name: statedName || text(savedContact?.name) || contact.name,
@@ -1805,7 +1808,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const multi = multiScope && prepareMultiApplicantRegistration(db, multiScope, input, turnId,
         consentDraft && { ...consentDraft, name: text(consentDraft.name), phone: text(consentDraft.phone),
           interview_date: consentDraft.interview_date, interview_time: consentDraft.interview_time, interview_confirmed: consentDraft.interview_confirmed },
-        activeInvitation);
+        activeInvitation, { facts, delivered: deliveredRecruitment?.text ?? "", previousQuestion, bareName: backfillNameCandidates(input, true)[0] });
       if (multi?.obsolete) {
         const reply = { skip: true, messages: [] };
         saveTrace("succeeded", { reply });
@@ -1867,7 +1870,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       // 主动报名只进入资料收集，不能代替对具体场次的确认。
       const startsRegistration = hasRegistrationContext && !consentDraft?.interview_confirmed && !multi
         && /^(?:我想|我要|我想要)报名(?:面试)?[。！!]*$/u.test(input.trim());
-      const directRegistration = acceptsRegistration || submittingDetails || startsRegistration;
+      const directRegistration = acceptsRegistration || submittingDetails || startsRegistration || Boolean(unsolicitedName && !activeInvitation);
       const form = registrationForm(row?.data_json);
       const previousRecruitmentMessage = acknowledgement ? getRecruitmentContext() : "";
       const unresolvedInvitation = acknowledgement && !sessionReset && !activeInvitation && latestOutbound
@@ -2113,7 +2116,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
       const locationChoice = !replyPayload.handoff && !replyPayload.done
         ? gatewayFallbackLocation ?? chooseAgentLocation(input, positionData, previousQuestion) : {};
       // A complete navigation label in the reply must travel with its configured map point.
-      if (!registrationOffer && !locationChoice.location && !locationChoice.clarify && !locationChoice.address && !replyPayload.skip
+      if (!registrationOffer && !multi?.message.startsWith(registrationOfferPrefix) && !locationChoice.location && !locationChoice.clarify && !locationChoice.address && !replyPayload.skip
           && !replyPayload.handoff && !replyPayload.done && !locationSendRefused.test(input)
           && !otherLocationRequest.test(input) && !/不用导航|不要定位|别发位置/u.test(input)) {
         const matches = flowLocationOptions(positionData).filter(point => replyPayload.messages.some(message =>
@@ -2217,10 +2220,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const modelConfirmed = replyPayload.interview.confirmed === true;
         const ambiguousEmoji = signal === "other" && isEmojiOnly(consentText);
         let invitation = recentInvitation();
-        if (!previousConfirmed && !multi && invitation?.immediate && (signal === "ack" || signal === "accept")
+        if (!previousConfirmed && (!multi || jointlyAccepted) && invitation?.immediate && (signal === "ack" || signal === "accept")
             && (invitation.deliveredText.startsWith(registrationOfferPrefix) || openingInvite) && !replyPayload.handoff && !replyPayload.done
             && !offeredRegistrationStillOpen(db, positionId, facts, invitation)) {
-          const alternative = registrationInvitation(db, positionId, facts, Date.now());
+          if (multi) multi.accepted = undefined;
+          const subject = multi ? countLabel(multi.people.length) + "都" : "你";
+          const alternative = registrationInvitation(db, positionId, facts, Date.now(), subject);
           replyPayload.messages = [{ type: "text", content: "原场次有变动。" + (alternative || "你哪天方便来面试？") }];
           replyPayload.skip = false;
           archive.interview_date = "";
@@ -2402,13 +2407,6 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
           confirmedPoint?.address ?? "",
           isAdmin(request) || body.preview === true ? "" : deviceCode,
         );
-        if (firstCompleteConfirmation) {
-          confirmationDelivery = privateAppointmentNotice(db, deviceCode, sessionKey);
-          if (confirmationDelivery) {
-            replyPayload.messages = [{ type: "text", content: confirmationDelivery.text }];
-            replyPayload.skip = false;
-          }
-        }
         if (deviceCode && archive.interview_confirmed && !samePositionArchive?.interview_confirmed) noteAppointmentConfirmation(db, deviceCode, sessionKey);
         const notified = db.prepare("SELECT group_notified FROM agent_archive WHERE session_key=?")
           .get(sessionKey) as { group_notified: number };
@@ -2430,6 +2428,13 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         }
         if (multi && multiScope) saveMultiApplicantRegistration(db, multiScope, turnId, multi, archive,
           confirmedPoint?.address || archiveRow?.interview_address || "");
+        if (firstCompleteConfirmation) {
+          confirmationDelivery = privateAppointmentNotice(db, deviceCode, sessionKey);
+          if (confirmationDelivery) {
+            replyPayload.messages = [{ type: "text", content: confirmationDelivery.text }];
+            replyPayload.skip = false;
+          }
+        }
       }
 
       // 保存经过预约确认校验后的输出，下一轮与实际回复保持一致。
