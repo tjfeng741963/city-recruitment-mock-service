@@ -5474,7 +5474,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                capture_recipient: bool = False, prepare_draft: bool = False, evidence=None, dispatch_guard=None,
                retry_missing_heading: bool = False, recovery_term: str = "", recovery_dispatch: bool = False,
                posted_opening=None, prefer_opening: bool = False, unread_only: bool = False,
-               confirmed_reply=None,
+               confirmed_reply=None, verified_followup: bool = False,
                **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
     global _recipient_proof, _recipient_cursor_frame
@@ -5696,7 +5696,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             current_name, current_search, _ = _recipient_search_choice(store, cid, allow_cursor_hint=cursor_guard)
             if current_name != name or current_search != original_search:
                 return False
-        if cursor_guard:
+        if cursor_guard or verified_followup:
             if not header_frame or not _opening_account_matches(store, account):
                 return False
             if _chat_header_frame() != header_frame:
@@ -6022,7 +6022,13 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                         event("history_verification_blocked", check="anchor_changed_after_read")
                         raise _RecipientUnverified("ambiguous_search_target")
                     event("original_inbound_verified", inbound_id=(opening_pair or inbound_anchor or intake)[0])
-            if guard and retry_missing_heading:
+            if verified_followup:
+                # A reviewed private turn needs the actual chat pane throughout
+                # the send. The wider title crop can include the search field.
+                header_frame = _chat_header_frame()
+                if not header_frame or not search_enter_frame or header_frame[0] != search_enter_frame[0]:
+                    raise _RecipientUnverified("foreground_changed_after_search")
+            elif guard and retry_missing_heading:
                 # Search already proved which main window was used. Allow its
                 # header to finish rendering without repeating any input.
                 hwnd = search_before[0] if search_before else 0
@@ -6042,7 +6048,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 # Read intake already has the pane-local header and conversation
                 # frame. The wider title crop can also span the search field.
                 heading = _recipient_heading()
-            if guard and not heading:
+            if guard and not heading and not verified_followup:
                 # 2026-12-08 产品决定：标题识别整条路线不再参与发送判定。
                 # 见 docs/收件人核验-OCR路线废弃-20261208.md。真实昵称里的 emoji、
                 # 结尾 `.`、`℃`、U+3164 占位符让「绿色徽章 + 文字边界」这套像素判据
@@ -6187,6 +6193,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         stage = str(exc) or phase
         if evidence is not None and not send_enter_verified and core_step < 4:
             evidence["unsent"] = True
+            if stage == "changed_after_heading" and core_step == 1 and route == "auto" and not cursor_guard:
+                evidence["heading_before_paste"] = True
             if stage == "send" and (inbound_anchor or opening_pair) and not send_enter_dispatched:
                 evidence["search_stuck"] = True
             elif stage in ("search", "search_did_not_close", "inbound_not_visible", "history_row_unverified",
@@ -8794,6 +8802,46 @@ def _unsent_text_plan(store, account, row):
         return False
 
 
+def _reviewed_followup_plan(store, account, row, identity, search):
+    """Recheck a reserved single text without clearing its crash protection."""
+    cid, mid = row["conv_id"], row["message_id"]
+    with rlog._welcome_conn() as db:
+        plan = db.execute("""SELECT p.*,r.operator,r.previous_error,
+                   (SELECT COUNT(*) FROM reply_recoveries WHERE conv_id=p.conv_id AND message_id=p.message_id) reviews
+            FROM reply_plans p LEFT JOIN reply_recoveries r USING(conv_id,message_id)
+            WHERE p.account_id=? AND p.conv_id=? AND p.message_id=? AND p.attempted=1""",
+                          (account, cid, mid)).fetchone()
+        if not plan:
+            return None
+        previous = db.execute("""SELECT reply_text FROM reply_log WHERE conv_id=? AND msg_time<?
+            AND scene='Agent' AND last_step='sent-confirmed' ORDER BY msg_time DESC,id DESC LIMIT 1""",
+                              (cid, row["msg_time"])).fetchone()
+    # The resident may only retry a fresh draft. An operator can separately
+    # review an older pre-paste veto through --verified-unsent --title-recovery.
+    age_limit = 600 if plan["operator"] == "自动补回" else 4 * 3600
+    if (not previous or not previous[0] or plan["reviews"] != 1 or plan["previous_error"] != _RECIPIENT_BLOCKED
+            or plan["identity"] != identity or account != rlog._queue_account or row["scene"] != "Agent"
+            or _reply_source_identity()[0] != "agent" or not remote_cfg.recipient_binding_account_active(account)
+            or not 0 <= time.time() - plan["created_at"] <= age_limit or _history_day(row["msg_time"]) != 0
+            or not search or _search_needs_cursor(store, account, _recipient_other(account, cid), search)
+            or _picker_search_held(account, cid, search) or not _catchup_still_unanswered(store, account, row)):
+        raise ValueError("未发答复的会话、时效或岗位核验失败")
+    result = json.loads(plan["response_json"])
+    body = result.get("reply")
+    if (not result.get("ok") or result.get("skip") or not isinstance(body, str) or result.get("parts") != [body]
+            or result.get("medias") or result.get("plan") or result.get("location_card")
+            or result.get("appointment_confirmation") or core_send.split_media_marks(body)[1]
+            or not _unsent_text_plan(store, account, {**row, "draft": body})):
+        raise ValueError("无法确认只有一条未发文字")
+    with closing(store._conn("message.db")) as db:
+        prior = db.execute("""SELECT content,content_type FROM message_table WHERE conversation_id=?
+            AND CAST(sender_id AS TEXT)=? AND send_time<? ORDER BY send_time DESC,message_id DESC LIMIT 1""",
+                           (cid, account, row["msg_time"])).fetchone()
+    if not prior or _read_message_text(*prior).strip() != previous[0].strip():
+        raise ValueError("原私聊的上条出站与程序回执不一致")
+    return result
+
+
 def _restore_opening_answer(store, cfg, account, cutoff):
     """Restore a text-only answer after the opening and location have both been verified."""
     if _recipient_binding_enabled or rlog._queue_account != account:
@@ -9268,6 +9316,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         reviewed_opening = recovery_step == "opening-review-queued"
         opening_review = rlog.opening_review(account, cid, mid) if reviewed_opening else None
         reviewed_title_recovery = recovery_step == "reviewed-title-recovery-queued"
+        verified_followup = False
         title_recovery = recovery_step == "title-recovery-queued" or reviewed_title_recovery
         recovering = reviewed_title_recovery or recovery_step in ("recovery-queued", "recipient-recovery-queued") or (
             title_recovery and it.get("scene") != "开场"
@@ -10065,7 +10114,13 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         stats["blocked"] += 1
                         continue
                     try:
-                        res = rlog.load_reply_plan(cid, mid, plan_identity) if plan_identity and not dry else None
+                        res = None
+                        if plan_identity and not dry:
+                            if reviewed_title_recovery and managed:
+                                res = _reviewed_followup_plan(store, account, it, plan_identity, search)
+                                verified_followup = res is not None
+                            if res is None:
+                                res = rlog.load_reply_plan(cid, mid, plan_identity)
                         if res is None:
                             sent_summary = _flow_summary(cid) if flow is not None else (rlog.opening_texts(cid) or None)
                             res = _brain.chat(hint, cid, sent_summary=sent_summary, **chat_kwargs)
@@ -10252,10 +10307,16 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         reviewed_send_options = {}
         if reviewed_title_recovery:
             def authorize_reviewed_send() -> bool:
+                if verified_followup and (_history_day(it["msg_time"]) != 0
+                        or rlog.delivery_paused(account, cid, mid)
+                        or _search_needs_cursor(store, account, peer, search)):
+                    return False
                 return (match_target(it, cfg["target"]) and _reply_source_identity() == chat_source
                         and _recovered_name_still_safe(store, account, cid, it, name))
 
             reviewed_send_options = {"authorize": authorize_reviewed_send, "authorize_before_paste": authorize_reviewed_send}
+            if verified_followup:
+                reviewed_send_options["verified_followup"] = True
         confirmed_parts = 0
         confirmed_outbounds = set()
         text_recorded = False
@@ -10452,11 +10513,15 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                         level="info" if ok_card else "warning",
                         scope="media", message_id=mid, trace_id=trace)
             else:
-                if status == "blocked" and send_evidence.get("deferred") and not confirmed_parts:
+                if verified_followup:
+                    # Keep the reservation on every veto, including a dispatch
+                    # race. A deferred or failed recovery must not re-arm it.
+                    rlog.mark_held(mid, cid, detail, scene)
+                elif status == "blocked" and send_evidence.get("deferred") and not confirmed_parts:
                     rlog.defer_reply_attempt(mid, cid, "catchup-after-opening" if reopening else recovery_step)
                     stats["deferred"] += 1
                     continue
-                if (status == "blocked" and detail == _RECIPIENT_ALIAS_MISSING
+                elif (status == "blocked" and detail == _RECIPIENT_ALIAS_MISSING
                         and send_evidence.get("unsent") and not confirmed_parts):
                     if not rlog.mark_recipient_blocked(mid, cid, detail, reserved_unsent=True):
                         rlog.mark_held(mid, cid, detail, scene)
@@ -10466,6 +10531,14 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     if not (recoverable and not confirmed_parts
                             and rlog.mark_recipient_blocked(mid, cid, hold_reason, reserved_unsent=True)):
                         rlog.mark_held(mid, cid, detail, scene)
+                        if (managed and not recovering and not catchup and not reopening and not opening_claimed
+                                and scene == "Agent" and plan_identity and chat_source and chat_source[0] == "agent"
+                                and send_evidence.get("heading_before_paste") and send_evidence.get("unsent")
+                                and len(parts) == 1 and not (agent_card or agent_medias or dify_plan or medias)):
+                            outcome = rlog.queue_reply_recovery(
+                                cid, str(mid), reason="窗口核验在粘贴前拦截单条文字", operator="自动补回",
+                                title_recovery=True)
+                            log("followup_recovery", scope="queue", message_id=mid, outcome=outcome)
                 else:
                     rlog.mark_failed(mid, cid, detail, scene, text)
                     if track_stall and status == "failed":

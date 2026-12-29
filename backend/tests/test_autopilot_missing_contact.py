@@ -3808,6 +3808,151 @@ def test_reviewed_recovery_compares_original_single_symbol(client, monkeypatch, 
     assert agent._missing_name_recovery_history(store, ACCOUNT, CID, row) is None
 
 
+@pytest.mark.parametrize("case", ["initial", "stable", "missing", "switch", "before-enter"])
+def test_private_followup_window_check(client, monkeypatch, case):
+    agent, store, _ = client
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", True)
+    monkeypatch.setattr(agent.remote_cfg, "recipient_binding_account_active", lambda account: account == ACCOUNT)
+    monkeypatch.setattr(agent.remote_cfg, "recipient_bindings", lambda *_: {})
+    monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
+    monkeypatch.setattr(agent, "_foreground_sample", lambda: {"window_class": "WeWorkWindow", "foreground_pid": 5})
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[
+        (1, b"before"), (1, b"query"), (1, b"query"), None]))
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: object())
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: None if case == "missing" else (1, "chat"))
+    monkeypatch.setattr(agent, "_outbound_snapshot", MagicMock(side_effect=[{}, {"4": "报名信息"}]))
+    monkeypatch.setattr(agent.win, "tap", MagicMock(), raising=False)
+    monkeypatch.setattr(agent.win, "hotkey", MagicMock(), raising=False)
+
+    def sender(_store, term, body, *, expect_id, verify_db, log):
+        assert term == store.names[PEER] and expect_id == CID
+        log("步骤0 前台就位")
+        agent.win.hotkey("ctrl", "v")
+        agent.win.tap("enter")
+        log("步骤1 已回车进入会话")
+        if case == "switch":
+            monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "other"))
+        agent.win.hotkey("ctrl", "v")
+        log("步骤3 输入框校验通过")
+        if case == "before-enter":
+            monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "other"))
+        agent.win.tap("enter")
+        return {"ok": True, "conversation_id": CID}
+
+    agent.core_send.send.side_effect = sender
+    evidence = {}
+    result = agent._send_text(store, store.names[PEER], CID, "报名信息", route="auto",
+                              recovery_dispatch=case != "initial", verified_followup=case != "initial",
+                              message_id="3", log_fn=MagicMock(), evidence=evidence)
+    assert bool(evidence.get("heading_before_paste")) == (case == "initial")
+    assert result[0] == ("sent" if case == "stable" else "blocked")
+    assert agent.win.tap.call_count == (2 if case == "stable" else 1)
+    assert agent.win.hotkey.call_count == (2 if case in ("stable", "before-enter") else 1)
+
+
+@pytest.mark.parametrize("case", [
+    "auto", "reviewed-old", "unreviewed-old", "again", "newer", "human", "other-chat",
+    "unverified-prior", "takeover", "paused", "collision", "changed-job", "unknown",
+    "expired", "next-day", "before-paste", "deferred", "attachment",
+])
+def test_private_followup_after_pre_paste_veto(client, monkeypatch, tmp_path, case):
+    agent, store, ledger = client
+    now = int(time.mktime((*time.localtime()[:3], 16, 0, 0, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: now)
+    name = store.names[PEER]
+    prior = "周三上午有面试，你方便过来吗？"
+    draft = "麻烦发一下姓名和手机号，我帮你登记预约。"
+    ledger.queue_context(ACCOUNT, "before")
+    assert ledger.record_incoming(message(1, now - 140, text="明天面试吗"))
+    ledger.mark_sent(1, CID, "Agent", prior, verified=case != "unverified-prior")
+    store.add(message(2, now - 110, sender=ACCOUNT, text=prior))
+    incoming = {**message(3, now - 40, text="好的，明天有时间"), "conv_name": name}
+    store.add(incoming)
+    assert ledger.record_incoming(incoming)
+    cfg = {**CFG, "cooldown": 0, "_reply_mode_enabled": True}
+    brain = MagicMock(reply_provider="agent")
+    brain.plan_identity.return_value = {"position_id": 1}
+    brain.flow.return_value = {"nodes": []}
+    brain.chat.return_value = {"ok": True, "reply": draft, "parts": [draft], "medias": [],
+                               "scene": "Agent", "trace_id": "original"}
+    monkeypatch.setattr(agent, "_brain", brain)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", True)
+    monkeypatch.setattr(agent, "_check_reply_mode", lambda *_: True)
+    monkeypatch.setattr(agent, "find_data_dir", lambda: store.data_dir)
+    monkeypatch.setattr(agent, "_flow_state", agent.flow_state_mod.FlowState(tmp_path / "flow.db"))
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    agent._save_greeted({CID})
+    monkeypatch.setattr(agent.remote_cfg, "recipient_binding_account_active", lambda account: account == ACCOUNT)
+    monkeypatch.setattr(agent.remote_cfg, "recipient_bindings", lambda *_: {})
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    monkeypatch.setattr(agent.core_send, "split_media_marks", lambda body: (body, []))
+    sent = []
+
+    def send(_store, recipient, cid, body, **options):
+        assert (recipient, cid, body) == (name, CID, draft)
+        sent.append(body)
+        if len(sent) == 1 or case == "again":
+            if case != "unknown":
+                options["evidence"].update(unsent=True, heading_before_paste=not case.endswith("-old"))
+            return "blocked", agent._RECIPIENT_BLOCKED, ""
+        assert options["dispatch_guard"]()
+        if case == "deferred":
+            options["evidence"].update(unsent=True, deferred="round_changed")
+            return "blocked", agent._RECOVERY_ROUND_CHANGED, ""
+        if case == "before-paste":
+            store.add(message(4, now, sender=ACCOUNT, text="已人工回复"))
+            assert not options["authorize_before_paste"]()
+            return "blocked", agent._RECIPIENT_BLOCKED, ""
+        assert options["authorize_before_paste"]() and options["authorize"]()
+        store.add(message(4, now, sender=ACCOUNT, text=body))
+        return "sent", "confirmed", "4"
+
+    monkeypatch.setattr(agent, "_send_text", send)
+    assert agent.drain(store, cfg)["blocked"] == 1
+    assert sent == [draft]
+    now += 5400 if case.endswith("-old") else 20
+    if case == "reviewed-old":
+        assert ledger.queue_reply_recovery(CID, "3", operator="reviewer", reason="pre-paste verified",
+                                           title_recovery=True) == "queued"
+    if case == "newer":
+        store.add(message(4, now, text="我刚才已经登记了"))
+    if case == "human":
+        store.add(message(4, now, sender=ACCOUNT, text="已经登记了"))
+    if case == "other-chat":
+        store.add(message(4, now, cid="S:self_account_other", sender=ACCOUNT, text=draft))
+    if case == "takeover":
+        monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID})
+    if case == "paused":
+        item = ledger.queue_snapshot(ACCOUNT)["items"][0]
+        with ledger._welcome_conn() as db:
+            db.execute("""INSERT INTO reply_queue_overrides(account_id,conv_id,version,paused)
+                          VALUES (?,?,?,1)""", (ACCOUNT, CID, item["version"]))
+    if case == "collision":
+        store.names["other"] = name
+    if case == "changed-job":
+        brain.plan_identity.return_value = {"position_id": 2}
+    if case == "attachment":
+        with ledger._welcome_conn() as db:
+            db.execute("UPDATE reply_plans SET response_json=json_set(response_json,'$.medias',json_array('file'))")
+    if case in ("next-day", "expired"):
+        now += 86400 if case == "next-day" else 610
+    restarted = load_reply_store(tmp_path / "reply.db")
+    restarted.queue_context(ACCOUNT, "after")
+    monkeypatch.setattr(agent, "rlog", restarted)
+    restarted.recover_interrupted_replies()
+    result = agent.drain(store, cfg)
+    assert result["sent"] == int(case in ("auto", "reviewed-old"))
+    now += 30
+    agent.drain(store, cfg)
+    assert len(sent) == (2 if case in ("auto", "reviewed-old", "again", "before-paste", "deferred") else 1)
+    brain.chat.assert_called_once()
+    if case in ("auto", "reviewed-old", "again"):
+        assert len(restarted.recent_reply_recoveries()) == 1
+        assert restarted.recent_reply_recoveries()[0]["outcome"] == ("held" if case == "again" else "sent")
+
+
 @pytest.mark.parametrize("changed", [None, "late-outbound", "before-enter", "newer-inbound", "newer-attachment", "name-changed", "db-moved", "parser-error", "location-card", "invalid-card", "marker-name", "marker-address", "overflow-card"])
 def test_reviewed_title_recovery_reaches_resident_send_only_for_same_unanswered_turn(client, monkeypatch, tmp_path, changed):
     agent, store, ledger = client
