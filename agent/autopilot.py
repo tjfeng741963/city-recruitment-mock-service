@@ -2987,24 +2987,55 @@ def _intake_exchange(store, account, cid, mid):
 
 def _visible_intake(exchange, visible, frame):
     _, start, _, _, greeting, prompt, answer = exchange
+    if not visible:
+        visible = _read_recipient_ocr((frame,), "zh-Hans-CN")
     lines = ["".join(line.split()) for line in visible.splitlines() if line.strip()]
-    if not lines or lines[-1] != answer or greeting + prompt not in "".join(lines[:-1]):
+    if not lines or lines[-1] != answer:
+        return False
+    # In a narrow pane the final particle can wrap to a single glyph that the
+    # reader omits. Keep the complete question up to the end of that line.
+    preceding = "".join(lines[:-1])
+    if greeting + prompt not in preceding and not (
+            prompt.endswith("呢") and any(line.endswith(prompt[:-1]) for line in lines[:-1])
+            and greeting + prompt[:-1] in preceding):
         return False
     clocks = _read_recipient_ocr((frame,), "en-US")
     minutes = ["".join(line.split()) for line in clocks.splitlines()]
-    return [s for s in minutes if re.fullmatch(r"\d{1,2}:\d{2}", s)] == [time.strftime("%H:%M", time.localtime(start))]
+    return [s.lstrip("0") for s in minutes if re.fullmatch(r"\d{1,2}:\d{2}", s)] == [
+        time.strftime("%H:%M", time.localtime(start)).lstrip("0")]
 
 
 def _recover_intake_opening(store, account, row, name, cutoff):
     """Allow one audited retry on new transcript evidence, including after an older catch-up."""
     cid, mid = row["conv_id"], row["message_id"]
-    if (account != rlog._queue_account or not _catchup_still_unanswered(store, account, row)
-            or not _intake_exchange(store, account, cid, mid)
-            or _search_needs_cursor(store, account, _recipient_other(account, cid), name)):
+    if account != rlog._queue_account or not _catchup_still_unanswered(store, account, row):
+        return
+    exchange = _intake_exchange(store, account, cid, mid)
+    if not exchange or _search_needs_cursor(store, account, _recipient_other(account, cid), name):
         return
     initial = "按首次年龄地区问答和原私聊时间核对未发开场"
     retry_search = row["error"] == _STUCK_SEARCH
-    reason = "复核搜索框焦点变化后的原私聊问答和时间" if retry_search else initial
+    search_retry = "复核搜索框焦点变化后的原私聊问答和时间"
+    reason = search_retry if retry_search else initial
+    previous = [rlog._CATCHUP_AUDIT_REASON]
+    if retry_search:
+        previous.append(initial)
+        with rlog._welcome_conn() as db:
+            prior = {r[0] for r in db.execute("SELECT reason FROM reply_recoveries WHERE conv_id=? AND message_id=?",
+                                              (cid, mid))}
+        if search_retry in prior:
+            # An exhausted search must acquire new evidence before requeueing.
+            # Recheck the exchange independently after normal navigation too.
+            reason = "已在当前窗口核实原会话的加好友时间、问候及年龄地区答复"
+            if reason in prior:
+                return
+            header = _chat_header_frame()
+            snapshot = _chat_transcript(header[0]) if header else None
+            if (not snapshot or not _visible_intake(exchange, "", snapshot[1])
+                    or _chat_header_frame() != header or _chat_transcript(header[0]) != snapshot):
+                return
+            previous.append(search_retry)
+    placeholders = ",".join("?" for _ in previous)
     with rlog._welcome_conn() as db:
         db.execute("BEGIN IMMEDIATE")
         changed = db.execute(f"""UPDATE reply_log AS selected SET status='pending',
@@ -3019,9 +3050,8 @@ def _recover_intake_opening(store, account, row, name, cutoff):
             AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides WHERE account_id=? AND conv_id=selected.conv_id AND paused=1)
             AND NOT EXISTS (SELECT 1 FROM reply_recoveries WHERE conv_id=selected.conv_id
                 AND message_id=selected.message_id AND (finished_at IS NULL OR operator<>? OR outcome IS NOT 'held'
-                    OR reason NOT IN (?,?)))""",
-            (row["id"], cid, mid, row["error"], cutoff, account, rlog._CATCHUP_OPERATOR,
-             rlog._CATCHUP_AUDIT_REASON, initial if retry_search else rlog._CATCHUP_AUDIT_REASON)).rowcount
+                    OR reason NOT IN ({placeholders})))""",
+            (row["id"], cid, mid, row["error"], cutoff, account, rlog._CATCHUP_OPERATOR, *previous)).rowcount
         if changed:
             db.execute("""INSERT INTO reply_recoveries
                 (conv_id,message_id,operator,reason,previous_status,previous_error,requested_at)

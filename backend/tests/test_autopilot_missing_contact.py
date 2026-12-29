@@ -1103,7 +1103,7 @@ def test_mirrored_contact_still_checks_for_independent_namesakes(client, case):
 
 @pytest.mark.parametrize("change", ["ok", "same-name", "same-minute", "same-answer", "answered", "wrong-window",
                                     "wrong-time", "wrong-prompt", "new-message", "switched", "restarted",
-                                    "caret", "same-query", "stuck-again"])
+                                    "caret", "same-query", "stuck-again", "wrapped", "empty-read"])
 def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
     agent, store, ledger = client
     start = int(time.mktime((*time.localtime()[:3], 15, 9, 32, 0, 0, -1)))
@@ -1153,6 +1153,16 @@ def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
         assert ledger.begin_reply_attempt("4", CID, "开场")
         if change == "stuck-again":
             assert ledger.mark_recipient_blocked("4", CID, agent._STUCK_SEARCH, reserved_unsent=True)
+            monkeypatch.setattr(agent, "_chat_header_frame", lambda: None)
+            agent._recover_missing_direct_names(store, CFG, ACCOUNT)
+            assert not ledger.pending()
+            monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "stable"))
+            monkeypatch.setattr(agent, "_chat_transcript", lambda *_: ("region", b"chat"))
+            monkeypatch.setattr(agent, "_read_recipient_ocr", lambda images, lang:
+                                "15:09" if lang == "en-US" else greeting + "\n" + question[:-1] + "\n20中山")
+            agent._recover_missing_direct_names(store, CFG, ACCOUNT)
+            assert ledger.begin_reply_attempt("4", CID, "开场")
+            assert ledger.mark_recipient_blocked("4", CID, agent._STUCK_SEARCH, reserved_unsent=True)
             agent._recover_missing_direct_names(store, CFG, ACCOUNT)
             assert not ledger.pending()
             return
@@ -1178,9 +1188,17 @@ def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
         visible = visible.replace("20中山", "21中山")
     if change == "wrong-prompt":
         visible = visible.replace("哪个区", "哪个市")
+    if change == "wrapped":
+        visible = visible.replace("年龄呢", "年龄")
+
+    reads = []
+
     def recognize(images, lang):
         if lang == "en-US":
             return "15:19" if change == "wrong-time" else "15:09"
+        reads.append(lang)
+        if change == "empty-read" and len(reads) == 1:
+            return ""
         return visible
 
     monkeypatch.setattr(agent, "_read_recipient_ocr", recognize)
@@ -1205,7 +1223,7 @@ def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
     agent.core_send.send.side_effect = sender
     result = agent._send_text(store, store.names[PEER], CID, "岗位介绍", route="opening",
                               recovery_dispatch=True, message_id="4", log_fn=MagicMock(), evidence={})
-    success = change in ("ok", "caret", "same-query")
+    success = change in ("ok", "caret", "same-query", "wrapped", "empty-read")
     assert (result[0] == "sent") == success
     assert agent.win.tap.call_count == (2 if success else 1)
 
