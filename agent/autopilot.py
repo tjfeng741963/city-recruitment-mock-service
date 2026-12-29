@@ -3871,6 +3871,31 @@ def _search_has_competitor(peer: str, term: str, owners: dict, session_aliases) 
             or any(owner != peer and competes(alias) for alias, owner in session_aliases))
 
 
+def _search_owners(store, peer, names):
+    """A WeChat directory mirror is not a second WeCom recipient. Keep every independent owner."""
+    contacts, remarks, owners = names
+    nickname = contacts.get(peer)
+    if not nickname:
+        return owners
+    key = _recipient_key(nickname)
+    if len(owners.get(key, ())) != 2 or peer not in owners[key]:
+        return owners
+    mirror = next(iter(owners[key] - {peer}))
+    if not mirror or mirror in remarks or contacts.get(mirror) != nickname:
+        return owners
+    try:
+        with closing(store._conn("user.db")) as db:
+            linked = db.execute("""SELECT 1 FROM user_table u
+                JOIN wechat_contactV1 w ON w.wxid=u.unionid
+                WHERE u.id=? AND w.wxid=? AND u.name=? AND w.name=u.name
+                  AND NOT EXISTS (SELECT 1 FROM user_table x WHERE x.id=w.wxid
+                                  OR (x.unionid=w.wxid AND x.id<>u.id))
+                LIMIT 2""", (peer, mirror, nickname)).fetchall()
+    except (AttributeError, OSError, TypeError, sqlite3.Error):
+        return owners
+    return {**owners, key: {peer}} if len(linked) == 1 else owners
+
+
 def _search_needs_cursor(store: Store, account: str, peer: str, term: str) -> bool:
     """Search can also select a different contact's remark or a group title."""
     # Even a unique emoji can leave the previous chat open. Short queries also
@@ -3883,7 +3908,7 @@ def _search_needs_cursor(store: Store, account: str, peer: str, term: str) -> bo
         return True
     try:
         sessions = store.sessions(limit=-1, with_names=False)
-        return _search_has_competitor(peer, term, names[2], _session_aliases(account, sessions))
+        return _search_has_competitor(peer, term, _search_owners(store, peer, names), _session_aliases(account, sessions))
     except (OSError, sqlite3.Error, AttributeError, TypeError):
         return True
 

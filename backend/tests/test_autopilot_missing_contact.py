@@ -1080,13 +1080,39 @@ def test_read_after_failed_unread_navigation_needs_visible_pair_once(client, mon
     assert not agent._restore_history_search(store, CFG, ACCOUNT, start - 1)
 
 
+@pytest.mark.parametrize("case", ["mirror", "unlinked", "shared", "different-name", "real-peer", "group", "second-chat"])
+def test_mirrored_contact_still_checks_for_independent_namesakes(client, case):
+    agent, store, _ = client
+    name = "🦄Example_C🦄"
+    store.names = {PEER: name, "mirror": name}
+    with closing(store._conn("user.db")) as db, db:
+        db.execute("CREATE TABLE user_table(id,name,unionid)")
+        db.execute("CREATE TABLE wechat_contactV1(wxid,name)")
+        db.execute("INSERT INTO user_table VALUES (?,?,?)", (PEER, name, "" if case == "unlinked" else "mirror"))
+        db.execute("INSERT INTO wechat_contactV1 VALUES (?,?)", ("mirror", "Other" if case == "different-name" else name))
+        if case == "shared":
+            db.execute("INSERT INTO user_table VALUES ('someone','Other','mirror')")
+        if case == "real-peer":
+            db.execute("INSERT INTO user_table VALUES ('mirror','Other','')")
+    if case == "group":
+        store.session_rows.append({"id": "R:other", "name": "Example 招聘"})
+    if case == "second-chat":
+        store.names["another"] = name
+    assert agent._search_needs_cursor(store, ACCOUNT, PEER, "Example") == (case != "mirror")
+
+
 @pytest.mark.parametrize("change", ["ok", "same-name", "same-minute", "same-answer", "answered", "wrong-window",
                                     "wrong-time", "wrong-prompt", "new-message", "switched", "restarted"])
 def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
     agent, store, ledger = client
     start = int(time.mktime((*time.localtime()[:3], 15, 9, 32, 0, 0, -1)))
     monkeypatch.setattr(agent.time, "time", lambda: start + 900)
-    store.names = {PEER: "🦄Example_C🦄"}
+    store.names = {PEER: "🦄Example_C🦄", "wxmirror": "🦄Example_C🦄"}
+    with closing(store._conn("user.db")) as db, db:
+        db.execute("CREATE TABLE user_table(id,name,unionid)")
+        db.execute("CREATE TABLE wechat_contactV1(wxid,name)")
+        db.execute("INSERT INTO user_table VALUES (?,?,'wxmirror')", (PEER, store.names[PEER]))
+        db.execute("INSERT INTO wechat_contactV1 VALUES ('wxmirror',?)", (store.names[PEER],))
     ledger.queue_context(ACCOUNT, "before")
     greeting = "我已经添加了你，现在我们可以开始聊天了。"
     question = "你好啊，你目前在哪个区 ，多大年龄呢"
