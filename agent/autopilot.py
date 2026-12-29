@@ -2994,9 +2994,11 @@ def _visible_intake(exchange, visible, frame):
         return False
     # In a narrow pane the final particle can wrap to a single glyph that the
     # reader omits. Keep the complete question up to the end of that line.
-    preceding = "".join(lines[:-1])
+    # Windows OCR also renders the printed 龄 as its variant 齡.
+    prompt_lines = [line.replace("年齡", "年龄") for line in lines[:-1]]
+    preceding = "".join(prompt_lines)
     if greeting + prompt not in preceding and not (
-            prompt.endswith("呢") and any(line.endswith(prompt[:-1]) for line in lines[:-1])
+            prompt.endswith("呢") and any(line.endswith(prompt[:-1]) for line in prompt_lines)
             and greeting + prompt[:-1] in preceding):
         return False
     clocks = _read_recipient_ocr((frame,), "en-US")

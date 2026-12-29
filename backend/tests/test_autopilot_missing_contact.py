@@ -1159,7 +1159,7 @@ def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
             monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1, "stable"))
             monkeypatch.setattr(agent, "_chat_transcript", lambda *_: ("region", b"chat"))
             monkeypatch.setattr(agent, "_read_recipient_ocr", lambda images, lang:
-                                "15:09" if lang == "en-US" else greeting + "\n" + question[:-1] + "\n20中山")
+                                "15:09" if lang == "en-US" else greeting + "\n你好啊，你目前在哪个区，多大年齡\n20中山")
             agent._recover_missing_direct_names(store, CFG, ACCOUNT)
             assert ledger.begin_reply_attempt("4", CID, "开场")
             assert ledger.mark_recipient_blocked("4", CID, agent._STUCK_SEARCH, reserved_unsent=True)
@@ -1189,7 +1189,7 @@ def test_read_age_and_city_after_welcome(client, monkeypatch, tmp_path, change):
     if change == "wrong-prompt":
         visible = visible.replace("哪个区", "哪个市")
     if change == "wrapped":
-        visible = visible.replace("年龄呢", "年龄")
+        visible = visible.replace("年龄呢", "年齡")
 
     reads = []
 
