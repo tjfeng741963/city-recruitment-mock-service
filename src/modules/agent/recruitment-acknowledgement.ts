@@ -81,14 +81,14 @@ function nextInterview(db: DatabaseSync, positionId: number, facts: Record<strin
   }
 }
 
-export function registrationInvitation(db: DatabaseSync, positionId: number, facts: Record<string, unknown>, now: number) {
+export function registrationInvitation(db: DatabaseSync, positionId: number, facts: Record<string, unknown>, now: number, subject = "你") {
   const slot = nextInterview(db, positionId, facts, now);
   if (!slot) return;
   const weekday = "日一二三四五六"[new Date(slot.date).getUTCDay()];
   const label = slot.date + "（周" + weekday + "）";
   const pointName = slot.point || slot.regularPoint;
   const place = pointName ? "，地点是" + pointName : "";
-  const question = (at: string) => `${registrationOfferPrefix}${label} ${at}${place}，你能来面试吗？`;
+  const question = (at: string) => `${registrationOfferPrefix}${label} ${at}${place}，${subject}能来面试吗？`;
   const prompt = question(slot.time);
   return appointmentSlotFromPrompt(prompt, slot.date, slot.point ? slot.time : slot.hours) ? prompt : question(slot.start);
 }
