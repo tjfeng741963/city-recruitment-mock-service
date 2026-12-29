@@ -2771,6 +2771,185 @@ def test_recover_model_gateway_once_before_any_send(client, monkeypatch, case):
         assert not agent._restore_generation_failure(store, CFG, ACCOUNT, now - 86400)
 
 
+GATEWAY_ERROR = "Agent 暂停，待人工处理：ValueError: 模型返回 HTTP 502：unavailable"
+
+
+def _gateway_hold(client, monkeypatch, age=70, question="你不是劳务公司的吗？工资怎么直发"):
+    agent, store, ledger = client
+    now = int(time.time())
+    ledger.queue_context(ACCOUNT, "run")
+    row = message(1, now - 7200, text=question)
+    row["conv_name"] = " 旅"
+    store.add(row)
+    ledger.record_incoming(row)
+    ledger.mark_held("1", CID, GATEWAY_ERROR)
+    with ledger._welcome_conn() as db:
+        db.execute("UPDATE reply_log SET replied_at=? WHERE message_id='1'", (now - age,))
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "wal_signature", lambda *_: "stable")
+    monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("agent", "v"))
+    monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", set)
+    monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
+    return now
+
+
+@pytest.mark.parametrize("case", ["delay", "restart", "recovered", "other-source", "takeover", "prior-send"])
+def test_generation_retry_rearms_only_with_evidence_or_persistent_backoff(client, monkeypatch, case):
+    agent, store, ledger = client
+    now = _gateway_hold(client, monkeypatch)
+    assert agent._restore_generation_failure(store, CFG, ACCOUNT, now - 86400)
+    ledger.mark_held("1", CID, GATEWAY_ERROR)
+    ledger.queue_context(ACCOUNT, "restart")
+    with ledger._welcome_conn() as db:
+        age = 70 if case in ("restart", "recovered", "other-source") else 960
+        db.execute("UPDATE reply_log SET replied_at=? WHERE message_id='1'", (now - age,))
+        if case == "prior-send":
+            db.execute("UPDATE reply_recoveries SET outcome='sent'")
+    if case == "takeover":
+        monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID})
+    if case in ("recovered", "other-source"):
+        store._last_model_success = (ACCOUNT, ("agent", "other" if case == "other-source" else "v"), now)
+    expected = case in ("delay", "recovered")
+    assert agent._restore_generation_failure(store, CFG, ACCOUNT, now - 86400) == expected
+    assert not agent._restore_generation_failure(store, CFG, ACCOUNT, now - 86400)
+    assert len(ledger.recent_reply_recoveries()) == 1 + int(expected)
+
+
+@pytest.mark.parametrize("case", ["opening", "human", "newer", "pending-card", "wrong-turn", "wrong-card",
+                                  "changed-time", "greeting", "changed-body", "wrong-peer"])
+def test_gateway_after_opening_requires_exact_original_history(client, monkeypatch, case):
+    agent, store, ledger = client
+    now = _gateway_hold(client, monkeypatch, question="你好" if case == "greeting" else "工资怎么直发？")
+    if case == "changed-time":
+        with ledger._welcome_conn() as db:
+            db.execute("UPDATE reply_log SET msg_time=msg_time-1")
+        assert not agent._restore_generation_failure(store, CFG, ACCOUNT, now - 86400)
+        return
+    store.add(message(2, now - 100, sender=ACCOUNT, text="人工回复" if case == "changed-body" else "招聘正文"))
+    store.add(message(3, now - 90, sender=PEER if case == "wrong-peer" else ACCOUNT,
+                      kind=2 if case == "wrong-card" else 6, text="位置"))
+    ledger.record_opening_evidence(CID, CID + ":2", "9" if case == "wrong-turn" else "1", 1, "招聘正文",
+                                   [(2, "v1", now, "ready" if case == "pending-card" else "sent", CID + ":3")])
+    if case in ("human", "newer"):
+        store.add(message(4, now - 10, sender=ACCOUNT if case == "human" else PEER, text="新消息"))
+    assert agent._restore_generation_failure(store, CFG, ACCOUNT, now - 86400) == (case == "opening")
+    if case == "opening":
+        ledger.queue_context(ACCOUNT, "restart")
+        ledger.hold_before(now - 3600)
+        assert [row["message_id"] for row in ledger.pending()] == ["1"]
+        assert ledger.confirmed_opening_outbounds(CID) == {CID + ":2", CID + ":3"}
+
+
+@pytest.mark.parametrize("case", ["reissued", "after-search", "manual", "takeover", "late-reply", "model", "fallback", "echo"])
+def test_generation_recovery_drains_only_the_answer_once(client, monkeypatch, tmp_path, case):
+    agent, store, ledger = client
+    now = _gateway_hold(client, monkeypatch, age=1000)
+    store.names[PEER] = " 旅"
+    store.add(message(2, now - 1200, sender=ACCOUNT, text="招聘正文"))
+    store.add(message(3, now - 1195, sender=ACCOUNT, kind=6, text="位置"))
+    ledger.record_opening_evidence(CID, CID + ":2", "1", 1, "招聘正文", [(2, "v1", now, "sent", CID + ":3")])
+    if case in ("reissued", "after-search", "manual"):
+        with ledger._welcome_conn() as db:
+            if case == "after-search":
+                db.execute("""INSERT INTO reply_recoveries
+                    (conv_id,message_id,operator,reason,previous_status,requested_at,outcome,outcome_error,finished_at)
+                    VALUES (?, '1', '自动补回', ?, 'held', ?, 'held', ?, ?)""",
+                    (CID, ledger._CATCHUP_AUDIT_REASON, now - 3000, agent._STUCK_SEARCH, now - 2990))
+            db.execute("""INSERT INTO reply_recoveries
+                (conv_id,message_id,operator,reason,previous_status,requested_at,outcome,outcome_error,finished_at)
+                VALUES (?, '1', ?, ?, 'held', ?, 'held', ?, ?)""",
+                (CID, "人工" if case == "manual" else "自动补回",
+                 "零出站已复核，在同一稳定画面内核对原私聊标题和独有来信" if case == "after-search" else ledger._CATCHUP_AUDIT_REASON,
+                 now - 1210, GATEWAY_ERROR, now - 1000))
+    if case == "manual":
+        assert not agent._restore_generation_failure(store, CFG, ACCOUNT, now - 86400)
+        return
+    assert agent._restore_generation_failure(store, CFG, ACCOUNT, now - 86400)
+    ledger.queue_context(ACCOUNT, "another-run")
+    brain = MagicMock(reply_provider="agent")
+    brain.flow.return_value = {"nodes": []}
+    brain.plan_identity.return_value = {"provider": "agent"}
+
+    def chat(*args, **kwargs):
+        if case == "takeover":
+            monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID})
+        if case == "late-reply":
+            store.add(message(4, now, sender=ACCOUNT, text="我已经回复过"))
+        return {"ok": True, "reply": "招聘正文" if case == "echo" else "工厂直接发工资。", "trace_id": "answer",
+                "detail": "example-chat 50ms" if case == "model" else " 0ms"}
+
+    brain.chat.side_effect = chat
+    sent = []
+
+    def send(_store, _name, cid, body, **kwargs):
+        if not kwargs["dispatch_guard"]():
+            return "blocked", "已回复", ""
+        sent.append((cid, body))
+        return "sent", "confirmed", CID + ":5"
+
+    monkeypatch.setattr(agent, "_brain", brain)
+    monkeypatch.setattr(agent, "_send_text", send)
+    monkeypatch.setattr(agent, "_guard_recipient", True)
+    monkeypatch.setattr(agent, "_flow_state", agent.flow_state_mod.FlowState(tmp_path / "flow.db"))
+    monkeypatch.setattr(agent, "GREET_STATE", tmp_path / ".greeted.json")
+    monkeypatch.setattr(agent, "_check_reply_mode", lambda *_: True)
+    cfg = {**CFG, "cooldown": 0, "_reply_mode_enabled": True}
+    agent.drain(store, cfg)
+    agent.drain(store, cfg)
+    assert sent == ([] if case in ("late-reply", "takeover", "echo") else [(CID, "工厂直接发工资。")])
+    assert hasattr(store, "_last_model_success") == (case == "model")
+    brain.opening.assert_not_called()
+    brain.chat.assert_called_once()
+    assert brain.chat.call_args.kwargs["sent_summary"] == ["招聘正文"]
+    assert brain.chat.call_args.kwargs["turn_id"] == "1"
+
+
+@pytest.mark.parametrize("case", ["resume", "takeover", "expired", "changed", "wrong-account", "newer", "prior"])
+def test_web_resume_rechecks_held_model_turn_on_main_thread(client, monkeypatch, case):
+    agent, store, ledger = client
+    now = _gateway_hold(client, monkeypatch, age=5)
+    bridge = MagicMock(device_code="local")
+    heartbeat = agent.RuntimeHeartbeat(bridge)
+    heartbeat.observe("online", ACCOUNT, "ready")
+    version = ledger.queue_snapshot(ACCOUNT)["items"][0]["version"]
+    command = {"action": "resume", "account_id": ACCOUNT if case != "wrong-account" else "other",
+               "epoch": heartbeat.queue_epoch, "conv_id": CID, "id": "restart-1",
+               "version": version if case != "changed" else "old",
+               "created_at": (now - (121 if case == "expired" else 0)) * 1000}
+    if case == "prior":
+        with ledger._welcome_conn() as db:
+            db.execute("INSERT INTO reply_queue_controls VALUES (?,?,?,?,?,?)",
+                       ("restart-1", ACCOUNT, heartbeat.queue_epoch, "rejected", "已拒绝", now))
+    bridge._request.return_value = {"controls": [command, command]}
+    heartbeat.sync_queue()
+    assert not ledger.pending()
+    if case == "takeover":
+        monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID})
+    if case == "newer":
+        store.add(message(2, now, text="不用了"))
+    for _ in range(2):
+        heartbeat.resume_generation(store, CFG, ACCOUNT)
+        heartbeat.sync_queue()
+    receipts = ledger.queue_receipts(ACCOUNT, heartbeat.queue_epoch)
+    assert len(receipts) == 1
+    assert (receipts[0]["status"] == "applied") == (case == "resume")
+    assert len(ledger.pending()) == len(ledger.recent_reply_recoveries()) == int(case == "resume")
+
+
+@pytest.mark.parametrize("kind,scale", [(2, 1), (2, 1000), (1011, 1), (1011, 1000)])
+def test_two_friend_events_straddling_a_minute_are_ambiguous(client, monkeypatch, kind, scale):
+    agent, store, _ = client
+    start = int(time.mktime((*time.localtime()[:3], 18, 0, 1, 0, 0, -1)))
+    monkeypatch.setattr(agent.time, "time", lambda: start + 3900)
+    store.names = {PEER: "张先生", "rival": "。"}
+    greeting = "我已经添加了你，现在我们可以开始聊天了。"
+    store.add(message(1, start, text=greeting))
+    store.add(message(2, start + 10, text="你好"))
+    assert agent._opening_clock_pair(store, ACCOUNT, CID)
+    store.add(message(3, (start - 2) * scale, cid=f"S:{ACCOUNT}_rival", sender="rival", kind=kind, text=greeting))
+    assert agent._opening_clock_pair(store, ACCOUNT, CID) is None
+
+
 @pytest.mark.parametrize("case", ["match", "later", "takeover", "other-question", "negative", "wrong-invite"])
 def test_merged_visit_ack_recovery_requires_matching_chat_history_once(client, monkeypatch, case):
     agent, store, ledger = client
