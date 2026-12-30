@@ -20,6 +20,7 @@ export type MultiApplicantScope = { code: string; account: string; session: stri
 type Archive = Applicant & { city: string; interview_confirmed: boolean; interview_date: string; interview_time: string };
 type DraftRow = { expected_count: number; people_json: string; accepted_date: string; accepted_time: string; last_turn_id: string };
 type Prepared = {
+  completeSubmission?: boolean;
   people: Applicant[]; expected?: number; primary?: Applicant; accepted?: Slot; message: string; ambiguous?: boolean; single?: boolean; obsolete?: boolean;
 };
 
@@ -244,7 +245,13 @@ export function prepareMultiApplicantRegistration(db: DatabaseSync, scope: Multi
     message = registrationInvitation(db, scope.position, facts, Date.now(), label + "都")
       || `${label}的报名资料已收到。请问${label}打算哪天几点来面试？`;
   }
-  return { people: list, expected, primary, accepted, message };
+  const completeSubmission = !!primary && !missing.length && remaining <= 0 && !asksSchedule && !uncertainty.test(normalized)
+    && !changedPlans.test(normalized) && !limitedAttendance.test(normalized) && matches.length > 0
+    && (draft?.expected === list.length || size === list.length || matches.length === list.length)
+    && lines.every(line => !/^面试入职日期\s*:/u.test(line)
+      || /^面试入职日期\s*:\s*(?:今天|明天|后天|(?:\d{4}[-年/])?\d{1,2}[-月/]\d{1,2}[日号]?)?$/u.test(line))
+    && detailLines.every(line => matches.some(match => match[0].trim() === line) || groupSize(line) === list.length && /报名/u.test(line));
+  return { people: list, expected, primary, accepted, message, completeSubmission };
 }
 
 export function saveMultiApplicantRegistration(db: DatabaseSync, scope: MultiApplicantScope, turnId: string, prepared: Prepared, archive: Archive, address: string) {

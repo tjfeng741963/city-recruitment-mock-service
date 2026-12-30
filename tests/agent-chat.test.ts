@@ -690,7 +690,7 @@ describe("agent chat routes", () => {
     return fixture;
   }
 
-  it.each(["分开发", "填表"])("岗位报名表%s后按中文分钟邀约，确认后只生成一份带地址的群名单", async mode => {
+  it.each(["分开发", "填表"])("岗位报名表%s后按唯一可约场次直接登记，只生成一份带地址的群名单", async mode => {
     const form = "麻烦填一下报名信息，好了发给我哈~（姓名和电话填一下就行）\n名字：\n年龄：\n电话：\n面试入职日期：";
     const f = scheduledRegistration("我想报名", "2026-12-29T14:00:00+08:00");
     const factory = app.db.prepare("INSERT INTO factories(factory_name) VALUES ('测试集合点') RETURNING id").get()!;
@@ -719,12 +719,38 @@ describe("agent chat routes", () => {
     } else {
       offer = await answer(form, "名字：陈小雨\n年龄：\n电话：13800138000\n面试入职日期：");
     }
-    expect(offer.archive).toMatchObject({ name: "陈小雨", phone: "13800138000", interview_confirmed: false });
-    expect(offer.reply.messages[0].content).toContain("2026-12-30（周三） 10:40");
-    expect(group()).toHaveLength(0);
-    const booked = await answer(offer.reply.messages[0].content, "好");
-    expect(booked).toMatchObject({ appointment_confirmation: true, location_card: point });
+    expect(offer.archive).toMatchObject({ name: "陈小雨", phone: "13800138000", interview_confirmed: true });
+    expect(offer.reply.messages[0].content).toContain("2026-12-30 10:40");
+    expect(offer.reply.messages[0].content).not.toMatch(/能来|确定|待安排/);
+    expect(offer).toMatchObject({ appointment_confirmation: true, location_card: point });
+    await answer(offer.reply.messages[0].content, "好");
     expect(group()).toEqual([{ content: "【已约面试】陈小雨 13800138000 · 测试集合点 · 普工 · 12/30 10:40 · " + point.address }]);
+  });
+
+  it.each(["指定日期", "主动填表", "当天休息", "当天多场", "人工接管", "后来取消"])("带日期报名表核对岗位日历和最新消息 %s", async change => {
+    const input = "名字：陈小雨\n年龄：23\n电话：13800138000\n面试入职日期：后天";
+    const f = scheduledRegistration(input, "2026-12-29T14:00:00+08:00");
+    app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
+      interview_time: "每天10:40", interview_points: [factoryPoint],
+      interview_extra_slots: change === "当天多场"
+        ? [{ date: "2026-12-31", start: "14:00", end: "14:30", point: factoryPoint.name }] : [],
+    }), positionId);
+    if (change !== "主动填表") observeRecruitmentText(f, detailsRequest);
+    if (change === "当天休息") app.db.prepare("INSERT INTO service_position_holidays(position_id,holiday_date) VALUES (?,'2026-12-31')").run(positionId);
+    if (change === "人工接管") app.db.prepare("UPDATE agent_conversations SET takeover=1 WHERE device_code=?").run(f.code);
+    if (change === "后来取消") {
+      f.recordInbound("457", "取消报名");
+      app.db.prepare("UPDATE agent_messages SET wecom_inbound_id='457' WHERE content='取消报名'").run();
+    }
+    const args = { ordered_reply: true, durable_appointment_delivery: true };
+    const result = (await f.chat(args)).json();
+    const booked = change === "指定日期" || change === "主动填表";
+    if (booked) {
+      expect(result).toMatchObject({ appointment_confirmation: true, location_card: factoryPoint,
+        archive: { interview_confirmed: true, interview_date: "2026-12-31", interview_time: "10:40" } });
+      expect((await f.chat(args)).json().trace_id).toBe(result.trace_id);
+    } else expect(result.appointment_confirmation).toBeUndefined();
+    expect(app.db.prepare("SELECT 1 FROM bridge_commands WHERE contact_id='R:registration'").all()).toHaveLength(booked ? 1 : 0);
   });
 
   function namedMeetingPoint(change: string) {
@@ -766,31 +792,21 @@ describe("agent chat routes", () => {
     return { f, bridge };
   }
 
-  it.each(["ready", "other", "closed", "human", "disabled"])("带全名的集合点报名已回待安排时只在原私聊补问一次 %s", async change => {
-    const { f, bridge } = pendingMeetingPoint(change);
+  it.each(["ready", "other", "closed", "human", "disabled"])("资料齐全时历史复聊不再询问能否到场 %s", async change => {
+    const { f } = pendingMeetingPoint(change);
     if (change === "disabled") setRecontactDevice(app.db, f.code, false);
     for (let i = 0; i < 2; i++) queueDueRecontact(app.db, f.code, Date.now(), true);
     const commands = app.db.prepare("SELECT contact_id,content FROM bridge_commands").all();
-    expect(commands).toEqual(change === "ready" ? [{ contact_id: f.contact, content: "面试安排是2026-12-30 10:40，你确定能来吗？" }] : []);
+    expect(commands).toEqual([]);
     expect(app.db.prepare("SELECT interview_confirmed,group_notified FROM agent_archive").get()).toMatchObject({ interview_confirmed: 0, group_notified: 0 });
-    if (change !== "ready") return;
-    const command = bridge.claim(f.code, "", true)!;
-    bridge.receipt(f.code, command.id, command.lease_token, "succeeded", f.contact + ":458");
-    bridge.observeOutbound(f.code, f.contact + ":458", f.contact, command.content, "测试候选人", new Date().toISOString());
-    setRecontactDevice(app.db, f.code, false);
-    vi.advanceTimersByTime(1000);
-    f.recordInbound("459", "好");
-    const result = (await f.chat({ text: "好", turn_id: "459", ordered_reply: true, durable_appointment_delivery: true })).json();
-    expect(result).toMatchObject({ appointment_confirmation: true, location_card: f.point });
-    expect(app.db.prepare("SELECT 1 FROM bridge_commands WHERE contact_id='R:registration'").all()).toHaveLength(1);
   });
 
   it.each([
     ["ready", "好", true], ["ready", "几点面试？", true], ["late", "好", true],
     ["other", "好", false], ["closed", "好", false], ["human", "好", false],
     ["newer", "好", false], ["ready", "明天去不了", false],
-  ] as const)("关闭复聊时只在客户主动回应待安排后核对原邀约 %s %s", async (change, input, clarify) => {
-    const { f, bridge } = pendingMeetingPoint(change);
+  ] as const)("关闭复聊时客户主动回来直接登记仍可约的原场次 %s %s", async (change, input, booked) => {
+    const { f } = pendingMeetingPoint(change);
     setRecontactDevice(app.db, f.code, false);
     const respond = async (id: string, text: string) => {
       vi.advanceTimersByTime(1000);
@@ -801,17 +817,16 @@ describe("agent chat routes", () => {
     mockAgentReply({ skip: true });
     const reply = await respond("459", input);
     const prompt = "面试安排是2026-12-30 10:40，你确定能来吗？";
-    expect(reply.archive.interview_confirmed).toBe(false);
-    expect(app.db.prepare("SELECT 1 FROM bridge_commands").all()).toHaveLength(0);
-    if (!clarify) {
+    expect(reply.archive.interview_confirmed).toBe(booked);
+    expect(app.db.prepare("SELECT 1 FROM bridge_commands").all()).toHaveLength(booked ? 1 : 0);
+    if (!booked) {
       expect(reply.reply.messages).not.toContainEqual({ type: "text", content: prompt });
       return;
     }
-    expect(reply.reply.messages).toEqual([{ type: "text", content: prompt }]);
-    vi.advanceTimersByTime(1000);
-    bridge.observeOutbound(f.code, f.contact + ":460", f.contact, prompt, "测试候选人", new Date().toISOString());
-    const accepted = await respond("461", "好");
-    expect(accepted).toMatchObject({ appointment_confirmation: true, location_card: f.point });
+    expect(reply).toMatchObject({ appointment_confirmation: true, location_card: f.point });
+    expect(reply.reply.messages[0].content).toContain("2026-12-30 10:40");
+    expect(reply.reply.messages[0].content).not.toMatch(/能来|确定|待安排/);
+    expect(app.db.prepare("SELECT content FROM bridge_commands").get()?.content).toContain(f.point.address);
     expect(app.db.prepare("SELECT 1 FROM bridge_commands WHERE contact_id='R:registration'").all()).toHaveLength(1);
   });
 
@@ -1061,15 +1076,16 @@ describe("agent chat routes", () => {
     expect(f.group()).toHaveLength(1);
   });
 
-  it("两人答能可接续已发的联名邀约", async () => {
+  it("实发单场邀约后两人提交资料即登记，无需再答能", async () => {
     const f = saturdayBooking("今天能面试吗？");
     const prompt = (await f.chat()).json().reply.messages[0].content;
     f.delivered(prompt, 457);
-    const both = await f.answer("张三13800138000\n李四13900139000", 458);
-    f.delivered(both.reply.messages[0].content, 459);
-    const booked = await f.answer("能", 460);
+    const booked = await f.answer("张三13800138000\n李四13900139000", 458);
     expect(booked).toMatchObject({ appointment_confirmation:true, location_card:factoryPoint,
       archive:{ interview_confirmed:true, interview_date:"2026-12-26" } });
+    expect(f.group()).toHaveLength(2);
+    f.delivered(booked.reply.messages[0].content, 459);
+    await f.answer("能", 460);
     expect(f.group()).toHaveLength(2);
   });
 

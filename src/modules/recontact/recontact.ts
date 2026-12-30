@@ -11,7 +11,7 @@ import { directRecipientPeer, isDirectRecipient, readRecipientBinding } from "..
 import { oldCustomerPolicy } from "../agent/old-customers.js";
 import { accountPaused } from "../agent/reply-owner.js";
 import { appointmentConsentSignal, appointmentTime, hasDeliveredArrivalForDraft, isAppointmentConfirmationPrompt, latestRecruitmentOutbound, recentAgentAppointment } from "../agent/appointment-consent.js";
-import { interviewRegistrationDetails, interviewRegistrationReply, registrationForm, pendingRegistrationText, registrationInvitation, nextInterviewTimePlaceholder, renderNextInterviewTime } from "../agent/recruitment-acknowledgement.js";
+import { interviewRegistrationDetails, interviewRegistrationReply, registrationForm, pendingRegistrationText, registrationInvitation, nextInterviewTimePlaceholder, renderNextInterviewTime, offeredRegistrationStillOpen } from "../agent/recruitment-acknowledgement.js";
 import { parseInterviewSchedule, type InterviewSchedule, interviewRoundTimes } from "./interview-schedule.js";
 import { interviewReminderBooking } from "./interview-reminder.js";
 import { liveOpeningRecontact } from "./opening-recontact.js";
@@ -1167,6 +1167,9 @@ function pendingRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, no
   const facts = normalizePositionFacts(JSON.parse(row.data_json));
   if (!row.date && !row.time) return registrationInvitation(db, target.position_id, facts, now);
   if (!(appointmentTime(row.date, row.time) > now)) return;
+  // A complete, bookable registration belongs to the booking flow. Do not
+  // schedule another attendance question on a historical "待安排" reply.
+  if (offeredRegistrationStillOpen(db, target.position_id, facts, { ...row, deliveredText: offer })) return;
   const hours = String(facts.interview_time || facts.interview_time_text || "");
   if (!hasDeliveredArrivalForDraft(db, target.device_code, target.contact_id, row.turn, row, hours, offer, target.position_id)
       && !visitBeforeDetails(db, target, row, hours)) return;

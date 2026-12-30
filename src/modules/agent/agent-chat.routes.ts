@@ -55,7 +55,7 @@ import {
 import { devicePositionId } from "../../shared/device-factories.js";
 import { openingVersion } from "../../shared/opening-version.js";
 import { parseOpeningLocation } from "../../shared/opening-location.js";
-import { acceptsInterviewRegistration, interviewRegistrationDetails, interviewRegistrationReply, registrationForm, recruitmentAcknowledgement,
+import { acceptsInterviewRegistration, interviewRegistrationDetails, interviewRegistrationReply, registrationFieldsOnly, registrationForm, registrationSlot, recruitmentAcknowledgement,
   recruitmentAckReply, requestsRegistrationDetails, registrationInvitation, registrationOfferPrefix, offeredRegistrationStillOpen, pendingRegistrationText } from "./recruitment-acknowledgement.js";
 import { recoverAppointmentGroupNotice } from "./appointment-group-recovery.js";
 import { countLabel, prepareMultiApplicantRegistration, saveMultiApplicantRegistration, timingFeedback, validApplicantName } from "./multi-applicant-registration.js";
@@ -1649,7 +1649,9 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
     const unsolicitedName = directAppointment && hasDeviceConversation && !savedContact?.name && !savedContact?.phone
       && /^[\u4e00-\u9fa5]{2,4}[\s,，、:：]*1[3-9]\d{9}$/u.test(input.trim())
       ? backfillNameCandidates(input, true, true).find(validApplicantName) : undefined;
-    const statedName = unsolicitedName || backfillNameCandidates(input, false)[0];
+    const submittedName = /^面试入职日期\s*[:：]/mu.test(input) && /^(?:名字|姓名)\s*[:：]/mu.test(input)
+      ? backfillNameCandidates(input, true, true).find(validApplicantName) : undefined;
+    const statedName = unsolicitedName || submittedName || backfillNameCandidates(input, false)[0];
     const statedPhone = new Set(backfillPhoneCandidates(input));
     const registrationContact = directAppointment && hasDeviceConversation ? {
       name: statedName || text(savedContact?.name) || contact.name,
@@ -1842,15 +1844,26 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         && (recruitmentAcknowledgement(input) || /^(?:就是今天[啊呀噻]?\s*)?(?:我)?(?:等下|等会儿?|待会儿?|马上)(?:就)?(?:过来|过去)(?:联系你|找你)?[。！!]?$/u.test(input.trim()));
       const latestOutbound = acknowledgement || (hasRegistrationContext && (!consentDraft?.interview_confirmed || registrationAlreadyBooked)
         && (/来|去|参加/u.test(input) || (activeInvitation?.immediate && appointmentConsentSignal(input) === "ack")
-          || !!contact.name || !!contact.phone))
+          || multi?.completeSubmission || !!contact.name || !!contact.phone))
         ? deliveredRecruitment : undefined;
+      const formDates = [...input.matchAll(/^[ \t]*面试入职日期[ \t]*[:：][ \t]*(今天|明天|后天|(?:\d{4}[-年/])?\d{1,2}[-月/]\d{1,2}[日号]?)[ \t]*$/gmu)];
+      const requestedDates = dateCandidates(formDates.map(match => match[1]).join(" "), today);
+      const detailsInput = formDates.length === 1 ? input.replace(formDates[0][0], "") : input;
+      const datedForm = formDates.length === 1 && submittedName && statedPhone.size === 1
+        && registrationFieldsOnly(detailsInput, submittedName, [...statedPhone][0]);
       const detailsOnly = hasRegistrationContext
-        && interviewRegistrationDetails(input, latestOutbound?.text || "", statedName || contact.name, contact.phone);
+        && interviewRegistrationDetails(detailsInput, latestOutbound?.text || "", statedName || contact.name, contact.phone);
+      const lastInbound = [...flowRows].reverse().find(row => row.direction === "inbound");
+      const latestTurn = lastInbound?.wecom_inbound_id;
+      const currentRegistration = confirmationIdentity && multiScope && !consentDraft?.interview_confirmed
+        && !accountPaused(db, deviceCode) && (!latestTurn || /^\d+$/u.test(latestTurn) && BigInt(latestTurn) <= BigInt(turnId));
+      const answersRequest = detailsOnly && registrationContact && latestOutbound
+        && answersContactRequest(detailsInput, latestOutbound.text, registrationContact, statedPhone);
+      const jointForm = multi?.completeSubmission && requestedDates.size <= 1;
       // Sending the requested details answers the delivered invitation. A saved
       // contact or a model proposal alone cannot establish attendance.
       const contactOffer = () => {
-        if (!detailsOnly || !confirmationIdentity || !multiScope || multi || consentDraft?.interview_confirmed
-            || !registrationContact || !latestOutbound || !answersContactRequest(input, latestOutbound.text, registrationContact, statedPhone)) return;
+        if (!currentRegistration || !latestOutbound || !(multi ? jointForm : answersRequest)) return;
         if (activeInvitation?.immediate && activeInvitation.eventNumber !== undefined
             && activeInvitation.deliveredText === latestOutbound.text && isAppointmentConfirmationPrompt(latestOutbound.text)) {
           return activeInvitation;
@@ -1863,7 +1876,8 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         }
       };
       const offer = contactOffer();
-      const submittedForSlot = offer && offeredRegistrationStillOpen(db, positionId, facts, offer) ? offer : undefined;
+      const submittedForSlot = offer && (!requestedDates.size || requestedDates.has(offer.date))
+        && offeredRegistrationStillOpen(db, positionId, facts, offer) ? offer : undefined;
       const acceptsRegistration = !!submittedForSlot || !!selectedSlot || hasRegistrationContext && (!consentDraft?.interview_confirmed || registrationAlreadyBooked)
         && acceptsInterviewRegistration(input, latestOutbound?.text, statedName || contact.name, contact.phone,
           Boolean(activeInvitation?.immediate && /^\d{1,40}$/.test(turnId)));
@@ -1886,7 +1900,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         phoneReceived: registrationContact?.phone_received ?? false,
         form,
       });
-      // “待安排”后的简短回应只能触发场次核对。追溯刚提交资料时实际收到的邀约。
+      // Recover the witnessed appointment, including its point, from the original registration turn.
       const resumePendingSlot = () => {
         if (!draftSlot || !confirmationIdentity || !multiScope || multi || activeInvitation
             || !savedContact?.name || !savedContact.phone || deliveredRecruitment?.text !== pendingRegistrationText.normalize("NFKC")) return false;
@@ -1903,23 +1917,45 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const priorTurn = details.wecom_inbound_id || "";
         if (!/^\d+$/u.test(priorTurn) || details.source_event_id !== inboundSource(deviceCode, sessionKey, priorTurn)) return false;
         const offer = latestRecruitmentOutbound(db, deviceCode, sessionKey, priorTurn)?.text;
-        return !!offer && interviewRegistrationDetails(details.content || "", offer, text(savedContact.name), text(savedContact.phone))
+        return offer && interviewRegistrationDetails(details.content || "", offer, text(savedContact.name), text(savedContact.phone))
           && hasDeliveredArrivalForDraft(db, deviceCode, sessionKey, priorTurn, draftSlot, interviewHours, offer, positionId)
-          && offeredRegistrationStillOpen(db, positionId, facts, { ...draftSlot, deliveredText: offer });
+          && offeredRegistrationStillOpen(db, positionId, facts, { ...draftSlot, deliveredText: offer })
+          ? { ...draftSlot, deliveredText: offer } : undefined;
       };
-      const clarifyDraft = resumePendingSlot() || draftSlot && acknowledgement === "affirmative"
+      const recoveredSlot = currentRegistration && resumePendingSlot();
+      const submittedDate = [...requestedDates][0];
+      // A form without its own date uses the next unambiguous configured slot.
+      // Never replace an earlier invitation or an explicit requested date with that default.
+      const requestText = deliveredRecruitment?.text || "";
+      const plainRequest = !dateCandidates(requestText, today).size
+        && !/周[日天一二三四五六]|\d+[点时:：]\d*|取消|改期|待定/u.test(requestText);
+      const completeForm = multi
+        ? jointForm && (submittedDate || /报名|手机号|姓名|名字/u.test(requestText) || /组团报名|一起报名/u.test(input))
+        : datedForm || answersRequest && registrationContact?.name && registrationContact.phone_received;
+      const assignable = currentRegistration && !submittedForSlot && !activeInvitation && !consentDraft?.interview_date
+        && !consentDraft?.interview_time && completeForm && plainRequest
+        && !["decline", "tentative", "question"].includes(appointmentConsentSignal(input));
+      const assignedSlot = assignable ? registrationSlot(db, positionId, facts, Date.now(), submittedDate) : undefined;
+      if (multi && (assignedSlot || submittedForSlot)) multi.accepted = assignedSlot || submittedForSlot;
+      const directBooking = recoveredSlot || assignedSlot;
+      const clarifyDraft = draftSlot && acknowledgement === "affirmative"
         && !["decline", "tentative"].includes(appointmentConsentSignal(previousRecruitmentMessage))
         && hasDeliveredArrivalForDraft(db, deviceCode, sessionKey, turnId, draftSlot, interviewHours, deliveredRecruitment?.text, positionId);
       const confirmRegistrationSlot = submittingDetails && draftSlot && registrationContact?.name
         && registrationContact.phone_received
         && hasDeliveredArrivalForDraft(db, deviceCode, sessionKey, turnId, draftSlot, interviewHours, deliveredRecruitment?.text, positionId);
       const clarifySymbol = hasRegistrationContext && /^[\p{P}\p{S}\s]+$/u.test(input) && !isEmojiOnly(input);
-      const registrationOffer = directRegistration && !multi && registrationContact?.name && registrationContact.phone_received
+      const registrationOffer = !directBooking && !submittedDate && directRegistration && !multi && registrationContact?.name && registrationContact.phone_received
         && !activeInvitation && !consentDraft?.interview_confirmed && !consentDraft?.interview_date && !consentDraft?.interview_time
         ? registrationInvitation(db, positionId, facts, Date.now()) : undefined;
       const greetingReply = greeting && (deliveredRecruitment?.opening || requestsRegistrationDetails.test(deliveredRecruitment?.text || ""))
         ? "你好，有什么想了解的？" : "";
-      const preparedText = bookedAcknowledgement && !multi ? "" : multi?.message || confirmedShiftAnswer || registrationOffer || greetingReply || (clarifySymbol ? "你想了解哪一点？我给你说明一下。" : (clarifyDraft || confirmRegistrationSlot) && draftSlot
+      let bookingReply = "";
+      if (directBooking || (submittedForSlot && multi)) bookingReply = "已帮你登记面试报名。";
+      else if (assignable) bookingReply = submittedDate
+        ? "资料已收到，这天还没有匹配到唯一场次。你想约哪个面试点、几点？"
+        : "报名资料已收到，请告诉我想约哪天、几点和哪个面试点。";
+      const preparedText = bookedAcknowledgement && !multi ? "" : bookingReply || multi?.message || confirmedShiftAnswer || registrationOffer || greetingReply || (clarifySymbol ? "你想了解哪一点？我给你说明一下。" : (clarifyDraft || confirmRegistrationSlot) && draftSlot
         ? (confirmRegistrationSlot ? "报名信息已收到。" : "") + `面试安排是${draftSlot.date} ${draftSlot.time}，你确定能来吗？` : directRegistration
         ? ((registrationAlreadyBooked || submittedForSlot || (acceptsRegistration && activeInvitation)) && registrationContact?.name && registrationContact.phone_received
           ? "收到，面试信息已登记。" : interviewRegistrationReply(registrationContact?.name ?? "", registrationContact?.phone_received ?? false, form))
@@ -2059,7 +2095,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const uniquePoint = choice.length === 1 ? choice[0] : choice.find(slot =>
           choice.filter(other => other.point === slot.point).length === 1
           && (input.includes(slot.point) || offers.some(offer => offer.content.includes(slot.point))));
-        const confirmsExtra = !!submittedForSlot || !!selectedSlot || (signal === "ack" || signal === "accept")
+        const confirmsExtra = !!directBooking || !!submittedForSlot || !!selectedSlot || (signal === "ack" || signal === "accept")
           && activeInvitation && slots.some(slot => matchesInterviewExtraSlot(slot, activeInvitation.date, activeInvitation.time));
         const asksToChange = /取消|改约|改期|改到|改成|改为|换到|换成|推迟|提前|另约|来不及|来不到|不能来|来不了|去不了/u.test(input);
         const discussesSchedule = mentionedDates.size > 0 || /周[一二三四五六日天]|\d+[点时:：]|哪天|几号/u.test(input);
@@ -2263,7 +2299,10 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const bookingOffer = submittedForSlot ?? invitation;
         const keepBooking = Boolean(samePositionArchive?.interview_date && samePositionArchive.interview_time)
           && isUnrelatedAppointmentQuestion(input);
-        if (keepBooking && samePositionArchive) {
+        if (directBooking) {
+          archive.interview_date = directBooking.date;
+          archive.interview_time = directBooking.time;
+        } else if (keepBooking && samePositionArchive) {
           archive.interview_date = samePositionArchive.interview_date;
           archive.interview_time = samePositionArchive.interview_time;
         } else if (!previousConfirmed && bookingOffer && (submittedForSlot || invitation?.selected
@@ -2300,16 +2339,19 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         const pending = Boolean(bookingOffer && stamp === appointmentTime(bookingOffer.date, bookingOffer.time)
           && (submittedForSlot || (acceptsArrivalInstruction && (invitation?.immediate || signal === "accept"))));
         const changed = Boolean(samePositionArchive && (archive.interview_date !== samePositionArchive.interview_date || archive.interview_time !== samePositionArchive.interview_time));
-        archive.interview_confirmed = resolveAppointmentConsent({ query: consentQuery, pending, scheduleComplete,
+        archive.interview_confirmed = Boolean(directBooking && scheduleComplete && archive.name && /^1[3-9]\d{9}$/.test(archive.phone))
+          || resolveAppointmentConsent({ query: consentQuery, pending, scheduleComplete,
           modelConfirmed: modelConfirmed && !ambiguousEmoji, previousConfirmed, scheduleChanged: changed });
         if (multi && !jointlyAccepted && !previousConfirmed) archive.interview_confirmed = false;
         if (!keepBooking && (interviewTimeChanged || replyPayload.handoff || replyPayload.done)) archive.interview_confirmed = false;
-        if (archive.interview_confirmed && !previousConfirmed && pending && bookingOffer) {
-          const offered = bookingOffer.deliveredText;
+        if (archive.interview_confirmed && assignedSlot) confirmedPoint = assignedSlot.point;
+        const confirmedOffer = recoveredSlot || (pending && bookingOffer);
+        if (archive.interview_confirmed && !previousConfirmed && confirmedOffer) {
+          const offered = confirmedOffer.deliveredText;
           const points = normalizeInterviewPoints(normalizePositionFacts(safeJson(row?.data_json)).interview_points);
           const matched = points.filter(point => offered.includes(point.name.normalize("NFKC"))
             || (point.address && offered.includes(point.address.normalize("NFKC"))));
-          const extra = managedCalendar ? extraSlots().filter(slot => matchesInterviewExtraSlot(slot, bookingOffer.date, bookingOffer.time)) : [];
+          const extra = managedCalendar ? extraSlots().filter(slot => matchesInterviewExtraSlot(slot, confirmedOffer.date, confirmedOffer.time)) : [];
           const matchedExtraNames = new Set(extra.map(slot => slot.point));
           const atExtra = extra.length ? matched.filter(point => matchedExtraNames.has(point.name)) : matched;
           if (atExtra.length === 1) confirmedPoint = atExtra[0];

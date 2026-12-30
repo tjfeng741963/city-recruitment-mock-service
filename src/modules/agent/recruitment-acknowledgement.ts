@@ -1,7 +1,7 @@
 import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, isAppointmentConfirmationPrompt, isEmojiOnly } from "./appointment-consent.js";
 import type { OpeningItem } from "./agent-orchestrator.js";
 import type { DatabaseSync } from "node:sqlite";
-import { interviewSchedule, validateInterview } from "../dify/dify-interview.js";
+import { interviewSchedule, scheduleForPoint, validateInterview } from "../dify/dify-interview.js";
 
 const registrationQuestion = "你有意向报名这个岗位吗？我可以帮你登记面试。";
 const clarifyRegistration = "你是想报名面试吗？有意向的话，我可以帮你登记。";
@@ -39,9 +39,13 @@ export function acceptsInterviewRegistration(input: string, deliveredQuestion = 
   return Boolean(answer && (answer[1] || asksAttendance));
 }
 
+export function registrationFieldsOnly(input: string, name: string, phone: string): boolean {
+  return onlyRegistrationDetails(input.replace(/^[ \t]*(?:年龄[ \t]*[:：][ \t]*(?:\d{1,2}岁?)?|面试入职日期[ \t]*[:：])[ \t]*$/gmu, ""), name, phone);
+}
+
 export function interviewRegistrationDetails(input: string, deliveredText: string, name: string, phone: string): boolean {
   return (registrationDetails.test(normalize(deliveredText)) || requestsRegistrationDetails.test(deliveredText))
-    && onlyRegistrationDetails(input.replace(/^[ \t]*(?:年龄|面试入职日期)[ \t]*[:：][ \t]*$/gmu, ""), name, phone);
+    && registrationFieldsOnly(input, name, phone);
 }
 
 export const pendingRegistrationText = "报名信息已收到，面试时间待安排。";
@@ -54,6 +58,23 @@ export function offeredRegistrationStillOpen(db: DatabaseSync, positionId: numbe
   });
   const matches = schedule.points.filter(point => schedule.points.length === 1 || offer.deliveredText.includes(point.name.normalize("NFKC")));
   return matches.length === 1 && !("error" in validateInterview(db, positionId, schedule, offer.date, offer.time, matches[0].name));
+}
+
+/** Only assign a time when the requested day has one unambiguous open slot. */
+export function registrationSlot(db: DatabaseSync, positionId: number, facts: Record<string, unknown>, now: number, date?: string) {
+  const hours = String(facts.interview_time || facts.interview_time_text || "");
+  const schedule = interviewSchedule(db, positionId, { interview_time: hours, interview_address: facts.interview_address });
+  if (schedule.points.length !== 1) return;
+  const point = schedule.points[0];
+  const day = date || nextInterview(db, positionId, facts, now)?.date;
+  if (!day) return;
+  const regular = scheduleForPoint(schedule, point);
+  const starts = new Set(schedule.extraSlots.filter(slot => slot.date === day && slot.point === point.name).map(slot => slot.start));
+  if (regular.days.includes(new Date(day).getUTCDay())) {
+    for (const slot of regular.slots) starts.add(slot.start);
+  }
+  const available = [...starts].filter(time => !("error" in validateInterview(db, positionId, schedule, day, time, point.name, new Date(now))));
+  if (available.length === 1) return { date: day, time: available[0], point };
 }
 
 /** Use the same booking calendar for immediate replies and missed registration questions. */

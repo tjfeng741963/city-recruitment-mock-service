@@ -166,7 +166,7 @@ describe("Agent multi-applicant registration", () => {
   }
 
   const third = "王五 13700137000";
-  it.each(["同条", "分轮", "填表", "逐人补电话", "声明和姓名号码混合分行"])("组团报名%s：资料齐、人数和场次确认后才逐人转群", async mode => {
+  it.each(["同条", "分轮", "填表", "逐人补电话", "声明和姓名号码混合分行"])("组团报名%s：资料齐且场次明确就逐人转群", async mode => {
     const { send, point } = groupFixture();
     if (mode !== "声明和姓名号码混合分行") {
       expect((await send("我们三个人一起报名")).reply.messages[0].content).toContain("3位");
@@ -192,10 +192,11 @@ describe("Agent multi-applicant registration", () => {
         return "名字：" + name + "\n年龄：23\n电话：" + number + "\n面试入职日期：明天";
       }).join("\n\n"));
     } else offer = await send(entries.join("\n"));
-    expect(offer.archive).toMatchObject({ ...primary, interview_confirmed: false });
-    expect(offer.reply.messages[0].content).toContain("2026-12-30（周三） 10:40，地点是测试集合点，3位都能来面试吗");
-    expect(groupCommands()).toEqual([]);
-    const result = await send("我们三个都能来");
+    const result = offer;
+    expect(result.archive).toMatchObject({ ...primary, interview_confirmed: true });
+    expect(result.reply.messages[0].content).toContain("2026-12-30 10:40");
+    expect(result.reply.messages[0].content).not.toMatch(/能来|确定|待安排/);
+    expect(groupCommands()).toHaveLength(3);
     expect(result).toMatchObject({ appointment_confirmation: true, location_card: point });
     expect(result.reply.messages[0].content).toContain("张三、李四、王五你们好");
     const active = await app.inject({ method: "GET", headers: { authorization: "Bearer " + deviceToken },
