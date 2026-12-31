@@ -424,15 +424,22 @@ jobs:
           tag="win-client-$SHA"
           cd dist/windows-client
           sha256sum --check windows-client.sha256
-          if ! gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
-            # Stage privately until both uploaded assets have been verified.
-            gh release create "$tag" windows-client.zip windows-client.sha256 \
-              --repo "$GH_REPO" --draft \
-              --target "$SHA" \
-              --title "Windows client $SHA" \
-              --notes "Client package built from main commit $SHA. The client checks this immutable release at interactive startup."
+          if ! gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f "ref=refs/tags/$tag" -f "sha=$SHA" >/dev/null
           fi
-          tag_ref=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '.object | [.type,.sha] | @tsv')
+          # A newly created ref can briefly return 404 on the first read.
+          for delay in 0 2 5; do
+            if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
+            if tag_ref=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '.object | [.type,.sha] | @tsv'); then
+              break
+            fi
+            tag_ref=
+          done
+          if [ -z "$tag_ref" ]; then
+            echo "cannot verify release tag: $tag" >&2
+            exit 1
+          fi
           tag_type=${tag_ref%%$'\t'*}
           tag_sha=${tag_ref#*$'\t'}
           if [ "$tag_type" = tag ]; then
@@ -441,6 +448,14 @@ jobs:
           if [ "$tag_sha" != "$SHA" ]; then
             echo "release tag points at the wrong commit: $tag -> $tag_sha" >&2
             exit 1
+          fi
+          if ! gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            # Stage privately until both uploaded assets have been verified.
+            gh release create "$tag" windows-client.zip windows-client.sha256 \
+              --repo "$GH_REPO" --draft \
+              --target "$SHA" \
+              --title "Windows client $SHA" \
+              --notes "Client package built from main commit $SHA. The client checks this immutable release at interactive startup."
           fi
           is_draft=$(gh release view "$tag" --repo "$GH_REPO" --json isDraft --jq .isDraft)
           if [ "$(gh release view "$tag" --repo "$GH_REPO" --json isPrerelease --jq .isPrerelease)" = true ]; then
