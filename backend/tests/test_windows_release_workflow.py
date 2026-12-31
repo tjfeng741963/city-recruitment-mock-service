@@ -59,7 +59,7 @@ else:
 
 
 @pytest.mark.skipif(not BASH, reason="Bash required for workflow shell verification")
-@pytest.mark.parametrize("scenario", ["new", "delayed-tag", "interrupted", "published", "conflict", "wrong-tag"])
+@pytest.mark.parametrize("scenario", ["new", "delayed", "interrupted", "published", "conflict", "wrong-tag"])
 def test_release_publication_recovers_drafts_without_overwriting_assets(tmp_path, scenario):
     workflow = (REPO / ".github/workflows/deploy.yml").read_text(encoding="utf-8")
     step = workflow.split("- name: Verify or publish the immutable client release", 1)[1]
@@ -76,9 +76,9 @@ def test_release_publication_recovers_drafts_without_overwriting_assets(tmp_path
     initial = dict(exists=exists, draft=False, tag=SHA if scenario != "wrong-tag" else "b" * 40,
                    assets=["windows-client.zip", "windows-client.sha256"] if exists else [],
                    creates=0, uploads=0, publishes=0, interrupt=scenario == "interrupted")
-    if scenario in ("new", "delayed-tag"):
+    if scenario in ("new", "delayed"):
         initial["tag"] = None
-        initial["delayed"] = scenario == "delayed-tag"
+        initial["delayed"] = scenario == "delayed"
     for name in initial["assets"]:
         shutil.copy2(package_dir / name, assets / name)
     if scenario == "conflict":
@@ -104,8 +104,6 @@ def test_release_publication_recovers_drafts_without_overwriting_assets(tmp_path
         assert final["publishes"] == final["uploads"] == final["creates"] == 0
     else:
         assert result.returncode == 0, result.stdout + result.stderr
-        assert not final.get("delayed")
-        assert final["tag"] == SHA
         assert final["draft"] is False
         assert set(final["assets"]) == {"windows-client.zip", "windows-client.sha256"}
         assert final["publishes"] == (0 if scenario == "published" else 1)

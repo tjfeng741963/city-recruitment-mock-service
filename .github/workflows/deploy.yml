@@ -424,19 +424,22 @@ jobs:
           tag="win-client-$SHA"
           cd dist/windows-client
           sha256sum --check windows-client.sha256
-          # GitHub may briefly return 404 for a newly created ref. Only create it once,
-          # then verify the visible target before staging any assets.
           if ! gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
             gh api --method POST "repos/$GH_REPO/git/refs" \
               -f "ref=refs/tags/$tag" -f "sha=$SHA" >/dev/null
           fi
-          for delay in 1 2 4 8; do
+          # A newly created ref can briefly return 404 on the first read.
+          for delay in 0 2 5; do
+            if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
             if tag_ref=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '.object | [.type,.sha] | @tsv'); then
               break
             fi
-            if [ "$delay" = 8 ]; then exit 1; fi
-            sleep "$delay"
+            tag_ref=
           done
+          if [ -z "$tag_ref" ]; then
+            echo "cannot verify release tag: $tag" >&2
+            exit 1
+          fi
           tag_type=${tag_ref%%$'\t'*}
           tag_sha=${tag_ref#*$'\t'}
           if [ "$tag_type" = tag ]; then
