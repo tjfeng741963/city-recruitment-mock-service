@@ -1846,10 +1846,12 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         && (/来|去|参加/u.test(input) || (activeInvitation?.immediate && appointmentConsentSignal(input) === "ack")
           || multi?.completeSubmission || !!contact.name || !!contact.phone))
         ? deliveredRecruitment : undefined;
-      const formDates = [...input.matchAll(/^[ \t]*面试入职日期[ \t]*[:：][ \t]*(今天|明天|后天|(?:\d{4}[-年/])?\d{1,2}[-月/]\d{1,2}[日号]?)[ \t]*$/gmu)];
-      const requestedDates = dateCandidates(formDates.map(match => match[1]).join(" "), today);
-      const detailsInput = formDates.length === 1 ? input.replace(formDates[0][0], "") : input;
-      const datedForm = formDates.length === 1 && submittedName && statedPhone.size === 1
+      const formDates = [...input.matchAll(/^[ \t]*面试入职日期[ \t]*[:：][ \t]*(今天|明天|后天|\d{1,2}号|[本这下](?:周|星期)[一二三四五六日天]|(?:\d{4}[-年/])?\d{1,2}[-月/]\d{1,2}[日号]?)[ \t]*$/gmu)];
+      const parsedFormDates = formDates.map(match => [...dateCandidates(match[1], today)][0]);
+      const requestedDates = new Set(parsedFormDates.filter(Boolean));
+      const hasFormDate = formDates.length === 1 && requestedDates.size === 1;
+      const detailsInput = hasFormDate ? input.replace(formDates[0][0], "") : input;
+      const datedForm = hasFormDate && submittedName && statedPhone.size === 1
         && registrationFieldsOnly(detailsInput, submittedName, [...statedPhone][0]);
       const detailsOnly = hasRegistrationContext
         && interviewRegistrationDetails(detailsInput, latestOutbound?.text || "", statedName || contact.name, contact.phone);
@@ -1859,7 +1861,7 @@ export async function registerAgentChatRoutes(app: FastifyInstance, db: Database
         && !accountPaused(db, deviceCode) && (!latestTurn || /^\d+$/u.test(latestTurn) && BigInt(latestTurn) <= BigInt(turnId));
       const answersRequest = detailsOnly && registrationContact && latestOutbound
         && answersContactRequest(detailsInput, latestOutbound.text, registrationContact, statedPhone);
-      const jointForm = multi?.completeSubmission && requestedDates.size <= 1;
+      const jointForm = multi?.completeSubmission && parsedFormDates.every(Boolean) && requestedDates.size <= 1;
       // Sending the requested details answers the delivered invitation. A saved
       // contact or a model proposal alone cannot establish attendance.
       const contactOffer = () => {

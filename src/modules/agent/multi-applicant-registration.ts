@@ -249,7 +249,7 @@ export function prepareMultiApplicantRegistration(db: DatabaseSync, scope: Multi
     && !changedPlans.test(normalized) && !limitedAttendance.test(normalized) && matches.length > 0
     && (draft?.expected === list.length || size === list.length || matches.length === list.length)
     && lines.every(line => !/^面试入职日期\s*:/u.test(line)
-      || /^面试入职日期\s*:\s*(?:今天|明天|后天|(?:\d{4}[-年/])?\d{1,2}[-月/]\d{1,2}[日号]?)?$/u.test(line))
+      || /^面试入职日期\s*:\s*(?:今天|明天|后天|\d{1,2}号|[本这下](?:周|星期)[一二三四五六日天]|(?:\d{4}[-年/])?\d{1,2}[-月/]\d{1,2}[日号]?)?$/u.test(line))
     && detailLines.every(line => matches.some(match => match[0].trim() === line) || groupSize(line) === list.length && /报名/u.test(line));
   return { people: list, expected, primary, accepted, message, completeSubmission };
 }

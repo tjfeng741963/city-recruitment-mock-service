@@ -4,13 +4,13 @@ import type { DatabaseSync } from "node:sqlite";
 import { DIFY_GROUP_NOTIFICATION_PREFIX, deviceInviteGroupBinding, ensureGroupConversation, resolveDeviceInviteGroup } from "../../shared/invite-group.js";
 import type { MessageChannelProvider, OutboundMessageInput, OutboundMessageResult } from "./message-channel-provider.js";
 import { NOOP_NOTIFIER, type StreamNotifier } from "./stream-events.js";
-import { foregroundMessageWaiting, mainReplyBusy, nextRegistrationRecovery, noteRecontactCapability, queueDueRecontact, reconcileRecontact, recontactCommandInfo, revokeRecontactDevice } from "../recontact/recontact.js";
+import { foregroundMessageWaiting, mainReplyBusy, nextDelayedJobAnswer, nextRegistrationRecovery, noteRecontactCapability, queueDueRecontact, reconcileRecontact, recontactCommandInfo, revokeRecontactDevice } from "../recontact/recontact.js";
 import { optionalRecontact } from "../recontact/recontact-effect.js";
 import { appointmentCommandValid, completeAppointmentRemark } from "../agent/appointment-dispatch.js";
 import { buildArchiveNoticeLine } from "../agent/archive-notify.js";
 import { isAssignedCloudAgent } from "../agent/cloud-agent-assignment.js";
 import { accountPaused } from "../agent/reply-owner.js";
-import { nextSkippedConfirmation, recoverMissingGroupNotices, recoveredGroupNoticeIsCurrent } from "../agent/appointment-group-recovery.js";
+import { nextSkippedConfirmation, nextWitnessedAppointment, recoverMissingGroupNotices, recoveredGroupNoticeIsCurrent } from "../agent/appointment-group-recovery.js";
 import { APPLICANT_GROUP_PREFIX, applicantNoticeIsCurrent } from "../agent/multi-applicant-registration.js";
 import { MANUAL_ATTACHMENT_ABANDONED, manualAttachmentCurrent } from "../agent/conversation-attachments.js";
 
@@ -805,8 +805,9 @@ export class DeviceBridgeStore {
     // when idle, and reserve the specific inbound in the same transaction.
     if (!next && !onlyKind && supportsManualAttachment && supportsRecontact && !deferRecontact) {
       return optionalRecontact(this.db, () => {
-        const held = nextRegistrationRecovery(this.db, code, now);
-        const skipped = held ? undefined : nextSkippedConfirmation(this.db, this, code, now);
+        const held = nextRegistrationRecovery(this.db, code, now) ?? nextDelayedJobAnswer(this.db, code, now);
+        const skipped = held ? undefined : nextSkippedConfirmation(this.db, this, code, now)
+          ?? nextWitnessedAppointment(this.db, code, now);
         const recovery = held ?? skipped;
         if (!recovery) return null;
         const { target, prompt, key } = recovery;
