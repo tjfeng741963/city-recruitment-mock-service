@@ -3040,7 +3040,7 @@ def test_recover_only_confirmed_pre_enter_veto_with_no_outbound(client, monkeypa
 
 
 @pytest.mark.parametrize("case", [
-    "gateway", "overload", "timeout", "auth", "too-soon", "other-account", "newer", "answered",
+    "gateway", "overload", "timeout", "service-timeout", "auth", "too-soon", "other-account", "newer", "answered",
     "takeover", "paused", "attempted", "unknown", "plan", "stale", "wrong-source",
 ])
 def test_recover_model_gateway_once_before_any_send(client, monkeypatch, case):
@@ -3055,6 +3055,8 @@ def test_recover_model_gateway_once_before_any_send(client, monkeypatch, case):
     ledger.merge_reply_turn(CID, "2", ["1"], "好的\n想问下是啥工种呢？")
     code = {"auth": 401, "overload": 503, "timeout": 504}.get(case, 502)
     error = f"Agent 暂停，待人工处理：ValueError: 模型返回 HTTP {code}：<!DOCTYPE html>"
+    if case == "service-timeout":
+        error = "Agent 暂停，待人工处理：ValueError: 请求模型服务超时"
     ledger.mark_held("2", CID, error)
     if case == "plan":
         ledger.save_reply_plan(CID, "2", "previous", {"ok": True, "reply": "old"})
@@ -3074,7 +3076,7 @@ def test_recover_model_gateway_once_before_any_send(client, monkeypatch, case):
     monkeypatch.setattr(agent, "_reply_source_identity", lambda: ("other" if case == "wrong-source" else "agent", "v"))
     monkeypatch.setattr(agent.remote_cfg, "takeover_sessions", lambda: {CID} if case == "takeover" else set())
     monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
-    ok = case in ("gateway", "overload", "timeout")
+    ok = case in ("gateway", "overload", "timeout", "service-timeout")
     assert agent._restore_generation_failure(store, CFG, ACCOUNT, now - 86400) == ok
     if ok:
         assert ledger.pending()[0]["dify_turn"] == "好的\n想问下是啥工种呢？"

@@ -38,7 +38,7 @@ export function appointmentConsentSignal(raw: string): ConsentSignal {
 
 /** A proposed date alone must not manufacture a time such as 10:00. */
 function statesSchedule(text: string): boolean {
-  return /今天|明天|后天|(?:周|星期)[一二三四五六日天]|\d{1,2}月\d{1,2}[日号]|\d{4}-\d\d-\d\d/.test(text)
+  return /今天|明天|后天|(?:周|星期)[一二三四五六日天]|\d{1,2}月\d{1,2}[日号]|\d{4}-\d\d-\d\d|\d{1,2}号(?=中午|早上|上午|下午|\d{1,2}点)/.test(text)
     && /\d{1,2}[:：]\d\d|[\d一二两三四五六七八九十]{1,3}点/.test(text);
 }
 
@@ -108,6 +108,24 @@ export function appointmentTime(date: string, time: string): number {
 
 export function dateCandidates(clause: string, day: string): Set<string> {
   const dates = new Set<string>();
+  const base = new Date(day + "T00:00:00Z");
+  if (!Number.isFinite(base.getTime())) return dates;
+  // Resolve against the offer's local day even when a restart crosses a month or year.
+  for (const match of clause.matchAll(/(?<![\d月/-])(\d{1,2})号(?=$|[，,。？！?!\s]|或|还是|中午|上午|下午|早上|晚上|面试|去|来|到厂|有空|可以|能来|\d{1,2}[点:])/gu)) {
+    const prefix = clause.slice(0, match.index);
+    if (/(?:路|街|巷|道|弄|东|西|南|北|地址|门牌|号[,，、])\s*$/u.test(prefix)) continue;
+    const number = Number(match[1]);
+    const month = base.getUTCMonth() + Number(number < base.getUTCDate());
+    const date = new Date(Date.UTC(base.getUTCFullYear(), month, number));
+    if (number > 0 && date.getUTCDate() === number) dates.add(date.toISOString().slice(0, 10));
+  }
+  for (const match of clause.matchAll(/(?<!下)(本|这|下)(?:周|星期)([一二三四五六日天])/gu)) {
+    // Legacy offers label the explicit ISO date in parentheses with a relative weekday.
+    if (/^\s*[（(]\d{4}-\d\d-\d\d[）)]/u.test(clause.slice(match.index + match[0].length))) continue;
+    const weekday = "一二三四五六日".indexOf(match[2].replace("天", "日"));
+    const offset = weekday - (base.getUTCDay() + 6) % 7 + (match[1] === "下" ? 7 : 0);
+    dates.add(new Date(base.getTime() + offset * 86_400_000).toISOString().slice(0, 10));
+  }
   for (const match of clause.matchAll(/(?:(\d{4})[-年/])?(\d{1,2})[-月/](\d{1,2})(?:[日号]|(?=[^\d]|$))/g)) {
     const month = match[2].padStart(2, "0");
     const year = match[1] || String(Number(day.slice(0, 4)) + Number(day.slice(5, 7) === "12" && month === "01"));

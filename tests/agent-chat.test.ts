@@ -727,8 +727,9 @@ describe("agent chat routes", () => {
     expect(group()).toEqual([{ content: "【已约面试】陈小雨 13800138000 · 测试集合点 · 普工 · 12/30 10:40 · " + point.address }]);
   });
 
-  it.each(["指定日期", "主动填表", "当天休息", "当天多场", "人工接管", "后来取消"])("带日期报名表核对岗位日历和最新消息 %s", async change => {
-    const input = "名字：陈小雨\n年龄：23\n电话：13800138000\n面试入职日期：后天";
+  it.each(["指定日期", "主动填表", "当天休息", "当天多场", "人工接管", "后来取消", "3号", "本周日", "32号"])("带日期报名表核对岗位日历和最新消息 %s", async change => {
+    const requested = ["3号","本周日","32号"].includes(change) ? change : "后天";
+    const input = "名字：陈小雨\n年龄：23\n电话：13800138000\n面试入职日期：" + requested;
     const f = scheduledRegistration(input, "2026-12-29T14:00:00+08:00");
     app.db.prepare("UPDATE service_positions SET data_json=? WHERE id=?").run(JSON.stringify({
       interview_time: "每天10:40", interview_points: [factoryPoint],
@@ -744,10 +745,10 @@ describe("agent chat routes", () => {
     }
     const args = { ordered_reply: true, durable_appointment_delivery: true };
     const result = (await f.chat(args)).json();
-    const booked = change === "指定日期" || change === "主动填表";
+    const booked = ["指定日期","主动填表","3号","本周日"].includes(change);
     if (booked) {
       expect(result).toMatchObject({ appointment_confirmation: true, location_card: factoryPoint,
-        archive: { interview_confirmed: true, interview_date: "2026-12-31", interview_time: "10:40" } });
+        archive: { interview_confirmed: true, interview_date: requested === "后天" ? "2026-12-31" : "2027-01-03", interview_time: "10:40" } });
       expect((await f.chat(args)).json().trace_id).toBe(result.trace_id);
     } else expect(result.appointment_confirmation).toBeUndefined();
     expect(app.db.prepare("SELECT 1 FROM bridge_commands WHERE contact_id='R:registration'").all()).toHaveLength(booked ? 1 : 0);
@@ -1208,6 +1209,142 @@ describe("agent chat routes", () => {
     mockAgentReply({ skip: true });
     expect((await fixture.chat({ text: "好的", turn_id: "459", ordered_reply: true, durable_appointment_delivery: true })).json())
       .toMatchObject({ appointment_confirmation: true, location_card: factoryPoint, archive: { interview_confirmed: true } });
+  });
+
+  it.each(["duration","rest","shift","conflict","human","stale","takeover","unknown","changed","ended","newer","expired","no-faq"])(
+    "恢复长时间阻塞后仍未答复的岗位问题 %s", change => {
+    const db = app.db;
+    const question = change === "rest" ? "还是双休" : ["shift","conflict"].includes(change)
+      ? "不能只上早班嘛" : change === "ended" ? "做不了，不去了" : "做到一月底，行不行。";
+    const { code, contact, recordInbound } = scheduledRegistration(question, "2026-12-29T17:46:42+08:00");
+    const bridge = new DeviceBridgeStore(db);
+    const rest = "月休4天 上六休一 周六或者周日轮休";
+    const short = "长期短期都可以，最少做满15天。";
+    const shift = "两班倒岗位，先上白班适应，后续会倒班。";
+    db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.hours_text',?) WHERE id=?")
+      .run(rest + "\n" + (change === "conflict" ? "自由选择班次" : "两班倒"), positionId);
+    const add = db.prepare("INSERT INTO kb_faq(question,answer,status,scope_level,scope_position_id) VALUES (?,?,'enabled','position',?)");
+    if (change !== "no-faq") add.run("可以只做短期吗？", short, positionId);
+    add.run("长白班还是两班倒？", shift, positionId);
+    db.prepare("INSERT INTO agent_session(session_key,position_id) VALUES (?,?)").run(contact,positionId);
+    db.prepare("UPDATE agent_messages SET wecom_inbound_id='456' WHERE device_code=? AND direction='inbound'").run(code);
+    if (change === "takeover") db.prepare("UPDATE agent_conversations SET takeover=1 WHERE device_code=?").run(code);
+    if (change === "changed") db.prepare("UPDATE agent_session SET position_id=123456 WHERE session_key=?").run(contact);
+    vi.advanceTimersByTime(60_000);
+    if (change === "newer") recordInbound("457", "不用了");
+    if (change === "human") bridge.observeOutbound(code,contact+":457",contact,"已经答了","测试候选人",new Date().toISOString());
+    vi.setSystemTime(new Date(change === "expired" ? "2027-01-02T11:15:00+08:00" : "2026-12-31T11:15:00+08:00"));
+    bridge.heartbeat(code,"online","account");
+    const now = Date.now() - (change === "stale" ? 180_000 : 0);
+    const item = { conv_id:contact,message_id:"456",state:change === "unknown" ? "unknown" : "held",preview:question,
+      error:change === "rest" ? "发送前无法核对企微当前会话，已保留待回复记录" : "消息已超过自动恢复时限，请人工核对" };
+    db.prepare(`INSERT INTO client_reply_queue(device_code,account_id,epoch,sequence,observed_at,received_at,total,executable,items_json)
+      VALUES (?,'account','run',1,?,?,1,0,?)`).run(code,now,now,JSON.stringify([item]));
+    const claim = () => new DeviceBridgeStore(db).claim(code, "", true, false, false, false, true);
+    const first = claim();
+    if (!["shift","rest","duration"].includes(change)) return expect(first).toBeNull();
+    expect(first).toMatchObject({contact_id:contact,content:change === "rest" ? rest : change === "shift" ? shift : short,
+      attachment:{kind:"text",account_id:"account"}});
+    bridge.receipt(code,first!.id,first!.lease_token,"succeeded",contact+":470");
+    expect(claim()).toBeNull();
+  });
+
+  it.each(["normal", "questions", "weekday", "card", "split", "cancel", "takeover", "no-form", "no-receipt",
+    "no-ack", "removed-slot", "after-queue", "unknown-card", "opening-card", "conditional", "unrelated-card",
+    "wrong-day", "group", "ambiguous", "newer", "expired", "refuse", "same-day-past", "unrelated", "other-account"])(
+    "原私聊已发面试时间后从真实报名恢复缺项 %s", change => {
+    const form = change === "split" ? "张小明" : change === "no-form" ? "李小明 13800138001" : "张小明 13800138000";
+    const { code, contact, recordInbound } = scheduledRegistration(form, "2026-12-29T17:46:42+08:00");
+    const db = app.db;
+    const bridge = new DeviceBridgeStore(db);
+    const claim = () => new DeviceBridgeStore(db).claim(code, "", true, false, false, false, true);
+    db.prepare("UPDATE agent_messages SET wecom_inbound_id='456' WHERE device_code=? AND direction='inbound'").run(code);
+    db.prepare("INSERT INTO agent_archive(session_key,position_id,name,phone) VALUES (?,?,'张小明','13800138000')").run(contact,positionId);
+    db.prepare("INSERT INTO position_opening(position_id,seq,kind,content,status) VALUES (?,99,'location',?,'enabled')")
+      .run(positionId,JSON.stringify(factoryPoint));
+    const send = (mid: string, content: string) => {
+      vi.advanceTimersByTime(5000);
+      bridge.observeOutbound(code, contact + ":" + mid, contact, content, "测试候选人", new Date().toISOString());
+    };
+    const receive = (mid: string, content: string) => {
+      vi.advanceTimersByTime(6000);
+      recordInbound(mid,content);
+      db.prepare("UPDATE agent_messages SET wecom_inbound_id=? WHERE id=(SELECT max(id) FROM agent_messages)").run(mid);
+    };
+    const date = change === "wrong-day" ? "2号" : change === "weekday" ? "本周日" :
+      change === "ambiguous" ? "3号或4号" : change === "same-day-past" ? "29号" : "3号";
+    if (change === "split") receive("457","13800138000");
+    if (change === "opening-card") bridge.observeOutbound(code, contact+":455", contact, "[位置]", "测试候选人", new Date(Date.now()-60000).toISOString());
+    send(change === "split" ? "458" : "457", "面试时间" + date + "中午12点半带上身份证，不要穿短裤拖鞋，到厂门口给我发个信息");
+    if (change === "no-receipt") db.prepare("DELETE FROM bridge_outbound WHERE device_code=?").run(code);
+    if (change === "card") send("459","[位置]");
+    if (change === "questions" || change === "conditional") {
+      send("458","你可以先找找其他的，这两天要是3号没找到再过来厂里面也可以");
+      receive("459","哦哦好的");
+      if (change === "questions") send("460","我这边给你登记报名了");
+      receive("461","要是有事方便请假的吗");
+      send("462","[引用]");
+      receive("463","还是双休");
+    } else if (change !== "no-ack") receive("460",change === "refuse" ? "好的，不去了" : "好的");
+    if (change === "unrelated-card") {
+      vi.advanceTimersByTime(3600000);
+      send("462","[位置]");
+    }
+    if (change === "takeover") db.prepare("UPDATE agent_conversations SET takeover=1 WHERE device_code=?").run(code);
+    if (change === "other-account") db.prepare("UPDATE agent_conversations SET account_id='other' WHERE device_code=?").run(code);
+    if (change === "cancel") receive("461","改天吧");
+    if (change === "unrelated") send("461","这场临时取消，先不用来了");
+    if (change === "group") bridge.observeOutbound(code,"R:registration:60","R:registration","张小明 13800138000","预约报名群",new Date().toISOString());
+    vi.setSystemTime(new Date(change === "expired" ? "2027-01-03T13:01:10+08:00" : "2026-12-31T11:15:00+08:00"));
+    bridge.heartbeat(code,"online","account");
+    bridge.saveGroups(code,[{name:"预约报名群",conv_id:"R:registration"}],"account");
+    if (change === "questions") {
+      const rest = "月休4天 上六休一 周六或者周日轮休";
+      db.prepare("UPDATE service_positions SET data_json=json_set(data_json,'$.hours_text',?) WHERE id=?").run(rest,positionId);
+      db.prepare("INSERT INTO agent_session(session_key,position_id) VALUES (?,?)").run(contact,positionId);
+      const item = { conv_id:contact,message_id:"463",state:"held",preview:"还是双休",reply_preview:"月休4天",
+        error:"发送前无法核对企微当前会话，已保留待回复记录" };
+      db.prepare(`INSERT INTO client_reply_queue(device_code,account_id,epoch,sequence,observed_at,received_at,total,executable,items_json)
+        VALUES (?,'account','run',1,?,?,1,0,?)`).run(code,Date.now(),Date.now(),JSON.stringify([item]));
+      const answer = claim();
+      expect(answer).toMatchObject({contact_id:contact,content:rest});
+      bridge.receipt(code,answer!.id,answer!.lease_token,"succeeded",contact+":464");
+      send("464",rest);
+    }
+    const first = claim();
+    if (!["normal","questions","card","split","newer","weekday","no-ack","removed-slot","after-queue","unknown-card","opening-card"].includes(change)) {
+      expect(first).toBeNull();
+      expect(db.prepare("SELECT count(*) n FROM bridge_commands WHERE device_code=?").get(code)?.n).toBe(0);
+      return;
+    }
+    if (change !== "card") {
+      expect(first).toMatchObject({contact_id:contact,attachment:{kind:"location", location:factoryPoint}});
+      expect(claim()).toBeNull();
+      if (change === "unknown-card") {
+        bridge.receipt(code,first!.id,first!.lease_token,"unknown","");
+        expect(claim()).toBeNull();
+        expect(db.prepare("SELECT count(*) n FROM bridge_commands WHERE device_code=?").get(code)?.n).toBe(1);
+        return;
+      }
+      bridge.receipt(code,first!.id,first!.lease_token,"succeeded",contact+":470");
+      expect(claim()).toBeNull();
+      send("470","[位置]");
+    }
+    if (change === "newer") receive("471","有事不去了");
+    // The idle reconciliation pass queues the notice. A new lease is granted on the following poll.
+    if (change !== "card") expect(claim()).toBeNull();
+    if (change === "removed-slot") db.prepare("UPDATE service_positions SET data_json=json_remove(data_json,'$.interview_extra_slots') WHERE id=?").run(positionId);
+    if (change === "after-queue") receive("471","有事不去了");
+    const notice = claim();
+    if (["newer","removed-slot","after-queue"].includes(change)) return expect(notice).toBeNull();
+    expect(notice).toMatchObject({contact_id:"R:registration", content:expect.stringContaining("1/3 12:30")});
+    expect(notice!.content).toContain("张小明 13800138000");
+    bridge.receipt(code,notice!.id,notice!.lease_token,"succeeded","R:registration:480");
+    expect(claim()).toBeNull();
+    const expectedCommands = change === "card" ? 1 : change === "questions" ? 3 : 2;
+    expect(db.prepare("SELECT count(*) n FROM bridge_commands WHERE device_code=?").get(code)?.n).toBe(expectedCommands);
+    expect(db.prepare("SELECT * FROM agent_archive WHERE session_key=?").get(contact))
+      .toMatchObject({interview_confirmed:1,group_notified:1,interview_date:"2027-01-03",interview_time:"12:30"});
   });
 
   it.each(["ready", "changed", "takeover", "no-proof", "newer", "holiday", "human", "unknown"])(

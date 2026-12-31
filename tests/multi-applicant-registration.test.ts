@@ -166,6 +166,15 @@ describe("Agent multi-applicant registration", () => {
   }
 
   const third = "王五 13700137000";
+  it.each(["30号", "31号", "32号"])("多人报名按每人的短日期核对同一场次 %s", async date => {
+    const { send } = groupFixture();
+    await send("我们两个人一起报名");
+    const result = await send("名字：张三\n年龄：23\n电话：13800138000\n面试入职日期：明天\n\n"
+      + "名字：李四\n年龄：23\n电话：13900139000\n面试入职日期：" + date);
+    expect(result.archive.interview_confirmed).toBe(date === "30号");
+    expect(groupCommands()).toHaveLength(date === "30号" ? 2 : 0);
+  });
+
   it.each(["同条", "分轮", "填表", "逐人补电话", "声明和姓名号码混合分行"])("组团报名%s：资料齐且场次明确就逐人转群", async mode => {
     const { send, point } = groupFixture();
     if (mode !== "声明和姓名号码混合分行") {

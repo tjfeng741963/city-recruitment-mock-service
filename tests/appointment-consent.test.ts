@@ -1,6 +1,19 @@
 import { describe,expect,it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
-import { appointmentConsentSignal, appointmentSlotFromPrompt, interpretAppointmentConsent, isAppointmentConfirmationPrompt, resolveAppointmentConsent } from "../src/modules/agent/appointment-consent.js";
+import { appointmentConsentSignal, appointmentSlotFromPrompt, dateCandidates, interpretAppointmentConsent, isAppointmentConfirmationPrompt, resolveAppointmentConsent } from "../src/modules/agent/appointment-consent.js";
+
+it.each([
+  ["3号中午12点半", "2026-12-29", ["2027-01-03"]],
+  ["下周日", "2026-12-29", ["2027-01-10"]],
+  ["下周日", "2026-12-27", ["2027-01-03"]],
+  ["3号或4号", "2026-12-29", ["2027-01-03", "2027-01-04"]],
+  ["3号线到28号门", "2026-12-29", []],
+  ["工厂正大门，万宝北28号,36号", "2026-12-29", []],
+  ["31号", "2027-02-24", []],
+  ["1月3号中午", "2026-12-29", ["2027-01-03"]],
+] as const)("面试短日期以原消息当天为准 %s %s", (text, day, dates) => {
+  expect([...dateCandidates(text, day)]).toEqual(dates);
+});
 
 const resolve = (query:string,over:Partial<Parameters<typeof resolveAppointmentConsent>[0]>={}) => resolveAppointmentConsent({
   query,pending:true,scheduleComplete:true,modelConfirmed:false,previousConfirmed:false,scheduleChanged:false,...over,

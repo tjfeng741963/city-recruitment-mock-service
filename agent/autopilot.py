@@ -9031,7 +9031,8 @@ def _restore_generation_failure(store, cfg, account, cutoff):
     eligible = f"""SELECT selected.* FROM reply_log selected
         WHERE selected.status='held' AND selected.last_step='held' AND selected.attempts=0
         AND selected.msg_time>=? AND selected.replied_at<=?
-        AND selected.error GLOB 'Agent 暂停，待人工处理：ValueError: 模型返回 HTTP 50[234]：*'
+        AND (selected.error GLOB 'Agent 暂停，待人工处理：ValueError: 模型返回 HTTP 50[234]：*'
+             OR selected.error='Agent 暂停，待人工处理：ValueError: 请求模型服务超时')
         AND {rlog._HAS_INBOUND_TEXT.format(row="selected")}
         AND NOT {rlog._RECOVERY_HAS_NEWER_MESSAGE} AND NOT {rlog._UNCERTAIN_CONVERSATION_SEND}
         AND NOT EXISTS (SELECT 1 FROM reply_queue_overrides WHERE account_id=? AND conv_id=selected.conv_id AND paused=1)

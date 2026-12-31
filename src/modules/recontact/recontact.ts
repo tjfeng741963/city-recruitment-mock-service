@@ -7,6 +7,8 @@ import { normalizeInterviewPoints, normalizePositionFacts } from "../../shared/p
 import { difyMediaName, type MediaKind } from "../../shared/media-assets.js";
 import { openingLocationReply } from "../agent/shared-opening.js";
 import { contactOpening } from "../agent/client-reply-queue.js";
+import { outageFaqAnswer } from "../agent/faq-media.js";
+import { positionKnowledge } from "../agent/position-knowledge.js";
 import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js";
 import { directRecipientPeer, isDirectRecipient, readRecipientBinding } from "../messaging/recipient-binding.js";
 import { oldCustomerPolicy } from "../agent/old-customers.js";
@@ -208,7 +210,7 @@ function latestRecontactInbound(db: DatabaseSync, device: string, customer: numb
     .get(device, customer, tenant, device, customer, tenant) as {id:number;content:string;created_at:string;source_event_id:string|null} | undefined;
 }
 
-const LOCAL_REPLY_HELD = "该客户本轮已暂停或待核对";
+export const LOCAL_REPLY_HELD = "该客户本轮已暂停或待核对";
 
 // The queue can expose an older uncertain attachment after the current turn
 // finishes. A confirmed booking may keep its reminder only with a newer,
@@ -1229,6 +1231,66 @@ function heldRegistrationPrompt(db: DatabaseSync, target: RecontactTarget, now: 
     const position = db.prepare("SELECT data_json FROM service_positions WHERE id=?").get(target.position_id);
     const form = registrationForm(position?.data_json);
     if (form && form === row.prompt) return form;
+  }
+}
+
+function delayedJobAnswer(db: DatabaseSync, target: RecontactTarget, input: string, hours: string) {
+  const question = input.normalize("NFKC").replace(/[\s,。?!]/gu, "");
+  if (/^(?:是|还是)?(?:做六休一|上六休一|双休|单休)(?:还是双休)?(?:吗|嘛|呢)?$/u.test(question)) {
+    const lines = hours.split(/\r?\n/u).filter(line => /[上做]六休一|[单双]休/u.test(line));
+    if (lines.length === 1 && !/双休.*单休|单休.*双休|[做上]六休一.*双休|双休.*[做上]六休一|[?？]|面试|报名|工资|\d{7}/u.test(lines[0])) {
+      return lines[0].trim();
+    }
+    return;
+  }
+  // The shared FAQ reader currently serves the original tenant only.
+  if (target.tenant_id !== 1) return;
+  const shortTerm = /^(?:可以只?做短期吗|(?:我)?[做干]到(?:[一二三四五六七八九十]{1,2}|1[0-2]|[1-9])月底(?:行不行|可以吗|行吗))$/u.test(question);
+  const shift = /^(?:不能|可以|能不能)只上(?:早班|白班)(?:吗|嘛|么)?$/u.test(question);
+  if (!shortTerm && !shift) return;
+  if (shift && (!/两班倒/u.test(hours) || /自由选择|长白班|自选/u.test(hours))) return;
+  const canonical = shortTerm ? "可以只做短期吗" : "长白班还是两班倒";
+  const answer = outageFaqAnswer(db, target.position_id, canonical, positionKnowledge(db, target.position_id, {}))?.answer;
+  if (!answer || /今天|明天|后天|面试|报名|\d{7}/u.test(answer)) return;
+  if (shortTerm && /(?:最少|至少|最低).{0,5}\d+天/u.test(answer)) return answer;
+  if (shift && /两班倒/u.test(answer) && !/长白班|自由选择/u.test(answer)) return answer;
+}
+
+/** The desktop owns the first 24 hours. Beyond that use only a freshly reported, unsent question. */
+export function nextDelayedJobAnswer(db: DatabaseSync, device: string, now: number) {
+  if (nextWindow(now, SEND_START, SEND_END) !== now || replyModePending(db, device)) return;
+  const candidates = db.prepare(`SELECT c.id, m.id inbound, m.content, m.source_event_id, m.wecom_inbound_id,
+      coalesce(s.position_id,(SELECT position_id FROM recontact_jobs j WHERE j.conversation_id=c.id
+        AND j.account_id=q.account_id AND j.device_code=q.device_code AND j.created_at<=unixepoch(m.created_at)*1000
+        ORDER BY j.id DESC LIMIT 1)) position_id
+    FROM client_reply_queue q JOIN bridge_devices b USING(device_code,account_id)
+    JOIN json_each(q.items_json) item
+    JOIN agent_conversations c ON c.device_code=q.device_code AND c.account_id=q.account_id AND c.tenant_id=b.tenant_id
+      AND c.external_conversation_id=json_extract(item.value,'$.conv_id') AND c.state='active'
+    JOIN agent_messages m ON m.device_code=c.device_code AND m.customer_id=c.customer_id AND m.tenant_id=c.tenant_id
+      AND m.wecom_inbound_id=json_extract(item.value,'$.message_id') AND m.direction='inbound' AND m.status='received'
+    JOIN bridge_inbound i ON i.device_code=q.device_code AND i.event_id=c.external_conversation_id||':'||m.wecom_inbound_id
+    LEFT JOIN agent_session s ON s.session_key=c.external_conversation_id
+    WHERE q.device_code=? AND q.received_at>=? AND q.observed_at>=? AND q.executable=0
+      AND json_extract(item.value,'$.state')='held' AND json_extract(item.value,'$.error') IN (?,?)
+      AND m.content=json_extract(item.value,'$.preview') AND unixepoch(m.created_at)*1000 BETWEEN ? AND ?
+      AND NOT EXISTS (SELECT 1 FROM agent_messages later WHERE later.device_code=m.device_code AND later.customer_id=m.customer_id
+        AND later.direction='outbound' AND julianday(later.created_at)>=julianday(m.created_at))
+      AND NOT EXISTS (SELECT 1 FROM bridge_commands k WHERE k.device_code=q.device_code AND k.contact_id=c.external_conversation_id
+        AND (k.status IN ('queued','claimed','unknown') OR k.idempotency_key='held-question:'||m.source_event_id))
+    ORDER BY m.id LIMIT 30`).all(device, now-60_000, now-90_000, PRIVATE_CHAT_VETO,
+      "消息已超过自动恢复时限，请人工核对", now-3*DAY, now-DAY-60_000);
+  for (const row of candidates) {
+    const target = recontactTarget(db, Number(row.id), 0, now, "auto", false, true);
+    if (!target || target.reason !== LOCAL_REPLY_HELD || target.provider !== "agent" || target.position_id !== row.position_id
+        || target.baseline_inbound_id !== row.inbound || activeJob(db, target) || legacyWait(db, target)
+        || row.source_event_id !== inboundEventSource(device, target.contact_id, String(row.wecom_inbound_id))) continue;
+    const position = db.prepare("SELECT data_json FROM service_positions WHERE id=? AND tenant_id=? AND status='enabled'")
+      .get(target.position_id, target.tenant_id);
+    if (!position) continue;
+    const facts = normalizePositionFacts(parseDeviceData(String(position.data_json)));
+    const prompt = delayedJobAnswer(db, target, String(row.content), String(facts.hours_text || ""));
+    if (prompt) return { target, prompt, key: "held-question:" + row.source_event_id };
   }
 }
 
