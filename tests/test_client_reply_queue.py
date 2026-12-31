@@ -24,6 +24,33 @@ def add(mid="1", cid=CID, text="你好", stamp=100):
     q.record_incoming({"id":mid,"conv_id":cid,"conv_name":"测试客户","text":text,"type":2,"time":stamp})
 
 
+def contact(cid, stamp):
+    q.record_incoming({"id": "contact-added:" + cid, "conv_id": cid, "conv_name": "。",
+                       "text": "", "type": 1011, "time": stamp})
+
+
+def test_real_inbound_precedes_contact_backlog_before_snapshot_limit():
+    for i in range(201):
+        contact(f"S:self_old{i}", i + 1)
+    for i, text in enumerate(("好", "。", " ", "💭", "")):
+        add(str(800 + i), f"S:self_new{i}", text, 300 + i)
+    expected = [str(800 + i) for i in range(5)]
+    assert [row["message_id"] for row in q.pending(limit=5)] == expected
+    assert [row["message_id"] for row in q.queue_snapshot(ACCOUNT, limit=5)["items"]] == expected
+    row = q.queue_snapshot(ACCOUNT)["items"][-1]
+    q.apply_queue_control(cmd("top", conv_id=row["conv_id"], version=row["version"]), ACCOUNT, EPOCH)
+    assert q.pending(limit=1)[0]["message_id"] == row["message_id"]
+
+
+def test_contact_cannot_supersede_real_inbound_in_same_conversation():
+    add(text=" ", stamp=100)
+    contact(CID, 101)
+    assert q.queue_snapshot(ACCOUNT)["items"][0]["message_id"] == "1"
+    assert q.newer_pending(CID, "1", 100) is None
+    add("2", text="地址", stamp=102)
+    assert q.newer_pending(CID, "1", 100)["message_id"] == "2"
+
+
 def test_delivery_steps_survive_restarts_and_confirm_only_once():
     add()
     parts = [{"kind": "text", "body": "招聘信息"}, {"kind": "location", "card": {"name": "面试点"}}]

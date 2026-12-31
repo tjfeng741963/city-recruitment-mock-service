@@ -29,6 +29,7 @@
             <strong>{{ account.name || '企微账号' }} · {{ account.detached ? '已解绑' : account.device_code }}</strong>
             <span v-if="row.available">{{ account.expires_on || '内测 · 长期有效' }} · {{ account.connection === 'online' ? '已连接' : account.connection === 'scanning' ? '待扫码' : account.connection === 'offline' ? '掉线' : '未连接' }} · {{ receptionLabels[account.reception] }}</span>
             <div>
+              <ReceptionStatus v-if="account.reception_detail" :data="account.reception_detail" />
               <el-button link type="primary" @click="open(row, account)">设置期限</el-button>
               <el-button link type="primary" :disabled="!row.available || (account.detached && !row.active)"
                 @click="openHandover(row, account)">{{ account.detached ? '换机' : '解绑 / 换机' }}</el-button>
@@ -129,9 +130,11 @@
 import { ref, reactive, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import http from '../../api/http'
+import ReceptionStatus from '../agent/ReceptionStatus.vue'
+import type { ReceptionSummary } from '../../api/agent'
 
 const receptionLabels: Record<string, string> = { paused: '接待暂停', unavailable: '接待不可用', unknown: '接待待核实', ready: '接待就绪' }
-type Account = {account_code: string; detached: number; binding_version: number; device_code: string; name: string; expires_on: string; connection: string; reception: string}
+type Account = {account_code: string; detached: number; binding_version: number; device_code: string; name: string; expires_on: string; connection: string; reception: string; reception_detail?: ReceptionSummary}
 type Company = {id: number; available: boolean; can_publish_templates: boolean; slug: string; name: string; active: boolean; accounts: Account[]; service: null | {pending: number; replies: number; incomplete: number; failed: number; uncertain: number; dify_failed: number; ai_abnormal: number}; usage: null | {tokens: number|null; requests: number; missing: number}}
 const base = '/api/v1/enterprises'
 const companies = ref<Company[]>([])

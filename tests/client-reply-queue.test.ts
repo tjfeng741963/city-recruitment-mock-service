@@ -3,7 +3,7 @@ import {DatabaseSync} from "node:sqlite";
 import {readFileSync} from "node:fs";
 import {migrateDatabase} from "../src/db/migrate.js";
 import {DeviceBridgeStore} from "../src/modules/messaging/device-bridge.js";
-import {readReplyQueue,requestReplyControl,syncReplyQueue} from "../src/modules/agent/client-reply-queue.js";
+import {readReplyQueue,receptionSummary,requestReplyControl,syncReplyQueue} from "../src/modules/agent/client-reply-queue.js";
 import {mainReplyBusy} from "../src/modules/recontact/recontact.js";
 
 describe("client reply queue control protocol",()=>{
@@ -21,6 +21,20 @@ describe("client reply queue control protocol",()=>{
     const bridge=new DeviceBridgeStore(db);bridge.pair(device);bridge.heartbeat(device,"online",account);
   });
   afterEach(()=>db.close());
+  it("separates contact scans and live requests, retaining unknowns for review",()=>{
+    const contact = {...item(),message_id:"contact-added:S:owner_peer"};
+    const report = (time=now) => receptionSummary(db,device,account,time,null);
+    expect(report().queue).toBeNull();
+    syncReplyQueue(db,device,snapshot(1,[contact]),now);
+    expect(mainReplyBusy(db,device,now)).toBe(false);
+    syncReplyQueue(db,device,snapshot(2,[contact,item("pending","S:owner_live"),item("unknown","S:owner_unknown")]),now);
+    expect(mainReplyBusy(db,device,now)).toBe(true);
+    expect(report(now+5000).queue).toEqual({contacts:1,customers:1,review:1,wait_seconds:5});
+    expect(report(now+61000)).toMatchObject({queue:null,queue_issue:"stale"});
+    syncReplyQueue(db,device,snapshot(3,[contact],{total:501}),now);
+    expect(mainReplyBusy(db,device,now)).toBe(true);
+    expect(report()).toMatchObject({queue:null,queue_issue:"truncated"});
+  });
   it("distinguishes unsupported from a freshly observed empty queue",()=>{
     expect(readReplyQueue(db,device,now)).toMatchObject({supported:false,stale:true});
     syncReplyQueue(db,device,snapshot(1,[]),now);

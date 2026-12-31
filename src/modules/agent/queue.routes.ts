@@ -143,6 +143,9 @@ export function registerQueueRoutes(app: FastifyInstance, db: DatabaseSync) {
     const command = db.prepare("SELECT kind,status,error,idempotency_key,lease_token,lease_until,receipt_at FROM bridge_commands WHERE id=? AND device_code=?")
       .get(id, code);
     if (!command) return reply.code(404).send({ detail: "指令不存在" });
+    if (db.prepare("SELECT 1 FROM device_reception_blocks WHERE device_code=? AND reason='identity_conflict'").get(code)) {
+      return reply.code(409).send({ detail: "企微身份冲突，请切回原账号再重试" });
+    }
     // unknown 也可能已经发出去了，与 queued/claimed 一样只提示不可重试。
     if (command.status !== "failed") return reply.code(409).send({ detail: "只有失败的指令可以重试" });
     // failed 不等于「一定没发出去」：客户端把「未回读到唯一新消息」这类结果未知的情况也报 failed。

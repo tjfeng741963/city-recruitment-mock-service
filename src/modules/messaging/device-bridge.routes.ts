@@ -454,7 +454,7 @@ export function registerDeviceBridgeRoutes(
     const conversation_id = field(body, "conversation_id");
     const status = field(body, "status", 32);
     const remark = field(body, "remark", 32);
-    if (!account_id || store.status(code)?.account_id !== account_id) {
+    if (!account_id || store.status(code)?.account_id !== account_id || store.identityBlocked(code)) {
       return reply.code(409).send({ detail: "设备当前登录账号未确认" });
     }
     if (!isDirectRecipient(account_id, conversation_id) ||
@@ -477,7 +477,7 @@ export function registerDeviceBridgeRoutes(
     const code = req.params.code;
     const token = (req.headers.authorization ?? "").replace(/^Bearer /, "");
     if (!store.authenticate(code,token)) return reply.code(401).send({detail:"Invalid device token"});
-    if (!store.enabled(code) || store.status(code)?.state !== "online") return {ok:false,reason:"账号离线或停用"};
+    if (!store.enabled(code) || store.status(code)?.state !== "online" || store.receptionBlock(code)) return {ok:false,reason:"账号离线或接待暂停"};
     const body = req.body ?? {};
     return authorizeRecontactCommand(db,code,field(body,"command_id"),field(body,"lease_token"));
   });
@@ -485,7 +485,7 @@ export function registerDeviceBridgeRoutes(
     const code = req.params.code;
     const token = (req.headers.authorization ?? "").replace(/^Bearer /, "");
     if (!store.authenticate(code, token)) return reply.code(401).send({ detail: "Invalid device token" });
-    if (!store.enabled(code)) return { ok: false };
+    if (!store.enabled(code) || store.receptionBlock(code)) return { ok: false };
     return authorizeAppointment(db, code, field(req.body ?? {}, "command_id"), field(req.body ?? {}, "lease_token"));
   });
   app.post<DeviceRequest>("/api/v1/bridge/devices/:code/reply-queue/sync", async (req, reply) => {
@@ -495,6 +495,7 @@ export function registerDeviceBridgeRoutes(
     if (!store.enabled(code)) return reply.code(403).send({detail:"Device disabled"});
     if (isAssignedCloudAgent(db,code) && !protectedMachineConnection(req))
       return reply.code(403).send({detail:"云电脑队列需要可信 HTTPS"});
+    if (store.identityBlocked(code)) return reply.code(409).send({detail:"请先恢复原企微账号"});
     try {return syncReplyQueue(db,code,req.body??{});}
     catch(error) {return reply.code(409).send({detail:error instanceof Error?error.message:"队列同步失败"});}
   });
@@ -512,11 +513,22 @@ export function registerDeviceBridgeRoutes(
         const runtime = cloudAssigned ? cloudAgentRuntime(body.runtime, state) : body.runtime;
         if (cloudAssigned && !protectedMachineConnection(req)) return reply.code(403).send({ detail: "云电脑心跳需要可信 HTTPS" });
         if (cloudAssigned && !runtime) return reply.code(422).send({ detail: "缺少有效的 Windows 运行状态" });
+        const account = field(body, "account_id");
+        const expected = store.status(code)?.account_id;
+        if (expected && account && account !== expected) {
+          store.reportIdentityConflict(code, account);
+          return reply.code(409).send({ detail: "企微身份冲突，请切回原绑定企业和账号" });
+        }
+        if (runtime && typeof runtime === "object" && "reason" in runtime && runtime.reason === "identity_conflict") {
+          store.heartbeat(code, "offline", "", field(body, "commit", 64));
+          store.updateRuntimeHealth(code, { ...runtime, wecom_available: false, reply_ready: false });
+          return { device: store.status(code) };
+        }
         // 状态变化的 device_events 落表与推送都收敛在 store.heartbeat 里：
         // 只有真正变化才落一条 reason='reported' 的事件并推 device.updated。
         // commit：客户端当前安装的 git 版本，用于看板上核对「这台机器跑的是不是最新发布」。
         // 旧客户端不传，store 会保留上一次已知值，不会抹空。
-        store.heartbeat(code, state as "online" | "offline" | "scanning", field(body, "account_id"), field(body, "commit", 64));
+        store.heartbeat(code, state as "online" | "offline" | "scanning", account, field(body, "commit", 64));
         // 待发快照是可选旁路：没带字段（老客户端）保留上次结果，带了就整表替换。
         // 任何解析/写库异常只记日志，绝不能让心跳返回失败——心跳一断设备就掉线。
         if (Array.isArray(body.pending_items)) {
@@ -541,9 +553,12 @@ export function registerDeviceBridgeRoutes(
         if (cloudAssigned) recordCloudAgentHeartbeat(db, code, token, state);
         return { device: store.status(code) };
       }
+      if ((action === "inbound" || action === "outbound") && store.identityBlocked(code)) {
+        return reply.code(409).send({ detail: "请先恢复原企微账号" });
+      }
       if (action === "claim") {
         const device = store.status(code);
-        if (device?.state === "online") queuePendingDifyGroupNotifications(db, code, device.account_id);
+        if (device?.state === "online" && !store.receptionBlock(code)) queuePendingDifyGroupNotifications(db, code, device.account_id);
         // only=refresh_login_qr：登录态下只领刷新指令，不碰消息队列。
         const query = (req.query ?? {}) as Record<string, unknown>;
         const only = typeof query.only === "string" ? query.only : "";
@@ -668,6 +683,7 @@ export function registerDeviceBridgeRoutes(
       if (!store.authenticate(code, token)) return reply.code(401).send({ detail: "Invalid device token" });
       if (!store.enabled(code)) return reply.code(403).send({ detail: "Device disabled" });
       const body = req.body ?? {};
+      if (store.identityBlocked(code)) return reply.code(409).send({ detail: "请先恢复原企微账号" });
       const complete = Object.hasOwn(body, "account_id") || Object.hasOwn(body, "complete");
       const account = field(body, "account_id", 128).trim();
       if (!complete && db.prepare("SELECT 1 FROM device_events WHERE device_code=? AND event_type='account_rebound' LIMIT 1").get(code)) {

@@ -244,6 +244,18 @@ def test_reporter_omits_invalid_installed_commit_without_stopping_reports(tmp_pa
     brain.report_config_sync.assert_called_once_with("")
 
 
+def test_conflict_heartbeat_does_not_switch_queue_or_report_full_identity():
+    autopilot = _load_autopilot()
+    heartbeat = autopilot.RuntimeHeartbeat(FakeBridge())
+    heartbeat.observe("unknown", reason="identity_conflict", observed_account="98766555")
+    conflict = heartbeat.payload()
+    assert conflict["state"] == "offline" and not conflict["account_id"]
+    assert conflict["runtime"]["observed_account_tail"] == "6555"
+    assert "98766555" not in str(conflict)
+    heartbeat.observe("online", "11114444", reason="ready")
+    assert "observed_account_tail" not in heartbeat.payload()["runtime"]
+
+
 def test_runtime_heartbeat_remains_connected_while_sender_stalls(monkeypatch):
     autopilot = _load_autopilot()
     now = [100.0]

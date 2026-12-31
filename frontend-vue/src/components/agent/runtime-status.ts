@@ -14,6 +14,7 @@ const REASON_TEXT: Record<string, string> = {
   wechat_unavailable: "等待企微就绪",
   desktop_unavailable: "等待交互桌面",
   recipient_picker_open: "企微选人窗口未关闭，待回复已保留",
+  identity_conflict: "企微身份冲突，请切回原绑定企业和账号",
   authorization: "设备鉴权失败",
   starting: "等待客户端初始化",
   reply_paused: "自动回复暂停",
@@ -23,7 +24,7 @@ const REASON_TEXT: Record<string, string> = {
 };
 
 /** 需要立刻处理的原因，用红色而不是黄色提示。 */
-const BLOCKING = new Set(["llm_balance", "recipient_blocked", "recipient_picker_open", "authorization", "loop_stalled"]);
+const BLOCKING = new Set(["llm_balance", "recipient_blocked", "recipient_picker_open", "identity_conflict", "authorization", "loop_stalled"]);
 
 export function runtimeReasonText(reason: string | null | undefined): string {
   const key = (reason || "").trim();

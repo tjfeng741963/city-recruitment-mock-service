@@ -79,6 +79,10 @@ describe("independent device bridge", () => {
     expect((await list()).items).toHaveLength(2);
     expect((await call("groups",{account_id:"first",complete:true,groups:[{conv_id:"S:not-a-group",name:"坏快照"}]})).statusCode).toBe(422);
     expect((await list()).items).toHaveLength(2);
+    expect((await call("heartbeat",{state:"online",account_id:"second"})).statusCode).toBe(409);
+    expect((await list()).items).toHaveLength(2);
+    expect((await call("groups",{account_id:"second",complete:true,groups:[]})).statusCode).toBe(409);
+    new DeviceBridgeStore(app.db).heartbeat("local-device-001","online","second");
     await call("heartbeat",{state:"online",account_id:"second"});
     expect(await list()).toMatchObject({items:[],sync_state:"waiting"});
     expect((await call("groups",{account_id:"first",complete:true,groups})).statusCode).toBe(409);
@@ -111,6 +115,9 @@ describe("independent device bridge", () => {
     const groups = [{conv_id:"R:old",name:"上一个账号的群"}];
     await call("heartbeat",{state:"online",account_id:"old"});
     expect((await call("groups",{groups})).statusCode).toBe(200);
+    expect((await call("heartbeat",{state:"online",account_id:"new"})).statusCode).toBe(409);
+    expect((await call("groups",{groups})).statusCode).toBe(409);
+    new DeviceBridgeStore(app.db).heartbeat("local-device-001","online","new");
     await call("heartbeat",{state:"online",account_id:"new"});
     expect((await call("groups",{groups})).statusCode).toBe(409);
     const result = await app.inject({url:"/api/v1/agent/devices/local-device-001/groups",headers:admin});
@@ -165,24 +172,44 @@ describe("independent device bridge", () => {
     expect(app.db.prepare("SELECT COUNT(*) n FROM agent_messages WHERE source_event_id=? AND status='sent'").get(eventId+":outbound")).toMatchObject({ n: 1 });
   });
 
-  it("enforces per-device credentials and follows the account the client reports", async () => {
+  it("rejects unexpected account switches and recovers only with the bound identity", async () => {
     expect((await app.inject({ method: "POST", url: "/api/v1/bridge/devices/local-device-001/claim", headers: admin, payload: {} })).statusCode).toBe(401);
     await call("heartbeat", { state: "online", account_id: "wx-owner" });
-    // 换号不再拒收：绑定跟随客户端，并留一条审计事件（2026-11-15 业务口径）
-    expect((await call("heartbeat", { state: "online", account_id: "another-account" })).statusCode).toBe(200);
+    expect((await call("heartbeat", { state: "online", account_id: "12345678" })).statusCode).toBe(409);
     const afterRebind = new DeviceBridgeStore(app.db, () => Date.now());
     expect(afterRebind.status("local-device-001")).toMatchObject({
-      state: "online",
-      account_id: "another-account",
+      state: "offline", account_id: "wx-owner",
     });
     expect(
       app.db
         .prepare("SELECT event_type,reason FROM device_events WHERE device_code=? AND event_type='account_rebound'")
         .get("local-device-001"),
-    ).toMatchObject({ event_type: "account_rebound", reason: "wx-owner->another-account" });
+    ).toBeUndefined();
+    expect(afterRebind.receptionBlock("local-device-001")).toMatchObject({reason:"identity_conflict", observed_tail:"5678"});
+    await call("heartbeat", {state:"online",account_id:"wx-owner"});
+    expect(afterRebind.receptionBlock("local-device-001")).toBeNull();
     const pair = await app.inject({ method: "POST", url: "/api/v1/bridge/devices/local-device-001/pair", headers: admin });
     expect(pair.statusCode).toBe(200);
     expect((await call("claim")).statusCode).toBe(401);
+  });
+
+  it("preserves a queued command across a long picker block and releases it on recovery", () => {
+    let now = Date.now();
+    const code = "local-device-001";
+    const store = new DeviceBridgeStore(app.db, () => now);
+    store.heartbeat(code,"online","77777693");
+    const customerId = store.contact(code,"S:77777693_alice","Alice");
+    const command = store.enqueue({deviceCode:code,customerId,content:"hi",idempotencyKey:"picker"});
+    for (let tick = 0; tick <= 6; tick++) {
+      store.heartbeat(code,"online","77777693");
+      store.updateRuntimeHealth(code,{reason:"recipient_picker_open",wecom_available:true,reply_ready:false});
+      expect(store.claim(code)).toBeNull();
+      expect(store.receptionBlock(code)?.seconds).toBe(tick * 30);
+      now += 30_000;
+    }
+    store.updateRuntimeHealth(code,{reason:"ready",wecom_available:true,reply_ready:true});
+    expect(store.receptionBlock(code)).toBeNull();
+    expect(store.claim(code)?.id).toBe(command.id);
   });
 
   it("leaves an expired claim unknown instead of sending it twice, and accepts a late matching receipt", async () => {

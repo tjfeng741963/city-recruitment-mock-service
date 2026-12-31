@@ -148,6 +148,15 @@ it("routes paired accounts and enforces Beijing expiry and renewal", async () =>
     commit: "fixture-version",
   });
   expect(JSON.stringify(await call(alpha.token, "agent/devices"))).not.toContain("fixture-version");
+  await call(device, bridge + "/heartbeat", "POST", {state:"online", account_id:"12345231"}, 409);
+  const conflict = (await call(alpha.token, "agent/devices")).items[0];
+  expect(conflict).toMatchObject({online:false,paused:true,reply_ready:false,
+    reception:{block:{reason:"identity_conflict",observed_tail:"5231"}}});
+  expect(JSON.stringify(conflict)).not.toContain("12345231");
+  expect(conflict.windows_runtime).toBeUndefined();
+  expect((await call(device, route)).recipient_bindings_account_id).toBe("test-account");
+  await call(device, bridge + "/heartbeat", "POST", {state:"online", account_id:"test-account"});
+  expect((await call(alpha.token, "agent/devices")).items[0]).toMatchObject({paused:true,reception:{block:null}});
   const inbound = { event_id: "one", contact_id: "S:123_456", nickname: "。", content: "企业私聊" };
   await call(device, bridge + "/inbound", "POST", inbound);
   const chat = "agent/conversations?device_code=" + alias;

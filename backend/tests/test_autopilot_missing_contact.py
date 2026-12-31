@@ -366,7 +366,8 @@ def test_blank_short_nickname_only_holds_its_own_reply_before_calling_agent(clie
     assert (held["last_step"], held["attempts"], held["in_text"]) == ("recipient-blocked", 0, "你好")
 
 
-def test_opening_losing_its_search_name_after_reservation_does_not_stop_next_contact(client, monkeypatch, tmp_path):
+@pytest.mark.parametrize("pinned", [True, False])
+def test_opening_losing_its_search_name_after_reservation_does_not_stop_next_contact(client, monkeypatch, tmp_path, pinned):
     agent, store, ledger = client
     other, cid = "other_peer", f"S:{ACCOUNT}_other_peer"
     store.names = {PEER: "FirstCustomer", other: "SecondCustomer"}
@@ -403,9 +404,19 @@ def test_opening_losing_its_search_name_after_reservation_does_not_stop_next_con
     monkeypatch.setattr(agent.remote_cfg, "abandoned_sessions", set)
     agent._save_greeted({cid})
 
+    if pinned:
+        ledger.queue_context(ACCOUNT, "run")
+        row = next(r for r in ledger.queue_snapshot(ACCOUNT)["items"] if r["conv_id"] == CID)
+        request = {"id": "pin", "account_id": ACCOUNT, "epoch": "run", "conv_id": CID,
+                   "version": row["version"], "created_at": time.time() * 1000, "action": "top"}
+        assert ledger.apply_queue_control(request, ACCOUNT, "run")["status"] == "applied"
+
     result = agent.drain(store, {**CFG, "cooldown": 0})
 
-    assert (result["blocked"], result["sent"]) == (1, 1)
+    assert (result["blocked"], result["sent"]) == (int(pinned), 1)
+    if not pinned:
+        assert ledger.pending()[0]["conv_id"] == CID
+        assert agent.drain(store, {**CFG, "cooldown": 0})["blocked"] == 1
     assert sent == [cid]
     assert ledger.recipient_blocked(CID)["attempts"] == 0
     agent.core_send.send.assert_not_called()

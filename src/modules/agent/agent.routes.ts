@@ -23,7 +23,7 @@ import { validateAppointmentSettings } from "./appointment-dispatch.js";
 import { readStatusDashboard } from "./status-dashboard.js";
 import { accountPaused, replyOwner } from "./reply-owner.js";
 import { conversationAttachments, type AttachmentChoice } from "./conversation-attachments.js";
-import { requestRestartResume } from "./client-reply-queue.js";
+import { receptionSummary, requestRestartResume } from "./client-reply-queue.js";
 
 const ADMIN_REQUIRED = { detail: "Admin access required" } as const;
 const manualEventId = (device: string, customer: number, key: string) =>
@@ -238,6 +238,7 @@ export function registerAgentRoutes(app: FastifyInstance, db: DatabaseSync, noti
           if (bridge) {
             const health = bridgeStore.runtimeHealth(String(serialized.device_code ?? ""));
             if (health) serialized.windows_runtime = health;
+            serialized.reception = receptionSummary(db, deviceCode, bridge.account_id, Date.now(), bridgeStore.receptionBlock(deviceCode));
             const fresh = bridge.heartbeat_at > 0 && Date.now() - bridge.heartbeat_at <= 60_000;
             const online = row.status === "enabled" && fresh && bridge.state === "online";
             Object.assign(serialized, {

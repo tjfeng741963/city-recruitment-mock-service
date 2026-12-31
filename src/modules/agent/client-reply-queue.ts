@@ -3,6 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDirectRecipient } from "../messaging/recipient-binding.js";
 
 export const REPLY_QUEUE_FRESH_MS = 60_000;
+export const contactOpening = (item: {message_id: string; conv_id: string}) =>
+  item.message_id === "contact-added:" + item.conv_id;
 const ACTIONS = ["top", "pause", "skip", "resume", "review_opening"] as const;
 type Action = typeof ACTIONS[number];
 type Snapshot = { account_id:string;epoch:string;sequence:number;observed_at:number;received_at:number;total:number;executable:number;items_json:string;retired_epochs_json:string };
@@ -52,6 +54,28 @@ export function summarizeReplyQueue(db: DatabaseSync, device: string, now: numbe
     return { ...item, at, manual, matched: Boolean(owner), outbound: Boolean(outbound), active: executable && !outbound };
   });
   return { issue, items, pending: items.filter(item => item.active).length };
+}
+
+export function receptionSummary(db: DatabaseSync, device: string, account: string, now: number,
+  block: {reason: string; seconds: number; observed_tail: string} | null,
+  queue = summarizeReplyQueue(db, device, now)) {
+  const live = queue.items.filter(item => item.active && !contactOpening(item));
+  const oldest = live.filter(item => item.at > 0).map(item => item.at);
+  const last = account && db.prepare(`SELECT m.created_at FROM agent_messages m JOIN bridge_outbound b
+    ON b.device_code=m.device_code AND b.source_event_id=m.source_event_id
+    WHERE m.device_code=? AND m.direction='outbound' AND m.status='sent'
+      AND substr(b.contact_id,1,2)='S:' AND (instr(b.contact_id,'S:'||?||'_')=1
+        OR substr(b.contact_id,-length(?)-1)='_'||?) AND b.contact_id<>'S:'||?||'_'||?
+    ORDER BY julianday(m.created_at) DESC,m.id DESC LIMIT 1`).get(device,account,account,account,account,account);
+  return {
+    bound_tail: /^\d{4,}$/.test(account) ? account.slice(-4) : "",
+    block, last_outbound_at: last ? last.created_at : null, queue_issue: queue.issue,
+    queue: queue.issue ? null : {
+      customers: live.length, contacts: queue.pending - live.length,
+      review: queue.items.filter(item => !item.manual && (item.outbound || ["held","unknown"].includes(item.state))).length,
+      wait_seconds: oldest.length ? Math.max(0, Math.floor((now - Math.min(...oldest)) / 1000)) : null,
+    },
+  };
 }
 
 export function requestReplyControl(db:DatabaseSync,device:string,operator:number,input:Record<string,unknown>,now=Date.now()) {

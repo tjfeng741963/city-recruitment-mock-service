@@ -188,14 +188,15 @@ DEFAULTS = {
 ACCOUNT_SWITCH_EXIT_CODE = 3
 
 
-def _login_directory_matches(expected: str, directory: Path | None) -> bool:
-    """登录页退出时，旧账号目录可能暂时排在最新的目录后面。"""
+def _login_identity(expected: str, directory: Path | None) -> tuple[bool, str]:
+    """Match full identities. A directory name is only a hint for the conflict display."""
     try:
         current = find_data_dir()
-        return bool(current and current.parent.name == expected
-                    and (directory is None or current.resolve() == directory.resolve()))
+        if current and current.parent.name != expected:
+            return False, current.parent.name
+        return bool(current and (directory is None or current.resolve() == directory.resolve())), ""
     except (OSError, RuntimeError, KeyError):
-        return False
+        return False, ""
 
 
 def account_switched(data_dir):
@@ -820,7 +821,7 @@ class RuntimeHeartbeat:
 
     def __init__(self, bridge):
         self.bridge = bridge
-        self.sample = ("unknown", "", "starting", time.monotonic(), None)
+        self.sample = ("unknown", "", "starting", time.monotonic(), None, "")
         self.last_error = ""
         self.queue_epoch = uuid4().hex
         self.queue_sequence = 0
@@ -834,12 +835,13 @@ class RuntimeHeartbeat:
     def close(self):
         self._stop.set()
 
-    def observe(self, wecom, account="", reason="starting", reporter=None):
-        self.sample = (wecom, account, reason, time.monotonic(), reporter)
+    def observe(self, wecom, account="", reason="starting", reporter=None, *, observed_account=""):
+        tail = observed_account[-4:] if observed_account.isdigit() and len(observed_account) >= 4 else ""
+        self.sample = (wecom, account, reason, time.monotonic(), reporter, tail)
         rlog.queue_context(account, self.queue_epoch)
 
     def sync_queue(self):
-        _, account, _, observed, _ = self.sample
+        _, account, _, observed, _, _ = self.sample
         if not account or not self.queue_supported:
             return
         try:
@@ -862,7 +864,7 @@ class RuntimeHeartbeat:
             log(f"[队列同步] {type(exc).__name__}，保留本地状态", level="warning")
 
     def payload(self) -> dict:
-        wecom, account, reason, observed, reporter = self.sample
+        wecom, account, reason, observed, reporter, tail = self.sample
         if time.monotonic() - observed > 90:
             reason = "loop_stalled"
         if self.last_error == "authorization" and reason != "loop_stalled":
@@ -879,6 +881,7 @@ class RuntimeHeartbeat:
                 # 旧服务端忽略未知字段，不影响心跳。
                 "commit": _read_client_commit(),
                 "runtime": {"wecom_available": wecom == "online" and bool(account),
+                            **({"observed_account_tail": tail} if tail and reason == "identity_conflict" else {}),
                             "reply_ready": reason == "ready", "reason": reason,
                             "sync": sync, "backlog": min(1_000_000, queued + remaining)}}
 
@@ -2895,8 +2898,7 @@ def _missing_name_recovery_history(store: Store, account: str, cid: str, row: di
 
 
 def _is_contact_welcome(cid: str, row: dict) -> bool:
-    return (row["message_id"] == f"contact-added:{cid}" and row.get("in_type") == 1011
-            and not (row.get("in_text") or "").strip())
+    return rlog.is_contact_welcome({**row, "conv_id": cid})
 
 
 def _contact_welcome_unsent(store: Store, account: str, cid: str) -> bool:
@@ -8342,7 +8344,7 @@ def _restore_unsent_appointment(store, cfg, account):
     return False
 
 
-def _resume_reply_deliveries(store, cfg, account, *,
+def _resume_reply_deliveries(store, cfg, account, *, current_turn=None,
                              after_text: tuple[str, str, str, tuple[int, str]] | None = None):
     global _last_reply_at
     if _reply_source_identity()[0] != "agent":
@@ -8352,6 +8354,8 @@ def _resume_reply_deliveries(store, cfg, account, *,
     for plan in rlog.active_reply_deliveries(account):
         now = time.time()
         cid, mid = plan["conv_id"], plan["message_id"]
+        if current_turn and current_turn != (cid, mid):
+            continue
         if after_text and after_text[:2] != (cid, mid):
             continue
         hint = str(plan["dify_turn"] or _inbound_hint(plan))
@@ -9157,8 +9161,9 @@ def _restore_catchup(store, cfg, account):
             break
 
 
-def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "online") -> dict:
-    """按消息时间正序处理 pending + failed。
+def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "online",
+          before_contacts=None) -> dict:
+    """按业务优先级处理 pending + failed，同级按时间正序。
 
     同一会话每轮只回复一次。Dify 保留合并的消息正文，Agent 留用最新一条。
     每轮最多真正发出 1 条：连发第 2 条会触发企微退回登录页（见 round_baseline）。
@@ -9193,8 +9198,12 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             if expired:
                 log("reply_recovery_age_hold", level="warning", scope="send", count=expired)
     account = _recipient_account(store) if not dry else ""
+    snapshot_deferred = _opening_picker_deferred_conversations(account)
     if account:
         _reconcile_unconfirmed_openings(store, cfg, account, greeted)
+    head = rlog.pending(limit=1, exclude_conversations=snapshot_deferred) if account else []
+    urgent = head and (head[0].get("priority") or rlog.queue_rank(head[0])[1] == 0)
+    if account and not urgent:
         before_card = _last_reply_at
         _resume_opening_cards(store, cfg, account)
         if _last_reply_at != before_card:
@@ -9207,9 +9216,9 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         _refresh_recipient_recoveries(store)
     if not dry and (managed or not _recipient_binding_enabled):
         _recover_missing_direct_names(store, cfg, account, bound=bindings)
-    snapshot_deferred = _opening_picker_deferred_conversations(account)
     items = rlog.pending(include_failed=True, exclude_conversations=snapshot_deferred)
-    if (not items and account and cfg.get("_reply_mode_enabled") and _reply_source_identity()[0] == "agent"
+    if (account and not urgent and cfg.get("_reply_mode_enabled") and all(rlog.is_contact_welcome(x) for x in items)
+            and _reply_source_identity()[0] == "agent"
             and (not snapshot_deferred or not rlog.pending(limit=1))):
         now = time.monotonic()
         if now >= vars(store).get("_next_opening_audit", 0):
@@ -9238,16 +9247,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
             continue
         by_session.setdefault(cid, []).append(it)
         cur = newest.get(cid)
-        if cur is None:
-            newest[cid] = it
-            continue
-        cur_has_text = bool((cur["in_text"] or "").strip())
-        it_has_text = bool((it["in_text"] or "").strip())
-        if it_has_text != cur_has_text:
-            if it_has_text:
-                newest[cid] = it
-            continue
-        if int(it["msg_time"] or 0) >= int(cur["msg_time"] or 0):
+        if cur is None or rlog.reply_target_key(it) >= rlog.reply_target_key(cur):
             newest[cid] = it
     # 会话维度的时间跨度：哪个会话最后一条消息是几秒前、最老的一条排了多久。
     # 合并等待和「被更新消息覆盖」都靠它判断，避免为了等消息把队列饿死。
@@ -9301,11 +9301,17 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
         priorities = {row["conv_id"]: row["priority"] for row in rlog.queue_snapshot(account)["items"]
                       if row["state"] in ("pending", "failed", "generating")
                       and row["conv_id"] not in deferred_openings} if account else {}
-        it = min(eligible, key=lambda x: (-priorities.get(x["conv_id"], 0), int(x["msg_time"] or 0)))
+        it = min(eligible, key=lambda x: rlog.queue_rank(x, priorities.get(x["conv_id"], 0)))
         if priorities and max(priorities.values()) > priorities.get(it["conv_id"], 0):
             # A newly prioritized contact outside this batch enters the next scan.
             break
         remaining.remove(it)
+        if before_contacts and rlog.is_contact_welcome(it) and not priorities.get(it["conv_id"]):
+            if before_contacts():
+                return stats
+            before_contacts = None
+            if not desktop_send_ready("health")[0]:
+                return stats
         if not dry and cfg.get("_reply_mode_enabled") and not _check_reply_mode(wecom_state):
             break
         mid = it["message_id"]
@@ -10219,7 +10225,7 @@ def drain(store: Store, cfg: dict, *, dry: bool = False, wecom_state: str = "onl
                     for part in delivery_parts:
                         part["reviewed_title_requested_at"] = it["reviewed_title_requested_at"]
                 if rlog.stage_reply_delivery(account, cid, mid, plan_identity, agent_trace_id, scene, delivery_parts):
-                    if _resume_reply_deliveries(store, cfg, account):
+                    if _resume_reply_deliveries(store, cfg, account, current_turn=(cid, str(mid))):
                         return stats
                     stats["deferred"] += 1
                 else:
@@ -10801,7 +10807,9 @@ def flush_manual_receipts(bridge, *, force: bool = False) -> bool:
 
 def _recontact_main_busy() -> bool:
     try:
-        return bool(rlog.pending(limit=1) or rlog.opening_card_pending_count())
+        head = rlog.pending(limit=1)
+        return bool((head and (head[0].get("priority") or not rlog.is_contact_welcome(head[0])))
+                    or rlog.opening_card_pending_count())
     except Exception:  # A damaged local queue must never authorize an automatic follow-up.
         return True
 
@@ -11693,7 +11701,7 @@ def pump_refresh_only(cfg: dict, bridge, wecom_state: str) -> None:
         log(f"[指令] 等待登录时领取失败（忽略）：{type(exc).__name__}: {exc}")
 
 
-def pump_safely(store: Store, cfg: dict, reporter: "Reporter | None", wecom_state: str) -> None:
+def pump_safely(store: Store, cfg: dict, reporter: "Reporter | None", wecom_state: str) -> bool:
     """pump_commands 的安全外壳：任何异常都不许冒泡到主循环。"""
     global _last_pump_entry_at
     try:
@@ -11707,15 +11715,17 @@ def pump_safely(store: Store, cfg: dict, reporter: "Reporter | None", wecom_stat
                 f"bridge={'有' if bridge is not None else '无'} "
                 f"enabled={getattr(bridge, 'enabled', None)} wecom={wecom_state} "
                 f"dry={cfg.get('dry_run')}")
-        pump_commands(
+        stats = pump_commands(
             store,
             cfg,
             bridge=bridge,
             wecom_state=wecom_state,
             dry=bool(cfg.get("dry_run")),
         )
+        return bool(stats["claimed"])
     except Exception as exc:  # noqa: BLE001
         log(f"[指令] 本轮异常（忽略）：{type(exc).__name__}: {exc}")
+        return True
 
 
 def print_history(limit: int = 20) -> None:
@@ -12120,7 +12130,7 @@ def main() -> int:
         qr_state = "login_required" if _consecutive_send_failures >= 2 else state
         qr_pusher.tick(qr_state, remote_client, log=log)
         code_fetcher.tick(state, remote_client, log=log)
-        if runtime_heartbeat is not None:
+        if runtime_heartbeat is not None and state != "online":
             runtime_heartbeat.observe(state, reason="wechat_login" if state == "login_required" else "starting")
 
     def wait_for_login(state: str, expected: str | None, directory: Path | None) -> str:
@@ -12133,12 +12143,16 @@ def main() -> int:
                     remote = remote_client.fetch_config() if remote_client else {}
                     if remote is not None:
                         expected = str(remote.get("recipient_bindings_account_id") or "")
-                if expected == "" or (expected and _login_directory_matches(expected, directory)):
+                matched, other = _login_identity(expected, directory) if expected else (False, "")
+                if expected == "" or matched:
                     return expected
-                detail = "等待核对设备绑定" if expected is None else "请重新登录原企微账号"
+                detail = "企微身份冲突，请切回原绑定企业和账号" if other else "等待核对设备绑定"
                 state = "unknown"
                 if runtime_heartbeat is not None:
-                    runtime_heartbeat.observe(state, reason="wechat_unavailable")
+                    if other:
+                        runtime_heartbeat.observe(state, reason="identity_conflict", observed_account=other)
+                    else:
+                        runtime_heartbeat.observe(state, reason="wechat_unavailable")
             else:
                 detail = "等待扫码登录企业微信" if state == "login_required" else "等待打开企业微信"
             status = "waiting_login" if state == "login_required" else "waiting_wecom"
@@ -12159,6 +12173,12 @@ def main() -> int:
             return 0
     else:
         probe_wecom(wecom_state)
+        if wecom_state == "online" and remote_client is not None and not cfg.get("dry_run"):
+            remote = remote_client.fetch_config()
+            if remote is None:
+                write_client_state("waiting_wecom", detail="等待核对设备绑定")
+                return ACCOUNT_SWITCH_EXIT_CODE
+            expected_account = str(remote.get("recipient_bindings_account_id") or "")
         if wecom_state != "online":
             status = "waiting_login" if wecom_state == "login_required" else "waiting_wecom"
             detail = "等待扫码登录企业微信" if wecom_state == "login_required" else "等待打开企业微信"
@@ -12195,6 +12215,8 @@ def main() -> int:
         return 1
 
     if expected_account and not _opening_account_matches(store, expected_account):
+        if runtime_heartbeat is not None:
+            runtime_heartbeat.observe("unknown", reason="identity_conflict", observed_account=_recipient_account(store))
         write_client_state("stopped", detail="企微账号与原绑定不一致，请核对后重新启动")
         return ACCOUNT_SWITCH_EXIT_CODE
 
@@ -12218,12 +12240,24 @@ def main() -> int:
     if reporter is not None:
         reporter.runtime_heartbeat = runtime_heartbeat
 
+    picker_since = None
+
     def reception_ready(state: str) -> bool:
+        nonlocal picker_since
         allowed = _check_reply_mode(state, reporter)
+        window_reason = _reply_send_window_reason() if state == "online" and not cfg.get("dry_run") else "ready"
+        if window_reason == "recipient_picker_open" and picker_since is None:
+            picker_since = time.monotonic()
+            log("[接待] 企微选人窗口占用，保留队列，等待窗口解除", level="warning")
+        elif picker_since is not None and window_reason == "ready" and state == "online":
+            if not original_account or not _opening_account_matches(store, original_account):
+                return False
+            _flow_reconcile(cfg)
+            store._next_opening_audit = 0
+            picker_since = None
         if runtime_heartbeat is not None:
             mode = getattr(_brain, "reply_mode_status", {})
             issue = mode.get("local_issue", "") if isinstance(mode, dict) else ""
-            window_reason = _reply_send_window_reason() if state == "online" and not cfg.get("dry_run") else "ready"
             if state == "login_required":
                 reason = "wechat_login"
             elif state != "online":
@@ -12244,7 +12278,7 @@ def main() -> int:
             else:
                 reason = "reply_paused"
             runtime_heartbeat.observe(state, str(store.self_id() or ""), reason, reporter)
-        return allowed
+        return allowed and picker_since is None
 
     # 远端配置（Node 4222 下发）：启动拉一次，成功则合并运行参数并缓存
     # config.remote.json；拉不到时 RemoteConfig 内部用缓存兜底，只记一行日志。
@@ -12262,6 +12296,31 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         log(f"[流程状态] 启动对账失败：{exc}", level="warning")
 
+    original_account = expected_account or _recipient_account(store)
+
+    def process_round(ready: bool):
+        # Scheduled work gets one chance before address-book greetings. Never pump
+        # twice or start another desktop delivery after this round used the sender.
+        scheduled = False
+        before = _last_reply_at
+
+        def run_scheduled():
+            nonlocal scheduled
+            scheduled = True
+            if ready and reception_ready(wecom_state):
+                _flow_tick(store, cfg, wecom_state)
+            if picker_since is not None or _last_reply_at != before:
+                return True
+            return pump_safely(store, cfg, reporter, wecom_state)
+
+        result = {"waiting_reply_mode": True}
+        if ready:
+            result = drain(store, cfg, dry=cfg["dry_run"], wecom_state=wecom_state,
+                           before_contacts=run_scheduled)
+        if not scheduled and _last_reply_at == before:
+            run_scheduled()
+        return result
+
     if not args.watch:
         write_client_state("ready", detail="数据库初始化完成，可处理消息", wecom_state=wecom_state)
         if reporter is not None:
@@ -12269,16 +12328,7 @@ def main() -> int:
         ready = reception_ready(wecom_state)
         scan_added_contacts(store, cfg)
         scan(store, cfg)
-        if ready:
-            result = drain(store, cfg, dry=cfg["dry_run"], wecom_state=wecom_state)
-            if reception_ready(wecom_state):
-                _flow_tick(store, cfg, wecom_state)
-        else:
-            result = {"waiting_reply_mode": True}
-        # 指令泵不受接待闸门限制（2026-11-23）：登录态下它只领
-        # kind=refresh_login_qr，这正是「网页点刷新」在没登录时唯一的出口。
-        # 放在闸门里会导致二维码过期后永远领不到指令（21:04 实测指令挂了 5 分钟没人领）。
-        pump_safely(store, cfg, reporter, wecom_state)
+        result = process_round(ready)
         _flow_report(cfg)
         if reporter is not None:
             reporter.wait(25)  # 等心跳/上报发完再退出，最多 25 秒
@@ -12290,14 +12340,9 @@ def main() -> int:
     ready = reception_ready(wecom_state)
     scan_added_contacts(store, cfg)
     scan(store, cfg)
-    if ready:
-        drain(store, cfg, dry=cfg["dry_run"], wecom_state=wecom_state)
-        if reception_ready(wecom_state):
-            _flow_tick(store, cfg, wecom_state)
-    pump_safely(store, cfg, reporter, wecom_state)
+    process_round(ready)
     _flow_report(cfg)
     log("开始监听（Ctrl+C 退出）")
-    original_account = _recipient_account(store)
     awaiting_login = False
     while True:
         try:
@@ -12305,7 +12350,9 @@ def main() -> int:
             state = detect_wecom_state()
             # 退登时旧目录不再写入，最新修改的目录可能属于其他账号。
             # 保留当前进程提供扫码服务，核对原账号后才允许恢复业务。
-            if state in ("login_required", "not_running", "unknown") or awaiting_login:
+            if (state in ("login_required", "not_running", "unknown") or awaiting_login
+                    or (state == "online" and original_account
+                        and not _login_identity(original_account, store.data_dir)[0])):
                 awaiting_login = True
                 wecom_state = "login_required"
                 expected = wait_for_login(state, original_account or None, store.data_dir)
@@ -12317,10 +12364,7 @@ def main() -> int:
                 if state != "online":
                     continue
                 awaiting_login = False
-            # 换账号检测：自动发现目录的机器，企微退登录再扫码后旧目录不再写入，
-            # 这里主动退出（退出码 3）交给计划任务重启重新解析。显式配了
-            # data_dir 的机器不适用——运营明确指定了盯哪个账号。
-            if data_dir is None:
+            if not original_account and data_dir is None:
                 switched = account_switched(store.data_dir)
                 if switched is not None:
                     log(
@@ -12358,24 +12402,23 @@ def main() -> int:
                 runtime_heartbeat.observe(wecom_state, str(store.self_id() or ""),
                                           "wechat_login" if wecom_state == "login_required" else "wechat_unavailable",
                                           reporter)
-            if reporter is not None:
-                reporter.tick(wecom_state, pending_count())
-
             sig = wal_signature(store.data_dir)
             if sig != last_sig:
                 refresh_store(store)
                 last_sig = sig
+            if original_account and _recipient_account(store) != original_account:
+                awaiting_login = True
+                if runtime_heartbeat is not None:
+                    runtime_heartbeat.observe("unknown", reason="identity_conflict", observed_account=_recipient_account(store))
+                continue
+            if reporter is not None:
+                reporter.tick(wecom_state, pending_count())
             ready = reception_ready(wecom_state)
             n = scan_added_contacts(store, cfg)
             n += scan(store, cfg)
             if n:
                 log(f"新登记 {n} 条")
-            if ready:
-                drain(store, cfg, dry=cfg["dry_run"], wecom_state=wecom_state)
-                if reception_ready(wecom_state):
-                    _flow_tick(store, cfg, wecom_state)
-            # 同上：指令泵每轮都跑，登录态下只领刷新二维码指令。
-            pump_safely(store, cfg, reporter, wecom_state)
+            process_round(ready)
             _flow_report(cfg)
             if ready and not cfg["dry_run"]:
                 account = _recipient_account(store)
