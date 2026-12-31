@@ -61,12 +61,17 @@ export function receptionSummary(db: DatabaseSync, device: string, account: stri
   queue = summarizeReplyQueue(db, device, now)) {
   const live = queue.items.filter(item => item.active && !contactOpening(item));
   const oldest = live.filter(item => item.at > 0).map(item => item.at);
-  const last = account && db.prepare(`SELECT m.created_at FROM agent_messages m JOIN bridge_outbound b
-    ON b.device_code=m.device_code AND b.source_event_id=m.source_event_id
+  // Build the device's receipt set once. Joining on the unindexed bridge source
+  // otherwise rescans that device's history for every outbound message.
+  const last = account && db.prepare(`SELECT m.created_at FROM agent_messages m
     WHERE m.device_code=? AND m.direction='outbound' AND m.status='sent'
-      AND substr(b.contact_id,1,2)='S:' AND (instr(b.contact_id,'S:'||?||'_')=1
-        OR substr(b.contact_id,-length(?)-1)='_'||?) AND b.contact_id<>'S:'||?||'_'||?
-    ORDER BY julianday(m.created_at) DESC,m.id DESC LIMIT 1`).get(device,account,account,account,account,account);
+      AND m.source_event_id IN (
+        SELECT b.source_event_id FROM bridge_outbound b
+        WHERE b.device_code=? AND substr(b.contact_id,1,2)='S:'
+          AND (instr(b.contact_id,'S:'||?||'_')=1 OR substr(b.contact_id,-length(?)-1)='_'||?)
+          AND b.contact_id<>'S:'||?||'_'||?
+      )
+    ORDER BY julianday(m.created_at) DESC,m.id DESC LIMIT 1`).get(device,device,account,account,account,account,account);
   return {
     bound_tail: /^\d{4,}$/.test(account) ? account.slice(-4) : "",
     block, last_outbound_at: last ? last.created_at : null, queue_issue: queue.issue,

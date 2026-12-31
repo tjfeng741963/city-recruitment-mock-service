@@ -21,6 +21,29 @@ describe("client reply queue control protocol",()=>{
     const bridge=new DeviceBridgeStore(db);bridge.pair(device);bridge.heartbeat(device,"online",account);
   });
   afterEach(()=>db.close());
+  it("counts only confirmed direct receipts from the same device and account",()=>{
+    const message = db.prepare(`INSERT INTO agent_messages
+      (device_code,customer_id,direction,status,source_event_id,created_at)
+      VALUES (?,1,'outbound',?,?,?)`);
+    const receipt = db.prepare(`INSERT INTO bridge_outbound
+      (device_code,event_id,contact_id,content_hash,source_event_id) VALUES (?,?,?,'hash',?)`);
+    const add = (id:string, contact:string, source=device, status="sent") => {
+      const time = new Date(now+Number(id)*1000).toISOString();
+      message.run(device,status,id,time);
+      receipt.run(source,id,contact,id);
+      return time;
+    };
+    const last = () => receptionSummary(db,device,account,now,null).last_outbound_at;
+    add("1","S:owner_peer","other-device");
+    add("2","S:other_peer");
+    add("3","S:owner_owner");
+    add("4","G:owner_group");
+    add("5","S:owner_peer",device,"failed");
+    expect(last()).toBeNull();
+    const latest = add("7","S:peer_owner");
+    add("6","S:owner_peer");
+    expect(last()).toBe(latest);
+  });
   it("separates contact scans and live requests, retaining unknowns for review",()=>{
     const contact = {...item(),message_id:"contact-added:S:owner_peer"};
     const report = (time=now) => receptionSummary(db,device,account,time,null);
