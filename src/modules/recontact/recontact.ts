@@ -1256,8 +1256,39 @@ function delayedJobAnswer(db: DatabaseSync, target: RecontactTarget, input: stri
   if (shift && /两班倒/u.test(answer) && !/长白班|自由选择/u.test(answer)) return answer;
 }
 
+/** Re-authorize only a pre-send veto. A missing receipt or a failed retry is terminal. */
+export function recoveryNavigation(db: DatabaseSync, target: RecontactTarget, key: string, now: number,
+    supportsAnchor: boolean, notice?: { id: number; event_id: string }) {
+  const { device_code, account_id, contact_id, customer_id, tenant_id, baseline_inbound_id } = target;
+  const retryKey = key + ":history";
+  const prior = db.prepare(`SELECT status,error,simulated,message_id,receipt_at,lease_until,created_at,idempotency_key,
+      json_extract(attachment_json,'$.account_id') account FROM bridge_commands
+    WHERE device_code=? AND tenant_id=? AND contact_id=? AND customer_id=? AND kind='manual_attachment'
+      AND idempotency_key IN (?,?)`).all(device_code, tenant_id, contact_id, customer_id, key, retryKey);
+  if (!prior.length) return { key };
+  const first = prior[0];
+  if (!supportsAnchor || prior.length !== 1 || first.idempotency_key !== key
+      || first.status !== "failed" || first.simulated || first.message_id
+      || first.error !== PRIVATE_CHAT_VETO || first.account !== account_id || !first.receipt_at
+      || Number(first.receipt_at) < Number(first.created_at) || Number(first.receipt_at) > Number(first.lease_until)
+      || Number(first.lease_until) + 60_000 > now) return;
+  const latest = db.prepare(`SELECT m.wecom_inbound_id, m.id FROM agent_messages m WHERE m.device_code=?
+    AND m.tenant_id=? AND m.customer_id=? ORDER BY julianday(m.created_at) DESC,m.id DESC LIMIT 1`)
+    .get(device_code, tenant_id, customer_id);
+  if (!latest || latest.id !== baseline_inbound_id || !/^\d+$/u.test(String(latest.wecom_inbound_id))) return;
+  const source = db.prepare(`SELECT content,unixepoch(created_at) stamp,direction FROM agent_messages
+    WHERE id=? AND device_code=? AND tenant_id=? AND customer_id=?`)
+    .get(notice?.id ?? baseline_inbound_id, device_code, tenant_id, customer_id);
+  if (!source || source.direction !== (notice ? "outbound" : "inbound")) return;
+  const last = String(latest.wecom_inbound_id);
+  const event = notice ? notice.event_id.slice(contact_id.length + 1) : last;
+  const recovery_anchor = { event, last, direction: source.direction, stamp: source.stamp,
+    digest: createHash("sha256").update(String(source.content).trim()).digest("hex") };
+  return { key: retryKey, recovery_anchor };
+}
+
 /** The desktop owns the first 24 hours. Beyond that use only a freshly reported, unsent question. */
-export function nextDelayedJobAnswer(db: DatabaseSync, device: string, now: number) {
+export function nextDelayedJobAnswer(db: DatabaseSync, device: string, now: number, supportsAnchor = false) {
   if (nextWindow(now, SEND_START, SEND_END) !== now || replyModePending(db, device)) return;
   const candidates = db.prepare(`SELECT c.id, m.id inbound, m.content, m.source_event_id, m.wecom_inbound_id,
       coalesce(s.position_id,(SELECT position_id FROM recontact_jobs j WHERE j.conversation_id=c.id
@@ -1277,7 +1308,7 @@ export function nextDelayedJobAnswer(db: DatabaseSync, device: string, now: numb
       AND NOT EXISTS (SELECT 1 FROM agent_messages later WHERE later.device_code=m.device_code AND later.customer_id=m.customer_id
         AND later.direction='outbound' AND julianday(later.created_at)>=julianday(m.created_at))
       AND NOT EXISTS (SELECT 1 FROM bridge_commands k WHERE k.device_code=q.device_code AND k.contact_id=c.external_conversation_id
-        AND (k.status IN ('queued','claimed','unknown') OR k.idempotency_key='held-question:'||m.source_event_id))
+        AND (k.status IN ('queued','claimed','unknown') OR k.idempotency_key='held-question:'||m.source_event_id||':history'))
     ORDER BY m.id LIMIT 30`).all(device, now-60_000, now-90_000, PRIVATE_CHAT_VETO,
       "消息已超过自动恢复时限，请人工核对", now-3*DAY, now-DAY-60_000);
   for (const row of candidates) {
@@ -1289,8 +1320,10 @@ export function nextDelayedJobAnswer(db: DatabaseSync, device: string, now: numb
       .get(target.position_id, target.tenant_id);
     if (!position) continue;
     const facts = normalizePositionFacts(parseDeviceData(String(position.data_json)));
+    const navigation = recoveryNavigation(db, target, "held-question:" + row.source_event_id, now, supportsAnchor);
+    if (!navigation) continue;
     const prompt = delayedJobAnswer(db, target, String(row.content), String(facts.hours_text || ""));
-    if (prompt) return { target, prompt, key: "held-question:" + row.source_event_id };
+    if (prompt) return { target, prompt, key: navigation.key, recovery_anchor: navigation.recovery_anchor };
   }
 }
 

@@ -660,7 +660,8 @@ export class DeviceBridgeStore {
     }
   }
 
-  claim(code: string, onlyKind = "", supportsRecontact = false, supportsAppointment = false, deferRecontact = false, supportsInterviewFollowup = false, supportsManualAttachment = false):
+  claim(code: string, onlyKind = "", supportsRecontact = false, supportsAppointment = false, deferRecontact = false,
+    supportsInterviewFollowup = false, supportsManualAttachment = false, supportsRecoveryAnchor = false):
     (BridgeCommand & { nickname: string } & Partial<NonNullable<ReturnType<typeof recontactCommandInfo>>>) | null {
     if (onlyKind !== "refresh_login_qr" && this.receptionBlock(code)) return null;
     this.expireClaims(code);
@@ -805,13 +806,14 @@ export class DeviceBridgeStore {
     // when idle, and reserve the specific inbound in the same transaction.
     if (!next && !onlyKind && supportsManualAttachment && supportsRecontact && !deferRecontact) {
       return optionalRecontact(this.db, () => {
-        const held = nextRegistrationRecovery(this.db, code, now) ?? nextDelayedJobAnswer(this.db, code, now);
+        const held = nextRegistrationRecovery(this.db, code, now) ?? nextDelayedJobAnswer(this.db, code, now, supportsRecoveryAnchor);
         const skipped = held ? undefined : nextSkippedConfirmation(this.db, this, code, now)
-          ?? nextWitnessedAppointment(this.db, code, now);
+          ?? nextWitnessedAppointment(this.db, code, now, supportsRecoveryAnchor);
         const recovery = held ?? skipped;
         if (!recovery) return null;
         const { target, prompt, key } = recovery;
-        const attachment = skipped?.attachment ?? { kind: "text", account_id: target.account_id };
+        const attachment = skipped?.attachment ?? { kind: "text", account_id: target.account_id,
+          ...("recovery_anchor" in recovery && recovery.recovery_anchor ? { recovery_anchor: recovery.recovery_anchor } : {}) };
         const id = randomUUID();
         const inserted = this.db.prepare(`INSERT OR IGNORE INTO bridge_commands
           (id,device_code,tenant_id,customer_id,contact_id,content,idempotency_key,created_at,kind,attachment_json,

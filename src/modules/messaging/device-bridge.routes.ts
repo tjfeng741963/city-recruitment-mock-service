@@ -564,7 +564,8 @@ export function registerDeviceBridgeRoutes(
         const only = typeof query.only === "string" ? query.only : "";
         if (only === "recontact") return {command:null};
         const command = store.claim(code, only, query.recontact === "1", query.appointment === "2",
-          query.defer_recontact === "1", query.interview_followup === "1", query.manual_attachment === "1");
+          query.defer_recontact === "1", query.interview_followup === "1", query.manual_attachment === "1",
+          query.recovery_anchor === "1");
         if (command) notifier.commandUpdated(code, command);
         return { command };
       }
