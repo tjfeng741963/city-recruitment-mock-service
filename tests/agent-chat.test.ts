@@ -1211,7 +1211,7 @@ describe("agent chat routes", () => {
       .toMatchObject({ appointment_confirmation: true, location_card: factoryPoint, archive: { interview_confirmed: true } });
   });
 
-  it.each(["duration","rest","shift","conflict","human","stale","takeover","unknown","changed","ended","newer","expired","no-faq"])(
+  it.each(["duration","rest","shift","conflict","human","stale","takeover","unknown","changed","ended","newer","expired","no-faq","retry"])(
     "恢复长时间阻塞后仍未答复的岗位问题 %s", change => {
     const db = app.db;
     const question = change === "rest" ? "还是双休" : ["shift","conflict"].includes(change)
@@ -1242,15 +1242,30 @@ describe("agent chat routes", () => {
       VALUES (?,'account','run',1,?,?,1,0,?)`).run(code,now,now,JSON.stringify([item]));
     const claim = () => new DeviceBridgeStore(db).claim(code, "", true, false, false, false, true);
     const first = claim();
-    if (!["shift","rest","duration"].includes(change)) return expect(first).toBeNull();
+    if (!["shift","rest","duration","retry"].includes(change)) return expect(first).toBeNull();
     expect(first).toMatchObject({contact_id:contact,content:change === "rest" ? rest : change === "shift" ? shift : short,
       attachment:{kind:"text",account_id:"account"}});
+    if (change === "retry") {
+      bridge.receipt(code,first!.id,first!.lease_token,"failed","",false,"发送前无法核对企微当前会话，已保留待回复记录");
+      vi.advanceTimersByTime(125000);
+      db.prepare("UPDATE client_reply_queue SET observed_at=?,received_at=? WHERE device_code=?").run(Date.now(),Date.now(),code);
+      bridge.heartbeat(code,"online","account");
+      expect(claim()).toBeNull();
+      const retry = () => bridge.claim(code,"",true,false,false,false,true,true);
+      const next = retry();
+      expect(next).toMatchObject({attachment:{recovery_anchor:{event:"456",last:"456",direction:"inbound"}}});
+      bridge.receipt(code,next!.id,next!.lease_token,"failed","",false,"发送前无法核对企微当前会话，已保留待回复记录");
+      vi.advanceTimersByTime(125000);
+      db.prepare("UPDATE client_reply_queue SET observed_at=?,received_at=? WHERE device_code=?").run(Date.now(),Date.now(),code);
+      expect(retry()).toBeNull();
+      return;
+    }
     bridge.receipt(code,first!.id,first!.lease_token,"succeeded",contact+":470");
     expect(claim()).toBeNull();
   });
 
   it.each(["normal", "questions", "weekday", "card", "split", "cancel", "takeover", "no-form", "no-receipt",
-    "no-ack", "removed-slot", "after-queue", "unknown-card", "opening-card", "conditional", "unrelated-card",
+    "no-ack", "removed-slot", "after-queue", "unknown-card", "opening-card", "conditional", "unrelated-card", "retry-card",
     "wrong-day", "group", "ambiguous", "newer", "expired", "refuse", "same-day-past", "unrelated", "other-account"])(
     "原私聊已发面试时间后从真实报名恢复缺项 %s", change => {
     const form = change === "split" ? "张小明" : change === "no-form" ? "李小明 13800138001" : "张小明 13800138000";
@@ -1312,7 +1327,7 @@ describe("agent chat routes", () => {
       send("464",rest);
     }
     const first = claim();
-    if (!["normal","questions","card","split","newer","weekday","no-ack","removed-slot","after-queue","unknown-card","opening-card"].includes(change)) {
+    if (!["normal","questions","card","split","newer","weekday","no-ack","removed-slot","after-queue","unknown-card","opening-card","retry-card"].includes(change)) {
       expect(first).toBeNull();
       expect(db.prepare("SELECT count(*) n FROM bridge_commands WHERE device_code=?").get(code)?.n).toBe(0);
       return;
@@ -1326,7 +1341,16 @@ describe("agent chat routes", () => {
         expect(db.prepare("SELECT count(*) n FROM bridge_commands WHERE device_code=?").get(code)?.n).toBe(1);
         return;
       }
-      bridge.receipt(code,first!.id,first!.lease_token,"succeeded",contact+":470");
+      let delivery = first!;
+      if (change === "retry-card") {
+        bridge.receipt(code,first!.id,first!.lease_token,"failed","",false,"发送前无法核对企微当前会话，已保留待回复记录");
+        vi.advanceTimersByTime(125000);
+        bridge.heartbeat(code,"online","account");
+        expect(claim()).toBeNull();
+        delivery = bridge.claim(code,"",true,false,false,false,true,true)!;
+        expect(delivery).toMatchObject({attachment:{recovery_anchor:{event:"457",last:"460",direction:"outbound"}}});
+      }
+      bridge.receipt(code,delivery.id,delivery.lease_token,"succeeded",contact+":470");
       expect(claim()).toBeNull();
       send("470","[位置]");
     }
@@ -1341,7 +1365,7 @@ describe("agent chat routes", () => {
     expect(notice!.content).toContain("张小明 13800138000");
     bridge.receipt(code,notice!.id,notice!.lease_token,"succeeded","R:registration:480");
     expect(claim()).toBeNull();
-    const expectedCommands = change === "card" ? 1 : change === "questions" ? 3 : 2;
+    const expectedCommands = change === "card" ? 1 : ["questions","retry-card"].includes(change) ? 3 : 2;
     expect(db.prepare("SELECT count(*) n FROM bridge_commands WHERE device_code=?").get(code)?.n).toBe(expectedCommands);
     expect(db.prepare("SELECT * FROM agent_archive WHERE session_key=?").get(contact))
       .toMatchObject({interview_confirmed:1,group_notified:1,interview_date:"2027-01-03",interview_time:"12:30"});

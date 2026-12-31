@@ -222,6 +222,8 @@ Agent 的下发配置带当前单岗 `position_id`（已绑定时），岗位话
 | POST | `/api/v1/agent/conversations/:id/send` | 原文字发送兼容。传 `{device_code,content?,attachment:{kind:"location"\|"image",id}}` 可发一张已保存的素材。绑定到当前企微私聊。文字可选，有文字时先确认文字发出再领素材。返回 `commands[]` 中每条消息的 `command_id`、`message_id` 和状态。重试相同请求应重用 `Idempotency-Key`。202 表示请求已入队。 |
 
 支持素材的 Windows 通过桥接 `claim?manual_attachment=1` 领取。未确认收件人或发送结果时，网页展示失败或待核对。旧客户端不领取素材任务。位置卡沿用选点保存的 GCJ-02 和企微原生格式。图片沿用带哈希的素材下载路径与发送回读。
+
+同时声明 `recontact=1&manual_attachment=1&recovery_anchor=1` 的客户端可领取一次原私聊核验重试。限设备在原租约内明确报告发送前会话核验失败、消息 ID 为空且仍未观察到出站的超期岗位答复和面试补卡。服务端重查最新来信与原业务条件，返回的 `attachment.recovery_anchor` 含 `event`（原消息编号）、`last`（最新来信编号）、`direction`、`stamp`（秒）和 `digest`（原文去除首尾空白后的 SHA-256）。客户端核对本机原账号、会话、消息、时间和唯一上下文后才允许继续。旧版、已尝试重试或发送结果未知时停止。
 | POST | `/api/v1/agent/devices/:code/remark` | 让客户端把备注写进企微。提交 `{name,remark,conversation_id?,user_id?}`，入队 `kind=set_remark` 并返回 `{queued,command_id}`。备注最多 32 字；设备心跳超过 60 秒返回 `409`。 |
 
 状态依次为 `conflict`（发现同名，尚无备注）、`awaiting`（已生成备注，等 Win 回读）、`verified`（Win 已核验这位联系人名下的备注）、`needs_confirmation`（已核验的备注失效）。设备可上报 `conflict`、`verified` 或 `needs_confirmation`。后两项必须带准确的备注，过期结果返回 `409`。

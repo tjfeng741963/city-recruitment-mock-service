@@ -1378,6 +1378,86 @@ def test_recovery_requeues_names_shared_or_substring_of_others(client, rival):
     assert [(r["message_id"], r["last_step"]) for r in ledger.pending()] == [("1", "name-recovery-queued")]
 
 
+@pytest.mark.parametrize("kind", ["card", "answer"])
+@pytest.mark.parametrize("case", ["ok", "wrong-account", "different", "other-chat", "later", "older", "duplicate"])
+def test_attachment_recovery_needs_unique_local_exchange(client, kind, case):
+    from hashlib import sha256
+    agent, store, _ = client
+    stamp = int(time.time()) - 42 * 3600
+    card = kind == "card"
+    text = ("面试时间3号中午12点半带上身份证，不要穿短裤拖鞋，到厂门口给我发个信息"
+            if card else "做到一月底，行不行。")
+    store.add(message(2, stamp, sender=ACCOUNT if card else PEER, text=text))
+    if card:
+        store.add(message(3, stamp+9, text="好的"))
+    if case == "other-chat":
+        store.add(message(4, stamp+11, sender="other", cid=f"S:{ACCOUNT}_other", text=text))
+    if case == "later":
+        store.add(message(5, stamp+20, text="不用了"))
+    expected = text + "啊" if case == "different" else text
+    proof = {"event": "2", "last": "3" if card else "2", "stamp": stamp - int(case == "older") * 300,
+             "digest": sha256(expected.encode()).hexdigest(), "direction": "outbound" if card else "inbound"}
+    anchor = agent._attachment_recovery_anchor(store, "other" if case == "wrong-account" else ACCOUNT, CID, proof)
+    if case not in ("ok", "duplicate"):
+        assert not anchor
+        return
+    assert anchor and anchor[0] == "2" and 6 <= len(anchor[1]) <= 18
+    visible = text.replace("，", ",") + ("\n好的" if card else "")
+    if case == "duplicate":
+        assert not agent._visible_recovery_exchange(anchor, visible + "\n" + visible)
+    else:
+        assert agent._visible_recovery_exchange(anchor, visible)
+        assert not agent._visible_recovery_exchange(anchor, visible.replace("厂", "店").replace("行", "能"))
+        if card:
+            assert not agent._visible_recovery_exchange(anchor, text + "\n不去")
+
+
+@pytest.mark.parametrize("case", ["ready", "changed", "wrong-bubble"])
+def test_recovery_card_uses_existing_history_navigation(client, monkeypatch, case):
+    from hashlib import sha256
+    from unittest.mock import MagicMock
+    agent, store, _ = client
+    store.names = {PEER: "^^", "second": "^^"}
+    stamp = int(time.time()) - 1000
+    text = "面试时间3号中午12点半带上身份证，不要穿短裤拖鞋，到厂门口给我发个信息"
+    store.add(message(1, stamp - 20, text="住宿和伙食需要另外缴费吗"))
+    store.add(message(2, stamp, sender=ACCOUNT, text=text))
+    store.add(message(3, stamp+9, text="好的"))
+    proof = {"event":"2", "last":"3", "direction":"outbound", "stamp":stamp, "digest":sha256(text.encode()).hexdigest()}
+    monkeypatch.setattr(agent, "_opening_account_matches", lambda *_: True)
+    monkeypatch.setattr(agent, "_recipient_binding_enabled", False)
+    monkeypatch.setattr(agent, "_recipient_ocr_enabled", False)
+    monkeypatch.setattr(agent, "_fresh_cursors", lambda *_: {CID:(1, 3, 0)})
+    monkeypatch.setattr(agent, "_unread_row", lambda *_: None)
+    monkeypatch.setattr(agent, "_history_row", lambda *_: (50, 50))
+    monkeypatch.setattr(agent, "_foreground_sample", lambda: {"foreground_pid":8, "window_class":"WeWorkWindow"})
+    monkeypatch.setattr(agent, "_recipient_search_field", MagicMock(side_effect=[(1,b"a"),(1,b"b"),(1,b"b"),None]))
+    monkeypatch.setattr(agent, "_chat_header_frame", lambda: (1,b"header"))
+    monkeypatch.setattr(agent, "_chat_transcript", lambda *_: (1,b"screen"))
+    monkeypatch.setattr(agent, "_recipient_heading", lambda: (1,b"target"))
+    monkeypatch.setattr(agent, "_read_recipient_ocr", lambda *_: text + ("\n不去" if case=="wrong-bubble" else "\n好的"))
+    monkeypatch.setattr(agent.win.win32gui, "GetForegroundWindow", lambda: 1)
+    monkeypatch.setattr(agent.win.win32gui, "GetWindowRect", lambda _: (0,0,800,600))
+    monkeypatch.setattr(agent.win, "click", MagicMock())
+    monkeypatch.setattr(agent.win, "hotkey", MagicMock())
+    monkeypatch.setattr(agent.win, "tap", MagicMock())
+    def navigate(_store, term, _body, *, expect_id, dry, verify_db, log):
+        assert term == "点半带上身份证，不要穿短裤拖鞋，到厂" and expect_id == CID
+        log("步骤0 前台就位")
+        agent.win.hotkey("ctrl", "v")
+        agent.win.tap("enter")
+        if case == "changed":
+            store.add(message(4, stamp + 30, text="取消"))
+        log("步骤1 已回车进入会话")
+        log("步骤2 已清空输入框残留")
+    monkeypatch.setattr(agent.core_send, "send", navigate)
+    status, _, _ = agent._send_text(store, "^^", CID, "", route="manual_attachment", log_fn=MagicMock(),
+        open_only=True, prepare_draft=True, retry_missing_heading=True, authorize=lambda: True, recovery_anchor=proof)
+    assert status == ("ready" if case == "ready" else "blocked")
+    agent.win.click.assert_called_once()
+    agent.win.tap.assert_not_called()
+
+
 @pytest.mark.parametrize("name", ["张先生", "🐾", ".", " ", "\u3164", "1a b", "1", "a"])
 def test_find_original_turn_from_account_and_unique_inbound(client, name):
     agent, store, _ = client

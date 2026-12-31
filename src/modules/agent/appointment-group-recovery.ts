@@ -10,7 +10,7 @@ import { deviceReplyProvider } from "../dify/dify-reply.js";
 import { replyModePending } from "../dify/reply-mode-transition.js";
 import { appointmentConsentSignal, appointmentSlotFromPrompt, appointmentTime, asksBothToAttend, dateCandidates, inboundSource, isUnrelatedAppointmentQuestion, recentAgentAppointment } from "./appointment-consent.js";
 import { conversationAttachments } from "./conversation-attachments.js";
-import { LOCAL_REPLY_HELD, recontactTarget, type RecontactTarget } from "../recontact/recontact.js";
+import { LOCAL_REPLY_HELD, recontactTarget, recoveryNavigation, type RecontactTarget } from "../recontact/recontact.js";
 import { interviewSchedule, validateInterview } from "../dify/dify-interview.js";
 import { allowedPoints, pointToMinutes } from "./interview-time-guard.js";
 import { attendanceReply, saveMultiApplicantRegistration, submittedPair, type MultiApplicantScope } from "./multi-applicant-registration.js";
@@ -315,7 +315,7 @@ function witnessedRegistration(db: DatabaseSync, target: RecontactTarget, name: 
 }
 
 /** Called from the idle claim savepoint. Reserve a single card, then require its private-chat observation. */
-export function nextWitnessedAppointment(db: DatabaseSync, code: string, now: number) {
+export function nextWitnessedAppointment(db: DatabaseSync, code: string, now: number, supportsAnchor = false) {
   const hour = new Date(now + 8 * 3600_000).getUTCHours();
   if (hour < 9 || hour >= 21 || accountPaused(db,code) || appointmentSettings(db,code).enabled) return;
   const rows = db.prepare(`SELECT c.id,a.session_key,a.name,a.phone,a.position_id,p.data_json
@@ -369,15 +369,18 @@ export function nextWitnessedAppointment(db: DatabaseSync, code: string, now: nu
         || db.prepare(`SELECT 1 FROM bridge_commands WHERE device_code=? AND contact_id=? AND created_at>=?
           AND instr(replace(replace(content,' ',''),'-',''),?)>0`).get(code,group.conv_id,form.stamp*1000,phone)) continue;
     const key = "observed-appointment:" + notice.id + ":location";
-    const previous = db.prepare(`SELECT message_id,status,simulated,receipt_at,attachment_json FROM bridge_commands
-      WHERE device_code=? AND contact_id=? AND customer_id=? AND idempotency_key=?`).get(code,session,customer_id,key);
     if (!card) {
-      if (previous) continue;
+      const navigation = recoveryNavigation(db, target, key, now, supportsAnchor, notice);
+      if (!navigation) continue;
       const asset = conversationAttachments(db,code).find(item => item.kind === "location" && item.location.name === point.name
         && item.location.address === point.address && item.location.lat === point.lat && item.location.lng === point.lng);
-      if (asset) return { target, key, prompt:"[位置卡] " + point.name, attachment:{ ...asset, account_id }, after:null };
+      if (asset) return { target, key:navigation.key, prompt:"[位置卡] " + point.name,
+        attachment:{ ...asset, account_id, recovery_anchor:navigation.recovery_anchor }, after:null };
       continue;
     }
+    const previous = db.prepare(`SELECT message_id,status,simulated,receipt_at,attachment_json FROM bridge_commands
+      WHERE device_code=? AND contact_id=? AND customer_id=? AND idempotency_key IN (?,?)
+      ORDER BY created_at DESC LIMIT 1`).get(code,session,customer_id,key,key + ":history");
     if (!previous && (card.content !== "[位置]" || card.stamp - notice.stamp > 120)) continue;
     if (previous) {
       const attachment = JSON.parse(String(previous.attachment_json));

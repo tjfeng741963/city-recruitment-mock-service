@@ -1822,6 +1822,67 @@ def _inbound_search_anchor(store: Store, account: str, cid: str) -> tuple[str, s
     return None
 
 
+def _attachment_recovery_anchor(store, account, cid, proof):
+    """Rebuild a vetoed question or notice from the current account's exact latest exchange."""
+    peer = _recipient_other(account, cid)
+    if not peer or account != _recipient_account(store) or not isinstance(proof, dict):
+        return None
+    event, last = proof.get("event"), proof.get("last")
+    if not all(isinstance(value, str) and value.isdigit() for value in (event, last)):
+        return None
+    outbound = proof.get("direction") == "outbound"
+    if proof.get("direction") not in ("inbound", "outbound") or (not outbound and event != last):
+        return None
+    try:
+        with closing(store._conn("message.db")) as db:
+            rows = db.execute("""SELECT message_id,CAST(sender_id AS TEXT),send_time,content_type,content
+                FROM message_table WHERE conversation_id=? AND content_type<>1011
+                ORDER BY send_time DESC,message_id DESC LIMIT 2""", (cid,)).fetchall()
+            if not rows or str(rows[0][0]) != last or rows[0][1] != peer:
+                return None
+            source = rows[-1] if outbound else rows[0]
+            stamp = _to_ts(source[2])
+            if (str(source[0]) != event or source[1] != (account if outbound else peer)
+                    or not stamp or stamp != proof.get("stamp") or not 0 <= time.time() - stamp <= 7 * 86400):
+                return None
+            text = _read_message_text(source[4], source[3]).strip()
+            if not text or sha256(text.encode()).hexdigest() != proof.get("digest"):
+                return None
+            acknowledgment = ""
+            if outbound:
+                acknowledgment = _bubble_line(_read_message_text(rows[0][4], rows[0][3]))
+                if (not re.fullmatch(r"好的?|行|可以|收到|没问题", acknowledgment)
+                        or not 0 <= _to_ts(rows[0][2]) - stamp <= 600
+                        or not re.match(r"^面试(?:时间|安排)", text) or re.search(r"\d{5}|电话|姓名|手机", text)):
+                    return None
+                # Prefer a fragment spanning two clauses over a common arrival instruction.
+                parts = re.split("[，,]", text)
+                if len(parts) < 3:
+                    return None
+                term = text[max(0, len(parts[0]) - 7):len(parts[0]) + 11]
+            else:
+                term = _bubble_line(text)
+            if not re.fullmatch(r"[\u4e00-\u9fff0-9，,]{6,18}", term) or re.search(r"\d{5}", term):
+                return None
+            hits = db.execute("""SELECT conversation_id,message_id FROM message_table
+                WHERE instr(CAST(content AS BLOB),?)>0 OR instr(CAST(content AS BLOB),?)>0 LIMIT 2""",
+                (term.replace(",", "，").encode(), term.replace("，", ",").encode())).fetchall()
+            if len(hits) != 1 or hits[0][0] != cid or str(hits[0][1]) != event:
+                return None
+            return event, term, text, acknowledgment
+    except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error):
+        return None
+
+
+def _visible_recovery_exchange(anchor, visible):
+    def normalized(text):
+        return _bubble_line("".join(text.split())).replace("，", ",")
+    lines = [normalized(line) for line in visible.splitlines() if line.strip()]
+    source, ack = normalized(anchor[2]), anchor[3]
+    joined = "".join(lines)
+    return joined.count(source) == 1 and joined.endswith(source + ack)
+
+
 def _registration_context(db, account, cid, phone, visible):
     """Match ordered, independent portions of the original chat after history navigation."""
     from difflib import SequenceMatcher
@@ -5476,7 +5537,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                capture_recipient: bool = False, prepare_draft: bool = False, evidence=None, dispatch_guard=None,
                retry_missing_heading: bool = False, recovery_term: str = "", recovery_dispatch: bool = False,
                posted_opening=None, prefer_opening: bool = False, unread_only: bool = False,
-               confirmed_reply=None, verified_followup: bool = False,
+               confirmed_reply=None, verified_followup: bool = False, recovery_anchor=None,
                **context: object) -> tuple[str, str, str]:
     """Run the existing sender and classify its send or navigation evidence."""
     global _recipient_proof, _recipient_cursor_frame
@@ -5588,6 +5649,16 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
             search_name = inbound_anchor[1]
         elif name == _UNNAMED_CHAT and search_name != _UNNAMED_CHAT:
             return "blocked", _RECIPIENT_ALIAS_MISSING, ""
+    exchange = None
+    if recovery_anchor is not None:
+        if route != "manual_attachment" or not use_native_search or managed or binding:
+            return "blocked", _RECIPIENT_BLOCKED, ""
+        exchange = _attachment_recovery_anchor(store, account, cid, recovery_anchor)
+        if not exchange:
+            return "blocked", _RECIPIENT_BLOCKED, ""
+        cursor_guard = True
+        inbound_anchor = exchange[:2]
+        search_name = exchange[1]
     search_guard = search_guard or cursor_guard
     strict_search = strict_search or cursor_guard
     cursors_before = {}
@@ -5657,6 +5728,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
     draft_hint = ""
 
     def same_anchor():
+        if exchange:
+            return _attachment_recovery_anchor(store, account, cid, recovery_anchor) == exchange
         if intake:
             return (_fresh_cursors(store, account) == cursors_before
                     and _intake_exchange(store, account, cid, intake[0], confirmed_reply=confirmed_reply) == intake
@@ -5731,6 +5804,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return not heading or _recipient_heading() == heading
 
     def verified_bubble(visible, frame):
+        if exchange:
+            return _visible_recovery_exchange(exchange, visible)
         if intake:
             return _visible_intake(intake, visible, frame)
         if completed_pair:
@@ -5800,7 +5875,7 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
                 raise _RecipientUnverified("ambiguous_search_target")
         else:
             point = _history_row(hwnd, search_name)
-            if not point or _inbound_search_anchor(store, account, cid) != inbound_anchor:
+            if not point or not (same_anchor() if exchange else _inbound_search_anchor(store, account, cid) == inbound_anchor):
                 raise _RecipientUnverified("history_row_unverified")
         if dispatch_guard is not None and not dispatch_guard():
             raise _RecipientUnverified("round_unverified_before_row")
@@ -6130,6 +6205,8 @@ def _send_text(store: Store, name: str, cid: str, body: str, *, route: str,
         return "blocked", _RECIPIENT_BLOCKED, ""
     if cursor_guard:
         cursors_before = _fresh_cursors(store, account)
+        if exchange and (not same_anchor() or cid not in cursors_before or cursors_before[cid][2] != 0):
+            return "blocked", _RECIPIENT_BLOCKED, ""
         if posted_opening:
             if (route != "opening_card_recovery" or not open_only or managed or not same_anchor()
                     or cid not in cursors_before or cursors_before[cid][2] != 0):
@@ -11114,24 +11191,29 @@ def _execute_manual_attachment(store: Store, cfg: dict, bridge, command: dict, l
         time.sleep(wait)
     if not permitted() or not compat.wait_clipboard_writable(timeout=15) or not permitted():
         return "failed", "企微窗口或剪贴板未就绪，素材未发送", ""
+    recovery_anchor = attachment.get("recovery_anchor")
+    if recovery_anchor is not None and (not isinstance(recovery_anchor, dict)
+            or recovery_anchor.get("direction") != ("inbound" if text else "outbound")):
+        return "failed", _RECIPIENT_BLOCKED, ""
     _last_reply_at = time.time()
     if text:
         status, detail, mid = _send_text(store, name, cid, text, route="manual_attachment", log_fn=log_fn,
                                          require_recipient=True, authorize=permitted, authorize_before_paste=permitted,
-                                         dispatch_guard=permitted, command_id=command["id"])
+                                         dispatch_guard=permitted, command_id=command["id"], recovery_anchor=recovery_anchor)
         if status == "sent" and mid.startswith(cid + ":") and mid[len(cid) + 1:]:
             return "succeeded", "", mid
         return ("failed" if status in ("failed", "blocked") else "unknown"), detail, ""
     opened, detail, _ = _send_text(store, name, cid, "", route="appointment_notice" if authorize else "manual_attachment", log_fn=log_fn,
                                    authorize=permitted, open_only=True, prepare_draft=True,
                                    require_recipient=authorize is not None,
-                                   retry_missing_heading=card is not None, command_id=command["id"])
+                                   retry_missing_heading=card is not None, command_id=command["id"], recovery_anchor=recovery_anchor)
     proof = _recipient_proof
     if opened != "ready" or not proof or proof[0] != cid:
         return "failed", detail or "素材发送前无法核对收件人", ""
 
     def same_session() -> bool:
-        return permitted() and _recipient_proof == proof and _recipient_unchanged(store, cid)
+        return (permitted() and _recipient_proof == proof and _recipient_unchanged(store, cid)
+                and (recovery_anchor is None or bool(_attachment_recovery_anchor(store, account, cid, recovery_anchor))))
 
     if not same_session():
         return "failed", "发送前会话已变化，素材未发送", ""
@@ -11332,7 +11414,7 @@ def pump_commands(
         if not only_kind and isinstance(bridge, agent_client.BridgeClient):
             code = quote(bridge.device_code, safe="")
             defer = "&interview_followup=1" + ("&defer_recontact=1" if _recontact_main_busy() else "")
-            response = bridge._request("POST", f"/api/v1/bridge/devices/{code}/claim?recontact=1&appointment=2{defer}&manual_attachment=1", {})
+            response = bridge._request("POST", f"/api/v1/bridge/devices/{code}/claim?recontact=1&appointment=2{defer}&manual_attachment=1&recovery_anchor=1", {})
             command = response.get("command")
         else:
             command = bridge.claim(only=only_kind)
