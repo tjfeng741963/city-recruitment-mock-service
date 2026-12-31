@@ -35,7 +35,16 @@ export interface AgentDeviceFactory {
   [key: string]: unknown
 }
 
+export interface ReceptionSummary {
+  bound_tail: string
+  block: {reason: 'identity_conflict' | 'recipient_picker_open'; observed_tail: string; seconds: number} | null
+  queue: {customers: number; contacts: number; review: number; wait_seconds: number | null} | null
+  queue_issue: string
+  last_outbound_at: string | null
+}
+
 export interface AgentDeviceItem extends AgentDevice {
+  reception?: ReceptionSummary
   is_enabled?: boolean
   cloud_assignment?: CloudAgentAssignment
   windows_runtime?: { connected: boolean; wecom_available: boolean; reply_ready: boolean; reason: string;

@@ -45,6 +45,11 @@ describe("设备换登录账号：作废旧指令、清队列、标老客户", (
   const heartbeat = (account_id: string) => app.inject({
     method: "POST", url: `${base}/heartbeat`, headers: device, payload: { state: "online", account_id },
   });
+  // Exercise legacy migration independently of the external heartbeat, which now locks the original identity.
+  const migrateAccount = () => {
+    store.heartbeat(code, "online", "acct-b");
+    handleAccountSwitch(app.db, code, "acct-b");
+  };
   const addConversation = (customerId: number, peer: string, account = "acct-a") => {
     app.db.prepare(`INSERT INTO agent_conversations
       (device_code,customer_id,nickname,external_conversation_id,account_id,last_msg_at)
@@ -119,7 +124,7 @@ describe("设备换登录账号：作废旧指令、清队列、标老客户", (
     addConversation(2, "bob");
     addConversation(3, "carol", "acct-a");
 
-    expect((await heartbeat("acct-b")).statusCode).toBe(200);
+    migrateAccount();
     expect(stateRow()).toMatchObject({ account_id: "acct-b" });
     expect(stateRow()!.switched_at).toBeGreaterThan(0);
     for (const peer of ["alice", "bob", "carol"]) {
@@ -130,7 +135,7 @@ describe("设备换登录账号：作废旧指令、清队列、标老客户", (
 
   it("基线窗口内入库、消息早于切换时刻的会话补标老客户", async () => {
     expect((await heartbeat("acct-a")).statusCode).toBe(200);
-    expect((await heartbeat("acct-b")).statusCode).toBe(200);
+    migrateAccount();
     const old = new Date(Date.now() - 6 * 3600_000).toISOString();
 
     const stored = await inbound({
@@ -143,7 +148,7 @@ describe("设备换登录账号：作废旧指令、清队列、标老客户", (
 
   it("基线窗口外的新会话不标老客户，照常交给 AI", async () => {
     expect((await heartbeat("acct-a")).statusCode).toBe(200);
-    await heartbeat("acct-b");
+    migrateAccount();
     const stored = await inbound({
       event_id: "fresh-1", contact_id: "S:acct-b_newbie", nickname: "新客户",
       content: "刚加上的新客户", sent_at: new Date().toISOString(),
@@ -155,7 +160,7 @@ describe("设备换登录账号：作废旧指令、清队列、标老客户", (
 
   it("标成老客户后 old_customer_policy 返回 paused，AI 不回复", async () => {
     expect((await heartbeat("acct-a")).statusCode).toBe(200);
-    await heartbeat("acct-b");
+    migrateAccount();
     addConversation(9, "alice", "acct-b");
     expect(markOldIfBaseline(app.db, code, 9, Date.now() - 3600_000)).toBe(true);
 
@@ -181,18 +186,19 @@ describe("设备换登录账号：作废旧指令、清队列、标老客户", (
     expect(app.db.prepare("SELECT COUNT(*) AS n FROM device_pending_snapshot WHERE device_code=?").get(code)).toMatchObject({ n: 1 });
   });
 
-  it("换号逻辑内部抛错时心跳仍然成功", async () => {
+  it("旧换号表不可用时仍锁定绑定，原账号心跳可以恢复", async () => {
     expect((await heartbeat("acct-a")).statusCode).toBe(200);
     app.db.exec("DROP TABLE device_account_state");
-    const response = await heartbeat("acct-b");
+    expect((await heartbeat("acct-b")).statusCode).toBe(409);
+    const response = await heartbeat("acct-a");
     expect(response.statusCode).toBe(200);
-    expect(response.json().device).toMatchObject({ account_id: "acct-b", state: "online" });
+    expect(response.json().device).toMatchObject({ account_id: "acct-a", state: "online" });
   });
 
   it("换号生成的基线允许客户端随后上报的完整名单补齐", async () => {
     expect((await heartbeat("acct-a")).statusCode).toBe(200);
     addConversation(1, "alice");
-    expect((await heartbeat("acct-b")).statusCode).toBe(200);
+    migrateAccount();
 
     const sync = (contacts: Array<{ conversation_id: string; nickname: string }>) => app.inject({
       method: "POST", url: `${base}/old-customers`, headers: device,
@@ -214,7 +220,7 @@ describe("设备换登录账号：作废旧指令、清队列、标老客户", (
     expect((await heartbeat("acct-a")).statusCode).toBe(200);
     addConversation(1, "alice");
     addConversation(2, "bob");
-    expect((await heartbeat("acct-b")).statusCode).toBe(200);
+    migrateAccount();
 
     const body = (await app.inject({ url: `${consoleBase}/account-switch`, headers: admin })).json();
     expect(body).toMatchObject({ account_id: "acct-b", baselined: 2, in_baseline_window: true });

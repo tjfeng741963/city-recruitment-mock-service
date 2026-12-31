@@ -638,7 +638,14 @@ describe("confirmed appointment remark then group notice", () => {
 
   it.each(["account","template","group","cancel","phone","disabled"])("stops a pending task after %s changes and leaves ordinary messages executable", async change => {
     archive(); queueAppointmentDispatch(app.db,code,cid);
-    if(change==="account") await call("heartbeat",{state:"online",account_id:"other"});
+    if (change === "account") {
+      expect((await call("heartbeat",{state:"online",account_id:"other"})).statusCode).toBe(409);
+      expect(await claim()).toBeNull();
+      expect(appointmentDispatchState(app.db,code,cid)?.status).not.toBe("failed");
+      // Simulate an independently migrated account to exercise the legacy dispatch guard.
+      bridge.heartbeat(code,"online","other");
+      bridge.clearRuntimeHealth(code);
+    }
     if(change==="template") await configure({appointment_remark_template:"{姓名}-{手机号}"});
     if(change==="group") await configure({group_chat:"R:other"});
     if(change==="cancel") app.db.prepare("UPDATE agent_archive SET interview_confirmed=0").run();

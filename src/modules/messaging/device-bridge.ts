@@ -162,11 +162,31 @@ export class DeviceBridgeStore {
     this.db.prepare("DELETE FROM windows_runtime_health WHERE device_code=?").run(code);
   }
 
+  reportIdentityConflict(code: string, observed: string) {
+    this.heartbeat(code, "offline");
+    this.updateRuntimeHealth(code, {
+      reason: "identity_conflict", observed_account_tail: /^\d{4,}$/.test(observed) ? observed.slice(-4) : "",
+    });
+  }
+
+  receptionBlock(code: string) {
+    const row = this.db.prepare("SELECT * FROM device_reception_blocks WHERE device_code=?").get(code);
+    if (!row || this.now() - Number(row.last_seen_ms) > 60_000) return null;
+    return {
+      reason: String(row.reason), observed_tail: String(row.observed_tail),
+      seconds: Math.max(0, Math.floor((this.now() - Number(row.since_ms)) / 1000)),
+    };
+  }
+
+  identityBlocked(code: string) {
+    return !!this.db.prepare("SELECT 1 FROM device_reception_blocks WHERE device_code=? AND reason='identity_conflict'").get(code);
+  }
+
   updateRuntimeHealth(code: string, value: unknown): void {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     const data = value as Record<string, unknown>;
     const reasons = ["ready", "starting", "loop_stalled", "authorization", "wechat_login",
-      "wechat_unavailable", "desktop_unavailable", "recipient_picker_open", "reply_paused", "auto_send_failed",
+      "wechat_unavailable", "desktop_unavailable", "identity_conflict", "recipient_picker_open", "reply_paused", "auto_send_failed",
       // 运营在网页按了账号级急停：客户端仍能扫描入库，只是不生成/发送回复。
       // 单独成一个值，看板才能把「主动暂停」和「故障停摆」区分开。
       "account_paused",
@@ -184,7 +204,21 @@ export class DeviceBridgeStore {
     const ready = available && data.reply_ready === true && reason === "ready";
     this.db.prepare("INSERT INTO windows_runtime_health VALUES (?,?,?,?,?,?,?) ON CONFLICT(device_code) DO UPDATE SET observed_at=excluded.observed_at,wecom_available=excluded.wecom_available,reply_ready=excluded.reply_ready,reason=excluded.reason,sync_state=excluded.sync_state,backlog=excluded.backlog")
       .run(code, this.now(), Number(available), Number(ready), reason, sync, backlog);
-    if (old && old.reply_ready !== ready) {
+    const blocked = reason === "identity_conflict" || reason === "recipient_picker_open";
+    if (blocked) {
+      const tail = reason === "identity_conflict" && typeof data.observed_account_tail === "string"
+        && /^\d{4}$/.test(data.observed_account_tail) ? data.observed_account_tail : "";
+      const now = this.now();
+      this.db.prepare(`INSERT INTO device_reception_blocks(device_code,reason,observed_tail,since_ms,last_seen_ms)
+        VALUES (?,?,?,?,?) ON CONFLICT(device_code) DO UPDATE SET reason=excluded.reason,
+        observed_tail=excluded.observed_tail,last_seen_ms=excluded.last_seen_ms,
+        since_ms=CASE WHEN reason=excluded.reason AND observed_tail=excluded.observed_tail
+          AND last_seen_ms>=excluded.last_seen_ms-60000 THEN since_ms ELSE excluded.since_ms END`)
+        .run(code, reason, tail, now, now);
+    } else {
+      this.db.prepare("DELETE FROM device_reception_blocks WHERE device_code=?").run(code);
+    }
+    if ((blocked && old?.reason !== reason) || (old && old.reply_ready !== ready)) {
       const state = ready ? "online" : "offline";
       const transition = ready ? "reply_ready" : reason;
       this.db.prepare("INSERT INTO device_events(device_code,event_type,reason,created_at) VALUES (?,?,?,?)")
@@ -197,11 +231,7 @@ export class DeviceBridgeStore {
     const device = this.status(code);
     if (!device) throw new BridgeError("Device not paired", 404);
     if (state === "online" && !accountId) throw new BridgeError("Logged-in account id is required", 422);
-    // 绑定以客户端实时上报为准（2026-11-15 业务口径）。
-    // 原来「账号不一致就 409」把设备钉死在首次登录的账号上：客户端换号后
-    // 每次心跳都被拒（实测 Device is bound to a different account），
-    // 设备被判离线，看板/会话同步整段断流。现在改成跟随客户端并留一条
-    // 审计事件，运营仍能查到「这台设备什么时候换过号」。
+    // 外部心跳在写入前核对原绑定，内部迁移仍保留旧账号清理逻辑。
     const previousAccount = device.account_id ?? "";
     const rebound = Boolean(accountId && previousAccount && accountId !== previousAccount);
     // status() 返回的是生效状态（超时的 online 已折算成 offline），所以这里
@@ -632,6 +662,7 @@ export class DeviceBridgeStore {
 
   claim(code: string, onlyKind = "", supportsRecontact = false, supportsAppointment = false, deferRecontact = false, supportsInterviewFollowup = false, supportsManualAttachment = false):
     (BridgeCommand & { nickname: string } & Partial<NonNullable<ReturnType<typeof recontactCommandInfo>>>) | null {
+    if (onlyKind !== "refresh_login_qr" && this.receptionBlock(code)) return null;
     this.expireClaims(code);
     const device = this.status(code);
     if (!this.enabled(code) || replyModePending(this.db, code)) return null;

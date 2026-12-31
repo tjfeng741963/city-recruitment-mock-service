@@ -79,14 +79,21 @@
           </template>
         </el-table-column>
 
+        <el-table-column label="接待状态" min-width="238">
+          <template #default="{ row }">
+            <ReceptionStatus v-if="row.reception && !isWebTestDevice(row)" :data="row.reception" />
+            <span v-else class="muted">—</span>
+          </template>
+        </el-table-column>
+
         <el-table-column :label="enterprise ? '企微登录' : '客户端标识'" min-width="150">
           <template #default="{ row }">
             <div v-if="!enterprise" class="device-code">{{ row.device_code || '-' }}</div>
-            <el-button v-if="canOpenQr(row) && !isOnline(row)" link type="primary" size="small" @click="openQr(row)">
+            <el-button v-if="canOpenQr(row) && !deviceOnline(row) && !row.reception?.block" link type="primary" size="small" @click="openQr(row)">
               扫码登录
             </el-button>
             <div v-else-if="canOpenQr(row)" class="login-state">
-              <span class="online-mark">{{ enterprise ? '账号已连接' : '客户端已连接' }}</span>
+              <span v-if="isOnline(row)" class="online-mark">{{ enterprise ? '账号已连接' : '客户端已连接' }}</span>
               <el-button link type="primary" size="small" @click="openQr(row)">查看登录状态</el-button>
             </div>
           </template>
@@ -134,7 +141,7 @@
             <template v-else-if="row.windows_runtime && !isWebTestDevice(row)">
               <div class="queue-note">{{ row.windows_runtime.connected ? 'Win 已连接' : 'Win 心跳超时' }} · {{ row.windows_runtime.wecom_available ? '企微可用' : '企微不可用' }}</div>
               <el-tag v-if="row.cloud_assignment?.state === 'connected'" type="info" effect="light">试运行 · 暂停自动发送</el-tag>
-              <el-tag v-else :type="runtimeTagType(row.windows_runtime)" effect="light">
+              <el-tag v-else-if="!row.reception?.block" :type="runtimeTagType(row.windows_runtime)" effect="light">
                 {{ row.windows_runtime.reply_ready ? '自动回复就绪' : runtimeReasonText(row.windows_runtime.reason) }}
               </el-tag>
               <div v-if="row.windows_runtime.sync === 'catching_up'" class="queue-note">正在补同步 · 积压 {{ row.windows_runtime.backlog }}</div>
@@ -449,6 +456,7 @@ import OldCustomerDrawer from '../components/OldCustomerDrawer.vue'
 import { deviceWorkflowEntry, isWebTestDevice, deviceOnline } from '../components/agent/device-workflow-entry'
 import { versionOutdated as isVersionOutdated } from '../components/agent/version-drift'
 import { runtimeReasonText, runtimeTagType } from '../components/agent/runtime-status'
+import ReceptionStatus from '../components/agent/ReceptionStatus.vue'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import NotificationGroupSelect from '../components/agent/NotificationGroupSelect.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -599,6 +607,7 @@ watch([keyword, providerFilter, kindFilter, onlineFilter], () => {
 })
 
 function isOnline(device: AgentDeviceItem): boolean {
+  if (!enterprise.value && device.windows_runtime) return device.windows_runtime.connected
   return deviceOnline(device)
 }
 

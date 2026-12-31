@@ -6,6 +6,7 @@ import { flowLocationOptions } from "../../shared/flow-location.js";
 import { normalizeInterviewPoints, normalizePositionFacts } from "../../shared/position-facts.js";
 import { difyMediaName, type MediaKind } from "../../shared/media-assets.js";
 import { openingLocationReply } from "../agent/shared-opening.js";
+import { contactOpening } from "../agent/client-reply-queue.js";
 import { replyModePending, replyModeRow } from "../dify/reply-mode-transition.js";
 import { directRecipientPeer, isDirectRecipient, readRecipientBinding } from "../messaging/recipient-binding.js";
 import { oldCustomerPolicy } from "../agent/old-customers.js";
@@ -1056,9 +1057,15 @@ export function reconcileRecontact(db:DatabaseSync,device?:string,now=Date.now()
 }
 
 export function mainReplyBusy(db:DatabaseSync,device:string,now:number) {
-  const queue=db.prepare("SELECT q.executable,q.received_at,q.observed_at FROM client_reply_queue q JOIN bridge_devices b ON b.device_code=q.device_code AND b.account_id=q.account_id WHERE q.device_code=?").get(device);
-  if (queue && now-Number(queue.received_at)<=60_000 && now-Number(queue.observed_at)<=90_000)
-    return Number(queue.executable)>0;
+  const queue=db.prepare("SELECT q.executable,q.received_at,q.observed_at,q.items_json,q.total FROM client_reply_queue q JOIN bridge_devices b ON b.device_code=q.device_code AND b.account_id=q.account_id WHERE q.device_code=?").get(device);
+  if (queue && now-Number(queue.received_at)<=60_000 && now-Number(queue.observed_at)<=90_000) {
+    if (!Number(queue.executable)) return false;
+    const items = JSON.parse(String(queue.items_json));
+    if (items.length < Number(queue.total)) return true;
+    const background = items.filter((item: {state:string;priority:number;conv_id:string;message_id:string}) =>
+      !item.priority && ["pending","failed"].includes(item.state) && contactOpening(item));
+    return background.length < Number(queue.executable);
+  }
   return Boolean(db.prepare("SELECT 1 FROM device_pending_snapshot WHERE device_code=? AND captured_at>=? LIMIT 1").get(device,now-60_000));
 }
 

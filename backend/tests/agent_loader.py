@@ -48,6 +48,10 @@ def load_autopilot(*, mock_send_window=True):
         # brain.py 与 autopilot 同目录（agent/），build_brain 里 `import brain`
         # 需要 agent 目录在 sys.path 上。
         sys.path.insert(0, str(AGENT_DIR))
+        queue = _load_module("reply_store")
+        for name in ("queue_rank", "reply_target_key", "is_contact_welcome"):
+            setattr(stubs["reply_store"], name, getattr(queue, name))
+        sys.modules["reply_store"] = stubs["reply_store"]
         _load_module("client")
         module = _load_module("autopilot")
         # Hosted Windows CI is not an interactive client desktop. Every test

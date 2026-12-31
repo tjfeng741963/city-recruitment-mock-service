@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildServer } from "../src/server.js";
+import { DeviceBridgeStore } from "../src/modules/messaging/device-bridge.js";
 
 describe("WeCom recipient binding", () => {
   const code = "local-device-001";
@@ -111,13 +112,18 @@ describe("WeCom recipient binding", () => {
     await report(first, "conflict");
     const a = (await issue(firstId)).json().remark;
     expect((await report(first, "verified", a, "other")).statusCode).toBe(409);
-    expect((await heartbeat("other")).statusCode).toBe(200);
+    expect((await heartbeat("other")).statusCode).toBe(409);
+    expect(await config()).toMatchObject({recipient_bindings_account_id: account});
+    expect((await report(first, "verified", a)).statusCode).toBe(409);
+    const migrated = new DeviceBridgeStore(app.db);
+    migrated.heartbeat(code, "online", "other");
+    migrated.clearRuntimeHealth(code);
     expect(await config()).toMatchObject({ recipient_bindings_account_id: "other", recipient_bindings: [] });
     expect((await report(first, "verified", a)).statusCode).toBe(409);
     expect((await issue(firstId)).statusCode).toBe(409);
     const listed = (await conversations()).find((item: { customer_id: number }) => item.customer_id === firstId);
     expect(listed.recipient_binding).toBeUndefined();
-    await heartbeat(account);
+    migrated.heartbeat(code, "online", account);
     expect(await config()).toMatchObject({ recipient_bindings: [{ conversation_id: first, status: "awaiting", remark: a }] });
   });
 });

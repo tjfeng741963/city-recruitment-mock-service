@@ -5,6 +5,7 @@ import { accountExpired, deviceBindings, today, type EnterpriseDirectory } from 
 import { rolePreHandler } from "./auth/rbac.js";
 import { registerTalentPool } from "./modules/agent/talent-pool.routes.js";
 import { registerMarket } from "./template-market.js";
+import { DeviceBridgeStore } from "./modules/messaging/device-bridge.js";
 
 type Input = Record<string, unknown>;
 const admin = { preHandler: rolePreHandler("admin") };
@@ -154,10 +155,7 @@ export function protectBusinessRoutes(
         const expected = device.expected_account || state?.account_id;
         const reported = typeof body.account_id === "string" ? body.account_id : "";
         if (heartbeat && ((body.state === "online" && !reported.trim()) || (expected && reported && reported !== expected))) {
-          app.db.prepare("UPDATE bridge_devices SET state='offline',heartbeat_at=0 WHERE device_code=?").run(device.account_code);
-          app.db.prepare("DELETE FROM windows_runtime_health WHERE device_code=?").run(device.account_code);
-          app.db.prepare("UPDATE agent_devices SET data_json=json_set(data_json,'$.online',json('false')) WHERE data_json->>'device_code'=?")
-            .run(device.account_code);
+          new DeviceBridgeStore(app.db).reportIdentityConflict(device.account_code, reported);
           const now = Date.now();
           app.db.prepare("UPDATE agent_account_controls SET paused=1,paused_at=coalesce(paused_at,?),updated_at=? WHERE device_code=?")
             .run(now, now, device.account_code);

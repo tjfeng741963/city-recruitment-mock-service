@@ -9,6 +9,7 @@ describe("observed device outbound messages", () => {
   let device: Record<string, string>;
   const saved = { ...process.env };
   const code = "pc-observe";
+  const account = "1688858186855249";
   const contact = "S:customer";
   const payload = { event_id: `${contact}:102`, contact_id: contact, nickname: "Customer", content: "An actual reply", sent_at: "2026-11-06T02:00:00Z" };
   const post = (action: string, body: object, headers = device) => app.inject({ method: "POST", url: `/api/v1/bridge/devices/${code}/${action}`, headers, payload: body });
@@ -26,7 +27,7 @@ describe("observed device outbound messages", () => {
     app.db.prepare("INSERT INTO agent_devices(device_name,status,data_json) VALUES ('Observer','enabled',?)").run(JSON.stringify({ device_code: code, observe_only: true }));
     const pair = await post("pair", {}, admin);
     device = { authorization: `Bearer ${pair.json().device_token}` };
-    await post("heartbeat", { state: "online", account_id: "owner" });
+    await post("heartbeat", { state: "online", account_id: account });
   });
   afterEach(async () => {
     await app?.close();
@@ -90,7 +91,7 @@ describe("observed device outbound messages", () => {
     expect((await post("outbound", payload, admin)).statusCode).toBe(401);
     await post("heartbeat", { state: "offline" });
     expect((await observe()).statusCode).toBe(409);
-    await post("heartbeat", { state: "online", account_id: "owner" });
+    await post("heartbeat", { state: "online", account_id: account });
     app.db.prepare("UPDATE agent_devices SET status='disabled' WHERE json_extract(data_json,'$.device_code')=?").run(code);
     expect((await observe()).statusCode).toBe(403);
     expect(count("agent_messages")).toBe(0);
@@ -149,9 +150,7 @@ describe("observed device outbound messages", () => {
   });
 
   it("queues a saved native position card after its text and gates it to supported clients", async () => {
-    const account = "1688858186855249";
     const target = `S:${account}_7881299918302353`;
-    await post("heartbeat", { state: "online", account_id: account });
     const incoming = await post("inbound", { event_id: "card-test", contact_id: target, nickname: "Card test", content: "where" });
     const { customer_id: customer } = incoming.json();
     const position = Number(app.db.prepare("SELECT id FROM service_positions WHERE status='enabled' LIMIT 1").get()!.id);
@@ -188,8 +187,6 @@ describe("observed device outbound messages", () => {
   });
 
   it("fails an unclaimed card when the web page checks it after expiration", async () => {
-    const account = "1688858186855249";
-    await post("heartbeat", { state: "online", account_id: account });
     const incoming = await post("inbound", { event_id: "expired-card-in", contact_id: `S:${account}_7881299918302353`, nickname: "Card test", content: "where" });
     const { customer_id: customer } = incoming.json();
     const position = Number(app.db.prepare("SELECT id FROM service_positions WHERE status='enabled' LIMIT 1").get()!.id);
@@ -207,9 +204,7 @@ describe("observed device outbound messages", () => {
 
   it.each(["unchanged", "changed", "changed-after", "predecessor", "account", "uncertain", "unproven", "before-send"] as const)(
     "retries only a known unsent location card with its original current inputs (%s)", async scenario => {
-      const account = "1688858186855249";
       const target = `S:${account}_7881299918302353`;
-      await post("heartbeat", { state: "online", account_id: account });
       const incoming = await post("inbound", { event_id: "card-retry-in", contact_id: target, nickname: "Card test", content: "where" });
       const customer = incoming.json().customer_id;
       const position = Number(app.db.prepare("SELECT id FROM service_positions WHERE status='enabled' LIMIT 1").get()!.id);
@@ -236,7 +231,9 @@ describe("observed device outbound messages", () => {
       expect((await claim()).json().command).toBeNull();
       if (scenario === "changed") app.db.prepare("UPDATE position_opening SET content=? WHERE id=?").run(JSON.stringify({ ...original, lat: 24 }), asset);
       if (scenario === "predecessor") app.db.prepare("UPDATE bridge_commands SET status='unknown' WHERE id=?").run(txt.command_id);
-      if (scenario === "account") await post("heartbeat", { state: "online", account_id: "1688858186855250" });
+      if (scenario === "account") {
+        expect((await post("heartbeat", {state:"online", account_id:"1688858186855250"})).statusCode).toBe(409);
+      }
       if (scenario === "uncertain") app.db.prepare("UPDATE bridge_commands SET error='未回读到唯一新消息，请核对' WHERE id=?").run(card.command_id);
       if (scenario === "unproven") app.db.prepare("UPDATE bridge_commands SET error='' WHERE id=?").run(card.command_id);
       const retry = await app.inject({ method: "POST", url: `/api/v1/agent/devices/${code}/queue/${card.command_id}/retry`, headers: admin });

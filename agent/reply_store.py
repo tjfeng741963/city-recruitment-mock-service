@@ -241,6 +241,29 @@ def _queue_version(row: dict) -> str:
                                     ensure_ascii=False).encode("utf-8")).hexdigest()[:32]
 
 
+def is_contact_welcome(row: dict) -> bool:
+    return (row.get("in_type") == 1011 and not (row.get("in_text") or "").strip()
+            and row.get("message_id") == "contact-added:" + row["conv_id"])
+
+
+def queue_rank(row: dict, priority: int = 0) -> tuple:
+    """Operator pins precede live inbound, friend events, recovery and address-book scans."""
+    if is_contact_welcome(row):
+        tier = 5
+    elif row.get("last_step") in ("catchup-queued", "catchup-after-opening"):
+        tier = 3
+    elif row.get("in_type") == 1011 and not (row.get("in_text") or "").strip():
+        tier = 2
+    else:
+        tier = 0
+    return (-priority, tier, row.get("msg_time") or 0, row.get("id") or 0)
+
+
+def reply_target_key(row: dict) -> tuple:
+    return (not is_contact_welcome(row), bool((row.get("in_text") or "").strip()),
+            row.get("msg_time") or 0, row.get("id") or 0)
+
+
 def _queue_rounds(con, account: str) -> list[dict]:
     rows = con.execute(f"""SELECT selected.* FROM reply_log AS selected
                           WHERE selected.status IN ('pending','failed','held','unknown')
@@ -258,8 +281,7 @@ def _queue_rounds(con, account: str) -> list[dict]:
     result = []
     for cid, batch in grouped.items():
         sending = [row for row in batch if row["last_step"] == "sending"]
-        target = (sending[0] if sending else max(batch, key=lambda row: (
-            bool((row["in_text"] or "").strip()), row["msg_time"] or 0, row["id"])))
+        target = sending[0] if sending else max(batch, key=reply_target_key)
         version = _queue_version(target)
         override = overrides.get(cid) or {}
         if override.get("version") != version:
@@ -289,8 +311,9 @@ def _queue_rounds(con, account: str) -> list[dict]:
                        "priority": int(override.get("priority") or 0), "count": len(batch),
                        "batch_end": max(row["id"] for row in batch), "reply_preview": preview,
                        "active_ids": {row["id"] for row in batch},
-                       "queued_at": min(int(row["created_at"] or 0) for row in batch)})
-    return sorted(result, key=lambda row: (-row["priority"], row["msg_time"] or 0, row["id"]))
+                       "queued_at": min(int(row["created_at"] or 0) for row in batch
+                                        if is_contact_welcome(row) == is_contact_welcome(target))})
+    return sorted(result, key=lambda row: queue_rank(row, row["priority"]))
 
 
 def queue_snapshot(account: str, limit: int = 500) -> dict:
@@ -1260,7 +1283,7 @@ def restore_recipient_blocked(conv_id: str, message_id: str, *, conv_name: str,
 
 def pending(include_failed: bool = True, limit: int = 200, *,
             exclude_conversations: set[str] | None = None) -> list[dict]:
-    """待发送的条目，按消息时间正序（失败的可一起补发）。"""
+    """先按任务和人工置顶排序，再截取本轮队列。"""
     statuses = ("pending", "failed") if include_failed else ("pending",)
     marks = ",".join("?" * len(statuses))
     con = _conn()
@@ -1280,15 +1303,19 @@ def pending(include_failed: bool = True, limit: int = 200, *,
         if _queue_epoch:
             result = [row for row in result if not row["conv_id"].startswith("S:")
                       or _queue_direct(_queue_account, row["conv_id"])]
+        rounds = {}
         if _queue_account:
             rounds = {row["conv_id"]: row for row in _queue_rounds(con, _queue_account)}
             result = [row for row in result if not _queue_direct(_queue_account, row["conv_id"]) or (
                 row["id"] in rounds.get(row["conv_id"], {}).get("active_ids", set())
                 and rounds[row["conv_id"]]["state"] in ("pending", "failed", "generating"))]
-            result.sort(key=lambda row: (-rounds.get(row["conv_id"], {}).get("priority", 0), row["msg_time"] or 0, row["id"]))
+        result.sort(key=lambda row: queue_rank(row, rounds.get(row["conv_id"], {}).get("priority", 0)))
         if exclude_conversations:
             result = [row for row in result if row["conv_id"] not in exclude_conversations]
-        return result[:limit]
+        selected = result[:limit]
+        for row in selected:
+            row["priority"] = rounds.get(row["conv_id"], {}).get("priority", 0)
+        return selected
     finally:
         con.close()
 
@@ -1304,8 +1331,9 @@ def newer_pending(conv_id: str, message_id: str, msg_time: float) -> dict | None
     con = _conn()
     try:
         row = con.execute(
-            """SELECT message_id,msg_time,substr(in_text,1,60) AS in_text FROM reply_log
+            f"""SELECT message_id,msg_time,substr(in_text,1,60) AS in_text FROM reply_log AS selected
                WHERE conv_id=? AND status IN ('pending','failed')
+                 AND NOT ({_CONTACT_ADDED})
                  AND last_step<>'recipient-blocked'
                  AND (msg_time>? OR (msg_time=? AND id>(
                        SELECT id FROM reply_log WHERE conv_id=? AND message_id=?)))

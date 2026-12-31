@@ -32,6 +32,19 @@ def agent(tmp_path, monkeypatch):
 CFG = {"cooldown": 0, "reply_first": "1", "reply_next": "233", "brain": {"mode": "agent"}}
 
 
+def test_drain_selects_live_inbound_before_older_synthetic_openings(agent):
+    for i in range(44):
+        cid = "S:old" + str(i)
+        agent.rlog.record_incoming({"id": "contact-added:" + cid, "conv_id": cid, "conv_name": "。",
+                                    "text": "", "type": 1011, "time": i + 1})
+    agent._send_text = MagicMock(return_value=("sent", "已发送并回读确认", "22"))
+    assert agent.drain(MagicMock(), CFG)["sent"] == 1
+    agent._send_text.assert_called_once()
+    assert agent._send_text.call_args.args[2] == "S:customer"
+    assert len(agent.rlog.pending()) == 44
+    assert not agent._recontact_main_busy()
+
+
 @pytest.mark.parametrize("picker_open", [True, False])
 def test_recipient_failure_only_pauses_following_replies_while_picker_is_open(agent, picker_open):
     agent.rlog.record_incoming({"id": 11, "conv_id": "S:next", "conv_name": "Next", "text": "hours?", "type": 2, "time": 101})

@@ -128,7 +128,9 @@ Key 由服务端加密保存，接口响应只显示是否配置。同一渠道�
 
 `GET /api/v1/agent/devices` 沿用登录鉴权及用户设备范围过滤，`items[]` 新增安全字段 `reply_provider: "agent" | "dify"`。只有配置值为 dify 时返回 dify，其余与实际运行默认一致返回 agent；不返回 Dify 密钥或连接凭据。页面用该字段展示回复来源并选择入口，不通过 GET 改变来源。已配对设备额外返回 bridge_state（online、offline 或 scanning）和 last_heartbeat_at（UTC ISO 8601 或 null），以及 `client_commit`（客户端心跳上报的 git 版本，空串表示旧版客户端还没上报；旧客户端心跳不带该字段时保留上一次已知值，不会清空）。只有启用设备在 60 秒内上报 online 时，online 和 status 才为 true。`is_enabled` 为账号的后台启用状态，供城市接待设置筛选账号。已启用的离线账号也可绑定岗位。
 
-支持新版运行状态的设备会附带 windows_runtime，包含 connected、wecom_available、reply_ready、reason、sync、backlog。桥接心跳可上报 runtime，服务器只保存状态枚举与计数。超过 60 秒未刷新则标记离线并停止领取网页发送指令。旧客户端继续使用原心跳契约。
+支持新版运行状态的设备会附带 windows_runtime，包含 connected、wecom_available、reply_ready、reason、sync、backlog。超过 60 秒未刷新则标记离线并停止领取网页发送指令。
+
+已配对设备的 `reception` 和平台 `GET /api/v1/enterprises` 各账号的 `reception_detail` 提供接待状态。bound_tail 为绑定账号数字尾四位。block 为 null 或包含 reason、observed_tail、seconds 的当前连续阻塞记录。identity_conflict 表示身份冲突，recipient_picker_open 表示选人窗口占用。队列未同步、过期或截断时 queue 为 null，queue_issue 分别为 missing、stale、truncated。完整快照包含客户待回复 customers、通讯录待开场 contacts、待核对 review 和客户最长等待 wait_seconds。last_outbound_at 为该账号最近一次有企微出站记录的私聊时间，包含人工发送。
 
 旧客户端的 `recipient_blocked` 表示有一条会话未通过收件人核验。已启用发送的设备在企微在线且该状态仍新鲜时，可以继续领取网页发送任务。客户端领取前检查发送桌面，每条发送仍执行原有核验。分配的观察模式云电脑仍受原发送限制。
 
@@ -616,6 +618,8 @@ Windows 使用设备令牌。已有 `POST /api/v1/bridge/devices/:code/claim` �
 设备列表在有匹配当前企微账号的完整快照时返回 `client_queue_depth/client_queue_stale`，与服务端 `queue_depth` 分开统计；对话管理的队列入口展示两者合计，过期加星号并提示核对。账号暂停期间仍允许打开队列查看和整理，不恢复账号发送权限。
 
 待发快照由 `POST /api/v1/bridge/devices/:code/heartbeat` 的可选 `pending_items` 字段整表替换；不带该字段时保留上一次快照。字段非法或超过 20 条只截断跳过，不影响心跳结果。
+
+设备上报与原绑定不同的 account_id 会收到 409，保留原账号、群和队列。新客户端可用 offline、空 account_id、runtime.reason=identity_conflict 和可选的 runtime.observed_account_tail（四位数字）报告登录冲突。只用完整账号核验，尾号仅供显示。冲突或选人窗口阻塞期间暂停领取业务指令。身份冲突时网页重试指令返回 409。切回原号并核对可用状态后恢复，保留账号暂停设置。
 
 ---
 

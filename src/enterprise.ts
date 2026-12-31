@@ -9,7 +9,7 @@ import { withTransaction, writeAdminAudit } from "./auth/admin-users.js";
 import { AuthService } from "./auth/auth.service.js";
 import { hashPassword } from "./db/seed.js";
 import { config } from "./config.js";
-import { summarizeReplyQueue } from "./modules/agent/client-reply-queue.js";
+import { receptionSummary, summarizeReplyQueue } from "./modules/agent/client-reply-queue.js";
 import { accountPaused } from "./modules/agent/reply-owner.js";
 import { commandSource, DeviceBridgeStore } from "./modules/messaging/device-bridge.js";
 import { devicePositionId } from "./shared/device-factories.js";
@@ -255,7 +255,8 @@ export class EnterpriseDirectory {
           const reception = paused ? "paused" : connection !== "online" || !devicePositionId(db, code) ? "unavailable"
             : !health?.connected ? "unknown" : health.reply_ready && health.wecom_available ? "ready" : "unavailable";
           return { ...account, name: device?.name, state: state?.state, heartbeat_at: state?.heartbeat_at,
-            client_commit: state?.client_commit, connection, reception };
+            client_commit: state?.client_commit, connection, reception,
+            reception_detail: receptionSummary(db, code, state?.account_id ?? "", now, bridge.receptionBlock(code), queue) };
         });
         return { ...base, available: true, usage, service, accounts: details };
       } catch {
